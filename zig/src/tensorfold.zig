@@ -58,6 +58,7 @@ pub const exl3_load = @import("core/exl3_load.zig");
 pub const exl3_projection = @import("core/exl3_projection.zig");
 pub const exl3_projection_row_ref = exl3_projection.row_ref;
 pub const exl3_projection_decode = exl3_projection.decoder;
+pub const exl3_quant = @import("exl3_quant");
 pub const exlr8 = @import("core/exlr8.zig");
 pub const exlr8_projection = @import("core/exlr8_projection.zig");
 pub const exlr8_dense_gpu = @import("core/exlr8_dense_gpu.zig");
