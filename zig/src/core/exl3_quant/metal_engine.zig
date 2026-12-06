@@ -2,16 +2,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const mtl = @import("metal");
-const sources = @import("kernel_sources");
 pub const params = @import("params.zig");
 pub const pack = @import("pack.zig");
 pub const scales = @import("scales.zig");
 pub const hessian = @import("hessian.zig");
 pub const safetensors_writer = @import("safetensors_writer.zig");
 const blas_metrics = @import("blas_metrics.zig");
+const hessian_fast = @import("hessian_fast.zig");
+const metal_pipelines = @import("metal_pipelines.zig");
 
 const FwhtArgs = extern struct { k: u32, n: u32, scale_mode: u32, pad: u32 = 0 };
-const LdlqArgs = extern struct { k: u32, n: u32, block_k: u32, hat_row: u32 };
+const LdlqArgs = extern struct { k: u32, n: u32, block_k: u32, hat_row: u32, row_start: u32 = 0, pad: [3]u32 = .{ 0, 0, 0 } };
 const ViterbiArgs = extern struct {
     n: u32,
     strip_row: u32,
@@ -30,7 +31,7 @@ const ViterbiArgs = extern struct {
 comptime {
     if (@sizeOf(FwhtArgs) != 16) @compileError("FwhtArgs ABI size mismatch");
     if (@sizeOf(ViterbiArgs) != 48) @compileError("ViterbiArgs ABI size mismatch");
-    if (@sizeOf(LdlqArgs) != 16) @compileError("LdlqArgs ABI size mismatch");
+    if (@sizeOf(LdlqArgs) != 32) @compileError("LdlqArgs ABI size mismatch");
 }
 
 fn codebookId(cb: params.Codebook) u32 {
@@ -65,15 +66,7 @@ fn finishCommandBuffer(cb: mtl.CommandBuffer) !void {
 pub const Quantizer = struct {
     device: mtl.Device,
     queue: mtl.Queue,
-    fwht_rows: mtl.Pipeline,
-    fwht_cols: mtl.Pipeline,
-    viterbi_tiles: mtl.Pipeline,
-    viterbi_tiles_f32: mtl.Pipeline,
-    viterbi_fast: mtl.Pipeline,
-    viterbi_fast_ge4: mtl.Pipeline,
-    viterbi_fast_k4_mul1: mtl.Pipeline,
-    viterbi_fast_k5_mul1: mtl.Pipeline,
-    ldlq_update: mtl.Pipeline,
+    pipes: metal_pipelines.Pipelines,
     lut_buf: mtl.Buffer,
     cost_a_buf: ?mtl.Buffer = null,
     cost_b_buf: ?mtl.Buffer = null,
@@ -85,9 +78,13 @@ pub const Quantizer = struct {
     trellis_buf: ?mtl.Buffer = null,
     t_buf: ?mtl.Buffer = null,
     u_buf: ?mtl.Buffer = null,
+    h_rot_buf: ?mtl.Buffer = null,
+    ldl_work_buf: ?mtl.Buffer = null,
+    h_f32_buf: ?mtl.Buffer = null,
+    hw_buf: ?mtl.Buffer = null,
     default_workspace_mib: u32,
 
-    /// Initializes the Metal device, command queue, shader pipelines, and dummy LUT binding buffer.
+    /// Initializes the Metal device, command queue, shader pipelines, and L1-tiled codebook LUT buffer.
     pub fn init(_: std.mem.Allocator, workspace_mib: u32) !Quantizer {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
@@ -96,42 +93,15 @@ pub const Quantizer = struct {
         const queue = try device.queue();
         errdefer queue.deinit();
 
-        const lib = try mtl.Library.fromSource(device, sources.exl3_quant.all, mtl.CompileOptions.mlx());
-        defer lib.deinit();
-
-        const fwht_rows = try mtl.Pipeline.init(device, lib, "tf_exl3q_fwht_rows", false);
-        errdefer fwht_rows.deinit();
-        const fwht_cols = try mtl.Pipeline.init(device, lib, "tf_exl3q_fwht_cols", false);
-        errdefer fwht_cols.deinit();
-        const viterbi_tiles = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles", false);
-        errdefer viterbi_tiles.deinit();
-        const viterbi_tiles_f32 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_f32", false);
-        errdefer viterbi_tiles_f32.deinit();
-        const viterbi_fast = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast", false);
-        errdefer viterbi_fast.deinit();
-        const viterbi_fast_ge4 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_ge4", false);
-        errdefer viterbi_fast_ge4.deinit();
-        const viterbi_fast_k4_mul1 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_k4_mul1", false);
-        errdefer viterbi_fast_k4_mul1.deinit();
-        const viterbi_fast_k5_mul1 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_k5_mul1", false);
-        errdefer viterbi_fast_k5_mul1.deinit();
-        const ldlq_update = try mtl.Pipeline.init(device, lib, "tf_exl3q_ldlq_update", false);
-        errdefer ldlq_update.deinit();
-        const lut_buf = try device.buffer(64, mtl.ResourceOptions.private);
+        var pipes = try metal_pipelines.Pipelines.init(device);
+        errdefer pipes.deinit();
+        const lut_buf = try metal_pipelines.buildFastLutBuffer(device);
         errdefer lut_buf.deinit();
 
         return .{
             .device = device,
             .queue = queue,
-            .fwht_rows = fwht_rows,
-            .fwht_cols = fwht_cols,
-            .viterbi_tiles = viterbi_tiles,
-            .viterbi_tiles_f32 = viterbi_tiles_f32,
-            .viterbi_fast = viterbi_fast,
-            .viterbi_fast_ge4 = viterbi_fast_ge4,
-            .viterbi_fast_k4_mul1 = viterbi_fast_k4_mul1,
-            .viterbi_fast_k5_mul1 = viterbi_fast_k5_mul1,
-            .ldlq_update = ldlq_update,
+            .pipes = pipes,
             .lut_buf = lut_buf,
             .default_workspace_mib = if (workspace_mib == 0) 512 else workspace_mib,
         };
@@ -140,20 +110,13 @@ pub const Quantizer = struct {
     /// Releases all Metal pipelines, workspace buffers, queue, and device handles.
     pub fn deinit(self: *Quantizer) void {
         const bufs = [_]?mtl.Buffer{
-            self.cost_a_buf, self.cost_b_buf, self.pred_buf,    self.suh_buf, self.svh_buf,
-            self.w_rot_buf,  self.w_hat_buf,  self.trellis_buf, self.t_buf,   self.u_buf,
+            self.cost_a_buf, self.cost_b_buf,   self.pred_buf,    self.suh_buf, self.svh_buf,
+            self.w_rot_buf,  self.w_hat_buf,    self.trellis_buf, self.t_buf,   self.u_buf,
+            self.h_rot_buf,  self.ldl_work_buf, self.h_f32_buf,   self.hw_buf,
         };
         for (bufs) |opt| if (opt) |b| b.deinit();
         self.lut_buf.deinit();
-        self.ldlq_update.deinit();
-        self.viterbi_fast_k5_mul1.deinit();
-        self.viterbi_fast_k4_mul1.deinit();
-        self.viterbi_fast_ge4.deinit();
-        self.viterbi_fast.deinit();
-        self.viterbi_tiles_f32.deinit();
-        self.viterbi_tiles.deinit();
-        self.fwht_cols.deinit();
-        self.fwht_rows.deinit();
+        self.pipes.deinit();
         self.queue.deinit();
         self.device.deinit();
         self.* = undefined;
@@ -189,7 +152,7 @@ pub const Quantizer = struct {
     }
 
     fn encodeFwhtRows(self: *const Quantizer, enc: mtl.ComputeEncoder, src: mtl.Buffer, dst: mtl.Buffer, scale_buf: mtl.Buffer, k: usize, n: usize, mode: u32) void {
-        enc.setPipeline(self.fwht_rows);
+        enc.setPipeline(self.pipes.fwht_rows);
         enc.setBuffer(src, 0, 0);
         enc.setBuffer(dst, 0, 1);
         enc.setBuffer(scale_buf, 0, 2);
@@ -198,7 +161,7 @@ pub const Quantizer = struct {
     }
 
     fn encodeFwhtCols(self: *const Quantizer, enc: mtl.ComputeEncoder, src: mtl.Buffer, dst: mtl.Buffer, scale_buf: mtl.Buffer, k: usize, n: usize, mode: u32) void {
-        enc.setPipeline(self.fwht_cols);
+        enc.setPipeline(self.pipes.fwht_cols);
         enc.setBuffer(src, 0, 0);
         enc.setBuffer(dst, 0, 1);
         enc.setBuffer(scale_buf, 0, 2);
@@ -208,24 +171,37 @@ pub const Quantizer = struct {
 
     fn dispatchViterbi(self: *const Quantizer, enc: mtl.ComputeEncoder, w_in: mtl.Buffer, w_hat: mtl.Buffer, trellis: mtl.Buffer, args: ViterbiArgs, fast_sram: bool) void {
         if (fast_sram) {
-            const pipe = if (args.codebook == 2 and args.halves == 8)
-                self.viterbi_fast_k4_mul1
-            else if (args.codebook == 2 and args.halves == 10)
-                self.viterbi_fast_k5_mul1
-            else if (args.halves >= 8)
-                self.viterbi_fast_ge4
+            var tg_w: usize = 256;
+            const pipe = if (args.halves == 8) blk: {
+                if (args.batch_tiles <= 64) {
+                    tg_w = 1024;
+                    break :blk self.pipes.viterbi_fast_k4_1024;
+                } else if (args.batch_tiles <= 160) {
+                    tg_w = 512;
+                    break :blk self.pipes.viterbi_fast_k4_512;
+                }
+                break :blk self.pipes.viterbi_fast_k4_256;
+            } else if (args.halves == 10) blk: {
+                if (args.batch_tiles <= 160) {
+                    tg_w = 512;
+                    break :blk self.pipes.viterbi_fast_k5_512;
+                }
+                break :blk self.pipes.viterbi_fast_k5_256;
+            } else if (args.halves >= 8)
+                self.pipes.viterbi_fast_ge4
             else
-                self.viterbi_fast;
+                self.pipes.viterbi_fast;
             enc.setPipeline(pipe);
             enc.setBuffer(w_in, 0, 0);
             enc.setBuffer(w_hat, 0, 1);
             enc.setBuffer(trellis, 0, 2);
             enc.setBuffer(self.pred_buf.?, 0, 3);
             enc.setValue(args, 4);
-            enc.dispatchGroups(.{ .width = args.batch_tiles }, .{ .width = 256 });
+            if (args.halves >= 8) enc.setBuffer(self.lut_buf, 0, 5);
+            enc.dispatchGroups(.{ .width = args.batch_tiles }, .{ .width = tg_w });
             return;
         }
-        enc.setPipeline(if (args.halves > 8) self.viterbi_tiles_f32 else self.viterbi_tiles);
+        enc.setPipeline(if (args.halves > 8) self.pipes.viterbi_tiles_f32 else self.pipes.viterbi_tiles);
         enc.setBuffer(w_in, 0, 0);
         enc.setBuffer(w_hat, 0, 1);
         enc.setBuffer(trellis, 0, 2);
@@ -366,6 +342,9 @@ pub const Quantizer = struct {
         var h_pad_slice: ?[]const f64 = null;
         var ldl = hessian.LdlResult{ .u = null, .k = k_pad, .damp_used = opts.damp, .data_free = true };
         defer ldl.deinit(gpa);
+        const outer_pool = mtl.objc.Pool.push();
+        defer outer_pool.pop();
+        var u_buf_opt: ?mtl.Buffer = null;
 
         if (h_kk) |h_raw| {
             if (k_orig == k_pad) {
@@ -376,10 +355,19 @@ pub const Quantizer = struct {
                 h_pad_owned = hp.data;
                 h_pad_slice = hp.data;
             }
-            const h_rot = try gpa.alloc(f64, k_pad * k_pad);
-            defer gpa.free(h_rot);
-            blas_metrics.rotateHessianParallel(h_pad_slice.?, sc.suh, k_pad, h_rot);
-            ldl = try hessian.solveBlockLdl(gpa, h_rot, k_pad, opts.damp);
+            const kk = k_pad * k_pad;
+            const h_rot_buf = try self.ensureBuf(&self.h_rot_buf, kk * @sizeOf(f64), mtl.ResourceOptions.shared);
+            const ub = try self.ensureBuf(&self.u_buf, kk * @sizeOf(f32), mtl.ResourceOptions.shared);
+            u_buf_opt = ub;
+            const h_rot_slice = h_rot_buf.slice(f64, kk);
+            blas_metrics.rotateHessianParallel(h_pad_slice.?, sc.suh, k_pad, h_rot_slice);
+            const h_f32_work = try self.ensureBuf(&self.h_f32_buf, kk * @sizeOf(f32), mtl.ResourceOptions.shared);
+            if (hessian_fast.trySolveBlockLdlF32Fast(h_rot_slice, h_f32_work.slice(f32, kk), ub.slice(f32, kk), k_pad, opts.damp)) {
+                ldl = .{ .u = null, .k = k_pad, .damp_used = opts.damp, .data_free = false };
+            } else {
+                const ldl_work_buf = try self.ensureBuf(&self.ldl_work_buf, kk * @sizeOf(f64), mtl.ResourceOptions.shared);
+                ldl = try hessian.solveBlockLdlWithWork(gpa, h_rot_slice, ldl_work_buf.slice(f64, kk), k_pad, opts.damp, ub.slice(f32, kk));
+            }
         }
 
         const q_stride: usize = if (opts.fast_sram) 4096 else @as(usize, 1) << @intCast(16 - @as(u6, params.minStepBits(opts.width)));
@@ -388,10 +376,8 @@ pub const Quantizer = struct {
         const tiles_k = k_pad / params.tile_dim;
         const tiles_n = n_pad / params.tile_dim;
         const total_tiles = tiles_k * tiles_n;
-        const ldlq_active = !ldl.data_free and ldl.u != null;
+        const ldlq_active = !ldl.data_free;
         const batch = self.chooseTileBatch(if (ldlq_active) tiles_n else total_tiles, cost_elem, q_stride_bytes, opts);
-        const outer_pool = mtl.objc.Pool.push();
-        defer outer_pool.pop();
         try self.ensureWorkspace(batch, cost_elem, q_stride_bytes, opts.fast_sram);
 
         const suh_buf = try self.ensureBuf(&self.suh_buf, k_pad * @sizeOf(f32), mtl.ResourceOptions.shared);
@@ -417,14 +403,10 @@ pub const Quantizer = struct {
         }
 
         var t_buf_opt: ?mtl.Buffer = null;
-        var u_buf_opt: ?mtl.Buffer = null;
         if (ldlq_active) {
             const tb = try self.ensureBuf(&self.t_buf, total * @sizeOf(f32), mtl.ResourceOptions.shared);
             @memcpy(tb.slice(f32, total), w_rot_buf.slice(f32, total));
             t_buf_opt = tb;
-            const ub = try self.ensureBuf(&self.u_buf, ldl.u.?.len * @sizeOf(f32), mtl.ResourceOptions.shared);
-            @memcpy(ub.slice(f32, ldl.u.?.len), ldl.u.?);
-            u_buf_opt = ub;
         }
 
         const w_hat_buf = try self.ensureBuf(&self.w_hat_buf, total * @sizeOf(f32), mtl.ResourceOptions.shared);
@@ -464,28 +446,44 @@ pub const Quantizer = struct {
                 try finishCommandBuffer(cmd);
             }
         } else {
-            // LDLQ sequential reverse K-strips with rank-16 error propagation (batched per CB to cut host syncs).
-            const strips_per_cb: usize = @max(@as(usize, 1), @min(@as(usize, 32), 4096 / @max(tiles_n, 1)));
-            var strip_idx: usize = tiles_k;
-            while (strip_idx > 0) {
+            // 2-level blocked LDLQ: rank-16 updates inside 128-row superblocks + rank-128 MMA GEMM across superblocks.
+            const num_super = tiles_k / 8;
+            const super_per_cb: usize = @max(@as(usize, 1), @min(@as(usize, 4), 512 / @max(tiles_n, 1)));
+            var sb: usize = num_super;
+            while (sb > 0) {
                 const pool = mtl.objc.Pool.push();
                 defer pool.pop();
                 const cmd = self.queue.commandBuffer();
                 const enc = cmd.compute(.serial);
                 var chunk: usize = 0;
-                while (strip_idx > 0 and chunk < strips_per_cb) : (chunk += 1) {
-                    strip_idx -= 1;
-                    const strip_row: u32 = @intCast(strip_idx * params.tile_dim);
-                    self.encodeViterbiStrip(enc, t_buf_opt.?, w_hat_buf, trellis_buf, n_pad, strip_row, strip_row, strip_idx * tiles_n, batch, opts.width, opts.codebook, q_stride, true, opts.fast_sram);
-                    if (strip_idx > 0) {
-                        const block_k = strip_idx * params.tile_dim;
-                        enc.setPipeline(self.ldlq_update);
+                while (sb > 0 and chunk < super_per_cb) : (chunk += 1) {
+                    sb -= 1;
+                    const sb_start = sb * 128;
+                    var s: usize = 8;
+                    while (s > 0) {
+                        s -= 1;
+                        const strip_idx = sb * 8 + s;
+                        const strip_row: u32 = @intCast(strip_idx * params.tile_dim);
+                        self.encodeViterbiStrip(enc, t_buf_opt.?, w_hat_buf, trellis_buf, n_pad, strip_row, strip_row, strip_idx * tiles_n, batch, opts.width, opts.codebook, q_stride, true, opts.fast_sram);
+                        if (s > 0) {
+                            const span = strip_row - @as(u32, @intCast(sb_start));
+                            enc.setPipeline(self.pipes.ldlq_update);
+                            enc.setBuffer(t_buf_opt.?, 0, 0);
+                            enc.setBuffer(u_buf_opt.?, 0, 1);
+                            enc.setBuffer(w_rot_buf, 0, 2);
+                            enc.setBuffer(w_hat_buf, 0, 3);
+                            enc.setValue(LdlqArgs{ .k = @intCast(k_pad), .n = @intCast(n_pad), .block_k = strip_row, .hat_row = strip_row, .row_start = @intCast(sb_start) }, 4);
+                            enc.dispatchGroups(.{ .width = (n_pad + 31) / 32, .height = (span + 31) / 32 }, .{ .width = 256 });
+                        }
+                    }
+                    if (sb > 0) {
+                        enc.setPipeline(self.pipes.ldlq_update_128);
                         enc.setBuffer(t_buf_opt.?, 0, 0);
                         enc.setBuffer(u_buf_opt.?, 0, 1);
                         enc.setBuffer(w_rot_buf, 0, 2);
                         enc.setBuffer(w_hat_buf, 0, 3);
-                        enc.setValue(LdlqArgs{ .k = @intCast(k_pad), .n = @intCast(n_pad), .block_k = @intCast(block_k), .hat_row = strip_row }, 4);
-                        enc.dispatchGroups(.{ .width = (n_pad + 31) / 32, .height = (block_k + 31) / 32 }, .{ .width = 256 });
+                        enc.setValue(LdlqArgs{ .k = @intCast(k_pad), .n = @intCast(n_pad), .block_k = @intCast(sb_start), .hat_row = @intCast(sb_start) }, 4);
+                        enc.dispatchGroups(.{ .width = n_pad / 64, .height = sb_start / 64 }, .{ .width = 256 });
                     }
                 }
                 enc.end();
@@ -493,7 +491,17 @@ pub const Quantizer = struct {
             }
         }
 
-        // Unrotate W_hat = diag(suh) @ H_K @ W_q @ H_N @ diag(svh) on GPU.
+        const use_gpu_refit = h_pad_slice != null and k_pad > 256 and builtin.os.tag == .macos;
+        var hw_hat_buf_opt: ?mtl.Buffer = null;
+        var hw_buf_opt: ?mtl.Buffer = null;
+        if (use_gpu_refit) {
+            const h_f32_buf = try self.ensureBuf(&self.h_f32_buf, k_pad * k_pad * @sizeOf(f32), mtl.ResourceOptions.shared);
+            blas_metrics.convertF64ToF32Parallel(h_pad_slice.?, h_f32_buf.slice(f32, k_pad * k_pad));
+            @memcpy(w_rot_buf.slice(f32, total), padded.data);
+            hw_hat_buf_opt = try self.ensureBuf(&self.t_buf, total * @sizeOf(f32), mtl.ResourceOptions.shared);
+            hw_buf_opt = try self.ensureBuf(&self.hw_buf, total * @sizeOf(f32), mtl.ResourceOptions.shared);
+        }
+        // Unrotate W_hat = diag(suh) @ H_K @ W_q @ H_N @ diag(svh) (and optionally compute H@W_hat, H@W_orig) on GPU.
         {
             const pool = mtl.objc.Pool.push();
             defer pool.pop();
@@ -501,19 +509,42 @@ pub const Quantizer = struct {
             const enc = cmd.compute(.serial);
             self.encodeFwhtCols(enc, w_hat_buf, w_hat_buf, suh_buf, k_pad, n_pad, 3);
             self.encodeFwhtRows(enc, w_hat_buf, w_hat_buf, svh_buf, k_pad, n_pad, 3);
+            if (use_gpu_refit) {
+                const gemm_args = LdlqArgs{ .k = @intCast(k_pad), .n = @intCast(n_pad), .block_k = 0, .hat_row = 0 };
+                enc.setPipeline(self.pipes.sgemm_nn);
+                enc.setBuffer(self.h_f32_buf.?, 0, 0);
+                enc.setBuffer(w_hat_buf, 0, 1);
+                enc.setBuffer(hw_hat_buf_opt.?, 0, 2);
+                enc.setValue(gemm_args, 3);
+                enc.dispatchGroups(.{ .width = n_pad / 64, .height = k_pad / 64 }, .{ .width = 256 });
+                enc.setBuffer(w_rot_buf, 0, 1);
+                enc.setBuffer(hw_buf_opt.?, 0, 2);
+                enc.dispatchGroups(.{ .width = n_pad / 64, .height = k_pad / 64 }, .{ .width = 256 });
+            }
             enc.end();
             try finishCommandBuffer(cmd);
         }
-
         const w_hat_slice = w_hat_buf.slice(f32, total);
-        const use_blas = h_pad_slice != null and k_pad > 256 and builtin.os.tag == .macos;
-        const metrics = if (use_blas)
-            try blas_metrics.refitAndMetricsBlas(gpa, padded.data, w_hat_slice, sc.svh, k_pad, n_pad, k_orig, n_orig, h_pad_slice.?, opts.refit_svh)
+        const metrics = if (use_gpu_refit)
+            try blas_metrics.refitAndMetricsFromHw(
+                gpa,
+                padded.data,
+                w_hat_slice,
+                hw_hat_buf_opt.?.slice(f32, total),
+                hw_buf_opt.?.slice(f32, total),
+                sc.svh,
+                k_pad,
+                n_pad,
+                k_orig,
+                n_orig,
+                opts.refit_svh,
+            )
+        else if (h_pad_slice == null and total >= 65536)
+            try blas_metrics.refitAndMetricsDataFreeParallel(gpa, padded.data, w_hat_slice, sc.svh, k_pad, n_pad, k_orig, n_orig, opts.refit_svh)
         else blk: {
             if (opts.refit_svh) scales.refitSvh(padded.data, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice);
             break :blk scales.computeErrorMetrics(padded.data, w_hat_slice, k_pad, n_pad, k_orig, n_orig, h_pad_slice);
         };
-
         if (w_hat_out) |dst| {
             if (n_orig == n_pad) {
                 @memcpy(dst, w_hat_slice[0 .. k_orig * n_orig]);

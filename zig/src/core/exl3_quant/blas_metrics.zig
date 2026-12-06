@@ -7,7 +7,7 @@ const scales = @import("scales.zig");
 const hadamard_dim: usize = params.hadamard_dim;
 const inv_sqrt_128_f64: f64 = 1.0 / @sqrt(@as(f64, hadamard_dim));
 
-extern "c" fn cblas_sgemm(
+extern "c" fn @"cblas_sgemm$NEWLAPACK"(
     order: c_int,
     trans_a: c_int,
     trans_b: c_int,
@@ -27,7 +27,7 @@ extern "c" fn cblas_sgemm(
 fn sgemmKn(h_kk: []const f32, mat: []const f32, out: []f32, k: usize, n: usize) void {
     const ki: c_int = @intCast(k);
     const ni: c_int = @intCast(n);
-    cblas_sgemm(101, 111, 111, ki, ni, ki, 1.0, h_kk.ptr, ki, mat.ptr, ni, 0.0, out.ptr, ni);
+    @"cblas_sgemm$NEWLAPACK"(101, 111, 111, ki, ni, ki, 1.0, h_kk.ptr, ki, mat.ptr, ni, 0.0, out.ptr, ni);
 }
 
 fn workerCount(work_items: usize) usize {
@@ -179,6 +179,19 @@ pub fn rotateHessianParallel(h_kk: []const f64, suh: []const f16, k: usize, out_
     }.run);
 }
 
+/// Parallel FP64 -> FP32 conversion for Hessian upload into GPU shared memory.
+pub fn convertF64ToF32Parallel(src: []const f64, dst: []f32) void {
+    std.debug.assert(src.len == dst.len);
+    const CastCtx = struct { src: []const f64, dst: []f32 };
+    runParallel(workerCount(src.len / 65536), CastCtx{ .src = src, .dst = dst }, struct {
+        fn run(c: CastCtx, tid: usize, nt: usize) void {
+            const start = (tid * c.src.len) / nt;
+            const end = ((tid + 1) * c.src.len) / nt;
+            for (c.dst[start..end], c.src[start..end]) |*d, s| d.* = @floatCast(s);
+        }
+    }.run);
+}
+
 /// Fused AMX FP32 sgemm svh refit + Hessian error metrics (2 sgemms instead of 3 dgemms).
 pub fn refitAndMetricsBlas(
     gpa: std.mem.Allocator,
@@ -194,19 +207,33 @@ pub fn refitAndMetricsBlas(
 ) !scales.ErrorMetrics {
     const h_f32 = try gpa.alloc(f32, k * k);
     defer gpa.free(h_f32);
-    const CastCtx = struct { src: []const f64, dst: []f32 };
-    runParallel(workerCount(k / 64), CastCtx{ .src = h_kk, .dst = h_f32 }, struct {
-        fn run(c: CastCtx, tid: usize, nt: usize) void {
-            const start = (tid * c.src.len) / nt;
-            const end = ((tid + 1) * c.src.len) / nt;
-            for (c.dst[start..end], c.src[start..end]) |*d, s| d.* = @floatCast(s);
-        }
-    }.run);
+    convertF64ToF32Parallel(h_kk, h_f32);
 
     const hw_hat = try gpa.alloc(f32, k * n);
     defer gpa.free(hw_hat);
     sgemmKn(h_f32, w_hat, hw_hat, k, n);
 
+    const hw = try gpa.alloc(f32, k * n);
+    defer gpa.free(hw);
+    sgemmKn(h_f32, w_orig, hw, k, n);
+
+    return refitAndMetricsFromHw(gpa, w_orig, w_hat, hw_hat, hw, svh, k, n, k_orig, n_orig, do_refit);
+}
+
+/// Fused svh refit + error metrics given precomputed `hw_hat = H @ W_hat` and `hw = H @ W_orig`.
+pub fn refitAndMetricsFromHw(
+    gpa: std.mem.Allocator,
+    w_orig: []const f32,
+    w_hat: []f32,
+    hw_hat: []f32,
+    hw: []const f32,
+    svh: []f16,
+    k: usize,
+    n: usize,
+    k_orig: usize,
+    n_orig: usize,
+    do_refit: bool,
+) !scales.ErrorMetrics {
     if (do_refit) {
         const num = try gpa.alloc(f64, n);
         defer gpa.free(num);
@@ -266,10 +293,6 @@ pub fn refitAndMetricsBlas(
         }
     }
 
-    const hw = try gpa.alloc(f32, k * n);
-    defer gpa.free(hw);
-    sgemmKn(h_f32, w_orig, hw, k, n);
-
     var partials: [16][4]f64 = @splat(.{ 0.0, 0.0, 0.0, 0.0 });
     const nt_m = workerCount(k / 64);
     const MetCtx = struct { w: []const f32, wh: []const f32, hw: []const f32, hwh: []const f32, k: usize, n: usize, ko: usize, no: usize, out: *[16][4]f64 };
@@ -321,4 +344,109 @@ pub fn refitAndMetricsBlas(
         0.0;
     const proxy_err = if (h_den > 0.0) @sqrt(@max(h_num, 0.0) / h_den) else rel_err;
     return .{ .rel_err = rel_err, .proxy_err = proxy_err, .snr_db = snr_db };
+}
+
+/// Multi-threaded data-free svh refit + error metrics (H = I) avoiding single-threaded full-matrix scans.
+pub fn refitAndMetricsDataFreeParallel(
+    gpa: std.mem.Allocator,
+    w_orig: []const f32,
+    w_hat: []f32,
+    svh: []f16,
+    k: usize,
+    n: usize,
+    k_orig: usize,
+    n_orig: usize,
+    do_refit: bool,
+) !scales.ErrorMetrics {
+    if (do_refit) {
+        const num = try gpa.alloc(f64, n);
+        defer gpa.free(num);
+        const den = try gpa.alloc(f64, n);
+        defer gpa.free(den);
+        @memset(num, 0.0);
+        @memset(den, 0.0);
+        const nt = workerCount(n / 64);
+        const DotCtx = struct { w: []const f32, wh: []const f32, num: []f64, den: []f64, k: usize, n: usize };
+        runParallel(nt, DotCtx{ .w = w_orig, .wh = w_hat, .num = num, .den = den, .k = k, .n = n }, struct {
+            fn run(c: DotCtx, tid: usize, n_t: usize) void {
+                const c0 = (tid * c.n) / n_t;
+                const c1 = ((tid + 1) * c.n) / n_t;
+                for (0..c.k) |r| {
+                    const row_off = r * c.n;
+                    for (c0..c1) |col| {
+                        const whv: f64 = c.wh[row_off + col];
+                        c.num[col] += @as(f64, c.w[row_off + col]) * whv;
+                        c.den[col] += whv * whv;
+                    }
+                }
+            }
+        }.run);
+
+        const ratios = try gpa.alloc(f32, n);
+        defer gpa.free(ratios);
+        var any_changed = false;
+        for (0..n) |c| {
+            ratios[c] = 1.0;
+            if (!std.math.isFinite(num[c]) or !std.math.isFinite(den[c]) or den[c] <= 1.0e-18 or num[c] <= 0.0) continue;
+            const old_f64: f64 = @floatCast(svh[c]);
+            if (old_f64 == 0.0) continue;
+            const raw_new = old_f64 * std.math.clamp(num[c] / den[c], 0.25, 4.0);
+            const mag = std.math.clamp(@abs(raw_new), 1.0e-4, 65000.0);
+            const new_f16: f16 = @floatCast(if (raw_new < 0.0) -mag else mag);
+            const ratio: f32 = @floatCast(@as(f64, @floatCast(new_f16)) / old_f64);
+            svh[c] = new_f16;
+            ratios[c] = ratio;
+            if (ratio != 1.0) any_changed = true;
+        }
+        if (any_changed) {
+            const ScaleCtx = struct { wh: []f32, ratios: []const f32, k: usize, n: usize };
+            runParallel(workerCount(k / 64), ScaleCtx{ .wh = w_hat, .ratios = ratios, .k = k, .n = n }, struct {
+                fn run(c: ScaleCtx, tid: usize, n_t: usize) void {
+                    const r0 = (tid * c.k) / n_t;
+                    const r1 = ((tid + 1) * c.k) / n_t;
+                    for (r0..r1) |r| {
+                        const off = r * c.n;
+                        for (0..c.n) |col| c.wh[off + col] *= c.ratios[col];
+                    }
+                }
+            }.run);
+        }
+    }
+
+    var partials: [16][2]f64 = @splat(.{ 0.0, 0.0 });
+    const nt_m = workerCount(k_orig / 64);
+    const MetCtx = struct { w: []const f32, wh: []const f32, n: usize, ko: usize, no: usize, out: *[16][2]f64 };
+    runParallel(nt_m, MetCtx{ .w = w_orig, .wh = w_hat, .n = n, .ko = k_orig, .no = n_orig, .out = &partials }, struct {
+        fn run(c: MetCtx, tid: usize, n_t: usize) void {
+            const r0 = (tid * c.ko) / n_t;
+            const r1 = ((tid + 1) * c.ko) / n_t;
+            var sig_sq: f64 = 0.0;
+            var err_sq: f64 = 0.0;
+            for (r0..r1) |r| {
+                const off = r * c.n;
+                for (0..c.no) |col| {
+                    const wv: f64 = c.w[off + col];
+                    const dv = wv - @as(f64, c.wh[off + col]);
+                    sig_sq += wv * wv;
+                    err_sq += dv * dv;
+                }
+            }
+            c.out[tid] = .{ sig_sq, err_sq };
+        }
+    }.run);
+
+    var sig_sq: f64 = 0.0;
+    var err_sq: f64 = 0.0;
+    for (0..nt_m) |t| {
+        sig_sq += partials[t][0];
+        err_sq += partials[t][1];
+    }
+    const rel_err = if (sig_sq > 0.0) @sqrt(err_sq / sig_sq) else 0.0;
+    const snr_db: f64 = if (err_sq > 1.0e-30 and sig_sq > 0.0)
+        10.0 * @log10(sig_sq / err_sq)
+    else if (sig_sq > 0.0)
+        120.0
+    else
+        0.0;
+    return .{ .rel_err = rel_err, .proxy_err = rel_err, .snr_db = snr_db };
 }

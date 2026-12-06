@@ -1,100 +1,78 @@
-// Specialized 12-bit SRAM DDFSE Viterbi kernels for k >= 4 (9.9 KiB SRAM -> 3 TGs/core, 2 barriers/step).
+// Specialized 12-bit SRAM DDFSE Viterbi kernels for k >= 4 using L1-tiled half4 LUTs and branchless packed argmin.
 
-// Single-buffered bank-swizzled DP step for k >= 4 (register out_c, simd_shuffle_xor for k=4, half2 mul1 FMAs).
-template <bool RecordPred, uint Cb, uint FixedK>
-inline void tf_exl3q_fast_dp_step_ge4_cb(threadgroup half* tg_cost,
-                                         threadgroup float* tg_sg_min,
-                                         device uchar* pred_row,
-                                         float target,
-                                         thread float& prev_min,
-                                         uint k_dyn,
-                                         uint pred_pack_shift,
-                                         uint sg,
-                                         uint lane) {
+// Single-buffered bank-swizzled DP step for k >= 4 with adaptive threadgroup size (256/512/1024 threads).
+template <uint TgThreads, bool RecordPred, uint FixedK>
+inline void tf_exl3q_fast_dp_step_ge4(threadgroup half* tg_cost,
+                                      threadgroup float* tg_sg_min,
+                                      device uchar* pred_row,
+                                      const device half4* lut_cb,
+                                      float target,
+                                      thread float& prev_min,
+                                      uint k_dyn,
+                                      uint pred_pack_shift,
+                                      uint sg,
+                                      uint lane) {
+  constexpr uint SgCount = TgThreads / 32u;
+  constexpr uint GCount = 4096u / TgThreads;
   const uint k = (FixedK != 0u) ? FixedK : k_dyn;
   const float abs_t = fabs(target);
   const float ob = (abs_t > 4.5f) ? ((abs_t - 4.5f) * (abs_t - 4.5f)) : 0.0f;
   const half h_prev = half(fmin(prev_min, 60000.0f));
   const half h_ob = half(fmin(ob, 60000.0f));
-  const half h_scale = as_type<half>(ushort(0x1EEEu));
-  const half h_off = half(clamp(float(as_type<half>(ushort(0xC931u))) - target, -120.0f, 120.0f));
-  const half h_target = half(clamp(target, -120.0f, 120.0f));
+  const half4 h_target4 = half4(half(clamp(target, -120.0f, 120.0f)));
 
-  half out_c[16];
+  half out_c[GCount];
   half local_min = half(INFINITY);
 
   if (k == 4u) {
     const uint r = lane & 15u;
-    const half2 h_scale2 = half2(h_scale);
-    const half2 h_off2 = half2(h_off);
-    for (uint g = 0u; g < 16u; ++g) {
-      const uint s_base = (g << 8) + (sg << 5);
+    for (uint g = 0u; g < GCount; ++g) {
+      const uint s_base = g * TgThreads + (sg << 5);
       const uint s12 = s_base + lane;
       const uint q = s12 >> 4;
       const half raw_pc = tg_cost[tf_exl3q_cost_idx(q | (r << 8))];
       const half my_pc = (raw_pc < half(INFINITY)) ? fmax(raw_pc - h_prev, half(0.0h)) : half(INFINITY);
-      half best_total = half(INFINITY);
-      uint best_u = 0u;
-      if (Cb == 2u) {
-        const uint x_base = s12 * 0x83DCD12Du;
-        const uint base_h = 1024u + (x_base & 255u);
-        if (!RecordPred) {
-          half2 best2 = half2(INFINITY);
-          #pragma unroll
-          for (uint j = 0u; j < 8u; ++j) {
-            const uint u0 = r ^ (2u * j);
-            const uint u1 = r ^ (2u * j + 1u);
-            const half2 pc2 = half2(simd_shuffle_xor(my_pc, ushort(2u * j)),
-                                    simd_shuffle_xor(my_pc, ushort(2u * j + 1u)));
-            const uchar4 b0 = as_type<uchar4>(x_base + u0 * 0xCD12D000u);
-            const uchar4 b1 = as_type<uchar4>(x_base + u1 * 0xCD12D000u);
-            const half2 h2 = half2(half(base_h + uint(b0.y) + uint(b0.z) + uint(b0.w)),
-                                   half(base_h + uint(b1.y) + uint(b1.z) + uint(b1.w)));
-            const half2 diff2 = fma(h2, h_scale2, h_off2);
-            best2 = fmin(best2, fma(diff2, diff2, pc2));
-          }
-          best_total = fmin(best2.x, best2.y);
-        } else {
-          #pragma unroll
-          for (uint j = 0u; j < 8u; ++j) {
-            const uint u0 = r ^ (2u * j);
-            const uint u1 = r ^ (2u * j + 1u);
-            const half2 pc2 = half2(simd_shuffle_xor(my_pc, ushort(2u * j)),
-                                    simd_shuffle_xor(my_pc, ushort(2u * j + 1u)));
-            const uchar4 b0 = as_type<uchar4>(x_base + u0 * 0xCD12D000u);
-            const uchar4 b1 = as_type<uchar4>(x_base + u1 * 0xCD12D000u);
-            const half2 h2 = half2(half(base_h + uint(b0.y) + uint(b0.z) + uint(b0.w)),
-                                   half(base_h + uint(b1.y) + uint(b1.z) + uint(b1.w)));
-            const half2 diff2 = fma(h2, h_scale2, h_off2);
-            const half2 tot2 = fma(diff2, diff2, pc2);
-            const bool y_lt = (tot2.y < tot2.x);
-            const half pmin = y_lt ? tot2.y : tot2.x;
-            const uint pu = y_lt ? u1 : u0;
-            if (pmin < best_total) {
-              best_total = pmin;
-              best_u = pu;
-            }
-          }
-        }
-      } else {
+      const device half4* lut_blk = lut_cb + ((s12 >> 8) << 10) + (s12 & 255u);
+      half best_total;
+      if (!RecordPred) {
+        half4 best4 = half4(INFINITY);
         #pragma unroll
-        for (uint u = 0u; u < 16u; ++u) {
-          const uint ur = r ^ u;
-          const half pc = simd_shuffle_xor(my_pc, ushort(u));
-          const half diff = h_target - tf_exl3q_fast_value_cb<Cb>(ushort((ur << 12) | s12));
-          const half total = fma(diff, diff, pc);
-          if (total < best_total) {
-            best_total = total;
-            best_u = ur;
-          }
+        for (uint j = 0u; j < 4u; ++j) {
+          const half4 pc4 = half4(simd_shuffle_xor(my_pc, ushort(4u * j + 0u)),
+                                  simd_shuffle_xor(my_pc, ushort(4u * j + 1u)),
+                                  simd_shuffle_xor(my_pc, ushort(4u * j + 2u)),
+                                  simd_shuffle_xor(my_pc, ushort(4u * j + 3u)));
+          const half4 diff4 = h_target4 - lut_blk[j << 8];
+          best4 = fmin(best4, fma(diff4, diff4, pc4));
         }
-      }
-      if (RecordPred) {
-        uint p2 = (best_u & 0xFu) | ((simd_shuffle_down(best_u, 1u) & 0xFu) << 4);
-        uint p4 = p2 | (simd_shuffle_down(p2, 2u) << 8);
-        uint p8 = p4 | (simd_shuffle_down(p4, 4u) << 16);
-        if ((lane & 7u) == 0u) {
-          ((device uint*)pred_row)[(s_base + lane) >> 3] = p8;
+        const half2 m2 = fmin(best4.xy, best4.zw);
+        best_total = fmin(m2.x, m2.y);
+      } else {
+        uint b0 = 0x7C000u, b1 = 0x7C000u, b2 = 0x7C000u, b3 = 0x7C000u;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+          const half4 pc4 = half4(simd_shuffle_xor(my_pc, ushort(4u * j + 0u)),
+                                  simd_shuffle_xor(my_pc, ushort(4u * j + 1u)),
+                                  simd_shuffle_xor(my_pc, ushort(4u * j + 2u)),
+                                  simd_shuffle_xor(my_pc, ushort(4u * j + 3u)));
+          const half4 diff4 = h_target4 - lut_blk[j << 8];
+          const ushort4 u4 = as_type<ushort4>(fma(diff4, diff4, pc4));
+          b0 = min(b0, (uint(u4.x) << 4) | (4u * j + 0u));
+          b1 = min(b1, (uint(u4.y) << 4) | (4u * j + 1u));
+          b2 = min(b2, (uint(u4.z) << 4) | (4u * j + 2u));
+          b3 = min(b3, (uint(u4.w) << 4) | (4u * j + 3u));
+        }
+        const uint best_xy = min(min(b0, b1), min(b2, b3));
+        best_total = as_type<half>(ushort(best_xy >> 4));
+        const uint best_u = r ^ (best_xy & 0xFu);
+        const uint p2 = (best_u & 0xFu) | ((simd_shuffle_down(best_u, 1u) & 0xFu) << 4);
+        const uint p4 = p2 | (simd_shuffle_down(p2, 2u) << 8);
+        const uint p8 = p4 | (simd_shuffle_down(p4, 4u) << 16);
+        const uint q1 = simd_shuffle_down(p8, 8u);
+        const uint q2 = simd_shuffle_down(p8, 16u);
+        const uint q3 = simd_shuffle_down(p8, 24u);
+        if (lane == 0u) {
+          ((device uint4*)pred_row)[s_base >> 5] = uint4(p8, q1, q2, q3);
         }
       }
       const half h_stored = (best_total < half(INFINITY))
@@ -107,15 +85,20 @@ inline void tf_exl3q_fast_dp_step_ge4_cb(threadgroup half* tg_cost,
     const uint q_count = 1u << (12u - k);
     const uint branch = 1u << k;
     const uint h_lane = lane & 15u;
-    const half2 h_scale2 = half2(h_scale);
-    const half2 h_off2 = half2(h_off);
-    for (uint g = 0u; g < 16u; ++g) {
-      const uint s_base = (g << 8) + (sg << 5);
+    for (uint g = 0u; g < GCount; ++g) {
+      const uint s_base = g * TgThreads + (sg << 5);
       const uint s12 = s_base + lane;
       const uint q = s12 >> k;
       half my_ph = half(INFINITY);
       uint my_hu = h_lane;
-      if (lane < 16u) {
+      if (k == 5u) {
+        const half c0 = tg_cost[tf_exl3q_cost_idx(q + lane * 128u)];
+        const half c1 = simd_shuffle_down(c0, 16u);
+        const bool take1 = (c1 < c0);
+        const half best_c = take1 ? c1 : c0;
+        my_hu = take1 ? (lane + 16u) : lane;
+        my_ph = (best_c < half(INFINITY)) ? fmax(best_c - h_prev, half(0.0h)) : half(INFINITY);
+      } else if (lane < 16u) {
         for (uint u = h_lane; u < branch; u += 16u) {
           const half c = tg_cost[tf_exl3q_cost_idx(q + u * q_count)];
           if (c < my_ph) {
@@ -125,62 +108,48 @@ inline void tf_exl3q_fast_dp_step_ge4_cb(threadgroup half* tg_cost,
         }
         my_ph = (my_ph < half(INFINITY)) ? fmax(my_ph - h_prev, half(0.0h)) : half(INFINITY);
       }
-      half best_total = half(INFINITY);
-      uint best_h = 0u;
-      if (Cb == 2u) {
-        const uint x_base = s12 * 0x83DCD12Du;
-        const uint base_h = 1024u + (x_base & 255u);
-        if (!RecordPred) {
-          half2 best2 = half2(INFINITY);
-          #pragma unroll
-          for (uint j = 0u; j < 8u; ++j) {
-            const uint h0 = 2u * j;
-            const uint h1 = 2u * j + 1u;
-            const half2 pc2 = half2(simd_shuffle(my_ph, ushort(h0)), simd_shuffle(my_ph, ushort(h1)));
-            const uchar4 b0 = as_type<uchar4>(x_base + h0 * 0xCD12D000u);
-            const uchar4 b1 = as_type<uchar4>(x_base + h1 * 0xCD12D000u);
-            const half2 h2 = half2(half(base_h + uint(b0.y) + uint(b0.z) + uint(b0.w)),
-                                   half(base_h + uint(b1.y) + uint(b1.z) + uint(b1.w)));
-            const half2 diff2 = fma(h2, h_scale2, h_off2);
-            best2 = fmin(best2, fma(diff2, diff2, pc2));
-          }
-          best_total = fmin(best2.x, best2.y);
-        } else {
-          #pragma unroll
-          for (uint j = 0u; j < 8u; ++j) {
-            const uint h0 = 2u * j;
-            const uint h1 = 2u * j + 1u;
-            const half2 pc2 = half2(simd_shuffle(my_ph, ushort(h0)), simd_shuffle(my_ph, ushort(h1)));
-            const uchar4 b0 = as_type<uchar4>(x_base + h0 * 0xCD12D000u);
-            const uchar4 b1 = as_type<uchar4>(x_base + h1 * 0xCD12D000u);
-            const half2 h2 = half2(half(base_h + uint(b0.y) + uint(b0.z) + uint(b0.w)),
-                                   half(base_h + uint(b1.y) + uint(b1.z) + uint(b1.w)));
-            const half2 diff2 = fma(h2, h_scale2, h_off2);
-            const half2 tot2 = fma(diff2, diff2, pc2);
-            const bool y_lt = (tot2.y < tot2.x);
-            const half pmin = y_lt ? tot2.y : tot2.x;
-            const uint ph = y_lt ? h1 : h0;
-            if (pmin < best_total) {
-              best_total = pmin;
-              best_h = ph;
-            }
-          }
-        }
-      } else {
+      const device half4* lut_blk = lut_cb + ((s12 >> 8) << 10) + (s12 & 255u);
+      half best_total;
+      if (!RecordPred) {
+        half4 best4 = half4(INFINITY);
         #pragma unroll
-        for (uint h = 0u; h < 16u; ++h) {
-          const half pc = simd_shuffle(my_ph, ushort(h));
-          const half diff = h_target - tf_exl3q_fast_value_cb<Cb>(ushort((h << 12) | s12));
-          const half total = fma(diff, diff, pc);
-          if (total < best_total) {
-            best_total = total;
-            best_h = h;
-          }
+        for (uint j = 0u; j < 4u; ++j) {
+          const half4 pc4 = half4(simd_shuffle(my_ph, ushort(4u * j + 0u)),
+                                  simd_shuffle(my_ph, ushort(4u * j + 1u)),
+                                  simd_shuffle(my_ph, ushort(4u * j + 2u)),
+                                  simd_shuffle(my_ph, ushort(4u * j + 3u)));
+          const half4 diff4 = h_target4 - lut_blk[j << 8];
+          best4 = fmin(best4, fma(diff4, diff4, pc4));
         }
-      }
-      if (RecordPred) {
-        const uint best_u = simd_shuffle(my_hu, ushort(best_h));
-        tf_exl3q_fast_store_pred(pred_row, s_base, lane, best_u, pred_pack_shift);
+        const half2 m2 = fmin(best4.xy, best4.zw);
+        best_total = fmin(m2.x, m2.y);
+      } else {
+        uint b0 = 0x7C000u, b1 = 0x7C000u, b2 = 0x7C000u, b3 = 0x7C000u;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+          const half4 pc4 = half4(simd_shuffle(my_ph, ushort(4u * j + 0u)),
+                                  simd_shuffle(my_ph, ushort(4u * j + 1u)),
+                                  simd_shuffle(my_ph, ushort(4u * j + 2u)),
+                                  simd_shuffle(my_ph, ushort(4u * j + 3u)));
+          const half4 diff4 = h_target4 - lut_blk[j << 8];
+          const ushort4 u4 = as_type<ushort4>(fma(diff4, diff4, pc4));
+          b0 = min(b0, (uint(u4.x) << 4) | (4u * j + 0u));
+          b1 = min(b1, (uint(u4.y) << 4) | (4u * j + 1u));
+          b2 = min(b2, (uint(u4.z) << 4) | (4u * j + 2u));
+          b3 = min(b3, (uint(u4.w) << 4) | (4u * j + 3u));
+        }
+        const uint best_xy = min(min(b0, b1), min(b2, b3));
+        best_total = as_type<half>(ushort(best_xy >> 4));
+        const uint best_u = simd_shuffle(my_hu, ushort(best_xy & 0xFu));
+        if (k == 5u) {
+          const uint p2 = (best_u & 0xFFu) | ((simd_shuffle_down(best_u, 1u) & 0xFFu) << 8);
+          const uint p4 = p2 | (simd_shuffle_down(p2, 2u) << 16);
+          if ((lane & 3u) == 0u) {
+            ((device uint*)pred_row)[(s_base + lane) >> 2] = p4;
+          }
+        } else {
+          tf_exl3q_fast_store_pred(pred_row, s_base, lane, best_u, pred_pack_shift);
+        }
       }
       const half h_stored = (best_total < half(INFINITY))
                                 ? fmin(fmax(best_total - h_ob, half(0.0h)), half(60000.0h))
@@ -193,67 +162,40 @@ inline void tf_exl3q_fast_dp_step_ge4_cb(threadgroup half* tg_cost,
   const float smin = simd_min(float(local_min));
   if (lane == 0u) tg_sg_min[sg] = smin;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint g = 0u; g < 16u; ++g) {
-    const uint s12 = (g << 8) + (sg << 5) + lane;
+  for (uint g = 0u; g < GCount; ++g) {
+    const uint s12 = g * TgThreads + (sg << 5) + lane;
     tg_cost[tf_exl3q_cost_idx(s12)] = out_c[g];
   }
-  float step_min = tg_sg_min[0];
-  for (uint i = 1u; i < 8u; ++i) step_min = fmin(step_min, tg_sg_min[i]);
+  const float step_min = simd_min((lane < SgCount) ? tg_sg_min[lane] : INFINITY);
   prev_min = isfinite(step_min) ? step_min : 0.0f;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-template <bool RecordPred, uint FixedCb, uint FixedK>
-inline void tf_exl3q_fast_dp_step_ge4(threadgroup half* tg_cost,
-                                      threadgroup float* tg_sg_min,
-                                      device uchar* pred_row,
-                                      float target,
-                                      thread float& prev_min,
-                                      uint k,
-                                      uint codebook,
-                                      uint pred_pack_shift,
-                                      uint sg,
-                                      uint lane) {
-  if (FixedCb != 255u) {
-    tf_exl3q_fast_dp_step_ge4_cb<RecordPred, FixedCb, FixedK>(
-        tg_cost, tg_sg_min, pred_row, target, prev_min, k, pred_pack_shift, sg, lane);
-    return;
-  }
-  if (codebook == 2u) {
-    tf_exl3q_fast_dp_step_ge4_cb<RecordPred, 2u, FixedK>(
-        tg_cost, tg_sg_min, pred_row, target, prev_min, k, pred_pack_shift, sg, lane);
-  } else if (codebook == 1u) {
-    tf_exl3q_fast_dp_step_ge4_cb<RecordPred, 1u, FixedK>(
-        tg_cost, tg_sg_min, pred_row, target, prev_min, k, pred_pack_shift, sg, lane);
-  } else {
-    tf_exl3q_fast_dp_step_ge4_cb<RecordPred, 0u, FixedK>(
-        tg_cost, tg_sg_min, pred_row, target, prev_min, k, pred_pack_shift, sg, lane);
-  }
 }
 
 struct TfExl3qFastGe4Shared {
   half tg_cost[4112];
   float tg_target[256];
-  float tg_sg_min[8];
-  uint tg_sg_arg[8];
+  float tg_sg_min[32];
+  uint tg_sg_arg[32];
   ushort tg_emitted[256];
   uint tg_words32[64];
 };
 
-// Templated 12-bit SRAM unfactored DDFSE Viterbi for k >= 4 (9.9 KiB SRAM -> 3 TGs/core, 2 barriers/step).
-template <uint FixedCb, uint FixedK>
+// Templated 12-bit SRAM DDFSE Viterbi for k >= 4 (10.1 KiB SRAM, 2 barriers/step, 32-step Pass 1 warmup).
+template <uint TgThreads, uint FixedK>
 inline void tf_exl3q_viterbi_ge4_impl(
     const device float* w_in,
     device float* w_hat,
     device short* trellis_out,
     device uchar* pred_buf,
     constant TfExl3qFastViterbiArgs& a,
+    const device half4* lut_fast,
     threadgroup TfExl3qFastGe4Shared& sh,
     uint tid,
     uint lane,
     uint sg,
     uint tg) {
   if (tg >= a.batch_tiles) return;
+  constexpr uint SgCount = TgThreads / 32u;
 
   threadgroup half* tg_cost = sh.tg_cost;
   threadgroup float* tg_target = sh.tg_target;
@@ -279,32 +221,37 @@ inline void tf_exl3q_viterbi_ge4_impl(
     col_base = (a.tile_n_start + tg) << 4;
   }
 
-  const uint pl = tid >> 3;
-  const uint pj = tid & 7u;
-  const uint p_row = 2u * (pl & 3u) + (pj & 1u) + 8u * ((pj >> 1) & 1u);
-  const uint p_col = (pl >> 2) + 8u * (pj >> 2);
-  tg_target[tid] = w_in[ulong(row_base + p_row) * ulong(a.n) + ulong(col_base + p_col)];
+  uint p_row = 0u;
+  uint p_col = 0u;
+  if (tid < 256u) {
+    const uint pl = tid >> 3;
+    const uint pj = tid & 7u;
+    p_row = 2u * (pl & 3u) + (pj & 1u) + 8u * ((pj >> 1) & 1u);
+    p_col = (pl >> 2) + 8u * (pj >> 2);
+    tg_target[tid] = w_in[ulong(row_base + p_row) * ulong(a.n) + ulong(col_base + p_col)];
+  }
 
   const uint k = (FixedK != 0u) ? FixedK : (a.halves >> 1);
-  const uint cb = (FixedCb != 255u) ? FixedCb : a.codebook;
+  const uint cb = a.codebook;
   const uint pshift = (FixedK == 4u) ? 1u : ((FixedK >= 5u) ? 0u : a.pred_pack_shift);
   const uint q_stride_bytes = a.q_stride >> pshift;
   device uchar* pred_tile = pred_buf + ulong(tg) * 256ul * ulong(q_stride_bytes);
+  const device half4* lut_cb = lut_fast + ulong(cb) * 32768ul + ((k == 4u) ? 0ul : 16384ul);
 
-  for (uint s12 = tid; s12 < 4096u; s12 += 256u) {
+  for (uint s12 = tid; s12 < 4096u; s12 += TgThreads) {
     tg_cost[tf_exl3q_cost_idx(s12)] = half(0.0h);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   float prev_min = 0.0f;
-  for (uint p = 192u; p < 256u; ++p) {
-    tf_exl3q_fast_dp_step_ge4<false, FixedCb, FixedK>(
-        tg_cost, tg_sg_min, pred_tile, tg_target[p], prev_min, k, cb, pshift, sg, lane);
+  for (uint p = 224u; p < 256u; ++p) {
+    tf_exl3q_fast_dp_step_ge4<TgThreads, false, FixedK>(
+        tg_cost, tg_sg_min, pred_tile, lut_cb, tg_target[p], prev_min, k, pshift, sg, lane);
   }
 
   half t_best = half(INFINITY);
   uint t_arg = 0u;
-  for (uint s12 = tid; s12 < 4096u; s12 += 256u) {
+  for (uint s12 = tid; s12 < 4096u; s12 += TgThreads) {
     const half c = tg_cost[tf_exl3q_cost_idx(s12)];
     if (c < t_best) {
       t_best = c;
@@ -318,19 +265,13 @@ inline void tf_exl3q_viterbi_ge4_impl(
     tg_sg_arg[sg] = sg_arg;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float g_best = tg_sg_min[0];
-  uint anchor12 = tg_sg_arg[0];
-  for (uint i = 1u; i < 8u; ++i) {
-    const float ov = tg_sg_min[i];
-    const uint oi = tg_sg_arg[i];
-    if (ov < g_best || (ov == g_best && oi < anchor12)) {
-      g_best = ov;
-      anchor12 = oi;
-    }
-  }
+  const float l_ov = (lane < SgCount) ? tg_sg_min[lane] : INFINITY;
+  const uint l_oi = (lane < SgCount) ? tg_sg_arg[lane] : 0xFFFFFFFFu;
+  const float g_best = simd_min(l_ov);
+  const uint anchor12 = simd_min((l_ov == g_best) ? l_oi : 0xFFFFFFFFu);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint s12 = tid; s12 < 4096u; s12 += 256u) {
+  for (uint s12 = tid; s12 < 4096u; s12 += TgThreads) {
     tg_cost[tf_exl3q_cost_idx(s12)] = (s12 == anchor12) ? half(0.0h) : half(INFINITY);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -338,8 +279,8 @@ inline void tf_exl3q_viterbi_ge4_impl(
   prev_min = 0.0f;
   for (uint p = 0u; p < 255u; ++p) {
     device uchar* pred_row = pred_tile + ulong(p) * ulong(q_stride_bytes);
-    tf_exl3q_fast_dp_step_ge4<true, FixedCb, FixedK>(
-        tg_cost, tg_sg_min, pred_row, tg_target[p], prev_min, k, cb, pshift, sg, lane);
+    tf_exl3q_fast_dp_step_ge4<TgThreads, true, FixedK>(
+        tg_cost, tg_sg_min, pred_row, lut_cb, tg_target[p], prev_min, k, pshift, sg, lane);
   }
 
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
@@ -378,29 +319,70 @@ inline void tf_exl3q_viterbi_ge4_impl(
       s12 = (q | (u << (12u - k))) & 0xFFFu;
     }
 
-    const uint n_u32 = a.halves * 4u;
-    for (uint i = 0u; i < n_u32; ++i) tg_words32[i] = 0u;
-    uint bit_pos = 0u;
-    for (uint p = 0u; p < 256u; ++p) {
-      const uint chunk = uint(tg_emitted[p]) & mask;
-      for (uint b = 0u; b < k; ++b) {
-        const uint bit = (chunk >> (k - 1u - b)) & 1u;
-        const uint wi = bit_pos >> 5;
-        const uint shift = 31u - (bit_pos & 31u);
-        tg_words32[wi] |= bit << shift;
-        bit_pos += 1u;
+    if (FixedK != 4u && FixedK != 5u) {
+      const uint n_u32 = a.halves * 4u;
+      for (uint i = 0u; i < n_u32; ++i) tg_words32[i] = 0u;
+      uint bit_pos = 0u;
+      for (uint p = 0u; p < 256u; ++p) {
+        const uint chunk = uint(tg_emitted[p]) & mask;
+        for (uint b = 0u; b < k; ++b) {
+          const uint bit = (chunk >> (k - 1u - b)) & 1u;
+          const uint wi = bit_pos >> 5;
+          const uint shift = 31u - (bit_pos & 31u);
+          tg_words32[wi] |= bit << shift;
+          bit_pos += 1u;
+        }
       }
-    }
-    const ulong out_base = ulong(trellis_idx) * ulong(a.halves * 8u);
-    for (uint i = 0u; i < n_u32; ++i) {
-      const uint w32 = tg_words32[i];
-      trellis_out[out_base + 2ul * i] = as_type<short>(ushort(w32 & 0xFFFFu));
-      trellis_out[out_base + 2ul * i + 1ul] = as_type<short>(ushort(w32 >> 16));
+      const ulong out_base = ulong(trellis_idx) * ulong(a.halves * 8u);
+      for (uint i = 0u; i < n_u32; ++i) {
+        const uint w32 = tg_words32[i];
+        trellis_out[out_base + 2ul * i] = as_type<short>(ushort(w32 & 0xFFFFu));
+        trellis_out[out_base + 2ul * i + 1ul] = as_type<short>(ushort(w32 >> 16));
+      }
     }
   }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (a.write_deq != 0u) {
+  if (FixedK == 4u) {
+    if (tid < 32u) {
+      const uint base = tid << 3;
+      const uint w32 = (uint(tg_emitted[base + 0u]) << 28) | (uint(tg_emitted[base + 1u]) << 24) |
+                       (uint(tg_emitted[base + 2u]) << 20) | (uint(tg_emitted[base + 3u]) << 16) |
+                       (uint(tg_emitted[base + 4u]) << 12) | (uint(tg_emitted[base + 5u]) << 8) |
+                       (uint(tg_emitted[base + 6u]) << 4) | uint(tg_emitted[base + 7u]);
+      tg_words32[tid] = w32;
+      const ulong out_base = ulong(trellis_idx) * 64ul;
+      trellis_out[out_base + 2ul * tid] = as_type<short>(ushort(w32 & 0xFFFFu));
+      trellis_out[out_base + 2ul * tid + 1ul] = as_type<short>(ushort(w32 >> 16));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else if (FixedK == 5u) {
+    if (tid < 40u) {
+      const uint w_start = tid << 5;
+      const uint w_end = w_start + 32u;
+      const uint p_first = w_start / 5u;
+      const uint p_last = min(255u, (w_end - 1u) / 5u);
+      uint w32 = 0u;
+      for (uint p = p_first; p <= p_last; ++p) {
+        const uint p_start = p * 5u;
+        const uint p_end = p_start + 5u;
+        const uint chunk = uint(tg_emitted[p]) & 31u;
+        if (p_start >= w_start) {
+          w32 |= (p_end <= w_end) ? (chunk << (w_end - p_end)) : (chunk >> (p_end - w_end));
+        } else {
+          const uint keep = p_end - w_start;
+          w32 |= (chunk & ((1u << keep) - 1u)) << (32u - keep);
+        }
+      }
+      tg_words32[tid] = w32;
+      const ulong out_base = ulong(trellis_idx) * 80ul;
+      trellis_out[out_base + 2ul * tid] = as_type<short>(ushort(w32 & 0xFFFFu));
+      trellis_out[out_base + 2ul * tid + 1ul] = as_type<short>(ushort(w32 >> 16));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (a.write_deq != 0u && tid < 256u) {
     const uint ring = 128u * a.halves;
     const uint end = ((tid + 1u) * a.halves) >> 1;
     const uint start = (end + ring - 16u) % ring;
@@ -425,38 +407,86 @@ inline void tf_exl3q_viterbi_ge4_impl(
     device short* trellis_out [[buffer(2)]],
     device uchar* pred_buf [[buffer(3)]],
     constant TfExl3qFastViterbiArgs& a [[buffer(4)]],
+    const device half4* lut_fast [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint tg [[threadgroup_position_in_grid]]) {
   threadgroup TfExl3qFastGe4Shared sh;
-  tf_exl3q_viterbi_ge4_impl<255u, 0u>(w_in, w_hat, trellis_out, pred_buf, a, sh, tid, lane, sg, tg);
+  tf_exl3q_viterbi_ge4_impl<256u, 0u>(w_in, w_hat, trellis_out, pred_buf, a, lut_fast, sh, tid, lane, sg, tg);
 }
 
-[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3q_viterbi_tiles_fast_k4_mul1(
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3q_viterbi_tiles_fast_k4_256(
     const device float* w_in [[buffer(0)]],
     device float* w_hat [[buffer(1)]],
     device short* trellis_out [[buffer(2)]],
     device uchar* pred_buf [[buffer(3)]],
     constant TfExl3qFastViterbiArgs& a [[buffer(4)]],
+    const device half4* lut_fast [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint tg [[threadgroup_position_in_grid]]) {
   threadgroup TfExl3qFastGe4Shared sh;
-  tf_exl3q_viterbi_ge4_impl<2u, 4u>(w_in, w_hat, trellis_out, pred_buf, a, sh, tid, lane, sg, tg);
+  tf_exl3q_viterbi_ge4_impl<256u, 4u>(w_in, w_hat, trellis_out, pred_buf, a, lut_fast, sh, tid, lane, sg, tg);
 }
 
-[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3q_viterbi_tiles_fast_k5_mul1(
+[[kernel, max_total_threads_per_threadgroup(512)]] void tf_exl3q_viterbi_tiles_fast_k4_512(
     const device float* w_in [[buffer(0)]],
     device float* w_hat [[buffer(1)]],
     device short* trellis_out [[buffer(2)]],
     device uchar* pred_buf [[buffer(3)]],
     constant TfExl3qFastViterbiArgs& a [[buffer(4)]],
+    const device half4* lut_fast [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint tg [[threadgroup_position_in_grid]]) {
   threadgroup TfExl3qFastGe4Shared sh;
-  tf_exl3q_viterbi_ge4_impl<2u, 5u>(w_in, w_hat, trellis_out, pred_buf, a, sh, tid, lane, sg, tg);
+  tf_exl3q_viterbi_ge4_impl<512u, 4u>(w_in, w_hat, trellis_out, pred_buf, a, lut_fast, sh, tid, lane, sg, tg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(1024)]] void tf_exl3q_viterbi_tiles_fast_k4_1024(
+    const device float* w_in [[buffer(0)]],
+    device float* w_hat [[buffer(1)]],
+    device short* trellis_out [[buffer(2)]],
+    device uchar* pred_buf [[buffer(3)]],
+    constant TfExl3qFastViterbiArgs& a [[buffer(4)]],
+    const device half4* lut_fast [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]) {
+  threadgroup TfExl3qFastGe4Shared sh;
+  tf_exl3q_viterbi_ge4_impl<1024u, 4u>(w_in, w_hat, trellis_out, pred_buf, a, lut_fast, sh, tid, lane, sg, tg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3q_viterbi_tiles_fast_k5_256(
+    const device float* w_in [[buffer(0)]],
+    device float* w_hat [[buffer(1)]],
+    device short* trellis_out [[buffer(2)]],
+    device uchar* pred_buf [[buffer(3)]],
+    constant TfExl3qFastViterbiArgs& a [[buffer(4)]],
+    const device half4* lut_fast [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]) {
+  threadgroup TfExl3qFastGe4Shared sh;
+  tf_exl3q_viterbi_ge4_impl<256u, 5u>(w_in, w_hat, trellis_out, pred_buf, a, lut_fast, sh, tid, lane, sg, tg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(512)]] void tf_exl3q_viterbi_tiles_fast_k5_512(
+    const device float* w_in [[buffer(0)]],
+    device float* w_hat [[buffer(1)]],
+    device short* trellis_out [[buffer(2)]],
+    device uchar* pred_buf [[buffer(3)]],
+    constant TfExl3qFastViterbiArgs& a [[buffer(4)]],
+    const device half4* lut_fast [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]) {
+  threadgroup TfExl3qFastGe4Shared sh;
+  tf_exl3q_viterbi_ge4_impl<512u, 5u>(w_in, w_hat, trellis_out, pred_buf, a, lut_fast, sh, tid, lane, sg, tg);
 }

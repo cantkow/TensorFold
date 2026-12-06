@@ -7,6 +7,7 @@ const params = @import("params.zig");
 const pack = @import("pack.zig");
 const scales = @import("scales.zig");
 const blas_metrics = @import("blas_metrics.zig");
+const hessian_fast = @import("hessian_fast.zig");
 const engine = @import("metal_engine.zig");
 const c_api = @import("c_api.zig");
 
@@ -489,4 +490,59 @@ test "C-ABI tf_exl3_quantize_layer_ex returns bit-exact GPU w_hat matching CPU d
         }
     }
     try std.testing.expect(max_diff < 1e-4);
+}
+
+test "trySolveBlockLdlF32Fast matches FP64 solveBlockLdl and blocked LDLQ + GPU refit beat data-free" {
+    const gpa = std.testing.allocator;
+    const k: usize = 512;
+    const n: usize = 512;
+    const h = try gpa.alloc(f64, k * k);
+    defer gpa.free(h);
+    const x = try gpa.alloc(f64, k * 64);
+    defer gpa.free(x);
+    var prng = std.Random.DefaultPrng.init(0x507F_2026);
+    for (x) |*v| v.* = prng.random().floatNorm(f64) * 0.2;
+    for (0..k) |r| {
+        for (r..k) |c| {
+            var acc: f64 = if (r == c) 0.05 else 0.0;
+            for (0..64) |t| acc += x[r * 64 + t] * x[c * 64 + t] / 64.0;
+            h[r * k + c] = acc;
+            h[c * k + r] = acc;
+        }
+    }
+    var ref_ldl = try engine.hessian.solveBlockLdl(gpa, h, k, 0.01);
+    defer ref_ldl.deinit(gpa);
+    const work_f32 = try gpa.alloc(f32, k * k);
+    defer gpa.free(work_f32);
+    const u_fast = try gpa.alloc(f32, k * k);
+    defer gpa.free(u_fast);
+    try std.testing.expect(hessian_fast.trySolveBlockLdlF32Fast(h, work_f32, u_fast, k, 0.01));
+    var max_u_diff: f32 = 0.0;
+    for (ref_ldl.u.?, u_fast) |a, b| max_u_diff = @max(max_u_diff, @abs(a - b));
+    try std.testing.expect(max_u_diff < 1e-3);
+
+    var q = try engine.Quantizer.init(gpa, 256);
+    defer q.deinit();
+    const w = try gpa.alloc(f32, k * n);
+    defer gpa.free(w);
+    for (w) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 0.04);
+
+    for ([_]u16{ 8, 10 }) |halves| {
+        const w_hat = try gpa.alloc(f32, k * n);
+        defer gpa.free(w_hat);
+        var ldlq = try q.quantizeLayerWithDeq(gpa, w, k, n, h, .{ .width = .{ .halves = halves }, .codebook = .mul1, .fast_sram = true, .seed = 77 }, w_hat);
+        defer ldlq.deinit(gpa);
+        var df = try q.quantizeLayer(gpa, w, k, n, null, .{ .width = .{ .halves = halves }, .codebook = .mul1, .fast_sram = true, .seed = 77 });
+        defer df.deinit(gpa);
+        try std.testing.expect(!ldlq.stats.data_free);
+        try std.testing.expect(ldlq.stats.proxy_err < df.stats.rel_err);
+        const deq = try gpa.alloc(f64, k * n);
+        defer gpa.free(deq);
+        const scratch = try gpa.alloc(f64, 2 * k * n);
+        defer gpa.free(scratch);
+        format.dequantize(.{ .halves = halves }, .mul1, ldlq.trellis, k / 16, n / 16, ldlq.suh, ldlq.svh, deq, scratch);
+        var deq_diff: f64 = 0.0;
+        for (w_hat, deq) |a, b| deq_diff = @max(deq_diff, @abs(@as(f64, a) - b));
+        try std.testing.expect(deq_diff < 1e-4);
+    }
 }

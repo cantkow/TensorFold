@@ -76,15 +76,28 @@ pub fn solveBlockLdl(
     k: usize,
     init_damp: f64,
 ) !LdlResult {
-    if (k == 0 or k % params.hadamard_dim != 0) return error.InvalidShape;
-    if (h_rot_in.len != try std.math.mul(usize, k, k)) return error.InvalidShape;
-    if (!std.math.isFinite(init_damp) or init_damp <= 0.0) return error.InvalidDamping;
-
-    const total = k * k;
+    const total = try std.math.mul(usize, k, k);
     const work = try gpa.alloc(f64, total);
     defer gpa.free(work);
+    return solveBlockLdlWithWork(gpa, h_rot_in, work, k, init_damp, null);
+}
 
-    const mean_diag = symmetrizeInto(h_rot_in, work, k) orelse {
+/// Adaptive damped FP64 Cholesky + block-LDL^T using caller-owned reusable `work` and optional `u_out` buffers.
+pub fn solveBlockLdlWithWork(
+    gpa: std.mem.Allocator,
+    h_rot_in: []const f64,
+    work: []f64,
+    k: usize,
+    init_damp: f64,
+    u_out_opt: ?[]f32,
+) !LdlResult {
+    if (k == 0 or k % params.hadamard_dim != 0) return error.InvalidShape;
+    const total = try std.math.mul(usize, k, k);
+    if (h_rot_in.len != total or work.len < total) return error.InvalidShape;
+    if (!std.math.isFinite(init_damp) or init_damp <= 0.0) return error.InvalidDamping;
+    const w_slice = work[0..total];
+
+    const mean_diag = symmetrizeInto(h_rot_in, w_slice, k) orelse {
         return .{ .u = null, .k = k, .damp_used = init_damp, .data_free = true };
     };
     if (!std.math.isFinite(mean_diag) or mean_diag <= 0.0) {
@@ -95,11 +108,11 @@ pub fn solveBlockLdl(
     var ok = false;
     var attempt: usize = 0;
     while (attempt <= max_damp_retries) : (attempt += 1) {
-        if (attempt > 0) _ = symmetrizeInto(h_rot_in, work, k);
+        if (attempt > 0) _ = symmetrizeInto(h_rot_in, w_slice, k);
         const diag_add = damp_cur * mean_diag;
-        for (0..k) |i| work[i * k + i] += diag_add;
+        for (0..k) |i| w_slice[i * k + i] += diag_add;
 
-        if (choleskyUpper(work, k) and checkCholeskyDiag(work, k, mean_diag)) {
+        if (choleskyUpper(w_slice, k) and checkCholeskyDiag(w_slice, k, mean_diag)) {
             ok = true;
             break;
         }
@@ -110,7 +123,13 @@ pub fn solveBlockLdl(
         return .{ .u = null, .k = k, .damp_used = damp_cur, .data_free = true };
     }
 
-    const u = try buildFeedbackU(gpa, work, k) orelse {
+    if (u_out_opt) |u_dst| {
+        if (u_dst.len < total) return error.InvalidShape;
+        const built = try buildFeedbackUInto(gpa, w_slice, u_dst[0..total], k);
+        if (!built) return .{ .u = null, .k = k, .damp_used = damp_cur, .data_free = true };
+        return .{ .u = null, .k = k, .damp_used = damp_cur, .data_free = false };
+    }
+    const u = try buildFeedbackU(gpa, w_slice, k) orelse {
         return .{ .u = null, .k = k, .damp_used = damp_cur, .data_free = true };
     };
     return .{ .u = u, .k = k, .damp_used = damp_cur, .data_free = false };
@@ -173,19 +192,29 @@ fn symmetrizeInto(src: []const f64, dst: []f64, k: usize) ?f64 {
                 }
                 for (bi + 1..c.nb) |bj| {
                     const c0 = bj * 32;
+                    var blk_ab: [32][32]f64 = undefined;
+                    var blk_ba: [32][32]f64 = undefined;
                     for (0..32) |dr| {
-                        const r = r0 + dr;
+                        const row_a = c.src[(r0 + dr) * c.k + c0 ..][0..32];
+                        const row_b = c.src[(c0 + dr) * c.k + r0 ..][0..32];
                         for (0..32) |dc| {
-                            const col = c0 + dc;
-                            const a = c.src[r * c.k + col];
-                            const b = c.src[col * c.k + r];
+                            const a = row_a[dc];
+                            const b = row_b[dc];
                             if (!std.math.isFinite(a) or !std.math.isFinite(b)) {
                                 c.bad.store(true, .monotonic);
                                 return;
                             }
-                            const avg = 0.5 * (a + b);
-                            c.dst[r * c.k + col] = avg;
-                            c.dst[col * c.k + r] = avg;
+                            blk_ab[dr][dc] = a;
+                            blk_ba[dr][dc] = b;
+                        }
+                    }
+                    for (0..32) |dr| {
+                        const dst_a = c.dst[(r0 + dr) * c.k + c0 ..][0..32];
+                        const dst_b = c.dst[(c0 + dr) * c.k + r0 ..][0..32];
+                        for (0..32) |dc| {
+                            const avg_a = 0.5 * (blk_ab[dr][dc] + blk_ba[dc][dr]);
+                            dst_a[dc] = avg_a;
+                            dst_b[dc] = 0.5 * (blk_ba[dr][dc] + blk_ab[dc][dr]);
                         }
                     }
                 }
@@ -227,7 +256,7 @@ pub fn choleskyUpper(a: []f64, k: usize) bool {
     return choleskyUpperPure(a, k);
 }
 
-extern "c" fn dpotrf_(
+extern "c" fn @"dpotrf$NEWLAPACK"(
     uplo: *const u8,
     n: *const c_int,
     a: [*]f64,
@@ -235,7 +264,7 @@ extern "c" fn dpotrf_(
     info: *c_int,
 ) void;
 
-/// Apple Accelerate LAPACK dpotrf_("L", ...) on symmetric row-major A writes row-major upper R.
+/// Apple Accelerate NEWLAPACK dpotrf("L", ...) on symmetric row-major A writes row-major upper R.
 pub fn choleskyUpperAccelerate(a: []f64, k: usize) bool {
     if (builtin.os.tag != .macos) return choleskyUpperPure(a, k);
     if (k == 0 or k > std.math.maxInt(c_int)) return false;
@@ -243,7 +272,7 @@ pub fn choleskyUpperAccelerate(a: []f64, k: usize) bool {
     const n: c_int = @intCast(k);
     const lda: c_int = n;
     var info: c_int = 0;
-    dpotrf_(&uplo, &n, a.ptr, &lda, &info);
+    @"dpotrf$NEWLAPACK"(&uplo, &n, a.ptr, &lda, &info);
     return info == 0;
 }
 
@@ -282,13 +311,22 @@ pub fn choleskyUpperPure(a: []f64, k: usize) bool {
 fn buildFeedbackU(gpa: std.mem.Allocator, r_mat: []const f64, k: usize) !?[]f32 {
     const u_f32 = try gpa.alloc(f32, k * k);
     errdefer gpa.free(u_f32);
-    @memset(u_f32, 0.0);
-    for (0..k) |i| u_f32[i * k + i] = 1.0;
+    if (!try buildFeedbackUInto(gpa, r_mat, u_f32, k)) {
+        gpa.free(u_f32);
+        return null;
+    }
+    return u_f32;
+}
 
+fn buildFeedbackUInto(gpa: std.mem.Allocator, r_mat: []const f64, u_f32: []f32, k: usize) !bool {
     const num_blocks = k / block_size;
-    if (num_blocks <= 1) return u_f32;
+    if (num_blocks <= 1) {
+        @memset(u_f32, 0.0);
+        for (0..k) |i| u_f32[i * k + i] = 1.0;
+        return true;
+    }
     const cpus = if (builtin.single_threaded or k < 512) 1 else (std.Thread.getCpuCount() catch 1);
-    const nt = @min(@min(cpus, 16), num_blocks - 1);
+    const nt = @min(@min(cpus, 16), num_blocks);
     const all_scratch = try gpa.alloc(f64, nt * block_size * k);
     defer gpa.free(all_scratch);
 
@@ -300,11 +338,17 @@ fn buildFeedbackU(gpa: std.mem.Allocator, r_mat: []const f64, k: usize) !?[]f32 
             const Vec = @Vector(4, f64);
             const scratch = c.scratch[tid * block_size * c.k ..][0 .. block_size * c.k];
             var b: usize = tid;
-            while (b + 1 < c.nb) : (b += n_t) {
+            while (b < c.nb) : (b += n_t) {
                 if (c.bad.load(.monotonic)) return;
-                const c_start = (b + 1) * block_size;
-                const cols = c.k - c_start;
                 const r_base = b * block_size;
+                const c_start = (b + 1) * block_size;
+                for (0..block_size) |row_i| {
+                    const r = r_base + row_i;
+                    @memset(c.u_f32[r * c.k ..][0..c_start], 0.0);
+                    c.u_f32[r * c.k + r] = 1.0;
+                }
+                if (b + 1 >= c.nb) continue;
+                const cols = c.k - c_start;
                 var i: usize = block_size;
                 while (i > 0) {
                     i -= 1;
@@ -354,10 +398,9 @@ fn buildFeedbackU(gpa: std.mem.Allocator, r_mat: []const f64, k: usize) !?[]f32 
         for (threads[0..spawned]) |t| t.join();
     }
     if (bad.load(.monotonic)) {
-        gpa.free(u_f32);
-        return null;
+        return false;
     }
-    return u_f32;
+    return true;
 }
 
 /// CPU reference for LDLQ strip update: T[0..16*b] += U[0..16*b, 16*b..16*(b+1)] @ (W_orig - W_hat).

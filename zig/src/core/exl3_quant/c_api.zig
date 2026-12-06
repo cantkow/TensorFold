@@ -89,22 +89,47 @@ fn codebookCode(cb: params.Codebook) u8 {
 
 fn transposeNkToKn(src_nk: []const f32, dst_kn: []f32, k: usize, n: usize) void {
     const tile: usize = 32;
-    var r0: usize = 0;
-    while (r0 < n) : (r0 += tile) {
-        const r_end = @min(r0 + tile, n);
-        var c0: usize = 0;
-        while (c0 < k) : (c0 += tile) {
-            const c_end = @min(c0 + tile, k);
-            var r = r0;
-            while (r < r_end) : (r += 1) {
-                const src_row = src_nk[r * k ..];
-                var c = c0;
-                while (c < c_end) : (c += 1) {
-                    dst_kn[c * n + r] = src_row[c];
+    const n_tiles = (n + tile - 1) / tile;
+    const cpus = if (k * n < 262_144) 1 else (std.Thread.getCpuCount() catch 1);
+    const nt = @min(@min(cpus, 16), n_tiles);
+    const Ctx = struct { src: []const f32, dst: []f32, k: usize, n: usize, n_tiles: usize };
+    const ctx = Ctx{ .src = src_nk, .dst = dst_kn, .k = k, .n = n, .n_tiles = n_tiles };
+    const worker = struct {
+        fn run(c: Ctx, tid: usize, n_t: usize) void {
+            var rt: usize = tid;
+            while (rt < c.n_tiles) : (rt += n_t) {
+                const r0 = rt * tile;
+                const r_end = @min(r0 + tile, c.n);
+                var c0: usize = 0;
+                while (c0 < c.k) : (c0 += tile) {
+                    const c_end = @min(c0 + tile, c.k);
+                    var r = r0;
+                    while (r < r_end) : (r += 1) {
+                        const src_row = c.src[r * c.k ..];
+                        var col = c0;
+                        while (col < c_end) : (col += 1) {
+                            c.dst[col * c.n + r] = src_row[col];
+                        }
+                    }
                 }
             }
         }
+    }.run;
+    if (nt <= 1) {
+        worker(ctx, 0, 1);
+        return;
     }
+    var threads: [16]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..nt) |tid| {
+        threads[spawned] = std.Thread.spawn(.{}, worker, .{ ctx, tid, nt }) catch {
+            for (tid..nt) |rem| worker(ctx, rem, nt);
+            break;
+        };
+        spawned += 1;
+    }
+    worker(ctx, 0, nt);
+    for (threads[0..spawned]) |t| t.join();
 }
 
 /// Creates a Metal EXL3 quantizer context; pass 0 for default 512 MiB workspace budget.

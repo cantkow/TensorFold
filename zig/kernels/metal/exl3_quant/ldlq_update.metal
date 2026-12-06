@@ -1,21 +1,18 @@
-// Rank-16 LDLQ error propagation and column dot-product accumulation for closed-form svh refit.
+// Rank-16/128 blocked LDLQ error propagation and simdgroup_matrix FP32 GEMM for Hessian refit.
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 struct TfExl3qLdlqArgs {
-  uint k;       // Full K dimension (row stride of U).
-  uint n;       // Full N dimension (row stride of T, W_orig, W_hat).
-  uint block_k; // Current K-strip start row (multiple of 16; updates r in [0, block_k)).
-  uint hat_row; // Row offset in w_hat (0 for [16, N] strip buffer, or block_k for full [K, N]).
+  uint k;         // Full K dimension (row stride of U and A).
+  uint n;         // Full N dimension (row stride of T, W_orig, W_hat, B, C).
+  uint block_k;   // Current strip/superblock start row (multiple of 16 or 128).
+  uint hat_row;   // Row offset in w_hat (block_k for full [K, N]).
+  uint row_start; // First row to update in [row_start, block_k).
+  uint _pad[3];
 };
 
-struct TfExl3qRefitArgs {
-  uint k;    // Matrix row count K.
-  uint n;    // Matrix column count N (row stride of A and B).
-  uint _pad[2];
-};
-
-// Tiled 32x32 LDLQ rank-16 update: T += U * (W_orig - W_hat). Grid: ((N+31)/32, (block_k+31)/32, 1), TG: (256, 1, 1).
+// Tiled 32x32 LDLQ rank-16 update: T[row_start..block_k] += U * (W_orig - W_hat).
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3q_ldlq_update(
     device float* t_mat [[buffer(0)]],
     const device float* u_mat [[buffer(1)]],
@@ -26,7 +23,7 @@ struct TfExl3qRefitArgs {
     uint sg [[simdgroup_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]) {
   const uint c_base = tg.x * 32u;
-  const uint r_base = tg.y * 32u;
+  const uint r_base = a.row_start + tg.y * 32u;
   if (r_base >= a.block_k || c_base >= a.n) return;
 
   threadgroup float d_tile[16][32];
@@ -69,54 +66,144 @@ struct TfExl3qRefitArgs {
   }
 }
 
-// TwoSum column dots num[c]=sum A*B, den[c]=sum B^2 for svh refit. Grid: ((N+31)/32, 1, 1), TG: (256, 1, 1).
-[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3q_svh_refit_accum(
-    const device float* a_mat [[buffer(0)]],
-    const device float* b_mat [[buffer(1)]],
-    device float* num_out [[buffer(2)]],
-    device float* den_out [[buffer(3)]],
-    constant TfExl3qRefitArgs& a [[buffer(4)]],
-    uint lane [[thread_index_in_simdgroup]],
+// Blocked 64x64 simdgroup_matrix rank-128 LDLQ update: T[0..block_k] += U[:, bk..bk+128] @ (W_orig - W_hat).
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3q_ldlq_update_128(
+    device float* t_mat [[buffer(0)]],
+    const device float* u_mat [[buffer(1)]],
+    const device float* w_orig [[buffer(2)]],
+    const device float* w_hat [[buffer(3)]],
+    constant TfExl3qLdlqArgs& a [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint tg [[threadgroup_position_in_grid]]) {
-  const uint col = tg * 32u + lane;
-  const bool col_ok = col < a.n;
+    uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint c_base = tg.x * 64u;
+  const uint r_base = tg.y * 64u;
+  if (r_base >= a.block_k || c_base >= a.n) return;
 
-  float num_hi = 0.0f, num_lo = 0.0f;
-  float den_hi = 0.0f, den_lo = 0.0f;
-  if (col_ok) {
-    for (uint r = sg; r < a.k; r += 8u) {
-      const ulong idx = ulong(r) * ulong(a.n) + col;
-      const float av = a_mat[idx];
-      const float bv = b_mat[idx];
-      const float pn = av * bv;
-      const float n_next = num_hi + pn;
-      const float n_err = n_next - num_hi;
-      num_lo += (num_hi - (n_next - n_err)) + (pn - n_err);
-      num_hi = n_next;
+  threadgroup float u_tile[64 * 20];
+  threadgroup float d_tile[16 * 68];
 
-      const float pd = bv * bv;
-      const float d_next = den_hi + pd;
-      const float d_err = d_next - den_hi;
-      den_lo += (den_hi - (d_next - d_err)) + (pd - d_err);
-      den_hi = d_next;
+  const uint sg_r = (sg >> 2) * 32u;
+  const uint sg_c = (sg & 3u) * 16u;
+
+  simdgroup_float8x8 acc[4][2];
+  for (uint i = 0u; i < 4u; ++i) {
+    for (uint j = 0u; j < 2u; ++j) {
+      simdgroup_load(acc[i][j], t_mat + ulong(r_base + sg_r + i * 8u) * ulong(a.n) + ulong(c_base + sg_c + j * 8u), ulong(a.n));
     }
   }
 
-  threadgroup float tg_num[8][32];
-  threadgroup float tg_den[8][32];
-  tg_num[sg][lane] = num_hi + num_lo;
-  tg_den[sg][lane] = den_hi + den_lo;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint u_row0 = tid >> 4;
+  const uint u_col = tid & 15u;
+  const uint d_row0 = tid >> 6;
+  const uint d_col = tid & 63u;
 
-  if (sg == 0u && col_ok) {
-    float sn = 0.0f;
-    float sd = 0.0f;
-    for (uint i = 0u; i < 8u; ++i) {
-      sn += tg_num[i][lane];
-      sd += tg_den[i][lane];
+  for (uint kk = 0u; kk < 128u; kk += 16u) {
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint rl = i * 16u + u_row0;
+      u_tile[rl * 20u + u_col] = u_mat[ulong(r_base + rl) * ulong(a.k) + ulong(a.block_k + kk + u_col)];
     }
-    num_out[col] = sn;
-    den_out[col] = sd;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint ml = i * 4u + d_row0;
+      const ulong idx = ulong(a.block_k + kk + ml) * ulong(a.n) + ulong(c_base + d_col);
+      d_tile[ml * 68u + d_col] = w_orig[idx] - w_hat[idx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint k0 = 0u; k0 < 16u; k0 += 8u) {
+      simdgroup_float8x8 a_f[4];
+      simdgroup_float8x8 b_f[2];
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) simdgroup_load(a_f[i], u_tile + (sg_r + i * 8u) * 20u + k0, 20ul);
+      #pragma unroll
+      for (uint j = 0u; j < 2u; ++j) simdgroup_load(b_f[j], d_tile + k0 * 68u + sg_c + j * 8u, 68ul);
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        #pragma unroll
+        for (uint j = 0u; j < 2u; ++j) {
+          simdgroup_multiply_accumulate(acc[i][j], a_f[i], b_f[j], acc[i][j]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint i = 0u; i < 4u; ++i) {
+    for (uint j = 0u; j < 2u; ++j) {
+      simdgroup_store(acc[i][j], t_mat + ulong(r_base + sg_r + i * 8u) * ulong(a.n) + ulong(c_base + sg_c + j * 8u), ulong(a.n));
+    }
+  }
+}
+
+// Blocked 64x64 simdgroup_matrix FP32 GEMM: C[K, N] = A[K, K] @ B[K, N] (K, N multiples of 128).
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3q_sgemm_nn(
+    const device float* a_mat [[buffer(0)]],
+    const device float* b_mat [[buffer(1)]],
+    device float* c_mat [[buffer(2)]],
+    constant TfExl3qLdlqArgs& a [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint c_base = tg.x * 64u;
+  const uint r_base = tg.y * 64u;
+  if (r_base >= a.k || c_base >= a.n) return;
+
+  threadgroup float a_tile[64 * 20];
+  threadgroup float b_tile[16 * 68];
+
+  const uint sg_r = (sg >> 2) * 32u;
+  const uint sg_c = (sg & 3u) * 16u;
+
+  simdgroup_float8x8 acc[4][2];
+  for (uint i = 0u; i < 4u; ++i) {
+    for (uint j = 0u; j < 2u; ++j) {
+      acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+  }
+
+  const uint a_row0 = tid >> 4;
+  const uint a_col = tid & 15u;
+  const uint b_row0 = tid >> 6;
+  const uint b_col = tid & 63u;
+
+  for (uint kk = 0u; kk < a.k; kk += 16u) {
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint rl = i * 16u + a_row0;
+      a_tile[rl * 20u + a_col] = a_mat[ulong(r_base + rl) * ulong(a.k) + ulong(kk + a_col)];
+    }
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint ml = i * 4u + b_row0;
+      b_tile[ml * 68u + b_col] = b_mat[ulong(kk + ml) * ulong(a.n) + ulong(c_base + b_col)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint k0 = 0u; k0 < 16u; k0 += 8u) {
+      simdgroup_float8x8 a_f[4];
+      simdgroup_float8x8 b_f[2];
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) simdgroup_load(a_f[i], a_tile + (sg_r + i * 8u) * 20u + k0, 20ul);
+      #pragma unroll
+      for (uint j = 0u; j < 2u; ++j) simdgroup_load(b_f[j], b_tile + k0 * 68u + sg_c + j * 8u, 68ul);
+      #pragma unroll
+      for (uint i = 0u; i < 4u; ++i) {
+        #pragma unroll
+        for (uint j = 0u; j < 2u; ++j) {
+          simdgroup_multiply_accumulate(acc[i][j], a_f[i], b_f[j], acc[i][j]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint i = 0u; i < 4u; ++i) {
+    for (uint j = 0u; j < 2u; ++j) {
+      simdgroup_store(acc[i][j], c_mat + ulong(r_base + sg_r + i * 8u) * ulong(a.n) + ulong(c_base + sg_c + j * 8u), ulong(a.n));
+    }
   }
 }
