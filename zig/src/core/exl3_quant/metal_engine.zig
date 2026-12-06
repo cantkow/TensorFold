@@ -8,6 +8,7 @@ pub const pack = @import("pack.zig");
 pub const scales = @import("scales.zig");
 pub const hessian = @import("hessian.zig");
 pub const safetensors_writer = @import("safetensors_writer.zig");
+const blas_metrics = @import("blas_metrics.zig");
 
 const FwhtArgs = extern struct { k: u32, n: u32, scale_mode: u32, pad: u32 = 0 };
 const LdlqArgs = extern struct { k: u32, n: u32, block_k: u32, hat_row: u32 };
@@ -30,29 +31,6 @@ comptime {
     if (@sizeOf(FwhtArgs) != 16) @compileError("FwhtArgs ABI size mismatch");
     if (@sizeOf(ViterbiArgs) != 48) @compileError("ViterbiArgs ABI size mismatch");
     if (@sizeOf(LdlqArgs) != 16) @compileError("LdlqArgs ABI size mismatch");
-}
-
-extern "c" fn cblas_dgemm(
-    order: c_int,
-    trans_a: c_int,
-    trans_b: c_int,
-    m: c_int,
-    n: c_int,
-    k: c_int,
-    alpha: f64,
-    a: [*]const f64,
-    lda: c_int,
-    b: [*]const f64,
-    ldb: c_int,
-    beta: f64,
-    c: [*]f64,
-    ldc: c_int,
-) void;
-
-fn dgemmKn(h_kk: []const f64, mat: []const f64, out: []f64, k: usize, n: usize) void {
-    const ki: c_int = @intCast(k);
-    const ni: c_int = @intCast(n);
-    cblas_dgemm(101, 111, 111, ki, ni, ki, 1.0, h_kk.ptr, ki, mat.ptr, ni, 0.0, out.ptr, ni);
 }
 
 fn codebookId(cb: params.Codebook) u32 {
@@ -92,6 +70,9 @@ pub const Quantizer = struct {
     viterbi_tiles: mtl.Pipeline,
     viterbi_tiles_f32: mtl.Pipeline,
     viterbi_fast: mtl.Pipeline,
+    viterbi_fast_ge4: mtl.Pipeline,
+    viterbi_fast_k4_mul1: mtl.Pipeline,
+    viterbi_fast_k5_mul1: mtl.Pipeline,
     ldlq_update: mtl.Pipeline,
     lut_buf: mtl.Buffer,
     cost_a_buf: ?mtl.Buffer = null,
@@ -128,6 +109,12 @@ pub const Quantizer = struct {
         errdefer viterbi_tiles_f32.deinit();
         const viterbi_fast = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast", false);
         errdefer viterbi_fast.deinit();
+        const viterbi_fast_ge4 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_ge4", false);
+        errdefer viterbi_fast_ge4.deinit();
+        const viterbi_fast_k4_mul1 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_k4_mul1", false);
+        errdefer viterbi_fast_k4_mul1.deinit();
+        const viterbi_fast_k5_mul1 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_k5_mul1", false);
+        errdefer viterbi_fast_k5_mul1.deinit();
         const ldlq_update = try mtl.Pipeline.init(device, lib, "tf_exl3q_ldlq_update", false);
         errdefer ldlq_update.deinit();
         const lut_buf = try device.buffer(64, mtl.ResourceOptions.private);
@@ -141,6 +128,9 @@ pub const Quantizer = struct {
             .viterbi_tiles = viterbi_tiles,
             .viterbi_tiles_f32 = viterbi_tiles_f32,
             .viterbi_fast = viterbi_fast,
+            .viterbi_fast_ge4 = viterbi_fast_ge4,
+            .viterbi_fast_k4_mul1 = viterbi_fast_k4_mul1,
+            .viterbi_fast_k5_mul1 = viterbi_fast_k5_mul1,
             .ldlq_update = ldlq_update,
             .lut_buf = lut_buf,
             .default_workspace_mib = if (workspace_mib == 0) 512 else workspace_mib,
@@ -156,6 +146,9 @@ pub const Quantizer = struct {
         for (bufs) |opt| if (opt) |b| b.deinit();
         self.lut_buf.deinit();
         self.ldlq_update.deinit();
+        self.viterbi_fast_k5_mul1.deinit();
+        self.viterbi_fast_k4_mul1.deinit();
+        self.viterbi_fast_ge4.deinit();
         self.viterbi_fast.deinit();
         self.viterbi_tiles_f32.deinit();
         self.viterbi_tiles.deinit();
@@ -215,7 +208,15 @@ pub const Quantizer = struct {
 
     fn dispatchViterbi(self: *const Quantizer, enc: mtl.ComputeEncoder, w_in: mtl.Buffer, w_hat: mtl.Buffer, trellis: mtl.Buffer, args: ViterbiArgs, fast_sram: bool) void {
         if (fast_sram) {
-            enc.setPipeline(self.viterbi_fast);
+            const pipe = if (args.codebook == 2 and args.halves == 8)
+                self.viterbi_fast_k4_mul1
+            else if (args.codebook == 2 and args.halves == 10)
+                self.viterbi_fast_k5_mul1
+            else if (args.halves >= 8)
+                self.viterbi_fast_ge4
+            else
+                self.viterbi_fast;
+            enc.setPipeline(pipe);
             enc.setBuffer(w_in, 0, 0);
             enc.setBuffer(w_hat, 0, 1);
             enc.setBuffer(trellis, 0, 2);
@@ -335,7 +336,22 @@ pub const Quantizer = struct {
         h_kk: ?[]const f64,
         opts: params.Options,
     ) !params.QuantizedLayer {
+        return self.quantizeLayerWithDeq(gpa, w_kn, k_orig, n_orig, h_kk, opts, null);
+    }
+
+    /// Quantizes one matrix and optionally copies the unrotated refitted [k_orig, n_orig] FP32 weight into `w_hat_out`.
+    pub fn quantizeLayerWithDeq(
+        self: *Quantizer,
+        gpa: std.mem.Allocator,
+        w_kn: []const f32,
+        k_orig: usize,
+        n_orig: usize,
+        h_kk: ?[]const f64,
+        opts: params.Options,
+        w_hat_out: ?[]f32,
+    ) !params.QuantizedLayer {
         try params.validateOptions(opts);
+        if (w_hat_out) |dst| if (dst.len != try std.math.mul(usize, k_orig, n_orig)) return error.InvalidShape;
         const padded = try params.padMatrix(gpa, w_kn, k_orig, n_orig);
         defer gpa.free(padded.data);
         const k_pad = padded.k_pad;
@@ -362,7 +378,7 @@ pub const Quantizer = struct {
             }
             const h_rot = try gpa.alloc(f64, k_pad * k_pad);
             defer gpa.free(h_rot);
-            scales.rotateHessian(h_pad_slice.?, sc.suh, k_pad, h_rot);
+            blas_metrics.rotateHessianParallel(h_pad_slice.?, sc.suh, k_pad, h_rot);
             ldl = try hessian.solveBlockLdl(gpa, h_rot, k_pad, opts.damp);
         }
 
@@ -448,8 +464,8 @@ pub const Quantizer = struct {
                 try finishCommandBuffer(cmd);
             }
         } else {
-            // LDLQ sequential reverse K-strips with rank-16 error propagation.
-            const strips_per_cb: usize = @max(@as(usize, 1), @min(@as(usize, 4), 1024 / @max(tiles_n, 1)));
+            // LDLQ sequential reverse K-strips with rank-16 error propagation (batched per CB to cut host syncs).
+            const strips_per_cb: usize = @max(@as(usize, 1), @min(@as(usize, 32), 4096 / @max(tiles_n, 1)));
             var strip_idx: usize = tiles_k;
             while (strip_idx > 0) {
                 const pool = mtl.objc.Pool.push();
@@ -491,13 +507,20 @@ pub const Quantizer = struct {
 
         const w_hat_slice = w_hat_buf.slice(f32, total);
         const use_blas = h_pad_slice != null and k_pad > 256 and builtin.os.tag == .macos;
-        if (opts.refit_svh) {
-            if (use_blas) try refitSvhBlas(gpa, padded.data, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice.?) else scales.refitSvh(padded.data, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice);
-        }
         const metrics = if (use_blas)
-            try errorMetricsBlas(gpa, padded.data, w_hat_slice, k_pad, n_pad, k_orig, n_orig, h_pad_slice.?)
-        else
-            scales.computeErrorMetrics(padded.data, w_hat_slice, k_pad, n_pad, k_orig, n_orig, h_pad_slice);
+            try blas_metrics.refitAndMetricsBlas(gpa, padded.data, w_hat_slice, sc.svh, k_pad, n_pad, k_orig, n_orig, h_pad_slice.?, opts.refit_svh)
+        else blk: {
+            if (opts.refit_svh) scales.refitSvh(padded.data, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice);
+            break :blk scales.computeErrorMetrics(padded.data, w_hat_slice, k_pad, n_pad, k_orig, n_orig, h_pad_slice);
+        };
+
+        if (w_hat_out) |dst| {
+            if (n_orig == n_pad) {
+                @memcpy(dst, w_hat_slice[0 .. k_orig * n_orig]);
+            } else {
+                for (0..k_orig) |r| @memcpy(dst[r * n_orig ..][0..n_orig], w_hat_slice[r * n_pad ..][0..n_orig]);
+            }
+        }
 
         const trellis = try gpa.alloc(i16, trellis_len);
         errdefer gpa.free(trellis);
@@ -525,69 +548,3 @@ pub const Quantizer = struct {
         };
     }
 };
-
-fn refitSvhBlas(gpa: std.mem.Allocator, w_orig: []const f32, w_hat: []f32, svh: []f16, k: usize, n: usize, h_kk: []const f64) !void {
-    const wh_f64 = try gpa.alloc(f64, k * n);
-    defer gpa.free(wh_f64);
-    for (wh_f64, w_hat) |*d, s| d.* = s;
-    const hw = try gpa.alloc(f64, k * n);
-    defer gpa.free(hw);
-    dgemmKn(h_kk, wh_f64, hw, k, n);
-
-    const num = try gpa.alloc(f64, n);
-    defer gpa.free(num);
-    const den = try gpa.alloc(f64, n);
-    defer gpa.free(den);
-    @memset(num, 0.0);
-    @memset(den, 0.0);
-    for (0..k) |r| {
-        for (0..n) |c| {
-            const p = hw[r * n + c];
-            num[c] += @as(f64, w_orig[r * n + c]) * p;
-            den[c] += wh_f64[r * n + c] * p;
-        }
-    }
-    for (0..n) |c| {
-        if (!std.math.isFinite(num[c]) or !std.math.isFinite(den[c]) or den[c] <= 1.0e-18 or num[c] <= 0.0) continue;
-        const old_f64: f64 = @floatCast(svh[c]);
-        if (old_f64 == 0.0) continue;
-        const raw_new = old_f64 * std.math.clamp(num[c] / den[c], 0.25, 4.0);
-        const mag = std.math.clamp(@abs(raw_new), 1.0e-4, 65000.0);
-        const new_f16: f16 = @floatCast(if (raw_new < 0.0) -mag else mag);
-        const ratio: f32 = @floatCast(@as(f64, @floatCast(new_f16)) / old_f64);
-        svh[c] = new_f16;
-        for (0..k) |r| w_hat[r * n + c] *= ratio;
-    }
-}
-
-fn errorMetricsBlas(gpa: std.mem.Allocator, w_orig: []const f32, w_hat: []const f32, k: usize, n: usize, k_orig: usize, n_orig: usize, h_kk: []const f64) !scales.ErrorMetrics {
-    const base = scales.computeErrorMetrics(w_orig, w_hat, k, n, k_orig, n_orig, null);
-    const active = k * n_orig;
-    const dw = try gpa.alloc(f64, active);
-    defer gpa.free(dw);
-    const wo = try gpa.alloc(f64, active);
-    defer gpa.free(wo);
-    const hd = try gpa.alloc(f64, active);
-    defer gpa.free(hd);
-    const hw = try gpa.alloc(f64, active);
-    defer gpa.free(hw);
-
-    for (0..k) |r| {
-        for (0..n_orig) |c| {
-            const wv: f64 = w_orig[r * n + c];
-            wo[r * n_orig + c] = wv;
-            dw[r * n_orig + c] = wv - @as(f64, w_hat[r * n + c]);
-        }
-    }
-    dgemmKn(h_kk, dw, hd, k, n_orig);
-    dgemmKn(h_kk, wo, hw, k, n_orig);
-
-    var num_sum: f64 = 0.0;
-    var den_sum: f64 = 0.0;
-    for (dw, hd, wo, hw) |d, d_h, w, w_h| {
-        num_sum += d * d_h;
-        den_sum += w * w_h;
-    }
-    const proxy_err = if (den_sum > 0.0) @sqrt(@max(num_sum, 0.0) / den_sum) else base.rel_err;
-    return .{ .rel_err = base.rel_err, .proxy_err = proxy_err, .snr_db = base.snr_db };
-}

@@ -143,6 +143,20 @@ pub export fn tf_exl3_quantize_layer(
     opts_opt: ?*const TfExl3Options,
     out_opt: ?*TfExl3Result,
 ) callconv(.c) i32 {
+    return tf_exl3_quantize_layer_ex(ctx_opt, w_ptr_opt, k_orig_u64, n_orig_u64, h_ptr_opt, opts_opt, out_opt, null);
+}
+
+/// Quantizes one matrix and optionally writes the refitted FP32 weight (`[K, N]` or `[N, K]`) to `w_hat_out`.
+pub export fn tf_exl3_quantize_layer_ex(
+    ctx_opt: ?*TfExl3Ctx,
+    w_ptr_opt: ?[*]const f32,
+    k_orig_u64: u64,
+    n_orig_u64: u64,
+    h_ptr_opt: ?[*]const f64,
+    opts_opt: ?*const TfExl3Options,
+    out_opt: ?*TfExl3Result,
+    w_hat_out_opt: ?[*]f32,
+) callconv(.c) i32 {
     const ctx = ctx_opt orelse {
         setGlobalError("ctx is null", .{});
         return -1;
@@ -217,7 +231,19 @@ pub export fn tf_exl3_quantize_layer(
         break :blk hp[0..h_elems];
     } else null;
 
-    var layer = ctx.quantizer.quantizeLayer(gpa, w_kn, k_orig, n_orig, h_kk, opts) catch |err| {
+    var owned_hat: ?[]f32 = null;
+    defer if (owned_hat) |buf| gpa.free(buf);
+    const hat_kn: ?[]f32 = if (w_hat_out_opt) |hp| blk: {
+        if (c_opts.transpose_nk == 0) break :blk hp[0..w_elems];
+        const tmp = gpa.alloc(f32, w_elems) catch {
+            ctx.setError("OutOfMemory allocating w_hat transpose buffer", .{});
+            return -4;
+        };
+        owned_hat = tmp;
+        break :blk tmp;
+    } else null;
+
+    var layer = ctx.quantizer.quantizeLayerWithDeq(gpa, w_kn, k_orig, n_orig, h_kk, opts, hat_kn) catch |err| {
         ctx.setError("quantizeLayer failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.OutOfMemory => -4,
@@ -226,6 +252,9 @@ pub export fn tf_exl3_quantize_layer(
             else => -5,
         };
     };
+    if (w_hat_out_opt) |hp| {
+        if (c_opts.transpose_nk != 0) transposeNkToKn(owned_hat.?, hp[0..w_elems], n_orig, k_orig);
+    }
     out.* = .{
         .trellis = layer.trellis.ptr,
         .suh = @ptrCast(layer.suh.ptr),

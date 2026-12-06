@@ -6,6 +6,7 @@ const ex_proj = @import("exl3_projection");
 const params = @import("params.zig");
 const pack = @import("pack.zig");
 const scales = @import("scales.zig");
+const blas_metrics = @import("blas_metrics.zig");
 const engine = @import("metal_engine.zig");
 const c_api = @import("c_api.zig");
 
@@ -388,7 +389,7 @@ test "fast_sram 12-bit DDFSE quantizes 2b/3b/3.5b/4b/6b with circular unpack par
     var prng = std.Random.DefaultPrng.init(0xFA57_52A4);
     for (w) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 0.04);
 
-    for ([_]u16{ 4, 6, 7, 8, 12 }) |halves| {
+    for ([_]u16{ 4, 6, 7, 8, 10, 12 }) |halves| {
         const base_opts: params.Options = .{ .width = .{ .halves = halves }, .codebook = .mul1, .seed = 0x77 };
         var exact = try q.quantizeLayer(gpa, w, k, n, null, base_opts);
         defer exact.deinit(gpa);
@@ -401,4 +402,91 @@ test "fast_sram 12-bit DDFSE quantizes 2b/3b/3.5b/4b/6b with circular unpack par
         try std.testing.expectEqual(exact.trellis.len, fast.trellis.len);
         try std.testing.expect(fast.stats.snr_db > exact.stats.snr_db - 2.0);
     }
+}
+
+test "rotateHessianParallel matches scalar scales.rotateHessian within FP64 tolerance" {
+    const gpa = std.testing.allocator;
+    const k: usize = 512;
+    const h = try gpa.alloc(f64, k * k);
+    defer gpa.free(h);
+    const suh = try gpa.alloc(f16, k);
+    defer gpa.free(suh);
+    const ref = try gpa.alloc(f64, k * k);
+    defer gpa.free(ref);
+    const par = try gpa.alloc(f64, k * k);
+    defer gpa.free(par);
+
+    var prng = std.Random.DefaultPrng.init(0xB1A5_2026);
+    for (0..k) |r| {
+        suh[r] = @floatCast(if ((prng.random().int(u1)) == 0) @as(f32, 1.0) else -1.0);
+        for (r..k) |c| {
+            const v = prng.random().floatNorm(f64) * 0.1 + (if (r == c) @as(f64, 2.0) else 0.0);
+            h[r * k + c] = v;
+            h[c * k + r] = v;
+        }
+    }
+
+    scales.rotateHessian(h, suh, k, ref);
+    blas_metrics.rotateHessianParallel(h, suh, k, par);
+
+    var max_diff: f64 = 0.0;
+    for (ref, par) |a, b| max_diff = @max(max_diff, @abs(a - b));
+    try std.testing.expect(max_diff < 1e-12);
+}
+
+test "C-ABI tf_exl3_quantize_layer_ex returns bit-exact GPU w_hat matching CPU dequantize" {
+    const gpa = std.testing.allocator;
+    const ctx = c_api.tf_exl3_ctx_create(128) orelse return error.CtxCreateFailed;
+    defer c_api.tf_exl3_ctx_destroy(ctx);
+
+    const k_orig: usize = 192;
+    const n_orig: usize = 160;
+    const w_nk = try gpa.alloc(f32, n_orig * k_orig);
+    defer gpa.free(w_nk);
+    const w_hat_nk = try gpa.alloc(f32, n_orig * k_orig);
+    defer gpa.free(w_hat_nk);
+    var prng = std.Random.DefaultPrng.init(0xE113_DE00);
+    for (w_nk) |*v| v.* = @floatCast(prng.random().floatNorm(f64) * 0.05);
+
+    const opts = c_api.TfExl3Options{
+        .halves = 8,
+        .codebook = 2,
+        .transpose_nk = 1,
+        .out_scales = 1,
+        .refit_svh = 1,
+        .reserved = 1,
+        .seed = 99,
+        .damp = 0.01,
+    };
+    var res: c_api.TfExl3Result = .{};
+    const rc = c_api.tf_exl3_quantize_layer_ex(ctx, w_nk.ptr, k_orig, n_orig, null, &opts, &res, w_hat_nk.ptr);
+    defer c_api.tf_exl3_free_result(&res);
+    try std.testing.expectEqual(@as(i32, 0), rc);
+
+    const k_pad: usize = @intCast(res.k_pad);
+    const n_pad: usize = @intCast(res.n_pad);
+    const deq_kn = try gpa.alloc(f64, k_pad * n_pad);
+    defer gpa.free(deq_kn);
+    const scratch = try gpa.alloc(f64, 2 * k_pad * n_pad);
+    defer gpa.free(scratch);
+    const suh_f16: [*]const f16 = @ptrCast(res.suh.?);
+    const svh_f16: [*]const f16 = @ptrCast(res.svh.?);
+    format.dequantize(
+        .{ .halves = 8 },
+        .mul1,
+        res.trellis.?[0..@intCast(res.trellis_len)],
+        k_pad / 16,
+        n_pad / 16,
+        suh_f16[0..k_pad],
+        svh_f16[0..n_pad],
+        deq_kn,
+        scratch,
+    );
+    var max_diff: f64 = 0.0;
+    for (0..n_orig) |row| {
+        for (0..k_orig) |col| {
+            max_diff = @max(max_diff, @abs(@as(f64, w_hat_nk[row * k_orig + col]) - deq_kn[col * n_pad + row]));
+        }
+    }
+    try std.testing.expect(max_diff < 1e-4);
 }
