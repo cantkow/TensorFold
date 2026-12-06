@@ -81,42 +81,21 @@ pub fn solveBlockLdl(
     if (!std.math.isFinite(init_damp) or init_damp <= 0.0) return error.InvalidDamping;
 
     const total = k * k;
-    const h_sym = try gpa.alloc(f64, total);
-    defer gpa.free(h_sym);
+    const work = try gpa.alloc(f64, total);
+    defer gpa.free(work);
 
-    for (0..k) |r| {
-        const d = h_rot_in[r * k + r];
-        if (!std.math.isFinite(d)) {
-            return .{ .u = null, .k = k, .damp_used = init_damp, .data_free = true };
-        }
-        h_sym[r * k + r] = d;
-        for (r + 1..k) |c| {
-            const a = h_rot_in[r * k + c];
-            const b = h_rot_in[c * k + r];
-            if (!std.math.isFinite(a) or !std.math.isFinite(b)) {
-                return .{ .u = null, .k = k, .damp_used = init_damp, .data_free = true };
-            }
-            const avg = 0.5 * (a + b);
-            h_sym[r * k + c] = avg;
-            h_sym[c * k + r] = avg;
-        }
-    }
-
-    var diag_sum: f64 = 0.0;
-    for (0..k) |i| diag_sum += h_sym[i * k + i];
-    const mean_diag = diag_sum / @as(f64, @floatFromInt(k));
+    const mean_diag = symmetrizeInto(h_rot_in, work, k) orelse {
+        return .{ .u = null, .k = k, .damp_used = init_damp, .data_free = true };
+    };
     if (!std.math.isFinite(mean_diag) or mean_diag <= 0.0) {
         return .{ .u = null, .k = k, .damp_used = init_damp, .data_free = true };
     }
-
-    const work = try gpa.alloc(f64, total);
-    defer gpa.free(work);
 
     var damp_cur = init_damp;
     var ok = false;
     var attempt: usize = 0;
     while (attempt <= max_damp_retries) : (attempt += 1) {
-        @memcpy(work, h_sym);
+        if (attempt > 0) _ = symmetrizeInto(h_rot_in, work, k);
         const diag_add = damp_cur * mean_diag;
         for (0..k) |i| work[i * k + i] += diag_add;
 
@@ -135,6 +114,100 @@ pub fn solveBlockLdl(
         return .{ .u = null, .k = k, .damp_used = damp_cur, .data_free = true };
     };
     return .{ .u = u, .k = k, .damp_used = damp_cur, .data_free = false };
+}
+
+fn symmetrizeInto(src: []const f64, dst: []f64, k: usize) ?f64 {
+    if (builtin.single_threaded or k < 512) {
+        var diag_sum: f64 = 0.0;
+        for (0..k) |r| {
+            const d = src[r * k + r];
+            if (!std.math.isFinite(d)) return null;
+            dst[r * k + r] = d;
+            diag_sum += d;
+            for (r + 1..k) |c| {
+                const a = src[r * k + c];
+                const b = src[c * k + r];
+                if (!std.math.isFinite(a) or !std.math.isFinite(b)) return null;
+                const avg = 0.5 * (a + b);
+                dst[r * k + c] = avg;
+                dst[c * k + r] = avg;
+            }
+        }
+        return diag_sum / @as(f64, @floatFromInt(k));
+    }
+    const nb = k / 32;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const nt = @min(@min(cpus, 16), nb);
+    var bad = std.atomic.Value(bool).init(false);
+    var diag_sums: [16]f64 = @splat(0.0);
+    const Ctx = struct { src: []const f64, dst: []f64, k: usize, nb: usize, bad: *std.atomic.Value(bool), ds: *[16]f64 };
+    const ctx = Ctx{ .src = src, .dst = dst, .k = k, .nb = nb, .bad = &bad, .ds = &diag_sums };
+    const worker = struct {
+        fn run(c: Ctx, tid: usize, n_t: usize) void {
+            var local_diag: f64 = 0.0;
+            var bi: usize = tid;
+            while (bi < c.nb) : (bi += n_t) {
+                if (c.bad.load(.monotonic)) return;
+                const r0 = bi * 32;
+                for (0..32) |dr| {
+                    const r = r0 + dr;
+                    const d = c.src[r * c.k + r];
+                    if (!std.math.isFinite(d)) {
+                        c.bad.store(true, .monotonic);
+                        return;
+                    }
+                    c.dst[r * c.k + r] = d;
+                    local_diag += d;
+                    for (dr + 1..32) |dc| {
+                        const col = r0 + dc;
+                        const a = c.src[r * c.k + col];
+                        const b = c.src[col * c.k + r];
+                        if (!std.math.isFinite(a) or !std.math.isFinite(b)) {
+                            c.bad.store(true, .monotonic);
+                            return;
+                        }
+                        const avg = 0.5 * (a + b);
+                        c.dst[r * c.k + col] = avg;
+                        c.dst[col * c.k + r] = avg;
+                    }
+                }
+                for (bi + 1..c.nb) |bj| {
+                    const c0 = bj * 32;
+                    for (0..32) |dr| {
+                        const r = r0 + dr;
+                        for (0..32) |dc| {
+                            const col = c0 + dc;
+                            const a = c.src[r * c.k + col];
+                            const b = c.src[col * c.k + r];
+                            if (!std.math.isFinite(a) or !std.math.isFinite(b)) {
+                                c.bad.store(true, .monotonic);
+                                return;
+                            }
+                            const avg = 0.5 * (a + b);
+                            c.dst[r * c.k + col] = avg;
+                            c.dst[col * c.k + r] = avg;
+                        }
+                    }
+                }
+            }
+            c.ds[tid] = local_diag;
+        }
+    }.run;
+    var threads: [16]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..nt) |tid| {
+        threads[spawned] = std.Thread.spawn(.{}, worker, .{ ctx, tid, nt }) catch {
+            for (tid..nt) |rem| worker(ctx, rem, nt);
+            break;
+        };
+        spawned += 1;
+    }
+    worker(ctx, 0, nt);
+    for (threads[0..spawned]) |t| t.join();
+    if (bad.load(.monotonic)) return null;
+    var total_diag: f64 = 0.0;
+    for (0..nt) |t| total_diag += diag_sums[t];
+    return total_diag / @as(f64, @floatFromInt(k));
 }
 
 fn checkCholeskyDiag(r_mat: []const f64, k: usize, mean_diag: f64) bool {
@@ -205,7 +278,7 @@ pub fn choleskyUpperPure(a: []f64, k: usize) bool {
     return true;
 }
 
-/// Solves R_{b,b} U_{b,j} = R_{b,j} for all 16-row blocks b < j, returning [k, k] f32 U.
+/// Solves R_{b,b} U_{b,j} = R_{b,j} for all 16-row blocks b < j in parallel, returning [k, k] f32 U.
 fn buildFeedbackU(gpa: std.mem.Allocator, r_mat: []const f64, k: usize) !?[]f32 {
     const u_f32 = try gpa.alloc(f32, k * k);
     errdefer gpa.free(u_f32);
@@ -213,40 +286,76 @@ fn buildFeedbackU(gpa: std.mem.Allocator, r_mat: []const f64, k: usize) !?[]f32 
     for (0..k) |i| u_f32[i * k + i] = 1.0;
 
     const num_blocks = k / block_size;
-    const scratch = try gpa.alloc(f64, block_size * k);
-    defer gpa.free(scratch);
+    if (num_blocks <= 1) return u_f32;
+    const cpus = if (builtin.single_threaded or k < 512) 1 else (std.Thread.getCpuCount() catch 1);
+    const nt = @min(@min(cpus, 16), num_blocks - 1);
+    const all_scratch = try gpa.alloc(f64, nt * block_size * k);
+    defer gpa.free(all_scratch);
 
-    for (0..num_blocks) |b| {
-        const c_start = (b + 1) * block_size;
-        if (c_start >= k) break;
-        const cols = k - c_start;
-        const r_base = b * block_size;
-
-        var i: usize = block_size;
-        while (i > 0) {
-            i -= 1;
-            const r = r_base + i;
-            const inv_diag = 1.0 / r_mat[r * k + r];
-            const dst_f64 = scratch[i * cols ..][0..cols];
-            @memcpy(dst_f64, r_mat[r * k + c_start ..][0..cols]);
-
-            for (i + 1..block_size) |m| {
-                const coeff = r_mat[r * k + r_base + m];
-                const below = scratch[m * cols ..][0..cols];
-                for (0..cols) |c| dst_f64[c] -= coeff * below[c];
-            }
-
-            const dst_f32 = u_f32[r * k + c_start ..][0..cols];
-            for (0..cols) |c| {
-                const v = dst_f64[c] * inv_diag;
-                if (!std.math.isFinite(v)) {
-                    gpa.free(u_f32);
-                    return null;
+    var bad = std.atomic.Value(bool).init(false);
+    const Ctx = struct { r_mat: []const f64, u_f32: []f32, scratch: []f64, k: usize, nb: usize, bad: *std.atomic.Value(bool) };
+    const ctx = Ctx{ .r_mat = r_mat, .u_f32 = u_f32, .scratch = all_scratch, .k = k, .nb = num_blocks, .bad = &bad };
+    const worker = struct {
+        fn run(c: Ctx, tid: usize, n_t: usize) void {
+            const Vec = @Vector(4, f64);
+            const scratch = c.scratch[tid * block_size * c.k ..][0 .. block_size * c.k];
+            var b: usize = tid;
+            while (b + 1 < c.nb) : (b += n_t) {
+                if (c.bad.load(.monotonic)) return;
+                const c_start = (b + 1) * block_size;
+                const cols = c.k - c_start;
+                const r_base = b * block_size;
+                var i: usize = block_size;
+                while (i > 0) {
+                    i -= 1;
+                    const r = r_base + i;
+                    const inv_diag = 1.0 / c.r_mat[r * c.k + r];
+                    const dst_f64 = scratch[i * cols ..][0..cols];
+                    @memcpy(dst_f64, c.r_mat[r * c.k + c_start ..][0..cols]);
+                    for (i + 1..block_size) |m| {
+                        const coeff_v: Vec = @splat(c.r_mat[r * c.k + r_base + m]);
+                        const below = scratch[m * cols ..][0..cols];
+                        var col: usize = 0;
+                        while (col + 4 <= cols) : (col += 4) {
+                            const dv: Vec = dst_f64[col..][0..4].*;
+                            const bv: Vec = below[col..][0..4].*;
+                            dst_f64[col..][0..4].* = dv - coeff_v * bv;
+                        }
+                        while (col < cols) : (col += 1) dst_f64[col] -= c.r_mat[r * c.k + r_base + m] * below[col];
+                    }
+                    const dst_f32 = c.u_f32[r * c.k + c_start ..][0..cols];
+                    for (0..cols) |col| {
+                        const v = dst_f64[col] * inv_diag;
+                        if (!std.math.isFinite(v)) {
+                            c.bad.store(true, .monotonic);
+                            return;
+                        }
+                        dst_f64[col] = v;
+                        dst_f32[col] = @floatCast(v);
+                    }
                 }
-                dst_f64[c] = v;
-                dst_f32[c] = @floatCast(v);
             }
         }
+    }.run;
+
+    if (nt <= 1) {
+        worker(ctx, 0, 1);
+    } else {
+        var threads: [16]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (1..nt) |tid| {
+            threads[spawned] = std.Thread.spawn(.{}, worker, .{ ctx, tid, nt }) catch {
+                for (tid..nt) |rem| worker(ctx, rem, nt);
+                break;
+            };
+            spawned += 1;
+        }
+        worker(ctx, 0, nt);
+        for (threads[0..spawned]) |t| t.join();
+    }
+    if (bad.load(.monotonic)) {
+        gpa.free(u_f32);
+        return null;
     }
     return u_f32;
 }

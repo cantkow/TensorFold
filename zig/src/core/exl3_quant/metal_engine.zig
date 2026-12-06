@@ -8,7 +8,7 @@ pub const pack = @import("pack.zig");
 pub const scales = @import("scales.zig");
 pub const hessian = @import("hessian.zig");
 pub const safetensors_writer = @import("safetensors_writer.zig");
-const blas_refit = @import("blas_refit.zig");
+const blas_metrics = @import("blas_metrics.zig");
 
 const FwhtArgs = extern struct { k: u32, n: u32, scale_mode: u32, pad: u32 = 0 };
 const LdlqArgs = extern struct { k: u32, n: u32, block_k: u32, hat_row: u32 };
@@ -74,6 +74,9 @@ pub const Quantizer = struct {
     viterbi_tiles_f32: mtl.Pipeline,
     viterbi_sram: [5]mtl.Pipeline,
     viterbi_fast: mtl.Pipeline,
+    viterbi_fast_ge4: mtl.Pipeline,
+    viterbi_fast_k4_mul1: mtl.Pipeline,
+    viterbi_fast_k5_mul1: mtl.Pipeline,
     ldlq_update: mtl.Pipeline,
     lut_buf: mtl.Buffer,
     cost_a_buf: ?mtl.Buffer = null,
@@ -121,6 +124,12 @@ pub const Quantizer = struct {
         }
         const viterbi_fast = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast", false);
         errdefer viterbi_fast.deinit();
+        const viterbi_fast_ge4 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_ge4", false);
+        errdefer viterbi_fast_ge4.deinit();
+        const viterbi_fast_k4_mul1 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_k4_mul1", false);
+        errdefer viterbi_fast_k4_mul1.deinit();
+        const viterbi_fast_k5_mul1 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_k5_mul1", false);
+        errdefer viterbi_fast_k5_mul1.deinit();
         const ldlq_update = try mtl.Pipeline.init(device, lib, "tf_exl3q_ldlq_update", false);
         errdefer ldlq_update.deinit();
         const lut_buf = try device.buffer(64, mtl.ResourceOptions.private);
@@ -135,6 +144,9 @@ pub const Quantizer = struct {
             .viterbi_tiles_f32 = viterbi_tiles_f32,
             .viterbi_sram = viterbi_sram,
             .viterbi_fast = viterbi_fast,
+            .viterbi_fast_ge4 = viterbi_fast_ge4,
+            .viterbi_fast_k4_mul1 = viterbi_fast_k4_mul1,
+            .viterbi_fast_k5_mul1 = viterbi_fast_k5_mul1,
             .ldlq_update = ldlq_update,
             .lut_buf = lut_buf,
             .default_workspace_mib = if (workspace_mib == 0) 512 else workspace_mib,
@@ -150,6 +162,9 @@ pub const Quantizer = struct {
         for (bufs) |opt| if (opt) |b| b.deinit();
         self.lut_buf.deinit();
         self.ldlq_update.deinit();
+        self.viterbi_fast_k5_mul1.deinit();
+        self.viterbi_fast_k4_mul1.deinit();
+        self.viterbi_fast_ge4.deinit();
         self.viterbi_fast.deinit();
         for (self.viterbi_sram) |p| p.deinit();
         self.viterbi_tiles_f32.deinit();
@@ -210,7 +225,14 @@ pub const Quantizer = struct {
     }
 
     fn dispatchViterbi(self: *const Quantizer, enc: mtl.ComputeEncoder, w_in: mtl.Buffer, w_hat: mtl.Buffer, trellis: mtl.Buffer, args: ViterbiArgs, fast_sram: bool) void {
-        const sram_pipe: ?mtl.Pipeline = if (fast_sram) self.viterbi_fast else if (sramExactIndex(@intCast(args.halves))) |idx| self.viterbi_sram[idx] else null;
+        const sram_pipe: ?mtl.Pipeline = if (fast_sram) (if (args.codebook == 2 and args.halves == 8)
+            self.viterbi_fast_k4_mul1
+        else if (args.codebook == 2 and args.halves == 10)
+            self.viterbi_fast_k5_mul1
+        else if (args.halves >= 8)
+            self.viterbi_fast_ge4
+        else
+            self.viterbi_fast) else if (sramExactIndex(@intCast(args.halves))) |idx| self.viterbi_sram[idx] else null;
         if (sram_pipe) |pipe| {
             enc.setPipeline(pipe);
             enc.setBuffer(w_in, 0, 0);
@@ -332,7 +354,22 @@ pub const Quantizer = struct {
         h_kk: ?[]const f64,
         opts: params.Options,
     ) !params.QuantizedLayer {
+        return self.quantizeLayerWithDeq(gpa, w_kn, k_orig, n_orig, h_kk, opts, null);
+    }
+
+    /// Quantizes one matrix and optionally copies the unrotated refitted [k_orig, n_orig] FP32 weight into `w_hat_out`.
+    pub fn quantizeLayerWithDeq(
+        self: *Quantizer,
+        gpa: std.mem.Allocator,
+        w_kn: []const f32,
+        k_orig: usize,
+        n_orig: usize,
+        h_kk: ?[]const f64,
+        opts: params.Options,
+        w_hat_out: ?[]f32,
+    ) !params.QuantizedLayer {
         try params.validateOptions(opts);
+        if (w_hat_out) |dst| if (dst.len != try std.math.mul(usize, k_orig, n_orig)) return error.InvalidShape;
         const padded = try params.padMatrix(gpa, w_kn, k_orig, n_orig);
         defer gpa.free(padded.data);
         const k_pad = padded.k_pad;
@@ -359,7 +396,7 @@ pub const Quantizer = struct {
             }
             const h_rot = try gpa.alloc(f64, k_pad * k_pad);
             defer gpa.free(h_rot);
-            scales.rotateHessian(h_pad_slice.?, sc.suh, k_pad, h_rot);
+            blas_metrics.rotateHessianParallel(h_pad_slice.?, sc.suh, k_pad, h_rot);
             ldl = try hessian.solveBlockLdl(gpa, h_rot, k_pad, opts.damp);
         }
 
@@ -446,8 +483,8 @@ pub const Quantizer = struct {
                 try finishCommandBuffer(cmd);
             }
         } else {
-            // LDLQ sequential reverse K-strips with rank-16 error propagation.
-            const strips_per_cb: usize = @max(@as(usize, 1), @min(@as(usize, 4), 1024 / @max(tiles_n, 1)));
+            // LDLQ sequential reverse K-strips with rank-16 error propagation (batched per CB to cut host syncs).
+            const strips_per_cb: usize = @max(@as(usize, 1), @min(@as(usize, 32), 4096 / @max(tiles_n, 1)));
             var strip_idx: usize = tiles_k;
             while (strip_idx > 0) {
                 const pool = mtl.objc.Pool.push();
@@ -489,13 +526,20 @@ pub const Quantizer = struct {
 
         const w_hat_slice = w_hat_buf.slice(f32, total);
         const use_blas = h_pad_slice != null and k_pad > 256 and builtin.os.tag == .macos;
-        if (opts.refit_svh) {
-            if (use_blas) try blas_refit.refitSvhBlas(gpa, padded.data, w_hat_slice, sc.svh, k_pad, n_pad, k_orig, n_orig, h_pad_slice.?) else scales.refitSvh(padded.data, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice);
-        }
         const metrics = if (use_blas)
-            try blas_refit.errorMetricsBlas(gpa, padded.data, w_hat_slice, k_pad, n_pad, k_orig, n_orig, h_pad_slice.?)
-        else
-            scales.computeErrorMetrics(padded.data, w_hat_slice, k_pad, n_pad, k_orig, n_orig, h_pad_slice);
+            try blas_metrics.refitAndMetricsBlas(gpa, padded.data, w_hat_slice, sc.svh, k_pad, n_pad, k_orig, n_orig, h_pad_slice.?, opts.refit_svh)
+        else blk: {
+            if (opts.refit_svh) scales.refitSvh(padded.data, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice);
+            break :blk scales.computeErrorMetrics(padded.data, w_hat_slice, k_pad, n_pad, k_orig, n_orig, h_pad_slice);
+        };
+
+        if (w_hat_out) |dst| {
+            if (n_orig == n_pad) {
+                @memcpy(dst, w_hat_slice[0 .. k_orig * n_orig]);
+            } else {
+                for (0..k_orig) |r| @memcpy(dst[r * n_orig ..][0..n_orig], w_hat_slice[r * n_pad ..][0..n_orig]);
+            }
+        }
 
         const trellis = try gpa.alloc(i16, trellis_len);
         errdefer gpa.free(trellis);

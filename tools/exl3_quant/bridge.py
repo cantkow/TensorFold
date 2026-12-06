@@ -289,6 +289,18 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(TfExl3Result),
     ]
     lib.tf_exl3_quantize_layer.restype = ctypes.c_int32
+    if hasattr(lib, "tf_exl3_quantize_layer_ex"):
+        lib.tf_exl3_quantize_layer_ex.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(TfExl3Options),
+            ctypes.POINTER(TfExl3Result),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.tf_exl3_quantize_layer_ex.restype = ctypes.c_int32
     lib.tf_exl3_free_result.argtypes = [ctypes.POINTER(TfExl3Result)]
     lib.tf_exl3_free_result.restype = None
     if hasattr(lib, "tf_exl3_dequantize_f32"):
@@ -475,15 +487,36 @@ class Exl3MetalQuantizer:
             damp=float(damp),
         )
         res = TfExl3Result()
-        rc = self._lib.tf_exl3_quantize_layer(
-            ctypes.c_void_p(self._ctx),
-            w_ptr,
-            ctypes.c_uint64(k_orig),
-            ctypes.c_uint64(n_orig),
-            h_ptr,
-            ctypes.byref(opts),
-            ctypes.byref(res),
-        )
+        weight_q_out: Any = None
+        if return_weight_q and hasattr(self._lib, "tf_exl3_quantize_layer_ex"):
+            out_shape = (n_orig, k_orig) if transpose_nk else (k_orig, n_orig)
+            if _np is not None:
+                weight_q_out = _np.empty(out_shape, dtype=_np.float32)
+                w_hat_ptr = weight_q_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            else:
+                weight_q_out = array.array("f", [0.0]) * (k_orig * n_orig)
+                addr, _ = weight_q_out.buffer_info()
+                w_hat_ptr = ctypes.cast(addr, ctypes.POINTER(ctypes.c_float))
+            rc = self._lib.tf_exl3_quantize_layer_ex(
+                ctypes.c_void_p(self._ctx),
+                w_ptr,
+                ctypes.c_uint64(k_orig),
+                ctypes.c_uint64(n_orig),
+                h_ptr,
+                ctypes.byref(opts),
+                ctypes.byref(res),
+                w_hat_ptr,
+            )
+        else:
+            rc = self._lib.tf_exl3_quantize_layer(
+                ctypes.c_void_p(self._ctx),
+                w_ptr,
+                ctypes.c_uint64(k_orig),
+                ctypes.c_uint64(n_orig),
+                h_ptr,
+                ctypes.byref(opts),
+                ctypes.byref(res),
+            )
         if rc != 0:
             raise RuntimeError(f"tf_exl3_quantize_layer failed (code {rc}): {self._last_error(self._ctx)}")
         try:
@@ -537,5 +570,7 @@ class Exl3MetalQuantizer:
             svh_bytes=svh_bytes,
         )
         if return_weight_q:
-            qt.weight_q = qt.dequantize(transpose_nk=transpose_nk, crop=True, lib_path=self.lib_path)
+            qt.weight_q = weight_q_out if weight_q_out is not None else qt.dequantize(
+                transpose_nk=transpose_nk, crop=True, lib_path=self.lib_path
+            )
         return qt

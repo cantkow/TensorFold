@@ -43,29 +43,37 @@ inline uint tf_exl3q_fast_step_bits(uint halves, uint p) {
 inline void tf_exl3q_fast_store_pred(
     device uchar* pred_row, uint s_base, uint lane, uint best_u, uint pred_pack_shift) {
   if (pred_pack_shift == 2u) {
-    const uint u1 = simd_shuffle_down(best_u, 1u);
-    const uint u2 = simd_shuffle_down(best_u, 2u);
-    const uint u3 = simd_shuffle_down(best_u, 3u);
-    if ((lane & 3u) == 0u) {
-      const uint packed = (best_u & 3u) | ((u1 & 3u) << 2) | ((u2 & 3u) << 4) | ((u3 & 3u) << 6);
-      pred_row[(s_base + lane) >> 2] = uchar(packed);
+    uint p2 = (best_u & 3u) | ((simd_shuffle_down(best_u, 1u) & 3u) << 2);
+    uint p4 = p2 | (simd_shuffle_down(p2, 2u) << 4);
+    uint p8 = p4 | (simd_shuffle_down(p4, 4u) << 8);
+    uint p16 = p8 | (simd_shuffle_down(p8, 8u) << 16);
+    if ((lane & 15u) == 0u) {
+      ((device uint*)pred_row)[(s_base + lane) >> 4] = p16;
     }
   } else if (pred_pack_shift == 1u) {
-    const uint u1 = simd_shuffle_down(best_u, 1u);
-    if ((lane & 1u) == 0u) {
-      pred_row[(s_base + lane) >> 1] = uchar((best_u & 0xFu) | ((u1 & 0xFu) << 4));
+    uint p2 = (best_u & 0xFu) | ((simd_shuffle_down(best_u, 1u) & 0xFu) << 4);
+    uint p4 = p2 | (simd_shuffle_down(p2, 2u) << 8);
+    uint p8 = p4 | (simd_shuffle_down(p4, 4u) << 16);
+    if ((lane & 7u) == 0u) {
+      ((device uint*)pred_row)[(s_base + lane) >> 3] = p8;
     }
   } else {
-    pred_row[s_base + lane] = uchar(best_u);
+    uint p2 = (best_u & 0xFFu) | ((simd_shuffle_down(best_u, 1u) & 0xFFu) << 8);
+    uint p4 = p2 | (simd_shuffle_down(p2, 2u) << 16);
+    if ((lane & 3u) == 0u) {
+      ((device uint*)pred_row)[(s_base + lane) >> 2] = p4;
+    }
   }
 }
 
-// One unfactored 4,096-state DDFSE step in TG SRAM: evaluates exact 16-bit codebook per (s12, hi4) transition.
+inline uint tf_exl3q_cost_idx(uint s12) {
+  return s12 + (s12 >> 8);
+}
+
+// One unfactored 4,096-state DDFSE step in single-buffered TG SRAM (handles k = 1..8, all codebooks).
 template <bool RecordPred, uint Cb>
-inline float tf_exl3q_fast_dp_step_cb(const threadgroup half* cur_cost,
-                                      const threadgroup uchar* cur_hi4,
-                                      threadgroup half* nxt_cost,
-                                      threadgroup uchar* nxt_hi4,
+inline float tf_exl3q_fast_dp_step_cb(threadgroup half* tg_cost,
+                                      threadgroup uchar* tg_hi4,
                                       device uchar* pred_row,
                                       float target,
                                       float prev_min,
@@ -78,49 +86,106 @@ inline float tf_exl3q_fast_dp_step_cb(const threadgroup half* cur_cost,
   const uint shift_hi = 12u - k;
   const float abs_t = fabs(target);
   const float ob = (abs_t > 4.5f) ? ((abs_t - 4.5f) * (abs_t - 4.5f)) : 0.0f;
-  const float sub = prev_min + ob;
-  float local_min = INFINITY;
+  const half h_prev = half(fmin(prev_min, 60000.0f));
+  const half h_ob = half(fmin(ob, 60000.0f));
+  const half h_scale = as_type<half>(ushort(0x1EEEu));
+  const half h_off = half(clamp(float(as_type<half>(ushort(0xC931u))) - target, -120.0f, 120.0f));
+  const half h_target = half(clamp(target, -120.0f, 120.0f));
 
-  for (uint s_group = 0u; s_group < 4096u; s_group += 256u) {
-    const uint s_base = s_group + sg * 32u;
+  half out_c[16];
+  uchar out_h[16];
+  half local_min = half(INFINITY);
+
+  for (uint g = 0u; g < 16u; ++g) {
+    const uint s_base = (g << 8) + (sg << 5);
     const uint s12 = s_base + lane;
     const uint q = s12 >> k;
-    float best_total = INFINITY;
+    half best_total = half(INFINITY);
     uint best_u = 0u;
     uint best_hi4 = 0u;
 
     if (k <= 4u) {
-      for (uint u = 0u; u < branch; ++u) {
-        const uint pred_s12 = q + u * q_count;
-        const float pc = float(cur_cost[pred_s12]);
-        if (RecordPred && pc >= INFINITY) continue;
-        const uint hi4 = (k == 4u) ? u : ((((uint(cur_hi4[pred_s12]) << 12) | pred_s12) >> shift_hi) & 0xFu);
-        const uint s16 = (hi4 << 12) | s12;
-        const float diff = target - float(tf_exl3q_fast_value_cb<Cb>(ushort(s16)));
-        const float total = fma(diff, diff, pc);
-        if (total < best_total) {
-          best_total = total;
-          best_u = u;
-          best_hi4 = hi4;
+      if (k == 4u) {
+        const uint half_base = lane & 16u;
+        const uint r = lane & 15u;
+        const half raw_pc = tg_cost[tf_exl3q_cost_idx(q | (r << 8))];
+        const half my_pc = (raw_pc < half(INFINITY)) ? fmax(raw_pc - h_prev, half(0.0h)) : half(INFINITY);
+        if (Cb == 2u) {
+          uint x = s12 * 0x83DCD12Du;
+          const uint base_h = 1024u + (x & 255u);
+          #pragma unroll
+          for (uint u = 0u; u < 16u; ++u) {
+            const half pc = simd_shuffle(my_pc, half_base | u);
+            const uint h = base_h + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+            const half diff = fma(half(h), h_scale, h_off);
+            const half total = fma(diff, diff, pc);
+            if (total < best_total) {
+              best_total = total;
+              best_u = u;
+              best_hi4 = u;
+            }
+            x += 0xCD12D000u;
+          }
+        } else {
+          #pragma unroll
+          for (uint u = 0u; u < 16u; ++u) {
+            const half pc = simd_shuffle(my_pc, half_base | u);
+            const half diff = h_target - tf_exl3q_fast_value_cb<Cb>(ushort((u << 12) | s12));
+            const half total = fma(diff, diff, pc);
+            if (total < best_total) {
+              best_total = total;
+              best_u = u;
+              best_hi4 = u;
+            }
+          }
+        }
+      } else {
+        for (uint u = 0u; u < branch; ++u) {
+          const uint pred_s12 = q + u * q_count;
+          const half raw_pc = tg_cost[tf_exl3q_cost_idx(pred_s12)];
+          if (RecordPred && raw_pc >= half(INFINITY)) continue;
+          const half pc = fmax(raw_pc - h_prev, half(0.0h));
+          const uint hi4 = (((uint(tg_hi4[pred_s12]) << 12) | pred_s12) >> shift_hi) & 0xFu;
+          const uint s16 = (hi4 << 12) | s12;
+          half diff;
+          if (Cb == 2u) {
+            const uint x = s16 * 0x83DCD12Du;
+            const uint h = 1024u + (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+            diff = fma(half(h), h_scale, h_off);
+          } else {
+            diff = h_target - tf_exl3q_fast_value_cb<Cb>(ushort(s16));
+          }
+          const half total = fma(diff, diff, pc);
+          if (total < best_total) {
+            best_total = total;
+            best_u = u;
+            best_hi4 = hi4;
+          }
         }
       }
     } else {
-      // For k >= 5, all u sharing h = u & 0xF yield the identical 16-bit codebook state (h << 12) | s12.
       for (uint h = 0u; h < 16u; ++h) {
         half best_ph = half(INFINITY);
         uint best_hu = h;
         for (uint u = h; u < branch; u += 16u) {
-          const half c = cur_cost[q + u * q_count];
+          const half c = tg_cost[tf_exl3q_cost_idx(q + u * q_count)];
           if (c < best_ph) {
             best_ph = c;
             best_hu = u;
           }
         }
-        const float pc = float(best_ph);
-        if (RecordPred && pc >= INFINITY) continue;
+        if (RecordPred && best_ph >= half(INFINITY)) continue;
+        const half pc = fmax(best_ph - h_prev, half(0.0h));
         const uint s16 = (h << 12) | s12;
-        const float diff = target - float(tf_exl3q_fast_value_cb<Cb>(ushort(s16)));
-        const float total = fma(diff, diff, pc);
+        half diff;
+        if (Cb == 2u) {
+          const uint x = s16 * 0x83DCD12Du;
+          const uint hval = 1024u + (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+          diff = fma(half(hval), h_scale, h_off);
+        } else {
+          diff = h_target - tf_exl3q_fast_value_cb<Cb>(ushort(s16));
+        }
+        const half total = fma(diff, diff, pc);
         if (total < best_total) {
           best_total = total;
           best_u = best_hu;
@@ -132,21 +197,26 @@ inline float tf_exl3q_fast_dp_step_cb(const threadgroup half* cur_cost,
     if (RecordPred) {
       tf_exl3q_fast_store_pred(pred_row, s_base, lane, best_u, pred_pack_shift);
     }
-    const half h_stored = (best_total < INFINITY)
-                              ? half(fmin(fmax(best_total - sub, 0.0f), 60000.0f))
+    const half h_stored = (best_total < half(INFINITY))
+                              ? fmin(fmax(best_total - h_ob, half(0.0h)), half(60000.0h))
                               : half(INFINITY);
-    nxt_cost[s12] = h_stored;
-    nxt_hi4[s12] = uchar(best_hi4);
-    local_min = fmin(local_min, float(h_stored));
+    out_c[g] = h_stored;
+    out_h[g] = uchar(best_hi4);
+    local_min = fmin(local_min, h_stored);
   }
-  return local_min;
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint g = 0u; g < 16u; ++g) {
+    const uint s12 = (g << 8) + (sg << 5) + lane;
+    tg_cost[tf_exl3q_cost_idx(s12)] = out_c[g];
+    tg_hi4[s12] = out_h[g];
+  }
+  return float(local_min);
 }
 
 template <bool RecordPred>
-inline float tf_exl3q_fast_dp_step(const threadgroup half* cur_cost,
-                                   const threadgroup uchar* cur_hi4,
-                                   threadgroup half* nxt_cost,
-                                   threadgroup uchar* nxt_hi4,
+inline float tf_exl3q_fast_dp_step(threadgroup half* tg_cost,
+                                   threadgroup uchar* tg_hi4,
                                    device uchar* pred_row,
                                    float target,
                                    float prev_min,
@@ -157,17 +227,17 @@ inline float tf_exl3q_fast_dp_step(const threadgroup half* cur_cost,
                                    uint lane) {
   if (codebook == 2u) {
     return tf_exl3q_fast_dp_step_cb<RecordPred, 2u>(
-        cur_cost, cur_hi4, nxt_cost, nxt_hi4, pred_row, target, prev_min, k, pred_pack_shift, sg, lane);
+        tg_cost, tg_hi4, pred_row, target, prev_min, k, pred_pack_shift, sg, lane);
   }
   if (codebook == 1u) {
     return tf_exl3q_fast_dp_step_cb<RecordPred, 1u>(
-        cur_cost, cur_hi4, nxt_cost, nxt_hi4, pred_row, target, prev_min, k, pred_pack_shift, sg, lane);
+        tg_cost, tg_hi4, pred_row, target, prev_min, k, pred_pack_shift, sg, lane);
   }
   return tf_exl3q_fast_dp_step_cb<RecordPred, 0u>(
-      cur_cost, cur_hi4, nxt_cost, nxt_hi4, pred_row, target, prev_min, k, pred_pack_shift, sg, lane);
+      tg_cost, tg_hi4, pred_row, target, prev_min, k, pred_pack_shift, sg, lane);
 }
 
-// 12-bit SRAM unfactored DDFSE Viterbi (27.8 KiB SRAM, 0 DRAM costs). Grid: (batch_tiles, 1, 1), TG: (256, 1, 1).
+// 12-bit SRAM unfactored DDFSE Viterbi for k < 4 (13.9 KiB SRAM, 2 TGs/core; Grid: batch_tiles, TG: 256).
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3q_viterbi_tiles_fast(
     const device float* w_in [[buffer(0)]],
     device float* w_hat [[buffer(1)]],
@@ -180,18 +250,14 @@ inline float tf_exl3q_fast_dp_step(const threadgroup half* cur_cost,
     uint tg [[threadgroup_position_in_grid]]) {
   if (tg >= a.batch_tiles) return;
 
-  threadgroup half tg_cost_a[4096];
-  threadgroup half tg_cost_b[4096];
-  threadgroup uchar tg_hi4_a[4096];
-  threadgroup uchar tg_hi4_b[4096];
+  threadgroup half tg_cost[4112];
+  threadgroup uchar tg_hi4[4096];
   threadgroup float tg_target[256];
-  threadgroup float tg_sg_min[16];
-  threadgroup float tg_val[256];
-  threadgroup uint tg_idx[256];
+  threadgroup float tg_sg_min[8];
+  threadgroup uint tg_sg_arg[8];
   threadgroup ushort tg_emitted[256];
   threadgroup uint tg_words32[64];
 
-  // Resolve tile coordinates: single-strip LDLQ mode or multi-strip linear batching (strip_row == 0xFFFFFFFFu).
   const uint trellis_idx = a.trellis_base + tg;
   uint row_base;
   uint hat_row_base;
@@ -209,7 +275,6 @@ inline float tf_exl3q_fast_dp_step(const threadgroup half* cur_cost,
     col_base = (a.tile_n_start + tg) << 4;
   }
 
-  // Gather this tile's 256 targets into EXL3 stream order using exact tilePlacement.
   const uint pl = tid >> 3;
   const uint pj = tid & 7u;
   const uint p_row = 2u * (pl & 3u) + (pj & 1u) + 8u * ((pj >> 1) & 1u);
@@ -219,100 +284,77 @@ inline float tf_exl3q_fast_dp_step(const threadgroup half* cur_cost,
   const uint q_stride_bytes = a.q_stride >> a.pred_pack_shift;
   device uchar* pred_tile = pred_buf + ulong(tg) * 256ul * ulong(q_stride_bytes);
 
-  // Pass 1 (64-step warm-tail in TG SRAM): run p = 192..255 to locate cyclic anchor12 and its 4-bit prefix.
   for (uint s12 = tid; s12 < 4096u; s12 += 256u) {
-    tg_cost_a[s12] = half(0.0f);
-    tg_hi4_a[s12] = uchar(0u);
+    tg_cost[tf_exl3q_cost_idx(s12)] = half(0.0h);
+    tg_hi4[s12] = uchar(0u);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  threadgroup half* cur_cost = tg_cost_a;
-  threadgroup half* nxt_cost = tg_cost_b;
-  threadgroup uchar* cur_hi4 = tg_hi4_a;
-  threadgroup uchar* nxt_hi4 = tg_hi4_b;
   float prev_min = 0.0f;
   for (uint p = 192u; p < 256u; ++p) {
     const uint k = tf_exl3q_fast_step_bits(a.halves, p);
     const float lmin = tf_exl3q_fast_dp_step<false>(
-        cur_cost, cur_hi4, nxt_cost, nxt_hi4, pred_tile, tg_target[p], prev_min, k,
+        tg_cost, tg_hi4, pred_tile, tg_target[p], prev_min, k,
         a.codebook, a.pred_pack_shift, sg, lane);
     const float smin = simd_min(lmin);
-    const uint slot = (p & 1u) * 8u;
-    if (lane == 0u) tg_sg_min[slot + sg] = smin;
+    if (lane == 0u) tg_sg_min[sg] = smin;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float step_min = tg_sg_min[slot];
-    for (uint i = 1u; i < 8u; ++i) step_min = fmin(step_min, tg_sg_min[slot + i]);
+    float step_min = tg_sg_min[0];
+    for (uint i = 1u; i < 8u; ++i) step_min = fmin(step_min, tg_sg_min[i]);
     prev_min = isfinite(step_min) ? step_min : 0.0f;
-    threadgroup half* tc = cur_cost;
-    cur_cost = nxt_cost;
-    nxt_cost = tc;
-    threadgroup uchar* th = cur_hi4;
-    cur_hi4 = nxt_hi4;
-    nxt_hi4 = th;
   }
 
-  // Deterministic argmin over 4,096 Pass 1 costs (smallest state index wins ties).
+  // Deterministic argmin over 4,096 Pass 1 costs using simd_min (8-way TG reduction, smallest index wins ties).
   half t_best = half(INFINITY);
   uint t_arg = 0u;
   for (uint s12 = tid; s12 < 4096u; s12 += 256u) {
-    const half c = cur_cost[s12];
+    const half c = tg_cost[tf_exl3q_cost_idx(s12)];
     if (c < t_best) {
       t_best = c;
       t_arg = s12;
     }
   }
-  tg_val[tid] = float(t_best);
-  tg_idx[tid] = t_arg;
+  const float sg_best = simd_min(float(t_best));
+  const uint sg_arg = simd_min((float(t_best) == sg_best) ? t_arg : 0xFFFFFFFFu);
+  if (lane == 0u) {
+    tg_sg_min[sg] = sg_best;
+    tg_sg_arg[sg] = sg_arg;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint stride = 128u; stride > 0u; stride >>= 1) {
-    if (tid < stride) {
-      const float ov = tg_val[tid + stride];
-      const uint oi = tg_idx[tid + stride];
-      if (ov < tg_val[tid] || (ov == tg_val[tid] && oi < tg_idx[tid])) {
-        tg_val[tid] = ov;
-        tg_idx[tid] = oi;
-      }
+  float g_best = tg_sg_min[0];
+  uint anchor12 = tg_sg_arg[0];
+  for (uint i = 1u; i < 8u; ++i) {
+    const float ov = tg_sg_min[i];
+    const uint oi = tg_sg_arg[i];
+    if (ov < g_best || (ov == g_best && oi < anchor12)) {
+      g_best = ov;
+      anchor12 = oi;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  const uint anchor12 = tg_idx[0];
-  const uchar anchor_hi4 = cur_hi4[anchor12];
+  const uchar anchor_hi4 = tg_hi4[anchor12];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Pass 2 (255 steps p = 0..254 in TG SRAM): pin s12_init = anchor12 with prefix anchor_hi4, record packed pred.
   for (uint s12 = tid; s12 < 4096u; s12 += 256u) {
-    tg_cost_a[s12] = (s12 == anchor12) ? half(0.0f) : half(INFINITY);
-    tg_hi4_a[s12] = (s12 == anchor12) ? anchor_hi4 : uchar(0u);
+    tg_cost[tf_exl3q_cost_idx(s12)] = (s12 == anchor12) ? half(0.0h) : half(INFINITY);
+    tg_hi4[s12] = (s12 == anchor12) ? anchor_hi4 : uchar(0u);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  cur_cost = tg_cost_a;
-  nxt_cost = tg_cost_b;
-  cur_hi4 = tg_hi4_a;
-  nxt_hi4 = tg_hi4_b;
   prev_min = 0.0f;
   for (uint p = 0u; p < 255u; ++p) {
     const uint k = tf_exl3q_fast_step_bits(a.halves, p);
     device uchar* pred_row = pred_tile + ulong(p) * ulong(q_stride_bytes);
     const float lmin = tf_exl3q_fast_dp_step<true>(
-        cur_cost, cur_hi4, nxt_cost, nxt_hi4, pred_row, tg_target[p], prev_min, k,
+        tg_cost, tg_hi4, pred_row, tg_target[p], prev_min, k,
         a.codebook, a.pred_pack_shift, sg, lane);
     const float smin = simd_min(lmin);
-    const uint slot = (p & 1u) * 8u;
-    if (lane == 0u) tg_sg_min[slot + sg] = smin;
+    if (lane == 0u) tg_sg_min[sg] = smin;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float step_min = tg_sg_min[slot];
-    for (uint i = 1u; i < 8u; ++i) step_min = fmin(step_min, tg_sg_min[slot + i]);
+    float step_min = tg_sg_min[0];
+    for (uint i = 1u; i < 8u; ++i) step_min = fmin(step_min, tg_sg_min[i]);
     prev_min = isfinite(step_min) ? step_min : 0.0f;
-    threadgroup half* tc = cur_cost;
-    cur_cost = nxt_cost;
-    nxt_cost = tc;
-    threadgroup uchar* th = cur_hi4;
-    cur_hi4 = nxt_hi4;
-    nxt_hi4 = th;
   }
 
-  // Single device fence before thread 0 closes step 255 directly and traces back per-state packed predecessors.
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
   if (tid == 0u) {
@@ -330,9 +372,9 @@ inline float tf_exl3q_fast_dp_step(const threadgroup half* cur_cost,
       uint best_any_u = 0u;
       for (uint u = 0u; u < branch; ++u) {
         const uint bp = q + u * q_count;
-        const float pc = float(cur_cost[bp]);
+        const float pc = float(tg_cost[tf_exl3q_cost_idx(bp)]);
         if (pc >= INFINITY) continue;
-        const uint nh4 = (((uint(cur_hi4[bp]) << 12) | bp) >> (12u - k)) & 0xFu;
+        const uint nh4 = (((uint(tg_hi4[bp]) << 12) | bp) >> (12u - k)) & 0xFu;
         const uint s16 = (nh4 << 12) | s12;
         const float diff = tg_target[255] - float(tf_exl3q_fast_value(ushort(s16), a.codebook));
         const float total = fma(diff, diff, pc - prev_min);
@@ -389,7 +431,6 @@ inline float tf_exl3q_fast_dp_step(const threadgroup half* cur_cost,
     }
   }
 
-  // Decode exact wrapped 16-bit states from tg_words32 in parallel so w_hat matches exl3_format bit-for-bit.
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (a.write_deq != 0u) {
     const uint ring = 128u * a.halves;
