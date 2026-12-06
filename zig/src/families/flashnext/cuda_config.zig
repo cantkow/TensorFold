@@ -118,7 +118,17 @@ fn geometry(text: std.json.ObjectMap) ?[]const u8 {
     return semantics(text);
 }
 
-pub const Mode = enum { affine, modelopt, tfq3 };
+pub const Mode = enum { affine, modelopt, tfq3, exl3 };
+
+fn exl3Mismatch(text: std.json.ObjectMap, quant: std.json.ObjectMap) ?[]const u8 {
+    if (!holds(quant.get("quant_method") orelse return "quantization_config.quant_method", .{ .word = "exl3" })) return "quantization_config.quant_method";
+    if (given(quant, "codebook")) |cb| {
+        if (!holds(cb, .{ .word = "mul1" }) and !holds(cb, .{ .word = "mcg" }) and !holds(cb, .{ .word = "3inst" })) {
+            return "quantization_config.codebook";
+        }
+    }
+    return geometry(text);
+}
 
 fn tfq3Mismatch(text: std.json.ObjectMap, quant: ?std.json.ObjectMap) ?[]const u8 {
     if (quant) |q| {
@@ -185,8 +195,11 @@ pub fn semantics(text: std.json.ObjectMap) ?[]const u8 {
     if (given(text, "layer_types")) |v| {
         if (v != .array or v.array.items.len != wt.layers_n) return "layer_types";
         for (v.array.items, 0..) |kind, i| {
-            const want = if (wt.linearLayer(i)) "linear_attention" else "full_attention";
-            if (!holds(kind, .{ .word = want })) return "layer_types";
+            if (wt.linearLayer(i)) {
+                if (!holds(kind, .{ .word = "linear_attention" })) return "layer_types";
+            } else {
+                if (!holds(kind, .{ .word = "full_attention" }) and !holds(kind, .{ .word = "indexed_attention" })) return "layer_types";
+            }
         }
     }
     const ple = given(text, "ple_layer_ids") orelse return "ple_layer_ids";
@@ -234,9 +247,12 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Checked {
     const text = textOf(root);
     const quant = if (root.get("quantization")) |v| (if (v == .object) v.object else null) else null;
     const is_tfq3 = @import("cuda_tfq3.zig").isTfq3(gpa, io, dir);
-    const selected: Mode = if (is_tfq3) .tfq3 else if (quant != null) .affine else .modelopt;
+    const qcfg = object(root, "quantization_config") orelse object(text, "quantization_config");
+    const is_exl3 = if (qcfg) |q| holds(q.get("quant_method") orelse .null, .{ .word = "exl3" }) else false;
+    const selected: Mode = if (is_tfq3) .tfq3 else if (is_exl3) .exl3 else if (quant != null) .affine else .modelopt;
     var field = switch (selected) {
         .tfq3 => tfq3Mismatch(text, quant),
+        .exl3 => exl3Mismatch(text, qcfg.?),
         .affine => mismatch(text, quant),
         .modelopt => if (object(root, "quantization_config")) |q| modeloptMismatch(text, q) else "quantization",
     };

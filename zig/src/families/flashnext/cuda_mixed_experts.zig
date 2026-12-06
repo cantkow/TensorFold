@@ -12,6 +12,7 @@ pub const Owned = struct {
     tfq4_tables: ?cuda.tfq4.UploadedTables = null,
     tfq5: ?cuda.tfq5.OwnedMoeLayer = null,
     tfq5_tables: ?cuda.tfq5.UploadedTables = null,
+    exl3: ?@import("cuda_exl3.zig").Owned = null,
     shared: [3]wt.Q4,
     rank: usize,
     world: usize,
@@ -20,6 +21,7 @@ pub const Owned = struct {
     shared_width: usize = wt.moe_w,
 
     pub fn free(self: *Owned) void {
+        if (self.exl3) |*e| e.deinit();
         if (self.tfq5) |*t| t.deinit();
         if (self.tfq5_tables) |*t| t.deinit();
         if (self.tfq3) |*t| t.deinit();

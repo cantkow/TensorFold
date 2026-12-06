@@ -569,4 +569,5 @@ test "a captured entry takes the whole layer's heads only" {
 
 test {
     _ = @import("cuda_score.zig").CapabilityCases(native.Cuda);
+    _ = @import("cuda_exl3.zig");
 }

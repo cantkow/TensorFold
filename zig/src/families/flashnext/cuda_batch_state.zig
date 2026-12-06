@@ -313,6 +313,7 @@ pub const Scratch = struct {
     rank: u64 = 0,
     hist: u64 = 0,
     moe_act: u64 = 0,
+    exl3_scratch: u64 = 0,
     shared_gate: u64 = 0,
     shared_up: u64 = 0,
     shared_act: u64 = 0,
@@ -392,6 +393,28 @@ pub const Scratch = struct {
         return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
     }
 
+    fn exl3Bytes(cap: usize, slot_n: usize) usize {
+        const shape: cuda.exl3_experts.Layer = .{
+            .gate = 0,
+            .up = 0,
+            .down = 0,
+            .gate_k2 = 0,
+            .up_k2 = 0,
+            .down_k2 = 0,
+            .suh_g = 0,
+            .suh_u = 0,
+            .svh_g = 0,
+            .svh_u = 0,
+            .suh_d = 0,
+            .svh_d = 0,
+            .experts = experts_n,
+            .dims = dims,
+            .width = moe_w,
+            .codebook = .mul1,
+        };
+        return cuda.exl3_experts.fusedBytes(shape, cap, slot_n) catch unreachable;
+    }
+
     /// Bytes `alloc(cap)` takes on the device.
     pub fn bytes(cap: usize, z: Sizes) usize {
         const head_rows = z.head_rows;
@@ -411,6 +434,7 @@ pub const Scratch = struct {
         n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
         n += cap * z.shared * 6 + cap * dims * 4;
         n += pairs * moe_w * 2 + (pairs + z.slots) * dims * 4 + cap * dims * 2;
+        if (z.exl3) n += exl3Bytes(cap, z.slots);
         n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
         n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
         n += (cap + 1) * dims * 4 + cap * pocket_stride * 4;
@@ -486,6 +510,7 @@ pub const Scratch = struct {
         s.shared_act = try s.add(gpa, d, cap * z.shared * 2);
         s.shared_out = try s.add(gpa, d, cap * dims * 4);
         s.moe_act = try s.add(gpa, d, pairs * moe_w * 2);
+        if (z.exl3) s.exl3_scratch = try s.add(gpa, d, exl3Bytes(cap, z.slots));
         s.y = try s.add(gpa, d, (pairs + z.slots) * dims * 4); // a spare row: the exchange's odd-row pad
         s.branch = try s.add(gpa, d, cap * dims * 2);
         s.moe_f32 = try s.add(gpa, d, (cap + 1) * dims * 4);
