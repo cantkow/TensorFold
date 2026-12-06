@@ -116,7 +116,7 @@ pub fn loadMixedRank(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.St
         .d = driver,
         .gpa = gpa,
         .max_buffers = 1024,
-        .slab = 64 << 20,
+        .slab = 16 << 20,
     };
     errdefer uploader.deinit();
 
@@ -188,6 +188,10 @@ pub fn loadMixedRank(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.St
     const ud = uniformK2(dk2);
     const u_gu: u32 = if (ug != 0 and ug == uu) ug else 0;
     const u_all: u32 = if (u_gu != 0 and u_gu == ud) u_gu else 0;
+
+    // Switch to exact allocations for the ~3.8 MiB of pointer/k2/scale tables so we never
+    // leave a mostly-empty trailing slab per layer (~2.35 GiB saved across 40 layers).
+    uploader.slab = 0;
 
     const ex_layer: cuda.exl3_experts.Layer = .{
         .gate = try uploader.dev(std.mem.sliceAsBytes(gt_ptrs)),
