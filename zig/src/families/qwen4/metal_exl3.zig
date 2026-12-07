@@ -151,6 +151,7 @@ pub fn Experts(comptime M: type) type {
         const Layer = struct { slab: M.Buffer, gate: M.Buffer, up: M.Buffer, down: M.Buffer, nax_cb: u8 };
         const NaxPipes = struct {
             bucket: M.Pipeline,
+            route_bucket: M.Pipeline,
             gu: [3][2]M.Pipeline,
             down: [3][2]M.Pipeline,
             fn load(device: M.Device) ?NaxPipes {
@@ -169,12 +170,14 @@ pub fn Experts(comptime M: type) type {
                 };
                 var out: NaxPipes = undefined;
                 out.bucket = M.Pipeline.initOptional(device, lib, "qwen4_moe_exl3_bucket", false) catch return null;
+                errdefer out.bucket.deinit();
+                out.route_bucket = M.Pipeline.initOptional(device, lib, "qwen4_moe_exl3_route_bucket", false) catch return null;
                 var loaded_gu: usize = 0;
                 var loaded_dn: usize = 0;
                 errdefer {
                     for (0..loaded_dn) |i| out.down[i / 2][i % 2].deinit();
                     for (0..loaded_gu) |i| out.gu[i / 2][i % 2].deinit();
-                    out.bucket.deinit();
+                    out.route_bucket.deinit();
                 }
                 for (0..6) |i| {
                     const p = M.Pipeline.initOptional(device, lib, gu_names[i / 2][i % 2], false) catch return null;
@@ -188,7 +191,7 @@ pub fn Experts(comptime M: type) type {
                     loaded_dn += 1;
                     if (p.maxThreads() < 128) return null;
                 }
-                if (out.bucket.maxThreads() < 256) return null;
+                if (out.bucket.maxThreads() < 256 or out.route_bucket.maxThreads() < 256) return null;
                 return out;
             }
             fn deinit(n: *NaxPipes) void {
@@ -196,6 +199,7 @@ pub fn Experts(comptime M: type) type {
                     n.down[c][m].deinit();
                     n.gu[c][m].deinit();
                 };
+                n.route_bucket.deinit();
                 n.bucket.deinit();
             }
         };
@@ -407,25 +411,54 @@ pub fn Experts(comptime M: type) type {
             return .{ .act = 0, .xrg = xrg, .xru = xru, .sg = sg, .su = su, .sd = act_bytes, .buckets = buckets, .bpairs = bpairs, .bcount = bpairs + align16(pairs * 4) };
         }
 
+        pub fn canRouteBucket(s: *const Self, g: anytype, layer: usize, rows: usize) bool {
+            return s.nax != null and s.layers.items[layer].nax_cb != 0 and rows > 1 and rows <= 8 and g.c.experts <= 256 and g.c.top_k > 0 and g.c.top_k <= 8 and g.c.experts >= g.c.top_k;
+        }
+
+        pub fn encodeRouteRotGuR1(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, x: anytype, logits: anytype, picks: anytype, weights: anytype, with_barrier: bool) void {
+            const pairs = g.c.top_k;
+            const off = scratchOffsets(pairs, g.c.hidden, g.c.intermediate);
+            const l = s.layers.items[layer];
+            const args: Args = .{ .rows = 1, .hidden = @intCast(g.c.hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(g.c.intermediate), .has_shared = 1 };
+            enc.useResource(l.slab, M.ResourceUsage.read);
+            enc.setPipeline(s.route_rot_gu_r1);
+            inline for (.{ .{ logits.buffer, logits.offset }, .{ x.buffer, x.offset }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ picks.buffer, picks.offset }, .{ weights.buffer, weights.offset }, .{ s.scratch, off.xrg }, .{ s.scratch, off.xru } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
+            enc.setBytes(std.mem.asBytes(&args), 8);
+            enc.dispatchGroups(.{ .width = g.c.hidden / 128, .height = pairs, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
+            if (with_barrier) enc.barrier();
+        }
+
+        pub fn encodeRouteBucket(s: *const Self, enc: M.ComputeEncoder, g: anytype, rows: usize, logits: anytype, picks: anytype, weights: anytype, with_barrier: bool) void {
+            const off = scratchOffsets(rows * g.c.top_k, g.c.hidden, g.c.intermediate);
+            const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(g.c.hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(g.c.intermediate), .use_buckets = 1 };
+            enc.setPipeline(s.nax.?.route_bucket);
+            inline for (.{ .{ logits.buffer, logits.offset }, .{ picks.buffer, picks.offset }, .{ weights.buffer, weights.offset }, .{ s.scratch, off.buckets }, .{ s.scratch, off.bpairs }, .{ s.scratch, off.bcount } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
+            enc.setBytes(std.mem.asBytes(&nargs), 6);
+            enc.dispatchGroups(.{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            if (with_barrier) enc.barrier();
+        }
+
+        pub fn encodeRotGuIn(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, x: anytype, picks: anytype, with_barrier: bool) void {
+            const pairs = x.rows * g.c.top_k;
+            const off = scratchOffsets(pairs, g.c.hidden, g.c.intermediate);
+            const l = s.layers.items[layer];
+            const args: Args = .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(g.c.intermediate), .has_shared = 1 };
+            enc.useResource(l.slab, M.ResourceUsage.read);
+            enc.setPipeline(s.rot_gu_in);
+            inline for (.{ .{ x.buffer, x.offset }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.xrg }, .{ s.scratch, off.xru } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
+            enc.setBytes(std.mem.asBytes(&args), 6);
+            enc.dispatchGroups(.{ .width = g.c.hidden / 128, .height = pairs, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+            if (with_barrier) enc.barrier();
+        }
+
         pub fn encodeRouteAndPreMatmul(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, x: anytype, logits: anytype, picks: anytype, weights: anytype) void {
             if (x.rows == 1 and g.c.experts <= 256) {
-                const pairs = g.c.top_k;
-                const off = scratchOffsets(pairs, g.c.hidden, g.c.intermediate);
-                const l = s.layers.items[layer];
-                const args: Args = .{ .rows = 1, .hidden = @intCast(g.c.hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(g.c.intermediate), .has_shared = 1 };
-                enc.useResource(l.slab, M.ResourceUsage.read);
-                enc.setPipeline(s.route_rot_gu_r1);
-                enc.setBuffer(logits.buffer, logits.offset, 0);
-                enc.setBuffer(x.buffer, x.offset, 1);
-                enc.setBuffer(l.gate, 0, 2);
-                enc.setBuffer(l.up, 0, 3);
-                enc.setBuffer(picks.buffer, picks.offset, 4);
-                enc.setBuffer(weights.buffer, weights.offset, 5);
-                enc.setBuffer(s.scratch, off.xrg, 6);
-                enc.setBuffer(s.scratch, off.xru, 7);
-                enc.setBytes(std.mem.asBytes(&args), 8);
-                enc.dispatchGroups(.{ .width = g.c.hidden / 128, .height = pairs, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
-                enc.barrier();
+                s.encodeRouteRotGuR1(enc, g, layer, x, logits, picks, weights, true);
+                return;
+            }
+            if (s.canRouteBucket(g, layer, x.rows)) {
+                s.encodeRouteBucket(enc, g, x.rows, logits, picks, weights, true);
+                s.encodeRotGuIn(enc, g, layer, x, picks, true);
                 return;
             }
             s.encodeRoute(enc, g, x.rows, logits, picks, weights, true);
@@ -443,27 +476,13 @@ pub fn Experts(comptime M: type) type {
 
         pub fn encodePreMatmul(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, x: anytype, picks: anytype, with_barrier: bool) void {
             const rows = x.rows;
-            const pairs = rows * g.c.top_k;
-            const off = scratchOffsets(pairs, g.c.hidden, g.c.intermediate);
+            const off = scratchOffsets(rows * g.c.top_k, g.c.hidden, g.c.intermediate);
             const l = s.layers.items[layer];
-            const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(g.c.hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(g.c.intermediate), .has_shared = 1 };
-            enc.useResource(l.slab, M.ResourceUsage.read);
-            enc.setPipeline(s.rot_gu_in);
-            enc.setBuffer(x.buffer, x.offset, 0);
-            enc.setBuffer(l.gate, 0, 1);
-            enc.setBuffer(l.up, 0, 2);
-            enc.setBuffer(picks.buffer, picks.offset, 3);
-            enc.setBuffer(s.scratch, off.xrg, 4);
-            enc.setBuffer(s.scratch, off.xru, 5);
-            enc.setBytes(std.mem.asBytes(&args), 6);
-            enc.dispatchGroups(.{ .width = g.c.hidden / 128, .height = pairs, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
+            s.encodeRotGuIn(enc, g, layer, x, picks, false);
             if (s.nax) |nax| if (l.nax_cb != 0 and rows > 1) {
                 const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(g.c.hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(g.c.intermediate), .use_buckets = 1 };
                 enc.setPipeline(nax.bucket);
-                enc.setBuffer(picks.buffer, picks.offset, 0);
-                enc.setBuffer(s.scratch, off.buckets, 1);
-                enc.setBuffer(s.scratch, off.bpairs, 2);
-                enc.setBuffer(s.scratch, off.bcount, 3);
+                inline for (.{ .{ picks.buffer, picks.offset }, .{ s.scratch, off.buckets }, .{ s.scratch, off.bpairs }, .{ s.scratch, off.bcount } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
                 enc.setBytes(std.mem.asBytes(&nargs), 4);
                 enc.dispatchGroups(.{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
             };
@@ -471,116 +490,62 @@ pub fn Experts(comptime M: type) type {
         }
 
         pub fn encodeGu(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, picks: anytype, with_barrier: bool) void {
-            const hidden = g.c.hidden;
-            const inter = g.c.intermediate;
-            const pairs = rows * g.c.top_k;
+            const hidden, const inter, const pairs = .{ g.c.hidden, g.c.intermediate, rows * g.c.top_k };
             const off = scratchOffsets(pairs, hidden, inter);
             const l = s.layers.items[layer];
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
-            const use_nax = s.nax != null and l.nax_cb != 0;
             const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .use_buckets = @intFromBool(rows > 1) };
-            if (use_nax) {
-                const nax = s.nax.?;
-                const cb_i: usize = @intCast(l.nax_cb - 1);
-                const m_i: usize = @intFromBool(rows > 1);
-                enc.setPipeline(nax.gu[cb_i][m_i]);
-                enc.setBuffer(s.scratch, off.xrg, 0);
-                enc.setBuffer(s.scratch, off.xru, 1);
-                enc.setBuffer(l.gate, 0, 2);
-                enc.setBuffer(l.up, 0, 3);
-                enc.setBuffer(picks.buffer, picks.offset, 4);
-                enc.setBuffer(s.scratch, off.buckets, 5);
-                enc.setBuffer(s.scratch, off.bpairs, 6);
-                enc.setBuffer(s.scratch, off.bcount, 7);
-                enc.setBuffer(s.scratch, off.sg, 8);
-                enc.setBuffer(s.scratch, off.su, 9);
+            if (s.nax != null and l.nax_cb != 0) {
+                enc.setPipeline(s.nax.?.gu[@as(usize, l.nax_cb - 1)][@intFromBool(rows > 1)]);
+                inline for (.{ .{ s.scratch, off.xrg }, .{ s.scratch, off.xru }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.buckets }, .{ s.scratch, off.bpairs }, .{ s.scratch, off.bcount }, .{ s.scratch, off.sg }, .{ s.scratch, off.su } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
                 enc.setBytes(std.mem.asBytes(&nargs), 10);
-                enc.dispatchGroups(.{ .width = inter / 32, .height = pairs, .depth = 2 }, .{ .width = 256, .height = 1, .depth = 1 });
             } else {
                 enc.setPipeline(s.gu_matmul);
-                enc.setBuffer(s.scratch, off.xrg, 0);
-                enc.setBuffer(s.scratch, off.xru, 1);
-                enc.setBuffer(l.gate, 0, 2);
-                enc.setBuffer(l.up, 0, 3);
-                enc.setBuffer(picks.buffer, picks.offset, 4);
-                enc.setBuffer(s.scratch, off.sg, 5);
-                enc.setBuffer(s.scratch, off.su, 6);
+                inline for (.{ .{ s.scratch, off.xrg }, .{ s.scratch, off.xru }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.sg }, .{ s.scratch, off.su } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
                 enc.setBytes(std.mem.asBytes(&args), 7);
-                enc.dispatchGroups(.{ .width = inter / 32, .height = pairs, .depth = 2 }, .{ .width = 256, .height = 1, .depth = 1 });
             }
+            enc.dispatchGroups(.{ .width = inter / 32, .height = pairs, .depth = 2 }, .{ .width = 256, .height = 1, .depth = 1 });
             if (with_barrier) enc.barrier();
         }
 
         pub fn encodeSwigluRot(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, picks: anytype, with_barrier: bool) void {
-            const hidden = g.c.hidden;
-            const inter = g.c.intermediate;
-            const pairs = rows * g.c.top_k;
+            const hidden, const inter, const pairs = .{ g.c.hidden, g.c.intermediate, rows * g.c.top_k };
             const off = scratchOffsets(pairs, hidden, inter);
             const l = s.layers.items[layer];
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             enc.setPipeline(s.swiglu_rot_in);
-            enc.setBuffer(s.scratch, off.sg, 0);
-            enc.setBuffer(s.scratch, off.su, 1);
-            enc.setBuffer(l.gate, 0, 2);
-            enc.setBuffer(l.up, 0, 3);
-            enc.setBuffer(l.down, 0, 4);
-            enc.setBuffer(picks.buffer, picks.offset, 5);
-            enc.setBuffer(s.scratch, off.act, 6);
+            inline for (.{ .{ s.scratch, off.sg }, .{ s.scratch, off.su }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ l.down, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.act } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
             enc.setBytes(std.mem.asBytes(&args), 7);
-            enc.dispatchGroups(.{ .width = inter / 128, .height = pairs, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
+            enc.dispatchGroups(.{ .width = inter / 128, .height = pairs, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
             if (with_barrier) enc.barrier();
         }
 
         pub fn encodeDown(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, picks: anytype, with_barrier: bool) void {
-            const hidden = g.c.hidden;
-            const inter = g.c.intermediate;
-            const pairs = rows * g.c.top_k;
+            const hidden, const inter, const pairs = .{ g.c.hidden, g.c.intermediate, rows * g.c.top_k };
             const off = scratchOffsets(pairs, hidden, inter);
             const l = s.layers.items[layer];
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
-            const use_nax = s.nax != null and l.nax_cb != 0;
             const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .use_buckets = @intFromBool(rows > 1) };
-            if (use_nax) {
-                const nax = s.nax.?;
-                const cb_i: usize = @intCast(l.nax_cb - 1);
-                const m_i: usize = @intFromBool(rows > 1);
-                enc.setPipeline(nax.down[cb_i][m_i]);
-                enc.setBuffer(s.scratch, off.act, 0);
-                enc.setBuffer(l.down, 0, 1);
-                enc.setBuffer(picks.buffer, picks.offset, 2);
-                enc.setBuffer(s.scratch, off.buckets, 3);
-                enc.setBuffer(s.scratch, off.bpairs, 4);
-                enc.setBuffer(s.scratch, off.bcount, 5);
-                enc.setBuffer(s.scratch, off.sd, 6);
+            if (s.nax != null and l.nax_cb != 0) {
+                enc.setPipeline(s.nax.?.down[@as(usize, l.nax_cb - 1)][@intFromBool(rows > 1)]);
+                inline for (.{ .{ s.scratch, off.act }, .{ l.down, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.buckets }, .{ s.scratch, off.bpairs }, .{ s.scratch, off.bcount }, .{ s.scratch, off.sd } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
                 enc.setBytes(std.mem.asBytes(&nargs), 7);
-                enc.dispatchGroups(.{ .width = hidden / 32, .height = pairs, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             } else {
                 enc.setPipeline(s.down_matmul);
-                enc.setBuffer(s.scratch, off.act, 0);
-                enc.setBuffer(l.down, 0, 1);
-                enc.setBuffer(picks.buffer, picks.offset, 2);
-                enc.setBuffer(s.scratch, off.sd, 3);
+                inline for (.{ .{ s.scratch, off.act }, .{ l.down, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.sd } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
                 enc.setBytes(std.mem.asBytes(&args), 4);
-                enc.dispatchGroups(.{ .width = hidden / 32, .height = pairs, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             }
+            enc.dispatchGroups(.{ .width = hidden / 32, .height = pairs, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             if (with_barrier) enc.barrier();
         }
 
         pub fn encodeCombine(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype) void {
-            const hidden = g.c.hidden;
-            const inter = g.c.intermediate;
-            const pairs = rows * g.c.top_k;
+            const hidden, const inter, const pairs = .{ g.c.hidden, g.c.intermediate, rows * g.c.top_k };
             const off = scratchOffsets(pairs, hidden, inter);
             const l = s.layers.items[layer];
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             enc.setPipeline(s.rot_out_combine);
-            enc.setBuffer(s.scratch, off.sd, 0);
-            enc.setBuffer(l.down, 0, 1);
-            enc.setBuffer(picks.buffer, picks.offset, 2);
-            enc.setBuffer(weights.buffer, weights.offset, 3);
-            enc.setBuffer(shared.buffer, shared.offset, 4);
-            enc.setBuffer(shared_gate.buffer, shared_gate.offset, 5);
-            enc.setBuffer(y.buffer, y.offset, 6);
+            inline for (.{ .{ s.scratch, off.sd }, .{ l.down, 0 }, .{ picks.buffer, picks.offset }, .{ weights.buffer, weights.offset }, .{ shared.buffer, shared.offset }, .{ shared_gate.buffer, shared_gate.offset }, .{ y.buffer, y.offset } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
             enc.setBytes(std.mem.asBytes(&args), 7);
             enc.dispatchGroups(.{ .width = hidden / 128, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
             enc.barrier();

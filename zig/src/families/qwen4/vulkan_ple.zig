@@ -125,7 +125,7 @@ pub const Kernels = struct {
     pub fn ple(k: *Kernels, _: *Arena, w: Ple, state: *State, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
         if (layer >= k.c.layers or !k.c.ple[layer]) return error.Qwen4PleLayer;
         if (!w.key_norm.prepared or !w.query_norm.prepared or !w.conv_norm.prepared) return error.Qwen4NormNotPrepared;
-        const stride = state.layout.state_bytes;
+        const stride = l.bytes;
         const p = try Plan.init(k.c, h.rows, stride);
         const l = state.layout.layers[layer].ple;
         const current = try state.current(l);

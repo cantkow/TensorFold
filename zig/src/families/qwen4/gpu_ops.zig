@@ -458,7 +458,7 @@ pub fn Ops(comptime G: type) type {
             try o.scratch.rewind(o.layer_mark);
             o.layers_done += 1;
             if (comptime @hasDecl(G, "flush")) {
-                if (o.profile == null and o.trace == null and (o.layers_done == 4 or o.layers_done == 16)) try o.gpu.flush();
+                if (o.profile == null and o.trace == null and (o.layers_done == 1 or o.layers_done == 8 or o.layers_done == 20)) try o.gpu.flush();
             }
         }
     };

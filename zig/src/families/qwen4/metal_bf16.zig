@@ -41,8 +41,11 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_qsa_cache_write",
             "qwen4_hc_writeback_norm",
             "qwen4_qsa_merge_gated",
+            "qwen4_bf16_gu_swiglu_r1",
+            "qwen4_bf16_gu_swiglu_r4",
+            "qwen4_bf16_gu_swiglu_r8",
         };
-        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 128, 256, 256, 1024, 32, 256, 256, 256, 256, 256 };
+        const min_threads = [_]usize{ 128, 64, 64, 128, 128, 128, 256, 128, 64, 64, 1024, 32, 256, 256, 256, 256, 256, 128, 128, 128 };
         pipes: [names.len]M.Pipeline = undefined,
         count: usize = 0,
 
@@ -117,14 +120,40 @@ pub fn Kernels(comptime M: type) type {
             const use_ksplit = n <= 640 and kdim >= 1024;
             const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else 2;
             const pipe_idx: usize = (if (use_ksplit) @as(usize, 3) else 0) + row_idx;
-            const tg_threads: usize = if (use_ksplit or rows == 1) 128 else 256;
-            const grid_x: usize = if (use_ksplit) @as(usize, n) else if (rows == 1) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 15) / 16;
+            const tg_threads: usize = if (use_ksplit or rows == 1) 128 else 64;
+            const grid_x: usize = if (use_ksplit) @as(usize, n) else if (rows == 1) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 1) / 2;
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(x_buf, x_off, 0);
             enc.setBuffer(w_buf, 0, 1);
             enc.setBuffer(y_buf, y_off, 2);
             enc.setBytes(std.mem.asBytes(&args), 3);
             enc.dispatchGroups(M.Size.of(grid_x, 1, 1), M.Size.of(tg_threads, 1, 1));
+            if (with_barrier) enc.barrier();
+        }
+
+        pub fn encodeGuSwiglu(
+            k: *const Self,
+            enc: M.ComputeEncoder,
+            p: wo.Params,
+            x_buf: M.Buffer,
+            x_off: usize,
+            wg_buf: M.Buffer,
+            wu_buf: M.Buffer,
+            act_buf: M.Buffer,
+            act_off: usize,
+            with_barrier: bool,
+        ) void {
+            const rows: u32 = @intCast(p.rows);
+            const n: u32 = @intCast(p.n);
+            const args: Args = .{ .rows = rows, .n = n, .k = @intCast(p.k), .ldy = n, .col_off = 0 };
+            const pipe_idx: usize = 17 + @as(usize, if (rows == 1) 0 else if (rows <= 4) 1 else 2);
+            enc.setPipeline(k.pipes[pipe_idx]);
+            enc.setBuffer(x_buf, x_off, 0);
+            enc.setBuffer(wg_buf, 0, 1);
+            enc.setBuffer(wu_buf, 0, 2);
+            enc.setBuffer(act_buf, act_off, 3);
+            enc.setBytes(std.mem.asBytes(&args), 4);
+            enc.dispatchGroups(M.Size.of(n, 1, 1), M.Size.of(128, 1, 1));
             if (with_barrier) enc.barrier();
         }
 
@@ -142,14 +171,15 @@ pub fn Kernels(comptime M: type) type {
         pub fn hcUpMix(k: *const Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, kdim: usize, streams: usize, low_buf: M.Buffer, low_off: usize, w_buf: M.Buffer, normed_buf: M.Buffer, normed_off: usize, y_buf: M.Buffer, y_off: usize) void {
             const args: HcUpMixArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .k = @intCast(kdim), .streams = @intCast(streams) };
             const pipe_idx: usize = if (rows == 1) 7 else if (rows <= 4) 8 else 9;
-            const tg_threads: usize = if (rows == 1) 128 else 256;
+            const tg_threads: usize = if (rows == 1) 128 else 64;
+            const grid_x: usize = if (rows == 1) (hidden + 7) / 8 else (hidden + 1) / 2;
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(low_buf, low_off, 0);
             enc.setBuffer(w_buf, 0, 1);
             enc.setBuffer(normed_buf, normed_off, 2);
             enc.setBuffer(y_buf, y_off, 3);
             enc.setBytes(std.mem.asBytes(&args), 4);
-            enc.dispatchGroups(M.Size.of((hidden + 7) / 8, 1, 1), M.Size.of(tg_threads, 1, 1));
+            enc.dispatchGroups(M.Size.of(grid_x, 1, 1), M.Size.of(tg_threads, 1, 1));
             enc.barrier();
         }
 

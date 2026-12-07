@@ -57,7 +57,41 @@ struct Qwen4DfWalkArgs { uint slots, rank, top, stride, vocab; };
   const device bfloat* d = D + (size_t)r * 2u * a.taps * a.groups + a.taps * a.groups;
   const device bfloat* bs = base + (size_t)a.taps * a.width;
   device float* xr = R + (size_t)r * a.width;
+  device bfloat* dst = out + (size_t)r * a.width;
   const bool has_prev = (r % a.block) >= 1u;
+  if (a.width == 2048u && a.taps == 2u && gsize == 16u) {
+    const uint ch0 = tid * 8u, g0 = ch0 >> 4;
+    const float d0 = float(d[g0]), d1 = float(d[a.groups + g0]);
+    float4 vv[2];
+    float sum = 0.0f;
+    #pragma unroll
+    for (uint k = 0u; k < 2u; ++k) {
+      const uint ch = ch0 + k * 4u;
+      const float4 x0 = float4(*(const device bfloat4*)(Y + (size_t)r * 2048u + ch));
+      float4 yc = float4(bfloat4(float4(*(const device bfloat4*)(bs + ch)) * x0));
+      yc = float4(bfloat4(fma(d0, x0, yc)));
+      if (has_prev) {
+        const float4 x1 = float4(*(const device bfloat4*)(Y + (size_t)(r - 1u) * 2048u + ch));
+        yc = float4(bfloat4(yc + float4(bfloat4(float4(*(const device bfloat4*)(bs + 2048u + ch)) * x1))));
+        yc = float4(bfloat4(fma(d1, x1, yc)));
+      }
+      const float4 v = float4(bfloat4(*(const device float4*)(xr + ch) + yc));
+      *(device float4*)(xr + ch) = v;
+      vv[k] = v;
+      sum = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sum))));
+    }
+    sum = simd_sum(sum);
+    if ((tid & 31u) == 0u) part[tid >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = part[0] + part[1] + part[2] + part[3] + part[4] + part[5] + part[6] + part[7];
+    const float inv = precise::rsqrt(total * (1.0f / 2048.0f) + a.eps);
+    #pragma unroll
+    for (uint k = 0u; k < 2u; ++k) {
+      const uint ch = ch0 + k * 4u;
+      *(device bfloat4*)(dst + ch) = bfloat4(float4(*(const device bfloat4*)(w + ch)) * float4(bfloat4(vv[k] * inv)));
+    }
+    return;
+  }
   float sum = 0.0f;
   for (uint ch = tid; ch < a.width; ch += 256u) {
     const uint g = ch / gsize;
@@ -79,7 +113,6 @@ struct Qwen4DfWalkArgs { uint slots, rank, top, stride, vocab; };
   float total = 0.0f;
   for (uint s = 0u; s < 8u; ++s) total += part[s];
   const float inv = precise::rsqrt(total / float(a.width) + a.eps);
-  device bfloat* dst = out + (size_t)r * a.width;
   for (uint ch = tid; ch < a.width; ch += 256u) dst[ch] = bfloat(float(w[ch]) * float(bfloat(xr[ch] * inv)));
 }
 
@@ -179,16 +212,20 @@ struct Qwen4DfWalkArgs { uint slots, rank, top, stride, vocab; };
   const float4 qv = a.scale * float4(*(const device bfloat4*)(Q + ((size_t)row * a.heads + head) * 128u + 4u * lane));
   float4 acc = 0.0f;
   float top = -INFINITY, mass = 0.0f;
+  uint idx = (lo + sg) % a.ring;
+  const size_t kv_off = (size_t)kv * 128u + 4u * lane;
   for (uint i = lo + sg; i < hi_row; i += 4u) {
-    const size_t at = (size_t)(i % a.ring) * ld + kv * 128u + 4u * lane;
+    const size_t at = (size_t)idx * ld + kv_off;
     const float4 vr = float4(*(const device bfloat4*)(V + at));
     const float sc = simd_sum(dot(qv, float4(*(const device bfloat4*)(K + at))));
     const float peak = max(top, sc);
     const float rescale = fast::exp(top - peak);
     const float w = fast::exp(sc - peak);
-    mass = mass * rescale + w;
-    acc = acc * rescale + w * vr;
+    mass = fma(mass, rescale, w);
+    acc = fma(acc, rescale, w * vr);
     top = peak;
+    idx += 4u;
+    if (idx >= a.ring) idx -= a.ring;
   }
   threadgroup float sm[4], sl[4], so[4][128];
   if (lane == 0u) { sm[sg] = top; sl[sg] = mass; }
@@ -207,6 +244,74 @@ struct Qwen4DfWalkArgs { uint slots, rank, top, stride, vocab; };
       }
     }
     *(device bfloat4*)(O + ((size_t)row * a.heads + head) * 128u + 4u * lane) = bfloat4(denom > 0.0f ? out / denom : 0.0f);
+  }
+}
+
+// Fast GQA block attention: 2 Q-heads x 2 rows per TG (8 SGs), sharing each KV load 4x with branchless ring wrap.
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_df_attn_2h2r(
+    const device bfloat* Q [[buffer(0)]], const device bfloat* K [[buffer(1)]], const device bfloat* V [[buffer(2)]],
+    constant Qwen4DfAttnArgs& a [[buffer(3)]], device bfloat* O [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint h0 = tg.x * 2u, h1 = h0 + 1u;
+  const uint r0 = tg.y * 2u, r1 = r0 + 1u;
+  const uint kv = h0 / (a.heads / a.kv_heads);
+  const uint p0 = a.pos0 + r0, p1 = a.pos0 + r1;
+  const uint lo0 = max(p0 + 1u > a.window ? p0 + 1u - a.window : 0u, a.floor);
+  const uint lo1 = max(p1 + 1u > a.window ? p1 + 1u - a.window : 0u, a.floor);
+  const size_t ld = (size_t)a.kv_heads * 128u;
+  float4 qv[4];
+  qv[0] = a.scale * float4(*(const device bfloat4*)(Q + ((size_t)r0 * a.heads + h0) * 128u + 4u * lane));
+  qv[1] = a.scale * float4(*(const device bfloat4*)(Q + ((size_t)r0 * a.heads + h1) * 128u + 4u * lane));
+  qv[2] = a.scale * float4(*(const device bfloat4*)(Q + ((size_t)r1 * a.heads + h0) * 128u + 4u * lane));
+  qv[3] = a.scale * float4(*(const device bfloat4*)(Q + ((size_t)r1 * a.heads + h1) * 128u + 4u * lane));
+  float4 acc[4] = { 0, 0, 0, 0 };
+  float top[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+  float mass[4] = { 0, 0, 0, 0 };
+  uint idx = (lo0 + sg) % a.ring;
+  const size_t kv_off = (size_t)kv * 128u + 4u * lane;
+  for (uint i = lo0 + sg; i < a.hi; i += 8u) {
+    const size_t at = (size_t)idx * ld + kv_off;
+    const float4 kv4 = float4(*(const device bfloat4*)(K + at));
+    const float4 vr4 = float4(*(const device bfloat4*)(V + at));
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) {
+      if (q < 2u || i >= lo1) {
+        const float sc = simd_sum(dot(qv[q], kv4));
+        const float pk = max(top[q], sc);
+        const float rs = fast::exp(top[q] - pk);
+        const float w = fast::exp(sc - pk);
+        mass[q] = fma(mass[q], rs, w);
+        acc[q] = fma(acc[q], rs, w * vr4);
+        top[q] = pk;
+      }
+    }
+    idx += 8u;
+    if (idx >= a.ring) idx -= a.ring;
+  }
+  threadgroup float sm[4][8], sl[4][8], so[4][8][128];
+  #pragma unroll
+  for (uint q = 0u; q < 4u; ++q) {
+    if (lane == 0u) { sm[q][sg] = top[q]; sl[q][sg] = mass[q]; }
+    *(threadgroup float4*)(&so[q][sg][4u * lane]) = acc[q];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < 4u) {
+    float peak = -INFINITY;
+    for (uint s = 0u; s < 8u; ++s) peak = max(peak, sm[sg][s]);
+    float denom = 0.0f;
+    float4 out = 0.0f;
+    if (isfinite(peak)) {
+      for (uint s = 0u; s < 8u; ++s) {
+        if (!isfinite(sm[sg][s])) continue;
+        const float sc = fast::exp(sm[sg][s] - peak);
+        denom += sc * sl[sg][s];
+        out += sc * (*(threadgroup float4*)(&so[sg][s][4u * lane]));
+      }
+    }
+    const uint rr = (sg < 2u) ? r0 : r1;
+    const uint hh = (sg & 1u) == 0u ? h0 : h1;
+    *(device bfloat4*)(O + ((size_t)rr * a.heads + hh) * 128u + 4u * lane) = bfloat4(denom > 0.0f ? out / denom : 0.0f);
   }
 }
 
@@ -254,7 +359,7 @@ struct Qwen4DfWalkArgs { uint slots, rank, top, stride, vocab; };
   }
 }
 
-// z-lab CandidateSelector greedy path: slot e scores c after prev as bf16(unary + bf16(dot(bf16(A[p]*H[e]), B[c]))).
+// z-lab CandidateSelector greedy path: parallel 8-SG candidate scoring when rank==256 and top<=16.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_df_walk(
     const device float* UV [[buffer(0)]], const device uint* UI [[buffer(1)]], const device bfloat* H [[buffer(2)]],
     const device bfloat* A [[buffer(3)]], const device bfloat* B [[buffer(4)]],
@@ -265,6 +370,43 @@ struct Qwen4DfWalkArgs { uint slots, rank, top, stride, vocab; };
   threadgroup uint prev;
   if (t == 0u) prev = seq[0];
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (a.rank == 256u && a.top <= 16u) {
+    threadgroup float ah_tg[256];
+    for (uint e = 0u; e < a.slots; ++e) {
+      ah_tg[t] = float(bfloat(float(A[(size_t)prev * 256u + t]) * float(H[(size_t)e * 256u + t])));
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const size_t row_off = (size_t)e * a.stride;
+      #pragma unroll
+      for (uint ci = 0u; ci < 2u; ++ci) {
+        const uint c = sg * 2u + ci;
+        if (c < a.top) {
+          const uint cand = min(UI[row_off + c], a.vocab - 1u);
+          const device bfloat* brow = B + (size_t)cand * 256u + lane * 8u;
+          const float4 b0 = float4(*(const device bfloat4*)brow);
+          const float4 b1 = float4(*(const device bfloat4*)(brow + 4u));
+          const float4 a0 = *(const threadgroup float4*)(ah_tg + lane * 8u);
+          const float4 a1 = *(const threadgroup float4*)(ah_tg + lane * 8u + 4u);
+          const float pair = simd_sum(dot(a0, b0) + dot(a1, b1));
+          if (lane == 0u) part[0][c] = float(bfloat(UV[row_off + c] + float(bfloat(pair))));
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0u) {
+        const bool valid = lane < a.top && UI[row_off + lane] < a.vocab;
+        const float s = valid ? part[0][lane] : -INFINITY;
+        const float best = simd_max(s);
+        const uint bi = simd_min((valid && s == best) ? lane : 0xffffffffu);
+        const float denom = simd_sum(valid ? exp(s - best) : 0.0f);
+        if (lane == 0u) {
+          prev = UI[row_off + bi];
+          seq[1u + e] = prev;
+          seq[16u + e] = as_type<uint>(denom > 0.0f ? (1.0f / denom) : 0.0f);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return;
+  }
   for (uint e = 0u; e < a.slots; ++e) {
     const float ah = float(bfloat(float(A[(size_t)prev * a.rank + t]) * float(H[(size_t)e * a.rank + t])));
     const size_t row_off = (size_t)e * a.stride;

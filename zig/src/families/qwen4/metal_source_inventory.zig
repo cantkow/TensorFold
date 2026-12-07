@@ -63,5 +63,6 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
     try add(a, &list, "gdn-fast", @import("metal_gdn.zig").fast_source);
     try add(a, &list, "dflash2", @import("dflash2_drafter.zig").source);
     try add(a, &list, "dflash2-q8", @import("dflash2_weights.zig").q8_source);
+    try add(a, &list, "dflash2-q6-nax", @import("dflash2_weights.zig").q6_nax_source);
     return list.toOwnedSlice(a);
 }

@@ -134,7 +134,7 @@ pub const Kernels = struct {
             .keys = keys,
             .values = values,
             .eps = push.eps,
-            .row_stride = state.layout.state_bytes,
+            .row_stride = 0,
         };
         const z = try contract.sizes(p);
         const projected = try View.tensor(&x, x.rows, projection_width, .bf16);

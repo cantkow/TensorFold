@@ -10,18 +10,20 @@ const ck = core.checkpoint;
 pub const source: []const u8 = @embedFile("../../../kernels/metal/qwen4/dflash2.metal");
 
 const absorb_rows: usize = 16;
-const head_chunks: u32 = 160;
+const q8_head_chunks: u32 = 240;
+const nax_head_chunks: u32 = 320;
+const max_head_chunks: u32 = 320;
 
 const kernel_names = [_][:0]const u8{
-    "qwen4_df_tap",  "qwen4_df_norm", "qwen4_df_conv_norm", "qwen4_df_norm16", "qwen4_df_prep",
-    "qwen4_df_conv", "qwen4_df_attn", "qwen4_df_topk_p2",   "qwen4_df_walk",
+    "qwen4_df_tap",  "qwen4_df_norm", "qwen4_df_conv_norm", "qwen4_df_norm16",  "qwen4_df_prep",
+    "qwen4_df_conv", "qwen4_df_attn", "qwen4_df_attn_2h2r", "qwen4_df_topk_p2", "qwen4_df_walk",
 };
-const Kernel = enum { tap, norm, conv_norm, norm16, prep, conv, attn, topk_p2, walk };
+const Kernel = enum { tap, norm, conv_norm, norm16, prep, conv, attn, attn_2h2r, topk_p2, walk };
 
 const fields = [_][]const u8{
     "tap_in", "fcx",  "hctx", "kv",  "resid", "x",  "xc", "dyn", "qkv",
     "q",      "attn", "y",    "act", "hid",   "tv", "ti", "uv",  "ui",
-    "seq",
+    "seq",    "xh",
 };
 
 const NormArgs = extern struct { rows: u32, width: u32, eps: f32, add: u32 };
@@ -54,7 +56,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
         c: dc.Config,
         w: Weights = undefined,
         w_ready: bool = false,
-        mask_embed: []u16,
+        mask_embed_f32: []f32,
         tmp_embed: []u16,
         pipes: [kernel_names.len]M.Pipeline = undefined,
         pipes_made: usize = 0,
@@ -91,14 +93,15 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 .e = e,
                 .adapter = adapter,
                 .c = c,
-                .mask_embed = &.{},
+                .mask_embed_f32 = &.{},
                 .tmp_embed = &.{},
             };
             errdefer d.deinitDrained();
-            d.mask_embed = try a.alloc(u16, c.hidden);
+            d.mask_embed_f32 = try a.alloc(f32, c.hidden);
             d.tmp_embed = try a.alloc(u16, c.hidden);
 
-            try e.model.weights.lookup(e.model.embedding, c.mask, d.mask_embed, why);
+            try e.model.weights.lookup(e.model.embedding, c.mask, d.tmp_embed, why);
+            for (d.tmp_embed, d.mask_embed_f32) |bf, *dst| dst.* = @bitCast(@as(u32, bf) << 16);
             d.w = try Weights.load(a, e.backend, &e.gpu, &model_ck, e.model.head.weight, &c, why);
             d.w_ready = true;
             {
@@ -157,7 +160,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             for (d.s[0..d.s_made]) |b| d.e.backend.release(b);
             for (d.pipes[0..d.pipes_made]) |p| p.deinit();
             if (d.w_ready) d.w.deinit(d.a, d.e.backend);
-            if (d.mask_embed.len > 0) d.a.free(d.mask_embed);
+            if (d.mask_embed_f32.len > 0) d.a.free(d.mask_embed_f32);
             if (d.tmp_embed.len > 0) d.a.free(d.tmp_embed);
             d.a.destroy(d);
         }
@@ -173,9 +176,9 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 @as(usize, c.layers) * absorb_rows * 2 * kvw * 2, r * h * 4,            r * h * 2,
                 r * h * 2,                                        r * c.dynWidth() * 2, r * (qw + 2 * kvw) * 2,
                 r * qw * 2,                                       r * qw * 2,           r * h * 2,
-                r * c.intermediate * 2,                           slots * c.rank * 2,   slots * head_chunks * c.topk * 4,
-                slots * head_chunks * c.topk * 4,                 slots * c.topk * 4,   slots * c.topk * 4,
-                dc.max_block * 8,
+                r * c.intermediate * 2,                           slots * c.rank * 2,   slots * max_head_chunks * c.topk * 4,
+                slots * max_head_chunks * c.topk * 4,             slots * c.topk * 4,   slots * c.topk * 4,
+                dc.max_block * 8,                                 slots * h * 2,
             };
         }
 
@@ -361,10 +364,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             try d.e.model.weights.lookup(d.e.model.embedding, pending, d.tmp_embed, &d.problem);
             const resid = std.mem.bytesAsSlice(f32, d.buf("resid").contents()[0 .. n * h * 4]);
             for (0..h) |j| resid[j] = @bitCast(@as(u32, d.tmp_embed[j]) << 16);
-            for (1..n) |r| {
-                const dst = resid[r * h ..][0..h];
-                for (0..h) |j| dst[j] = @bitCast(@as(u32, d.mask_embed[j]) << 16);
-            }
+            for (1..n) |r| @memcpy(resid[r * h ..][0..h], d.mask_embed_f32);
             const seq = std.mem.bytesAsSlice(u32, d.buf("seq").contents()[0 .. dc.max_block * 4]);
             seq[0] = pending;
         }
@@ -388,7 +388,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             dispatch(enc, d.pipe(.norm), &.{ d.buf("resid"), d.buf("y"), d.w.layers[0].in_norm, null, d.buf("x") }, 3, NormArgs{ .rows = c.block, .width = h, .eps = c.eps, .add = 0 }, .{ c.block, 1, 1 }, .{ 256, 1, 1 }, true);
             for (0..c.layers) |i| {
                 const Lyr = &d.w.layers[i];
-                d.project(enc, Lyr.attn_conv.proj, c.dynWidth(), h, d.buf("x"), 0, d.buf("dyn"), 0, n, c.dynWidth(), 0, true);
+                d.w.projectQ8(enc, Lyr.attn_conv.proj, c.dynWidth(), h, d.buf("x"), 0, d.buf("dyn"), 0, n, c.dynWidth(), 0, true);
                 const ca: ConvArgs = .{ .rows = c.block, .width = h, .block = c.block, .groups = h / c.group, .side = 0, .taps = c.conv };
                 dispatch(enc, d.pipe(.conv), &.{ d.buf("x"), d.buf("dyn"), Lyr.attn_conv.base, null, d.buf("xc") }, 3, ca, .{ (h + 255) / 256, n, 1 }, .{ 256, 1, 1 }, true);
                 d.w.projectQ8(enc, Lyr.q, qw, h, d.buf("xc"), 0, d.buf("qkv"), 0, n, stride, 0, false);
@@ -410,11 +410,15 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                     .causal = 0,
                     .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dc.head_dim))),
                 };
-                dispatch(enc, d.pipe(.attn), &.{ d.buf("q"), lane.k[i], lane.v[i], null, d.buf("attn") }, 3, aa, .{ c.heads, n, 1 }, .{ 32, 4, 1 }, true);
+                if ((c.block & 1) == 0 and (c.heads & 1) == 0 and c.heads >= 2 * c.kv_heads) {
+                    dispatch(enc, d.pipe(.attn_2h2r), &.{ d.buf("q"), lane.k[i], lane.v[i], null, d.buf("attn") }, 3, aa, .{ c.heads / 2, n / 2, 1 }, .{ 32, 8, 1 }, true);
+                } else {
+                    dispatch(enc, d.pipe(.attn), &.{ d.buf("q"), lane.k[i], lane.v[i], null, d.buf("attn") }, 3, aa, .{ c.heads, n, 1 }, .{ 32, 4, 1 }, true);
+                }
 
                 d.w.projectQ8(enc, Lyr.o, h, qw, d.buf("attn"), 0, d.buf("y"), 0, n, h, 0, true);
                 d.encodeConvNorm(enc, Lyr.attn_conv, Lyr.post_norm);
-                d.project(enc, Lyr.mlp_conv.proj, c.dynWidth(), h, d.buf("x"), 0, d.buf("dyn"), 0, n, c.dynWidth(), 0, true);
+                d.w.projectQ8(enc, Lyr.mlp_conv.proj, c.dynWidth(), h, d.buf("x"), 0, d.buf("dyn"), 0, n, c.dynWidth(), 0, true);
                 dispatch(enc, d.pipe(.conv), &.{ d.buf("x"), d.buf("dyn"), Lyr.mlp_conv.base, null, d.buf("xc") }, 3, ca, .{ (h + 255) / 256, n, 1 }, .{ 256, 1, 1 }, true);
                 d.w.guSiluQ8(enc, Lyr.gate, Lyr.up, c.intermediate, h, d.buf("xc"), d.buf("act"), n, true);
                 d.w.projectQ8(enc, Lyr.down, h, c.intermediate, d.buf("act"), 0, d.buf("y"), 0, n, h, 0, true);
@@ -422,13 +426,15 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 d.encodeConvNorm(enc, Lyr.mlp_conv, next_norm);
             }
 
-            // Rows 1..block-1: fused Q8 draft lm_head + per-TG top-k || selector projection, 256-thread merge, walk.
+            // Rows 1..block-1: fused Q6 NAX (or Q8) draft lm_head + per-TG top-k || selector projection, merge, walk.
             const slots: u32 = c.depth();
             const x_off: usize = @as(usize, h) * 2;
-            d.w.headTopkQ8(enc, c.vocab, h, d.buf("x"), x_off, d.buf("tv"), d.buf("ti"), slots, head_chunks, c.topk, false);
+            const chunks: u32 = if (d.w.usesNax()) nax_head_chunks else q8_head_chunks;
+            if (d.w.usesNax()) d.w.bf16ToF16(enc, d.buf("x"), x_off, d.buf("xh"), slots * h, true);
+            d.w.headTopkQ(enc, c.vocab, h, d.buf("x"), x_off, d.buf("xh"), d.buf("tv"), d.buf("ti"), slots, chunks, c.topk, false);
             d.project(enc, d.w.hproj, c.rank, h, d.buf("x"), x_off, d.buf("hid"), 0, slots, c.rank, 0, true);
 
-            const p2: TopkP2Args = .{ .rows = slots, .n = head_chunks * c.topk, .k = c.topk };
+            const p2: TopkP2Args = .{ .rows = slots, .n = chunks * c.topk, .k = c.topk };
             dispatch(enc, d.pipe(.topk_p2), &.{ d.buf("tv"), d.buf("ti"), null, d.buf("uv"), d.buf("ui") }, 2, p2, .{ slots, 1, 1 }, .{ 256, 1, 1 }, true);
             const wa: WalkArgs = .{ .slots = slots, .rank = c.rank, .top = c.topk, .stride = c.topk, .vocab = c.vocab };
             dispatch(enc, d.pipe(.walk), &.{ d.buf("uv"), d.buf("ui"), d.buf("hid"), d.w.pred, d.w.succ, null, d.buf("seq") }, 5, wa, .{ 1, 1, 1 }, .{ c.rank, 1, 1 }, true);
@@ -499,7 +505,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             lane.from = 0;
             lane.end = 0;
             var ms: f64 = std.math.inf(f64);
-            for (0..5) |run| {
+            for (0..12) |run| {
                 const t0 = msNow();
                 try d.prepareBlockInputs(0);
                 try d.e.gpu.begin();
@@ -508,7 +514,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 try d.e.gpu.submit();
                 try d.e.backend.drain();
                 const dt = msNow() - t0;
-                if (run >= 2 and dt < ms) ms = dt;
+                if (run >= 6 and dt < ms) ms = dt;
             }
             lane.from = 0;
             lane.end = 0;
@@ -538,7 +544,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             }
             for (1..limit + 1) |rows| {
                 var best: f64 = std.math.inf(f64);
-                for (0..3) |_| {
+                for (0..5) |_| {
                     const t0 = msNow();
                     try d.e.forward(&.{.{ .state = &slot.state, .tokens = toks[0..rows] }}, E.NoDraw{}, &d.problem);
                     try d.e.backend.drain();
@@ -549,8 +555,8 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 d.window_costs[rows - 1] = .{ .width = @intCast(rows), .ms = best };
             }
             d.window_costs_len = limit;
-            std.log.info("Qwen4 DFlash2: block={d:.2}ms target(1={d:.2}ms, {d}={d:.2}ms)", .{
-                ms, d.window_costs[0].ms, limit, d.window_costs[limit - 1].ms,
+            std.log.info("Qwen4 DFlash2: block={d:.2}ms target(1={d:.2}ms, 4={d:.2}ms, {d}={d:.2}ms)", .{
+                ms, d.window_costs[0].ms, d.window_costs[@min(3, limit - 1)].ms, limit, d.window_costs[limit - 1].ms,
             });
         }
     };

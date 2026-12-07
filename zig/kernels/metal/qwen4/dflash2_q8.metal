@@ -29,66 +29,72 @@ struct Qwen4DfChar8 { char4 a, b; };
   if (lane == 0u) S[(size_t)row * groups + g] = sc;
 }
 
-// Multi-row Q8 GEMV: 8 SGs x 2 cols/SG = 16 cols/TG, reusing X across 2 weight cols.
+// Multi-row Q8 GEMV: 1 col/SG with K-unroll-2 (halves accumulator registers and doubles TG occupancy).
 template <uint ROWS, bool FULL>
 inline void df_q8_gemv_chunk(
-    const device bfloat* X, const device Qwen4DfChar8* wq0, const device float* sc0,
-    const device Qwen4DfChar8* wq1, const device float* sc1, bool has1,
-    constant Qwen4DfQArgs& a, device bfloat* Y, uint j0, uint lane, uint base_r, uint active) {
-  float a0[ROWS], a1[ROWS];
+    const device bfloat* X, const device Qwen4DfChar8* wq, const device float* sc,
+    constant Qwen4DfQArgs& a, device bfloat* Y, uint j, uint lane, uint base_r, uint active) {
+  float acc[ROWS];
   #pragma unroll
-  for (uint r = 0u; r < ROWS; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; }
-  for (uint k0 = 0u; k0 < a.k; k0 += 256u) {
-    const uint wi = (k0 >> 3) + lane, si = (k0 >> 6) + (lane >> 3);
-    const Qwen4DfChar8 c0 = wq0[wi], c1 = wq1[wi];
-    const float s0 = sc0[si], s1 = sc1[si];
-    const float4 w0a = float4(c0.a) * s0, w0b = float4(c0.b) * s0;
-    const float4 w1a = float4(c1.a) * s1, w1b = float4(c1.b) * s1;
+  for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0f;
+  uint k0 = 0u;
+  for (; k0 + 256u < a.k; k0 += 512u) {
+    const uint wi0 = (k0 >> 3) + lane, si0 = (k0 >> 6) + (lane >> 3);
+    const Qwen4DfChar8 c0 = wq[wi0], c1 = wq[wi0 + 32u];
+    const float s0 = sc[si0], s1 = sc[si0 + 4u];
+    const float4 w0a = float4(c0.a), w0b = float4(c0.b), w1a = float4(c1.a), w1b = float4(c1.b);
+    const uint ki0 = k0 + 8u * lane;
+    #pragma unroll
+    for (uint r = 0u; r < ROWS; ++r) {
+      const device bfloat* xr = X + ulong(base_r + (FULL ? r : min(r, active - 1u))) * a.k + ki0;
+      acc[r] = fma(dot(w0a, float4(*(const device bfloat4*)xr)) + dot(w0b, float4(*(const device bfloat4*)(xr + 4u))), s0, acc[r]);
+    }
+    #pragma unroll
+    for (uint r = 0u; r < ROWS; ++r) {
+      const device bfloat* xr = X + ulong(base_r + (FULL ? r : min(r, active - 1u))) * a.k + ki0 + 256u;
+      acc[r] = fma(dot(w1a, float4(*(const device bfloat4*)xr)) + dot(w1b, float4(*(const device bfloat4*)(xr + 4u))), s1, acc[r]);
+    }
+  }
+  for (; k0 < a.k; k0 += 256u) {
+    const Qwen4DfChar8 c = wq[(k0 >> 3) + lane];
+    const float s = sc[(k0 >> 6) + (lane >> 3)];
+    const float4 wa = float4(c.a), wb = float4(c.b);
     const uint ki = k0 + 8u * lane;
     #pragma unroll
     for (uint r = 0u; r < ROWS; ++r) {
       const device bfloat* xr = X + ulong(base_r + (FULL ? r : min(r, active - 1u))) * a.k + ki;
-      const float4 x0 = float4(*(const device bfloat4*)xr), x1 = float4(*(const device bfloat4*)(xr + 4u));
-      a0[r] += dot(w0a, x0) + dot(w0b, x1);
-      if (has1) a1[r] += dot(w1a, x0) + dot(w1b, x1);
+      acc[r] = fma(dot(wa, float4(*(const device bfloat4*)xr)) + dot(wb, float4(*(const device bfloat4*)(xr + 4u))), s, acc[r]);
     }
   }
   #pragma unroll
   for (uint r = 0u; r < ROWS; ++r) {
-    const float r0 = simd_sum(a0[r]), r1 = simd_sum(a1[r]);
-    if (lane == 0u && r < active) {
-      Y[ulong(base_r + r) * a.ldy + a.col_off + j0] = bfloat(r0);
-      if (has1) Y[ulong(base_r + r) * a.ldy + a.col_off + j0 + 1u] = bfloat(r1);
-    }
+    const float v = simd_sum(acc[r]);
+    if (lane == 0u && r < active) Y[ulong(base_r + r) * a.ldy + a.col_off + j] = bfloat(v);
   }
 }
 
 template <uint ROWS>
 inline void df_q8_gemv_multi(
     const device bfloat* X, const device Qwen4DfChar8* Wq, const device float* S, device bfloat* Y,
-    constant Qwen4DfQArgs& a, uint tg, uint sg, uint lane) {
-  const uint j0 = tg * 16u + sg * 2u;
-  if (a.rows == 0u || j0 >= a.n) return;
-  const bool has1 = (j0 + 1u) < a.n;
-  const uint kw = a.k >> 3, kg = a.k >> 6;
-  const device Qwen4DfChar8* wq0 = Wq + ulong(j0) * kw;
-  const device float* sc0 = S + ulong(j0) * kg;
-  const device Qwen4DfChar8* wq1 = has1 ? (Wq + ulong(j0 + 1u) * kw) : wq0;
-  const device float* sc1 = has1 ? (S + ulong(j0 + 1u) * kg) : sc0;
+    constant Qwen4DfQArgs& a, uint tg, uint sgs, uint sg, uint lane) {
+  const uint j = tg * sgs + sg;
+  if (a.rows == 0u || j >= a.n) return;
+  const device Qwen4DfChar8* wq = Wq + ulong(j) * (a.k >> 3);
+  const device float* sc = S + ulong(j) * (a.k >> 6);
   for (uint base_r = 0u; base_r < a.rows; base_r += ROWS) {
     const uint active = min(ROWS, a.rows - base_r);
-    if (active == ROWS) df_q8_gemv_chunk<ROWS, true>(X, wq0, sc0, wq1, sc1, has1, a, Y, j0, lane, base_r, ROWS);
-    else df_q8_gemv_chunk<ROWS, false>(X, wq0, sc0, wq1, sc1, has1, a, Y, j0, lane, base_r, active);
+    if (active == ROWS) df_q8_gemv_chunk<ROWS, true>(X, wq, sc, a, Y, j, lane, base_r, ROWS);
+    else df_q8_gemv_chunk<ROWS, false>(X, wq, sc, a, Y, j, lane, base_r, active);
   }
 }
 
 #define DF_Q8_GEMV_KERNEL(NAME, ROWS) \
-[[kernel, max_total_threads_per_threadgroup(256)]] void NAME( \
+[[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
     const device bfloat* X [[buffer(0)]], const device Qwen4DfChar8* Wq [[buffer(1)]], const device float* S [[buffer(2)]], \
     device bfloat* Y [[buffer(3)]], constant Qwen4DfQArgs& a [[buffer(4)]], \
-    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]]) { \
-  df_q8_gemv_multi<ROWS>(X, Wq, S, Y, a, tg, sg, lane); \
+    uint tg [[threadgroup_position_in_grid]], uint sgs [[simdgroups_per_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+  df_q8_gemv_multi<ROWS>(X, Wq, S, Y, a, tg, sgs, sg, lane); \
 }
 
 DF_Q8_GEMV_KERNEL(qwen4_df_q8_gemv_r4, 4u)
@@ -144,12 +150,12 @@ inline void df_q8_ksplit_chunk(
     if (ki < a.k) {
       const Qwen4DfChar8 c = wq[(k0 >> 3) + tid];
       const float s = sc[(k0 >> 6) + (tid >> 3)];
-      const float4 w0 = float4(c.a) * s, w1 = float4(c.b) * s;
+      const float4 w0 = float4(c.a), w1 = float4(c.b);
       #pragma unroll
       for (uint r = 0u; r < ROWS; ++r) {
         const uint rr = FULL ? r : min(r, active - 1u);
         const device bfloat* xr = X + ulong(base_r + rr) * a.k + ki;
-        acc[r] += dot(w0, float4(*(const device bfloat4*)xr)) + dot(w1, float4(*(const device bfloat4*)(xr + 4u)));
+        acc[r] = fma(dot(w0, float4(*(const device bfloat4*)xr)) + dot(w1, float4(*(const device bfloat4*)(xr + 4u))), s, acc[r]);
       }
     }
   }
@@ -194,15 +200,50 @@ DF_Q8_KSPLIT_KERNEL(qwen4_df_q8_ksplit_r1, 1u)
 DF_Q8_KSPLIT_KERNEL(qwen4_df_q8_ksplit_r4, 4u)
 DF_Q8_KSPLIT_KERNEL(qwen4_df_q8_ksplit_r8, 8u)
 
-// Fused Q8 gate + up + SwiGLU for 8-row draft block: reads X once, writes act[r, j] directly.
-[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_df_q8_gu_silu_r8(
+// Fused Q8 gate + up + SwiGLU for 8-row draft block: FULL unroll, parametric SGs (128t), reads X once.
+template <bool FULL>
+inline void df_q8_gu_chunk(
+    const device bfloat* X, const device Qwen4DfChar8* wgq, const device float* sbg,
+    const device Qwen4DfChar8* wuq, const device float* sbu, device bfloat* A,
+    constant Qwen4DfQArgs& a, uint j, uint lane, uint base_r, uint active) {
+  float ag[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+  float au[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+  for (uint k0 = 0u; k0 < a.k; k0 += 256u) {
+    const uint wi = (k0 >> 3) + lane, si = (k0 >> 6) + (lane >> 3);
+    const Qwen4DfChar8 cg = wgq[wi], cu = wuq[wi];
+    const float sgv = sbg[si], suv = sbu[si];
+    const float4 wg0 = float4(cg.a), wg1 = float4(cg.b);
+    const float4 wu0 = float4(cu.a), wu1 = float4(cu.b);
+    const uint ki = k0 + 8u * lane;
+    #pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+      const device bfloat* xr = X + ulong(base_r + (FULL ? r : min(r, active - 1u))) * a.k + ki;
+      const float4 x0 = float4(*(const device bfloat4*)xr);
+      const float4 x1 = float4(*(const device bfloat4*)(xr + 4u));
+      ag[r] = fma(dot(wg0, x0) + dot(wg1, x1), sgv, ag[r]);
+      au[r] = fma(dot(wu0, x0) + dot(wu1, x1), suv, au[r]);
+    }
+  }
+  #pragma unroll
+  for (uint r = 0u; r < 8u; ++r) {
+    const float g = float(bfloat(simd_sum(ag[r])));
+    const float u = float(bfloat(simd_sum(au[r])));
+    if (lane == 0u && r < active) {
+      const float e = precise::exp(-fabs(g)), y = 1.0f / (1.0f + e);
+      const float s = g < 0.0f ? e * y : y;
+      A[ulong(base_r + r) * a.ldy + j] = bfloat(float(bfloat(g * s)) * u);
+    }
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_df_q8_gu_silu_r8(
     const device bfloat* X [[buffer(0)]],
     const device Qwen4DfChar8* Wgq [[buffer(1)]], const device float* Sg [[buffer(2)]],
     const device Qwen4DfChar8* Wuq [[buffer(3)]], const device float* Su [[buffer(4)]],
     device bfloat* A [[buffer(5)]], constant Qwen4DfQArgs& a [[buffer(6)]],
-    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  const uint j = tg * 8u + sg;
+    uint tg [[threadgroup_position_in_grid]], uint sgs [[simdgroups_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint j = tg * sgs + sg;
   if (a.rows == 0u || j >= a.n) return;
   const uint kw = a.k >> 3, kg = a.k >> 6;
   const device Qwen4DfChar8* wgq = Wgq + ulong(j) * kw;
@@ -211,34 +252,8 @@ DF_Q8_KSPLIT_KERNEL(qwen4_df_q8_ksplit_r8, 8u)
   const device float* sbu = Su + ulong(j) * kg;
   for (uint base_r = 0u; base_r < a.rows; base_r += 8u) {
     const uint active = min(8u, a.rows - base_r);
-    float ag[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    float au[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    for (uint k0 = 0u; k0 < a.k; k0 += 256u) {
-      const Qwen4DfChar8 cg = wgq[(k0 >> 3) + lane], cu = wuq[(k0 >> 3) + lane];
-      const float sgv = sbg[(k0 >> 6) + (lane >> 3)], suv = sbu[(k0 >> 6) + (lane >> 3)];
-      const float4 wg0 = float4(cg.a) * sgv, wg1 = float4(cg.b) * sgv;
-      const float4 wu0 = float4(cu.a) * suv, wu1 = float4(cu.b) * suv;
-      const uint ki = k0 + 8u * lane;
-      #pragma unroll
-      for (uint r = 0u; r < 8u; ++r) {
-        const uint rr = min(r, active - 1u);
-        const device bfloat* xr = X + ulong(base_r + rr) * a.k + ki;
-        const float4 x0 = float4(*(const device bfloat4*)xr);
-        const float4 x1 = float4(*(const device bfloat4*)(xr + 4u));
-        ag[r] += dot(wg0, x0) + dot(wg1, x1);
-        au[r] += dot(wu0, x0) + dot(wu1, x1);
-      }
-    }
-    #pragma unroll
-    for (uint r = 0u; r < 8u; ++r) {
-      const float g = float(bfloat(simd_sum(ag[r])));
-      const float u = float(bfloat(simd_sum(au[r])));
-      if (lane == 0u && r < active) {
-        const float e = precise::exp(-fabs(g)), y = 1.0f / (1.0f + e);
-        const float s = g < 0.0f ? e * y : y;
-        A[ulong(base_r + r) * a.ldy + j] = bfloat(float(bfloat(g * s)) * u);
-      }
-    }
+    if (active == 8u) df_q8_gu_chunk<true>(X, wgq, sbg, wuq, sbu, A, a, j, lane, base_r, 8u);
+    else df_q8_gu_chunk<false>(X, wgq, sbg, wuq, sbu, A, a, j, lane, base_r, active);
   }
 }
 
@@ -273,16 +288,16 @@ DF_Q8_KSPLIT_KERNEL(qwen4_df_q8_ksplit_r8, 8u)
     for (uint k0 = 0u; k0 < a.k; k0 += 256u) {
       const Qwen4DfChar8 c0 = wq0[(k0 >> 3) + lane], c1 = wq1[(k0 >> 3) + lane];
       const float s0 = sc0[(k0 >> 6) + (lane >> 3)], s1 = sc1[(k0 >> 6) + (lane >> 3)];
-      const float4 w0a = float4(c0.a) * s0, w0b = float4(c0.b) * s0;
-      const float4 w1a = float4(c1.a) * s1, w1b = float4(c1.b) * s1;
+      const float4 w0a = float4(c0.a), w0b = float4(c0.b);
+      const float4 w1a = float4(c1.a), w1b = float4(c1.b);
       const uint ki = k0 + 8u * lane;
       #pragma unroll
       for (uint r = 0u; r < 7u; ++r) {
         const device bfloat* xr = X + ulong(min(r, a.rows - 1u)) * a.k + ki;
         const float4 x0 = float4(*(const device bfloat4*)xr);
         const float4 x1 = float4(*(const device bfloat4*)(xr + 4u));
-        a0[r] += dot(w0a, x0) + dot(w0b, x1);
-        a1[r] += dot(w1a, x0) + dot(w1b, x1);
+        a0[r] = fma(dot(w0a, x0) + dot(w0b, x1), s0, a0[r]);
+        a1[r] = fma(dot(w1a, x0) + dot(w1b, x1), s1, a1[r]);
       }
     }
     #pragma unroll
