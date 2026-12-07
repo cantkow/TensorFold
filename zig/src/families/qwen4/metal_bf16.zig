@@ -1,0 +1,224 @@
+//! Fast Metal BF16 projections, fused HC boundary kernels, GPU argmax, and GPU-resident MTP MoE for Qwen4.
+const std = @import("std");
+const wo = @import("core").weight_only;
+
+pub const source: []const u8 = @embedFile("../../../kernels/metal/qwen4/bf16_proj.metal");
+
+const Args = extern struct {
+    rows: u32,
+    n: u32,
+    k: u32,
+    ldy: u32,
+    col_off: u32,
+    act_mode: u32 = 0,
+    streams: u32 = 1,
+    pad0: u32 = 0,
+};
+const HcNormArgs = extern struct { rows: u32, hidden: u32, streams: u32, eps: f32 };
+const HcUpMixArgs = extern struct { rows: u32, hidden: u32, k: u32, streams: u32 };
+pub const MtpExpertDesc = extern struct { gate: u64, up: u64, down: u64 };
+const MtpMoeArgs = extern struct { hidden: u32, inter: u32, num_experts: u32, top_k: u32 };
+
+pub fn Kernels(comptime M: type) type {
+    return struct {
+        const Self = @This();
+        const names = [_][]const u8{
+            "qwen4_bf16_gemv_r1",
+            "qwen4_bf16_gemv_r4",
+            "qwen4_bf16_gemv_r8",
+            "qwen4_bf16_ksplit_r1",
+            "qwen4_bf16_ksplit_r4",
+            "qwen4_bf16_ksplit_r8",
+            "qwen4_hc_norm_fused",
+            "qwen4_hc_up_mix_r1",
+            "qwen4_hc_up_mix_r4",
+            "qwen4_hc_up_mix_r8",
+            "qwen4_bf16_argmax",
+            "qwen4_mtp_route",
+            "qwen4_mtp_moe_gu_swiglu",
+            "qwen4_mtp_moe_down_combine",
+        };
+        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 256, 256, 256, 1024, 32, 256, 256 };
+        pipes: [names.len]M.Pipeline = undefined,
+        count: usize = 0,
+
+        pub fn load(device: M.Device) !Self {
+            const pool = M.objc.Pool.push();
+            defer pool.pop();
+            const lib = try M.Library.fromSource(device, source, M.CompileOptions.mlx());
+            defer lib.deinit();
+            var out: Self = .{};
+            errdefer out.deinit();
+            for (names, min_threads, 0..) |name, need, i| {
+                const pipe = try M.Pipeline.init(device, lib, name, false);
+                out.pipes[i] = pipe;
+                out.count += 1;
+                if (pipe.simdWidth() != 32 or pipe.maxThreads() < need) return error.WeightOnlyThreads;
+            }
+            return out;
+        }
+
+        pub fn deinit(k: *Self) void {
+            for (k.pipes[0..k.count]) |pipe| pipe.deinit();
+            k.* = undefined;
+        }
+
+        pub fn canHandle(p: wo.Params, x_offset: usize) bool {
+            return p.format == .bf16 and p.k > 0 and @mod(p.k, 8) == 0 and (x_offset & 7) == 0;
+        }
+
+        pub fn encode(
+            k: *const Self,
+            enc: M.ComputeEncoder,
+            p: wo.Params,
+            x_buf: M.Buffer,
+            x_off: usize,
+            w_buf: M.Buffer,
+            y_buf: M.Buffer,
+            y_off: usize,
+            ldy: usize,
+            col_off: usize,
+            with_barrier: bool,
+        ) void {
+            k.encodeAct(enc, p, x_buf, x_off, w_buf, y_buf, y_off, ldy, col_off, 0, 1, with_barrier);
+        }
+
+        pub fn encodeAct(
+            k: *const Self,
+            enc: M.ComputeEncoder,
+            p: wo.Params,
+            x_buf: M.Buffer,
+            x_off: usize,
+            w_buf: M.Buffer,
+            y_buf: M.Buffer,
+            y_off: usize,
+            ldy: usize,
+            col_off: usize,
+            act_mode: u32,
+            streams: u32,
+            with_barrier: bool,
+        ) void {
+            const rows: u32 = @intCast(p.rows);
+            const n: u32 = @intCast(p.n);
+            const kdim: u32 = @intCast(p.k);
+            const args: Args = .{
+                .rows = rows,
+                .n = n,
+                .k = kdim,
+                .ldy = @intCast(ldy),
+                .col_off = @intCast(col_off),
+                .act_mode = act_mode,
+                .streams = streams,
+            };
+            const use_ksplit = n <= 640 and kdim >= 1024;
+            const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else 2;
+            const pipe_idx: usize = (if (use_ksplit) @as(usize, 3) else 0) + row_idx;
+            const tg_threads: usize = if (use_ksplit or rows == 1) 128 else 256;
+            const grid_x: usize = if (use_ksplit) @as(usize, n) else (@as(usize, n) + 7) / 8;
+            enc.setPipeline(k.pipes[pipe_idx]);
+            enc.setBuffer(x_buf, x_off, 0);
+            enc.setBuffer(w_buf, 0, 1);
+            enc.setBuffer(y_buf, y_off, 2);
+            enc.setBytes(std.mem.asBytes(&args), 3);
+            enc.dispatchGroups(M.Size.of(grid_x, 1, 1), M.Size.of(tg_threads, 1, 1));
+            if (with_barrier) enc.barrier();
+        }
+
+        pub fn hcNormFused(k: *const Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, streams: usize, eps: f32, h_buf: M.Buffer, h_off: usize, nw_buf: M.Buffer, y_buf: M.Buffer, y_off: usize) void {
+            const args: HcNormArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .streams = @intCast(streams), .eps = eps };
+            enc.setPipeline(k.pipes[6]);
+            enc.setBuffer(h_buf, h_off, 0);
+            enc.setBuffer(nw_buf, 0, 1);
+            enc.setBuffer(y_buf, y_off, 2);
+            enc.setBytes(std.mem.asBytes(&args), 3);
+            enc.dispatchGroups(M.Size.of(streams, rows, 1), M.Size.of(256, 1, 1));
+            enc.barrier();
+        }
+
+        pub fn hcUpMix(k: *const Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, kdim: usize, streams: usize, low_buf: M.Buffer, low_off: usize, w_buf: M.Buffer, normed_buf: M.Buffer, normed_off: usize, y_buf: M.Buffer, y_off: usize) void {
+            const args: HcUpMixArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .k = @intCast(kdim), .streams = @intCast(streams) };
+            const pipe_idx: usize = if (rows == 1) 7 else if (rows <= 4) 8 else 9;
+            enc.setPipeline(k.pipes[pipe_idx]);
+            enc.setBuffer(low_buf, low_off, 0);
+            enc.setBuffer(w_buf, 0, 1);
+            enc.setBuffer(normed_buf, normed_off, 2);
+            enc.setBuffer(y_buf, y_off, 3);
+            enc.setBytes(std.mem.asBytes(&args), 4);
+            enc.dispatchGroups(M.Size.of((hidden + 7) / 8, 1, 1), M.Size.of(256, 1, 1));
+            enc.barrier();
+        }
+
+        pub fn argmax(k: *const Self, enc: M.ComputeEncoder, logits_buf: M.Buffer, logits_off: usize, out_buf: M.Buffer, vocab: usize) void {
+            const v: u32 = @intCast(vocab);
+            enc.setPipeline(k.pipes[10]);
+            enc.setBuffer(logits_buf, logits_off, 0);
+            enc.setBuffer(out_buf, 0, 1);
+            enc.setBytes(std.mem.asBytes(&v), 2);
+            enc.dispatchGroups(M.Size.of(1, 1, 1), M.Size.of(1024, 1, 1));
+            enc.barrier();
+        }
+
+        pub fn mtpMoe(
+            k: *const Self,
+            enc: M.ComputeEncoder,
+            hidden: usize,
+            inter: usize,
+            num_experts: usize,
+            top_k: usize,
+            descs: M.Buffer,
+            buf_ids: []const M.objc.Id,
+            x_buf: M.Buffer,
+            x_off: usize,
+            logits_buf: M.Buffer,
+            logits_off: usize,
+            shared_gate_buf: M.Buffer,
+            shared_gate_off: usize,
+            shared_buf: M.Buffer,
+            shared_off: usize,
+            picks_buf: M.Buffer,
+            picks_off: usize,
+            weights_buf: M.Buffer,
+            weights_off: usize,
+            acts_buf: M.Buffer,
+            acts_off: usize,
+            out_buf: M.Buffer,
+            out_off: usize,
+        ) void {
+            const args: MtpMoeArgs = .{
+                .hidden = @intCast(hidden),
+                .inter = @intCast(inter),
+                .num_experts = @intCast(num_experts),
+                .top_k = @intCast(top_k),
+            };
+            enc.setPipeline(k.pipes[11]);
+            enc.setBuffer(logits_buf, logits_off, 0);
+            enc.setBuffer(picks_buf, picks_off, 1);
+            enc.setBuffer(weights_buf, weights_off, 2);
+            enc.setBytes(std.mem.asBytes(&args), 3);
+            enc.dispatchGroups(M.Size.of(1, 1, 1), M.Size.of(32, 1, 1));
+            enc.barrier();
+
+            enc.useResources(buf_ids, M.ResourceUsage.read);
+            enc.setPipeline(k.pipes[12]);
+            enc.setBuffer(x_buf, x_off, 0);
+            enc.setBuffer(descs, 0, 1);
+            enc.setBuffer(picks_buf, picks_off, 2);
+            enc.setBuffer(acts_buf, acts_off, 3);
+            enc.setBytes(std.mem.asBytes(&args), 4);
+            enc.dispatchGroups(M.Size.of((inter + 7) / 8, top_k, 1), M.Size.of(256, 1, 1));
+            enc.barrier();
+
+            enc.setPipeline(k.pipes[13]);
+            enc.setBuffer(acts_buf, acts_off, 0);
+            enc.setBuffer(descs, 0, 1);
+            enc.setBuffer(picks_buf, picks_off, 2);
+            enc.setBuffer(weights_buf, weights_off, 3);
+            enc.setBuffer(shared_buf, shared_off, 4);
+            enc.setBuffer(shared_gate_buf, shared_gate_off, 5);
+            enc.setBuffer(out_buf, out_off, 6);
+            enc.setBytes(std.mem.asBytes(&args), 7);
+            enc.dispatchGroups(M.Size.of((hidden + 7) / 8, 1, 1), M.Size.of(256, 1, 1));
+            enc.barrier();
+        }
+    };
+}

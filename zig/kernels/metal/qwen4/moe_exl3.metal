@@ -68,51 +68,84 @@ inline void q4_exl3_hadamard(thread float (&v)[4], uint lane) {
     v[0] = e + g; v[1] = f + h; v[2] = e - g; v[3] = f - h;
 }
 
-// Fast 4.0 bpw (halves == 8) inner tile dot: 5 aligned u32 loads for all 16 weights, zero-LUT ALU decode.
-inline float q4_exl3_tile_4bpw(
+template <uint CB>
+inline float q4_exl3_val_t(uint state) {
+    const uint s = state & 0xFFFFu;
+    if constexpr (CB == 1u) {
+        uint x = s * 0xCBAC1FEDu;
+        x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        const half2 h = as_type<half2>(x);
+        return float(h.x + h.y);
+    } else if constexpr (CB == 2u) {
+        const uint x = s * 0x83DCD12Du;
+        const uint h = 1024u + (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+        return float(half(fma(float(h), float(as_type<half>(ushort(0x1EEE))), float(as_type<half>(ushort(0xC931))))));
+    } else {
+        uint x = s * 89226354u + 64248484u;
+        x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        const half2 h = as_type<half2>(x);
+        return float(h.x + h.y);
+    }
+}
+
+// Fast 4.0 bpw (halves == 8) tile dot: 8 uint4 loads via simd_shuffle, 32-bit shifts, compile-time codebook.
+template <uint CB>
+inline float q4_exl3_tile_4bpw_t(
     const device uint* tile,
     const device half* x_ptr,
-    uint wi0,
-    uint sh,
-    uint codebook
+    uint cc,
+    ushort src_cur,
+    ushort src_prev
 ) {
-    const half4 xv0 = *(const device half4*)(x_ptr + 0u);
-    const half4 xv1 = *(const device half4*)(x_ptr + 4u);
-    const half4 xv2 = *(const device half4*)(x_ptr + 8u);
-    const half4 xv3 = *(const device half4*)(x_ptr + 12u);
-    const uint w0 = tile[wi0];
-    const uint w1 = tile[(wi0 + 1u) & 31u];
-    const uint w2 = tile[(wi0 + 2u) & 31u];
-    const uint w3 = tile[(wi0 + 3u) & 31u];
-    const uint w4 = tile[(wi0 + 4u) & 31u];
+    const float4 fx0 = float4(*(const device half4*)(x_ptr + 0u));
+    const float4 fx1 = float4(*(const device half4*)(x_ptr + 4u));
+    const float4 fx2 = float4(*(const device half4*)(x_ptr + 8u));
+    const float4 fx3 = float4(*(const device half4*)(x_ptr + 12u));
+    const uint4 tv = (cc >= 8u) ? *(const device uint4*)(tile + 4u * (cc & 7u)) : uint4(0u);
+    const uint w1 = simd_shuffle(tv.x, src_cur);
+    const uint w2 = simd_shuffle(tv.y, src_cur);
+    const uint w3 = simd_shuffle(tv.z, src_cur);
+    const uint w4 = simd_shuffle(tv.w, src_cur);
+    const uint w0 = simd_shuffle(tv.w, src_prev);
+    const uint p0 = (cc >= 8u) ? w1 : ((w0 << 16) | (w1 >> 16));
+    const uint p1 = (cc >= 8u) ? w2 : ((w1 << 16) | (w2 >> 16));
+    const uint p2 = (cc >= 8u) ? w3 : ((w2 << 16) | (w3 >> 16));
+    const uint p3 = (cc >= 8u) ? w4 : ((w3 << 16) | (w4 >> 16));
     float acc = 0.0f;
-    {
-        const ulong u = (ulong(w0) << 32) | ulong(w1);
-        acc = fma(float(xv0[0]), float(q4_exl3_val(ushort(u >> sh), codebook)), acc);
-        acc = fma(float(xv0[1]), float(q4_exl3_val(ushort(u >> (sh - 4u)), codebook)), acc);
-        acc = fma(float(xv2[0]), float(q4_exl3_val(ushort(u >> (sh - 8u)), codebook)), acc);
-        acc = fma(float(xv2[1]), float(q4_exl3_val(ushort(u >> (sh - 12u)), codebook)), acc);
-    }
-    {
-        const ulong u = (ulong(w1) << 32) | ulong(w2);
-        acc = fma(float(xv0[2]), float(q4_exl3_val(ushort(u >> sh), codebook)), acc);
-        acc = fma(float(xv0[3]), float(q4_exl3_val(ushort(u >> (sh - 4u)), codebook)), acc);
-        acc = fma(float(xv2[2]), float(q4_exl3_val(ushort(u >> (sh - 8u)), codebook)), acc);
-        acc = fma(float(xv2[3]), float(q4_exl3_val(ushort(u >> (sh - 12u)), codebook)), acc);
-    }
-    {
-        const ulong u = (ulong(w2) << 32) | ulong(w3);
-        acc = fma(float(xv1[0]), float(q4_exl3_val(ushort(u >> sh), codebook)), acc);
-        acc = fma(float(xv1[1]), float(q4_exl3_val(ushort(u >> (sh - 4u)), codebook)), acc);
-        acc = fma(float(xv3[0]), float(q4_exl3_val(ushort(u >> (sh - 8u)), codebook)), acc);
-        acc = fma(float(xv3[1]), float(q4_exl3_val(ushort(u >> (sh - 12u)), codebook)), acc);
-    }
-    {
-        const ulong u = (ulong(w3) << 32) | ulong(w4);
-        acc = fma(float(xv1[2]), float(q4_exl3_val(ushort(u >> sh), codebook)), acc);
-        acc = fma(float(xv1[3]), float(q4_exl3_val(ushort(u >> (sh - 4u)), codebook)), acc);
-        acc = fma(float(xv3[2]), float(q4_exl3_val(ushort(u >> (sh - 8u)), codebook)), acc);
-        acc = fma(float(xv3[3]), float(q4_exl3_val(ushort(u >> (sh - 12u)), codebook)), acc);
+    acc = fma(fx0[0], q4_exl3_val_t<CB>(p0 >> 12), acc);
+    acc = fma(fx0[1], q4_exl3_val_t<CB>(p0 >> 8), acc);
+    acc = fma(fx2[0], q4_exl3_val_t<CB>(p0 >> 4), acc);
+    acc = fma(fx2[1], q4_exl3_val_t<CB>(p0), acc);
+    acc = fma(fx0[2], q4_exl3_val_t<CB>(p1 >> 12), acc);
+    acc = fma(fx0[3], q4_exl3_val_t<CB>(p1 >> 8), acc);
+    acc = fma(fx2[2], q4_exl3_val_t<CB>(p1 >> 4), acc);
+    acc = fma(fx2[3], q4_exl3_val_t<CB>(p1), acc);
+    acc = fma(fx1[0], q4_exl3_val_t<CB>(p2 >> 12), acc);
+    acc = fma(fx1[1], q4_exl3_val_t<CB>(p2 >> 8), acc);
+    acc = fma(fx3[0], q4_exl3_val_t<CB>(p2 >> 4), acc);
+    acc = fma(fx3[1], q4_exl3_val_t<CB>(p2), acc);
+    acc = fma(fx1[2], q4_exl3_val_t<CB>(p3 >> 12), acc);
+    acc = fma(fx1[3], q4_exl3_val_t<CB>(p3 >> 8), acc);
+    acc = fma(fx3[2], q4_exl3_val_t<CB>(p3 >> 4), acc);
+    acc = fma(fx3[3], q4_exl3_val_t<CB>(p3), acc);
+    return acc;
+}
+
+template <uint CB>
+inline float q4_exl3_loop_4bpw(
+    const device uchar* col_base,
+    ulong ks,
+    const device half* xr,
+    uint kt0,
+    uint kt1,
+    uint cc,
+    ushort src_cur,
+    ushort src_prev
+) {
+    float acc = 0.0f;
+    for (uint kt = kt0; kt < kt1; ++kt) {
+        const device uint* tile = reinterpret_cast<const device uint*>(col_base + ulong(kt) * ks);
+        acc += q4_exl3_tile_4bpw_t<CB>(tile, xr + (kt << 4), cc, src_cur, src_prev);
     }
     return acc;
 }
@@ -151,13 +184,18 @@ inline void q4_exl3_matmul_ksplit(
     const uint kt1 = min(k_tiles, kt0 + k_per);
     const device half* xr = x_rot + ulong(pair) * k_dim;
     float acc = 0.0f;
-    if (halves == 8u && ((ks | ns) & 3u) == 0u) {
-        const uint wi0 = (4u * (cc & 7u) - (cc < 8u ? 1u : 0u)) & 31u;
-        const uint sh = (cc >= 8u) ? 44u : 28u;
-        const device uchar* col_base = data + tile_col * ns;
-        for (uint kt = kt0; kt < kt1; ++kt) {
-            const device uint* tile = reinterpret_cast<const device uint*>(col_base + ulong(kt) * ks);
-            acc += q4_exl3_tile_4bpw(tile, xr + (kt << 4), wi0, sh, codebook);
+    const device uchar* col_base = (d->reserved != 0u)
+        ? (data + ulong(nb >> 5) * ns + ulong(lane >> 4) * (ks >> 1))
+        : (data + tile_col * ns);
+    if (halves == 8u && ((ulong(data) | ks | ns) & 15u) == 0u) {
+        const ushort src_cur = ushort((lane & 16u) | 8u | (cc & 7u));
+        const ushort src_prev = ushort((lane & 16u) | 8u | ((cc + 7u) & 7u));
+        if (codebook == 1u) {
+            acc = q4_exl3_loop_4bpw<1u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
+        } else if (codebook == 2u) {
+            acc = q4_exl3_loop_4bpw<2u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
+        } else {
+            acc = q4_exl3_loop_4bpw<0u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
         }
     } else {
         const uint ring = 128u * halves;
@@ -174,7 +212,6 @@ inline void q4_exl3_matmul_ksplit(
             const uint next = wi + 1u == 4u * halves ? 0u : wi + 1u;
             maps[i] = wi | (off << 6) | (next << 11);
         }
-        const device uchar* col_base = data + tile_col * ns;
         for (uint kt = kt0; kt < kt1; ++kt) {
             const device ushort* tile = reinterpret_cast<const device ushort*>(col_base + ulong(kt) * ks);
             const device half* xp = xr + (kt << 4);
@@ -192,6 +229,96 @@ inline void q4_exl3_matmul_ksplit(
         #pragma unroll
         for (uint s = 1u; s < SG_COUNT; ++s) total += part[s][lane];
         sums[ulong(pair) * n_dim + nb + lane] = total;
+    }
+}
+
+inline bool q4_route_better(float v, int id, float best_v, int best_id) {
+    if (best_id < 0) return id >= 0;
+    if (id < 0) return false;
+    if (isnan(v)) return !isnan(best_v) || id < best_id;
+    if (isnan(best_v)) return false;
+    return v > best_v || (v == best_v && id < best_id);
+}
+
+// 0. Parallel 32-lane simdgroup top-k router matching q4_route tie-breaking and FP32 softmax bit-for-bit.
+[[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_moe_exl3_route(
+    const device bfloat* logits [[buffer(0)]],
+    device int* picks [[buffer(1)]],
+    device bfloat* weights [[buffer(2)]],
+    constant Qwen4Exl3Args& a [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tg [[threadgroup_position_in_grid]]
+) {
+    const uint row = tg;
+    if (row >= a.rows || a.top_k == 0u || a.top_k > 16u || a.num_experts < a.top_k) return;
+    const device bfloat* row_logits = logits + ulong(row) * a.num_experts;
+    float lv[8];
+    bool alive[8];
+    const bool cached = a.num_experts <= 256u;
+    if (cached) {
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint idx = lane + j * 32u;
+            alive[j] = idx < a.num_experts;
+            lv[j] = alive[j] ? float(row_logits[idx]) : -INFINITY;
+        }
+    }
+    int out_ids[16];
+    float out_vals[16];
+    for (uint k = 0u; k < a.top_k; ++k) {
+        float best_v = -INFINITY;
+        int best_id = -1;
+        if (cached) {
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                if (!alive[j]) continue;
+                const int id = int(lane + j * 32u);
+                if (q4_route_better(lv[j], id, best_v, best_id)) {
+                    best_v = lv[j];
+                    best_id = id;
+                }
+            }
+        } else {
+            for (uint idx = lane; idx < a.num_experts; idx += 32u) {
+                bool taken = false;
+                for (uint prev = 0u; prev < k; ++prev) {
+                    if (out_ids[prev] == int(idx)) { taken = true; break; }
+                }
+                if (taken) continue;
+                const float v = float(row_logits[idx]);
+                if (q4_route_better(v, int(idx), best_v, best_id)) {
+                    best_v = v;
+                    best_id = int(idx);
+                }
+            }
+        }
+        #pragma unroll
+        for (ushort off = 16u; off > 0u; off >>= 1) {
+            const float ov = simd_shuffle_xor(best_v, off);
+            const int oid = simd_shuffle_xor(best_id, off);
+            if (q4_route_better(ov, oid, best_v, best_id)) {
+                best_v = ov;
+                best_id = oid;
+            }
+        }
+        out_ids[k] = best_id;
+        out_vals[k] = best_v;
+        if (cached && best_id >= 0 && (uint(best_id) & 31u) == lane) {
+            alive[uint(best_id) >> 5] = false;
+        }
+    }
+    if (lane == 0u) {
+        const float hi = out_vals[0];
+        float sum = 0.0f;
+        for (uint k = 0u; k < a.top_k; ++k) {
+            out_vals[k] = precise::exp(out_vals[k] - hi);
+            sum += out_vals[k];
+        }
+        const ulong base = ulong(row) * a.top_k;
+        for (uint k = 0u; k < a.top_k; ++k) {
+            picks[base + k] = out_ids[k];
+            weights[base + k] = bfloat(out_vals[k] / sum);
+        }
     }
 }
 

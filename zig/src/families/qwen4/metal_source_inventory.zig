@@ -54,5 +54,6 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
         }
     }
     try add(a, &list, "moe-exl3", @import("metal_exl3.zig").source);
+    try add(a, &list, "bf16-proj", @import("metal_bf16.zig").source);
     return list.toOwnedSlice(a);
 }

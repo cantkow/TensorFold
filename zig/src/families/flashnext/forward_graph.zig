@@ -51,6 +51,9 @@ fn Mixed(comptime O: type) type {
     return struct { mixed: O.Tensor, injection: ?O.Tensor };
 }
 fn hyper(o: anytype, g: Geometry, layer: usize, boundary: Boundary, h: anytype, inject: bool) !Mixed(@TypeOf(o.*)) {
+    if (@hasDecl(@TypeOf(o.*), "hyper")) {
+        if (try o.hyper(layer, boundary, h, inject)) |done| return .{ .mixed = done.mixed, .injection = done.injection };
+    }
     const normed = try o.hcNorm(layer, boundary, h, g.hidden, g.eps);
     const down = try o.hcProject(layer, boundary, .down, normed);
     const low = try o.hcActivate(down, g.streams);

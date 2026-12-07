@@ -9,7 +9,6 @@ const Reader = @import("reader.zig").Reader;
 pub const source: []const u8 = @embedFile("../../../kernels/metal/qwen4/moe_exl3.metal");
 
 const Args = extern struct { rows: u32, hidden: u32, num_experts: u32, top_k: u32, moe_inter: u32, has_shared: u32 };
-const Route = @import("metal_experts.zig").Route;
 const ExpertDesc = extern struct {
     trellis: u64,
     su: u64,
@@ -163,12 +162,10 @@ pub fn Experts(comptime M: type) type {
             const device = g.backend.device;
             const pool = M.objc.Pool.push();
             defer pool.pop();
-            const rlib = try M.Library.fromSource(device, @import("limits_sources.zig").moe_source, M.CompileOptions.mlx());
-            defer rlib.deinit();
-            const route = try M.Pipeline.init(device, rlib, "q4_route", false);
-            errdefer route.deinit();
             const elib = try M.Library.fromSource(device, source, M.CompileOptions.mlx());
             defer elib.deinit();
+            const route = try M.Pipeline.init(device, elib, "qwen4_moe_exl3_route", false);
+            errdefer route.deinit();
             const rot_gu_in = try M.Pipeline.init(device, elib, "qwen4_moe_exl3_rot_gu_in", false);
             errdefer rot_gu_in.deinit();
             const gu_matmul = try M.Pipeline.init(device, elib, "qwen4_moe_exl3_gu_matmul", false);
@@ -179,7 +176,7 @@ pub fn Experts(comptime M: type) type {
             errdefer down_matmul.deinit();
             const rot_out_combine = try M.Pipeline.init(device, elib, "qwen4_moe_exl3_rot_out_combine", false);
             errdefer rot_out_combine.deinit();
-            if (route.maxThreads() < 1 or gu_matmul.simdWidth() != 32 or gu_matmul.maxThreads() < 128) return error.Qwen4RouteThreadLimit;
+            if (route.maxThreads() < 32 or gu_matmul.simdWidth() != 32 or gu_matmul.maxThreads() < 128) return error.Qwen4RouteThreadLimit;
             const sc_bytes = try scratchBytes(g.c, rows);
             const scratch = try g.backend.allocate(sc_bytes);
             errdefer g.backend.release(scratch);
@@ -236,7 +233,24 @@ pub fn Experts(comptime M: type) type {
                         const info = try inspectProj(reader.header, s, spec[1], spec[2], p);
                         const tt = try reader.get(try std.fmt.bufPrint(&tbuf, "{s}.trellis", .{s}));
                         const toff = off;
-                        @memcpy(host_slab[toff..][0..tt.bytes.len], tt.bytes);
+                        const k_tiles: usize = spec[1] / 16;
+                        const n_tiles: usize = spec[2] / 16;
+                        const tile_b: usize = @intCast(info.tile_n_stride);
+                        const pair_repack = (n_tiles & 1) == 0;
+                        if (pair_repack) {
+                            const pair_b = tile_b * 2;
+                            const n_pairs = n_tiles / 2;
+                            const src_ks = n_tiles * tile_b;
+                            const dst_ns = k_tiles * pair_b;
+                            for (0..k_tiles) |kt| {
+                                const src_row = kt * src_ks;
+                                for (0..n_pairs) |np| {
+                                    @memcpy(host_slab[toff + np * dst_ns + kt * pair_b ..][0..pair_b], tt.bytes[src_row + np * pair_b ..][0..pair_b]);
+                                }
+                            }
+                        } else {
+                            @memcpy(host_slab[toff..][0..tt.bytes.len], tt.bytes);
+                        }
                         off = align16(toff + tt.bytes.len);
                         const tu = try reader.get(try std.fmt.bufPrint(&tbuf, "{s}.{s}", .{ s, info.su_name }));
                         const uoff = off;
@@ -250,12 +264,13 @@ pub fn Experts(comptime M: type) type {
                             .trellis = toff,
                             .su = uoff,
                             .sv = voff,
-                            .tile_k_stride = info.tile_k_stride,
-                            .tile_n_stride = info.tile_n_stride,
+                            .tile_k_stride = if (pair_repack) @as(u64, tile_b * 2) else info.tile_k_stride,
+                            .tile_n_stride = if (pair_repack) @as(u64, k_tiles * tile_b * 2) else info.tile_n_stride,
                             .halves = info.halves,
                             .codebook = info.codebook,
                             .su_signs = info.su_signs,
                             .sv_signs = info.sv_signs,
+                            .reserved = @intFromBool(pair_repack),
                         };
                     }
                 }
@@ -308,14 +323,9 @@ pub fn Experts(comptime M: type) type {
             const top = g.c.top_k;
             const pairs = try std.math.mul(usize, rows, top);
             _ = try checked(x, rows, hidden, .bf16);
-            const route: Route = .{
-                .width = @intCast(g.c.experts),
-                .top = @intCast(top),
-                .rows = @intCast(rows),
-                .logits = try checked(logits, rows, g.c.experts, .bf16),
-                .picks = try checked(picks, rows, top, .i32),
-                .weights = try checked(weights, rows, top, .bf16),
-            };
+            _ = try checked(logits, rows, g.c.experts, .bf16);
+            _ = try checked(picks, rows, top, .i32);
+            _ = try checked(weights, rows, top, .bf16);
             const args: Args = .{
                 .rows = @intCast(rows),
                 .hidden = @intCast(hidden),
@@ -336,8 +346,8 @@ pub fn Experts(comptime M: type) type {
             const enc = try g.backend.commands.?.encoder();
             enc.setPipeline(s.route);
             inline for (.{ logits, picks, weights }, 0..) |t, i| enc.setBuffer(t.buffer, t.offset, i);
-            enc.setBytes(std.mem.asBytes(&route), 3);
-            enc.dispatchThreads(.{ .width = rows }, .{ .width = 1 });
+            enc.setBytes(std.mem.asBytes(&args), 3);
+            enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
             enc.barrier();
 
             enc.useResource(l.slab, M.ResourceUsage.read);

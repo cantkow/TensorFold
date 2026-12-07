@@ -100,6 +100,28 @@ pub fn Ops(comptime G: type) type {
                 .mlp => o.model.layers[layer].mlp,
             };
         }
+        pub const HyperOut = struct { mixed: Tensor, injection: ?Tensor };
+        pub fn hyper(o: *Self, layer: usize, b: graph.Boundary, h: Tensor, inject: bool) !?HyperOut {
+            if (comptime !@hasDecl(G, "hcFused")) return null;
+            if (o.trace != null) return null;
+            o.part = switch (b) {
+                .attention => .hc_attention,
+                .mlp => .hc_mlp,
+                .readout => .readout,
+            };
+            try o.at(o.part);
+            const c = o.model.c;
+            const mark = o.scratch.used;
+            const normed = try o.take(h.rows, c.wide());
+            const low = try o.take(h.rows, c.lowrank);
+            const mixed = try o.take(h.rows, c.hidden);
+            const inj_t: ?Tensor = if (inject) try o.take(h.rows, c.streams) else null;
+            if (try o.gpu.hcFused(o.hc(layer, b), h, normed, low, mixed, inj_t, c.eps)) {
+                return .{ .mixed = mixed, .injection = inj_t };
+            }
+            try o.scratch.rewind(mark);
+            return null;
+        }
         pub fn hcNorm(o: *Self, layer: usize, b: graph.Boundary, h: Tensor, hidden: usize, eps: f32) !Tensor {
             if (hidden != o.model.c.hidden or h.width != o.model.c.wide()) return error.Qwen4HcGeometry;
             o.part = switch (b) {
@@ -179,6 +201,9 @@ pub fn Ops(comptime G: type) type {
             var width: usize = 0;
             for (matrices) |m| width = try std.math.add(usize, width, @intCast(m.params.n));
             const out = try o.take(x.rows, width);
+            if (comptime @hasDecl(G, "projectPacked")) {
+                if (try o.gpu.projectPacked(matrices, x, out)) return out;
+            }
             const mark = o.scratch.used;
             var col: usize = 0;
             for (matrices) |m| {
@@ -302,11 +327,33 @@ pub fn Ops(comptime G: type) type {
             if (!@hasDecl(G, "expertsForward")) return error.Qwen4RoutedLayer;
             const l = o.model.layers[layer];
             try o.at(.router);
-            const logits = try o.project(l.router orelse return error.Qwen4RoutedLayer, x);
-            const shared_gate = try o.project(l.shared_router orelse return error.Qwen4RoutedLayer, x);
+            const router_w = l.router orelse return error.Qwen4RoutedLayer;
+            const shared_router_w = l.shared_router orelse return error.Qwen4RoutedLayer;
+            const router_pair = blk: {
+                if (comptime @hasDecl(G, "projectPair")) {
+                    const mark = o.scratch.used;
+                    const l0 = try o.take(x.rows, @intCast(router_w.params.n));
+                    const l1 = try o.take(x.rows, @intCast(shared_router_w.params.n));
+                    if (try o.gpu.projectPair(router_w, shared_router_w, x, l0, l1)) break :blk .{ l0, l1 };
+                    try o.scratch.rewind(mark);
+                }
+                break :blk .{ try o.project(router_w, x), try o.project(shared_router_w, x) };
+            };
+            const logits = router_pair[0];
+            const shared_gate = router_pair[1];
             try o.at(.shared_expert);
             const shared = if (l.dense) |dense| blk: {
-                const gu = try o.swiglu(try o.project(dense.gate, x), try o.project(dense.up, x));
+                const gu_pair = gu: {
+                    if (comptime @hasDecl(G, "projectPair")) {
+                        const mark = o.scratch.used;
+                        const gate_t = try o.take(x.rows, @intCast(dense.gate.params.n));
+                        const up_t = try o.take(x.rows, @intCast(dense.up.params.n));
+                        if (try o.gpu.projectPair(dense.gate, dense.up, x, gate_t, up_t)) break :gu .{ gate_t, up_t };
+                        try o.scratch.rewind(mark);
+                    }
+                    break :gu .{ try o.project(dense.gate, x), try o.project(dense.up, x) };
+                };
+                const gu = try o.swiglu(gu_pair[0], gu_pair[1]);
                 break :blk try o.project(dense.down, gu);
             } else blk: {
                 if (!@hasDecl(G, "sharedExpertForward")) return error.Qwen4RoutedLayer;

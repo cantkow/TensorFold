@@ -11,6 +11,7 @@ pub fn Gpu(comptime M: type) type {
     const packed_moe = @import("metal_tfq6.zig");
     const Tfp6 = if (@hasDecl(core, "tfq5_store") and @hasDecl(core, "tfq6_format")) packed_moe.Experts(M) else void;
     const Exl3 = @import("metal_exl3.zig").Experts(M);
+    const Bf16 = @import("metal_bf16.zig").Kernels(M);
     const Projection = core.weight_only_metal_adapter(core.weight_only, M);
     const Activation = core.hc_activation_metal_adapter(core.hc_activation, M);
     const Pointwise = core.hc_pointwise_metal_adapter(core.hc_pointwise, M);
@@ -23,6 +24,10 @@ pub fn Gpu(comptime M: type) type {
         pub const Storage = B;
         pub const kind: @import("native_admission.zig").Backend = .metal;
         pub const projection_rows = core.weight_only.max_rows; // Ops.project slices longer calls
+        pub const MtpExperts = struct {
+            descs: M.Buffer,
+            ids: []M.objc.Id,
+        };
         experts: ?Routed = null,
         tfp6: ?Tfp6 = null,
         exl3: ?Exl3 = null,
@@ -30,6 +35,8 @@ pub fn Gpu(comptime M: type) type {
         c: *const cfg.Config,
         rounding: core.hc_pointwise.Rounding,
         projection: ?Projection.Kernels = null,
+        bf16: ?Bf16 = null,
+        argmax_out: ?M.Buffer = null,
         activation: ?Activation.Kernels = null,
         pointwise: ?Pointwise.Kernels = null,
         hc: ?Hc = null,
@@ -49,6 +56,8 @@ pub fn Gpu(comptime M: type) type {
             const projection_text = try Projection.source(a, body, @embedFile("../../../kernels/metal/core/weight_only.metal"), false);
             defer a.free(projection_text);
             out.projection = try Projection.Kernels.load(b.device, projection_text, false);
+            out.bf16 = try Bf16.load(b.device);
+            out.argmax_out = try b.allocate(4);
             const activation_text = try Activation.source(a, body, hc_body, @embedFile("../../../kernels/metal/core/hc_activation.metal"), false);
             defer a.free(activation_text);
             out.activation = try Activation.Kernels.load(b.device, activation_text, false);
@@ -119,8 +128,9 @@ pub fn Gpu(comptime M: type) type {
             if (g.exl3) |*e| e.deinit(g.backend);
             if (Routed != void) if (g.experts) |*e| e.deinit();
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
-            inline for (.{ "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+            inline for (.{ "lexical", "attention", "gdn", "hc", "pointwise", "activation", "bf16", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
             if (g.rope) |b| g.backend.release(b);
+            if (g.argmax_out) |b| g.backend.release(b);
             g.* = undefined;
         }
         pub fn close(g: *Self) !void {
@@ -160,7 +170,129 @@ pub fn Gpu(comptime M: type) type {
             var p = w.params;
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+            if (g.bf16) |*fast| if (Bf16.canHandle(p, x.offset)) {
+                fast.encode(try g.encoder(), p, x.buffer, x.offset, w.weight, y.buffer, y.offset, y.width, 0, true);
+                return;
+            };
             try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, y));
+        }
+        pub fn projectPair(g: *Self, w0: Model.Matrix, w1: Model.Matrix, x: Tensor, y0: Tensor, y1: Tensor) !bool {
+            const fast = if (g.bf16) |*f| f else return false;
+            var p0 = w0.params;
+            var p1 = w1.params;
+            p0.rows = @intCast(x.rows);
+            p1.rows = @intCast(x.rows);
+            if (!Bf16.canHandle(p0, x.offset) or !Bf16.canHandle(p1, x.offset)) return false;
+            if (y0.rows != x.rows or y0.width != w0.params.n or y1.rows != x.rows or y1.width != w1.params.n) return error.Qwen4ProjectionShape;
+            const enc = try g.encoder();
+            fast.encode(enc, p0, x.buffer, x.offset, w0.weight, y0.buffer, y0.offset, y0.width, 0, false);
+            fast.encode(enc, p1, x.buffer, x.offset, w1.weight, y1.buffer, y1.offset, y1.width, 0, false);
+            enc.barrier();
+            return true;
+        }
+        pub fn projectPacked(g: *Self, matrices: []const Model.Matrix, x: Tensor, out: Tensor) !bool {
+            const fast = if (g.bf16) |*f| f else return false;
+            if (x.rows == 0 or x.rows > projection_rows) return false;
+            var total_n: usize = 0;
+            for (matrices) |m| {
+                if (!Bf16.canHandle(m.params, x.offset) or m.params.k != @as(c_int, @intCast(x.width))) return false;
+                total_n += @intCast(m.params.n);
+            }
+            if (out.rows != x.rows or out.width != total_n) return error.Qwen4ProjectionShape;
+            const enc = try g.encoder();
+            var col: usize = 0;
+            for (matrices) |m| {
+                var p = m.params;
+                p.rows = @intCast(x.rows);
+                fast.encode(enc, p, x.buffer, x.offset, m.weight, out.buffer, out.offset, out.width, col, false);
+                col += @intCast(m.params.n);
+            }
+            enc.barrier();
+            return true;
+        }
+        pub fn hcFused(g: *Self, hc: Model.Hc, h: Tensor, normed: Tensor, low: Tensor, mixed: Tensor, inject_out: ?Tensor, eps: f32) !bool {
+            const fast = if (g.bf16) |*f| f else return false;
+            if (!hc.norm.prepared or h.rows == 0 or h.rows > projection_rows) return false;
+            if ((h.offset & 7) != 0 or (normed.offset & 7) != 0 or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
+            var down_p = hc.down.params;
+            down_p.rows = @intCast(h.rows);
+            var up_p = hc.up.params;
+            up_p.rows = @intCast(h.rows);
+            if (!Bf16.canHandle(down_p, normed.offset) or !Bf16.canHandle(up_p, low.offset)) return false;
+            var inj_p: core.weight_only.Params = undefined;
+            if (inject_out != null) {
+                const iw = hc.inject orelse return error.Qwen4InjectionMissing;
+                inj_p = iw.params;
+                inj_p.rows = @intCast(h.rows);
+                if (!Bf16.canHandle(inj_p, normed.offset)) return false;
+            }
+            const enc = try g.encoder();
+            fast.hcNormFused(enc, h.rows, g.c.hidden, g.c.streams, eps, h.buffer, h.offset, hc.norm.buffer, normed.buffer, normed.offset);
+            fast.encodeAct(enc, down_p, normed.buffer, normed.offset, hc.down.weight, low.buffer, low.offset, low.width, 0, 1, @intCast(g.c.streams), inject_out == null);
+            if (inject_out) |inj| {
+                fast.encodeAct(enc, inj_p, normed.buffer, normed.offset, hc.inject.?.weight, inj.buffer, inj.offset, inj.width, 0, 2, @intCast(g.c.streams), true);
+            }
+            fast.hcUpMix(enc, h.rows, g.c.hidden, low.width, g.c.streams, low.buffer, low.offset, hc.up.weight, normed.buffer, normed.offset, mixed.buffer, mixed.offset);
+            return true;
+        }
+        pub fn argmax(g: *Self, logits: Tensor) !u32 {
+            const fast = if (g.bf16) |*f| f else return error.Qwen4ProjectionShape;
+            const out_buf = g.argmax_out orelse return error.Qwen4ProjectionShape;
+            fast.argmax(try g.encoder(), logits.buffer, logits.offset, out_buf, logits.width);
+            try g.submit();
+            try g.backend.drain();
+            return std.mem.readInt(u32, out_buf.contents()[0..4], .little);
+        }
+        pub fn prepareMtpExperts(g: *Self, a: std.mem.Allocator, list: []const Model.Expert) !MtpExperts {
+            const Descs = @import("metal_bf16.zig").MtpExpertDesc;
+            const descs = try a.alloc(Descs, list.len);
+            defer a.free(descs);
+            const ids = try a.alloc(M.objc.Id, list.len * 3);
+            errdefer a.free(ids);
+            for (list, 0..) |e, i| {
+                descs[i] = .{
+                    .gate = e.gate.weight.gpuAddress(),
+                    .up = e.up.weight.gpuAddress(),
+                    .down = e.down.weight.gpuAddress(),
+                };
+                ids[3 * i + 0] = e.gate.weight.id;
+                ids[3 * i + 1] = e.up.weight.id;
+                ids[3 * i + 2] = e.down.weight.id;
+            }
+            const buf = try g.backend.upload(std.mem.sliceAsBytes(descs));
+            return .{ .descs = buf, .ids = ids };
+        }
+        pub fn deinitMtpExperts(g: *Self, a: std.mem.Allocator, m: MtpExperts) void {
+            g.backend.release(m.descs);
+            a.free(m.ids);
+        }
+        pub fn mtpExperts(g: *Self, m: *const MtpExperts, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, y: Tensor) !void {
+            const fast = if (g.bf16) |*f| f else return error.Qwen4RoutedLayer;
+            fast.mtpMoe(
+                try g.encoder(),
+                g.c.hidden,
+                g.c.intermediate,
+                g.c.experts,
+                g.c.top_k,
+                m.descs,
+                m.ids,
+                x.buffer,
+                x.offset,
+                logits.buffer,
+                logits.offset,
+                shared_gate.buffer,
+                shared_gate.offset,
+                shared.buffer,
+                shared.offset,
+                picks.buffer,
+                picks.offset,
+                weights.buffer,
+                weights.offset,
+                acts.buffer,
+                acts.offset,
+                y.buffer,
+                y.offset,
+            );
         }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
             if (!n.prepared) return error.Qwen4NormNotPrepared;

@@ -24,6 +24,18 @@ pub fn Placed(comptime B: type) type {
             biases: B.Buffer,
             params: wo.Params,
         };
+        const CachedPle = struct {
+            shards: [][]const u8,
+            rows_per_shard: usize,
+            cols: usize,
+            is_bf16: bool,
+            scale: f32,
+        };
+        const CachedEmbed = struct {
+            bytes: []const u8,
+            rows: usize,
+            cols: usize,
+        };
         a: std.mem.Allocator,
         storage: std.heap.ArenaAllocator,
         backend: *B,
@@ -31,6 +43,8 @@ pub fn Placed(comptime B: type) type {
         c: *const cfg.Config,
         matrices: std.StringHashMapUnmanaged(Matrix) = .empty,
         vectors: std.StringHashMapUnmanaged(B.Buffer) = .empty,
+        ple_cache: std.StringHashMapUnmanaged(CachedPle) = .empty,
+        embed_cache: std.StringHashMapUnmanaged(CachedEmbed) = .empty,
         allocations: std.ArrayList(B.Buffer) = .empty,
         dummy: B.Buffer = undefined,
         bytes: u64 = 0,
@@ -202,27 +216,47 @@ pub fn Placed(comptime B: type) type {
         /// The checkpoint's row is a lookup, not a projection: only the selected row is decoded and staged.
         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
             if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
-                const first = try self.tensor(name, "shard_0.weight");
-                if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
-                const shard_id = id / first.shape[0];
-                if (shard_id >= self.c.ngram_parts) return error.Qwen4LookupShape;
-                var buf: [96]u8 = undefined;
-                const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{shard_id}));
-                if (part.rank != 2 or part.shape[0] != first.shape[0] or part.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
-                const width = try std.math.mul(usize, out.len, part.dtype.size());
-                const start = try std.math.mul(usize, id % first.shape[0], width);
-                if (start > part.bytes.len or width > part.bytes.len - start) return error.Qwen4MoeTableShardShape;
-                const row = part.bytes[start..][0..width];
-                if (self.reader.stats.packed_ple == .bf16) {
-                    if (part.dtype != .bf16) return error.Qwen4MoeTableShardShape;
+                const cached = self.ple_cache.get(name) orelse blk: {
+                    const first = try self.tensor(name, "shard_0.weight");
+                    if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
+                    const is_bf16 = self.reader.stats.packed_ple == .bf16;
+                    const scale: f32 = if (is_bf16) 1 else scalar(try self.tensor(name, "weight_scale"), 0);
+                    if (!is_bf16 and (!std.math.isFinite(scale) or scale <= 0)) return error.Qwen4ScaleStorage;
+                    const mem = self.storage.allocator();
+                    const shards = try mem.alloc([]const u8, self.c.ngram_parts);
+                    var buf: [96]u8 = undefined;
+                    for (0..self.c.ngram_parts) |s| {
+                        const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{s}));
+                        if (part.rank != 2 or part.shape[0] != first.shape[0] or part.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
+                        if (is_bf16 and part.dtype != .bf16) return error.Qwen4MoeTableShardShape;
+                        if (!is_bf16 and part.dtype != .f8_e4m3) return error.Qwen4MoeTableShardShape;
+                        shards[s] = part.bytes;
+                    }
+                    const entry: CachedPle = .{ .shards = shards, .rows_per_shard = first.shape[0], .cols = first.shape[1], .is_bf16 = is_bf16, .scale = scale };
+                    try self.ple_cache.put(mem, try mem.dupe(u8, name), entry);
+                    break :blk entry;
+                };
+                if (cached.cols != out.len) return error.Qwen4MoeTableShardShape;
+                const shard_id = id / cached.rows_per_shard;
+                if (shard_id >= cached.shards.len) return error.Qwen4LookupShape;
+                const esz: usize = if (cached.is_bf16) 2 else 1;
+                const width = try std.math.mul(usize, out.len, esz);
+                const start = try std.math.mul(usize, id % cached.rows_per_shard, width);
+                const bytes = cached.shards[shard_id];
+                if (start > bytes.len or width > bytes.len - start) return error.Qwen4MoeTableShardShape;
+                const row = bytes[start..][0..width];
+                if (cached.is_bf16) {
                     for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
                     return;
                 }
-                if (part.dtype != .f8_e4m3) return error.Qwen4MoeTableShardShape;
-                const scale = scalar(try self.tensor(name, "weight_scale"), 0);
-                if (!std.math.isFinite(scale) or scale <= 0) return error.Qwen4ScaleStorage;
                 for (out, row) |*v, code|
-                    v.* = quant.convert.bf16(@as(f32, @floatCast(quant.fp8.e4m3(code))) * scale);
+                    v.* = quant.convert.bf16(@as(f32, @floatCast(quant.fp8.e4m3(code))) * cached.scale);
+                return;
+            }
+            if (self.embed_cache.get(name)) |cached| {
+                if (id >= cached.rows) return error.TokenOutOfRange;
+                if (out.len != cached.cols) return error.Qwen4LookupShape;
+                for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, cached.bytes[2 * (id * cached.cols + i) ..][0..2], .little);
                 return;
             }
             const w = try self.tensor(name, "weight");
@@ -239,6 +273,8 @@ pub fn Placed(comptime B: type) type {
             if (width != stored_width) return error.Qwen4LookupShape;
             if (recipe.format == .bf16) {
                 if (w.rank != 2 or w.shape[1] != width) return error.Qwen4LookupShape;
+                const mem = self.storage.allocator();
+                try self.embed_cache.put(mem, try mem.dupe(u8, name), .{ .bytes = w.bytes, .rows = w.shape[0], .cols = width });
                 for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, w.bytes[2 * (id * width + i) ..][0..2], .little);
                 return;
             }
