@@ -350,6 +350,81 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     }
 }
 
+// 1b. Fused rows=1 top-k router + gate/up input rotation: eliminates the 1-TG route dispatch and 1 barrier per layer.
+[[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_moe_exl3_route_rot_gu_r1(
+    const device bfloat* logits [[buffer(0)]],
+    const device ushort* x [[buffer(1)]],
+    const device Qwen4Exl3Expert* desc_g [[buffer(2)]],
+    const device Qwen4Exl3Expert* desc_u [[buffer(3)]],
+    device int* picks [[buffer(4)]],
+    device bfloat* weights [[buffer(5)]],
+    device half* x_rot_g [[buffer(6)]],
+    device half* x_rot_u [[buffer(7)]],
+    constant Qwen4Exl3Args& a [[buffer(8)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    const uint slot = tg.y;
+    if (slot >= a.top_k || a.top_k == 0u || a.top_k > 16u || a.num_experts > 256u || a.num_experts < a.top_k) return;
+    threadgroup int picked;
+    if (sg == 0u) {
+        float lv[8];
+        bool alive[8];
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint idx = lane + j * 32u;
+            alive[j] = idx < a.num_experts;
+            lv[j] = alive[j] ? float(logits[idx]) : -INFINITY;
+        }
+        int out_ids[16];
+        float out_vals[16];
+        const bool write_route = (tg.x == 0u && slot == 0u);
+        const uint rounds = write_route ? a.top_k : (slot + 1u);
+        for (uint k = 0u; k < rounds; ++k) {
+            float best_v = -INFINITY;
+            int best_id = -1;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                if (!alive[j]) continue;
+                const int id = int(lane + j * 32u);
+                if (q4_route_better(lv[j], id, best_v, best_id)) { best_v = lv[j]; best_id = id; }
+            }
+            #pragma unroll
+            for (ushort off = 16u; off > 0u; off >>= 1) {
+                const float ov = simd_shuffle_xor(best_v, off);
+                const int oid = simd_shuffle_xor(best_id, off);
+                if (q4_route_better(ov, oid, best_v, best_id)) { best_v = ov; best_id = oid; }
+            }
+            out_ids[k] = best_id;
+            out_vals[k] = best_v;
+            if (best_id >= 0 && (uint(best_id) & 31u) == lane) alive[uint(best_id) >> 5] = false;
+        }
+        if (lane == 0u) {
+            picked = out_ids[slot];
+            if (write_route) {
+                const float hi = out_vals[0];
+                float sum = 0.0f;
+                for (uint k = 0u; k < a.top_k; ++k) { out_vals[k] = precise::exp(out_vals[k] - hi); sum += out_vals[k]; }
+                for (uint k = 0u; k < a.top_k; ++k) { picks[k] = out_ids[k]; weights[k] = bfloat(out_vals[k] / sum); }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int expert_i = picked;
+    if (expert_i < 0 || uint(expert_i) >= a.num_experts) return;
+    const uint base = tg.x * 128u;
+    const device Qwen4Exl3Expert* d = (sg == 0u ? desc_g : desc_u) + uint(expert_i);
+    device half* dst = (sg == 0u ? x_rot_g : x_rot_u) + ulong(slot) * a.hidden;
+    float v[4];
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint k = base + lane + 32u * j;
+        v[j] = as_type<float>(uint(x[k]) << 16) * q4_exl3_scale(d->su, k, d->su_signs);
+    }
+    q4_exl3_hadamard(v, lane);
+    for (uint j = 0u; j < 4u; ++j) dst[base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
+}
+
 // 2. Unified gate + up EXL3 matmul (tg.z = 0 gate, tg.z = 1 up), 8-simdgroup K-split, zero-LUT decode.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_moe_exl3_gu_matmul(
     const device half* x_rot_g [[buffer(0)]],

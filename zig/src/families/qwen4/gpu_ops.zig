@@ -25,6 +25,7 @@ pub fn Ops(comptime G: type) type {
         profile: ?*Profile = null,
         part: Group = .hc_attention,
         pre_norm: ?struct { layer: usize, boundary: graph.Boundary, rows: usize } = null,
+        layers_done: usize = 0,
         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
             const sink = o.trace orelse return;
             var buffer: [192]u8 = undefined;
@@ -429,6 +430,10 @@ pub fn Ops(comptime G: type) type {
             const live = o.hidden orelse return error.Qwen4ResidualMissing;
             if (h.offset != live.offset or h.width != live.width or h.rows != live.rows) return error.Qwen4ResidualMoved;
             try o.scratch.rewind(o.layer_mark);
+            o.layers_done += 1;
+            if (comptime @hasDecl(G, "flush")) {
+                if (o.profile == null and o.trace == null and (o.layers_done == 4 or o.layers_done == 16)) try o.gpu.flush();
+            }
         }
     };
 }

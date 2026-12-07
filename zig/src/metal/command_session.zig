@@ -29,8 +29,13 @@ pub fn Session(comptime M: type) type {
         pub fn encoder(s: *Self) !M.ComputeEncoder {
             if (s.failed) return error.MetalDeviceFailed;
             const cb = s.active orelse return error.MetalCommandMissing;
-            if (s.encoding == null) s.encoding = cb.compute(.serial);
+            if (s.encoding == null) s.encoding = cb.compute(.concurrent);
             return s.encoding.?;
+        }
+        /// Non-blocking mid-pass split: commits work encoded so far and opens the next buffer so CPU/GPU overlap.
+        pub fn flush(s: *Self) !void {
+            try s.submit();
+            try s.begin();
         }
         /// Transfer the retained command buffer after list admission; failures remain owned.
         pub fn submit(s: *Self) !void {

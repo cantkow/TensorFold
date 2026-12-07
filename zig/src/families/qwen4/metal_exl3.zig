@@ -200,6 +200,7 @@ pub fn Experts(comptime M: type) type {
         a: std.mem.Allocator,
         route: M.Pipeline,
         rot_gu_in: M.Pipeline,
+        route_rot_gu_r1: M.Pipeline,
         gu_matmul: M.Pipeline,
         swiglu_rot_in: M.Pipeline,
         down_matmul: M.Pipeline,
@@ -220,6 +221,8 @@ pub fn Experts(comptime M: type) type {
             errdefer route.deinit();
             const rot_gu_in = try M.Pipeline.init(device, elib, "qwen4_moe_exl3_rot_gu_in", false);
             errdefer rot_gu_in.deinit();
+            const route_rot_gu_r1 = try M.Pipeline.init(device, elib, "qwen4_moe_exl3_route_rot_gu_r1", false);
+            errdefer route_rot_gu_r1.deinit();
             const gu_matmul = try M.Pipeline.init(device, elib, "qwen4_moe_exl3_gu_matmul", false);
             errdefer gu_matmul.deinit();
             const swiglu_rot_in = try M.Pipeline.init(device, elib, "qwen4_moe_exl3_swiglu_rot_in", false);
@@ -237,6 +240,7 @@ pub fn Experts(comptime M: type) type {
                 .a = a,
                 .route = route,
                 .rot_gu_in = rot_gu_in,
+                .route_rot_gu_r1 = route_rot_gu_r1,
                 .gu_matmul = gu_matmul,
                 .swiglu_rot_in = swiglu_rot_in,
                 .down_matmul = down_matmul,
@@ -375,6 +379,7 @@ pub fn Experts(comptime M: type) type {
             s.down_matmul.deinit();
             s.swiglu_rot_in.deinit();
             s.gu_matmul.deinit();
+            s.route_rot_gu_r1.deinit();
             s.rot_gu_in.deinit();
             s.route.deinit();
         }
@@ -392,6 +397,31 @@ pub fn Experts(comptime M: type) type {
             const buckets = act_bytes + @max(stage1, stage2);
             const bpairs = buckets + align16(pairs * 16);
             return .{ .act = 0, .xrg = xrg, .xru = xru, .sg = sg, .su = su, .sd = act_bytes, .buckets = buckets, .bpairs = bpairs, .bcount = bpairs + align16(pairs * 4) };
+        }
+
+        pub fn encodeRouteAndPreMatmul(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, x: anytype, logits: anytype, picks: anytype, weights: anytype) void {
+            if (x.rows == 1 and g.c.experts <= 256) {
+                const pairs = g.c.top_k;
+                const off = scratchOffsets(pairs, g.c.hidden, g.c.intermediate);
+                const l = s.layers.items[layer];
+                const args: Args = .{ .rows = 1, .hidden = @intCast(g.c.hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(g.c.intermediate), .has_shared = 1 };
+                enc.useResource(l.slab, M.ResourceUsage.read);
+                enc.setPipeline(s.route_rot_gu_r1);
+                enc.setBuffer(logits.buffer, logits.offset, 0);
+                enc.setBuffer(x.buffer, x.offset, 1);
+                enc.setBuffer(l.gate, 0, 2);
+                enc.setBuffer(l.up, 0, 3);
+                enc.setBuffer(picks.buffer, picks.offset, 4);
+                enc.setBuffer(weights.buffer, weights.offset, 5);
+                enc.setBuffer(s.scratch, off.xrg, 6);
+                enc.setBuffer(s.scratch, off.xru, 7);
+                enc.setBytes(std.mem.asBytes(&args), 8);
+                enc.dispatchGroups(.{ .width = g.c.hidden / 128, .height = pairs, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
+                enc.barrier();
+                return;
+            }
+            s.encodeRoute(enc, g, x.rows, logits, picks, weights, true);
+            s.encodePreMatmul(enc, g, layer, x, picks, true);
         }
 
         pub fn encodeRoute(s: *const Self, enc: M.ComputeEncoder, g: anytype, rows: usize, logits: anytype, picks: anytype, weights: anytype, with_barrier: bool) void {
@@ -563,8 +593,7 @@ pub fn Experts(comptime M: type) type {
             _ = try checked(picks, rows, g.c.top_k, .i32);
             _ = try checked(weights, rows, g.c.top_k, .bf16);
             const enc = try g.backend.commands.?.encoder();
-            s.encodeRoute(enc, g, rows, logits, picks, weights, true);
-            s.encodePreMatmul(enc, g, layer, x, picks, true);
+            s.encodeRouteAndPreMatmul(enc, g, layer, x, logits, picks, weights);
             s.encodeMatmulsAndCombine(enc, g, layer, rows, shared_gate, shared, picks, weights, y);
         }
     };

@@ -160,8 +160,7 @@ pub fn Gpu(comptime M: type) type {
             const enc = try g.encoder();
             fast.encode(enc, rp, x.buffer, x.offset, router_w.weight, logits.buffer, logits.offset, logits.width, 0, false);
             fast.encode(enc, srp, x.buffer, x.offset, shared_router_w.weight, shared_gate.buffer, shared_gate.offset, shared_gate.width, 0, true);
-            ex.encodeRoute(enc, g, x.rows, logits, picks, weights, true);
-            ex.encodePreMatmul(enc, g, layer, x, picks, true);
+            ex.encodeRouteAndPreMatmul(enc, g, layer, x, logits, picks, weights);
             fast.encode(enc, gp, x.buffer, x.offset, dense.gate.weight, shared_g.buffer, shared_g.offset, shared_g.width, 0, false);
             fast.encode(enc, up, x.buffer, x.offset, dense.up.weight, shared_u.buffer, shared_u.offset, shared_u.width, 0, false);
             ex.encodeGu(enc, g, layer, x.rows, picks, true);
@@ -194,6 +193,9 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn submit(g: *Self) !void {
             try g.backend.commands.?.submit();
+        }
+        pub fn flush(g: *Self) !void {
+            try g.backend.commands.?.flush();
         }
         pub fn discard(g: *Self) void {
             g.backend.commands.?.discard();
