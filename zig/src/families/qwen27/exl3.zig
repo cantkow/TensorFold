@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const core = @import("core");
 const cp = core.checkpoint_metal;
 const proj = core.exl3_projection;
+const nax_mod = core.exl3_nax;
 const format = core.exl3_format;
 const markers = core.exl3_load.markers;
 const profile = core.gpu_profile;
@@ -18,8 +19,19 @@ pub const Bf16Mat = struct {
     k: u32,
 };
 
+pub const NaxRepack = struct {
+    kind: nax_mod.FastKind,
+    buf: mtl.Buffer,
+    offset: usize,
+};
+
+pub const Exl3Entry = struct {
+    mat: proj.Matrix,
+    nax: ?NaxRepack = null,
+};
+
 pub const Exl3Mat = union(enum) {
-    exl3: proj.Matrix,
+    exl3: Exl3Entry,
     bf16: Bf16Mat,
 };
 
@@ -83,6 +95,7 @@ const scratch_bytes: usize = 64 << 20;
 
 pub const Gpu = struct {
     pipes: proj.Pipelines,
+    nax: ?nax_mod.Pipelines,
     bf16_proj: mtl.Pipeline,
     scratch: mtl.Buffer,
 
@@ -90,6 +103,8 @@ pub const Gpu = struct {
         var pipes = try proj.Pipelines.load(device);
         errdefer pipes.deinit();
         pipes.gpu_cores = if (device.tensorUnits()) 80 else 32;
+        var nax: ?nax_mod.Pipelines = if (device.tensorUnits()) nax_mod.Pipelines.load(device) catch null else null;
+        errdefer if (nax) |*p| p.deinit();
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const lib = try mtl.Library.fromSource(device, bf16_proj_source, mtl.CompileOptions.mlx());
@@ -97,12 +112,13 @@ pub const Gpu = struct {
         const bf16_proj = try mtl.Pipeline.init(device, lib, "q27_exl3_bf16_proj", false);
         errdefer bf16_proj.deinit();
         const scratch = try device.buffer(scratch_bytes, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
-        return .{ .pipes = pipes, .bf16_proj = bf16_proj, .scratch = scratch };
+        return .{ .pipes = pipes, .nax = nax, .bf16_proj = bf16_proj, .scratch = scratch };
     }
 
     pub fn deinit(g: *Gpu) void {
         g.scratch.deinit();
         g.bf16_proj.deinit();
+        if (g.nax) |*p| p.deinit();
         g.pipes.deinit();
     }
 
@@ -110,11 +126,69 @@ pub const Gpu = struct {
         try list.appendSlice(a, &.{ g.pipes.lut, g.scratch });
     }
 
+    /// Repacks EXL3 trellis matrices into K-contiguous Metal 4 NAX slabs once at load time.
+    pub fn repackWeights(g: *const Gpu, a: std.mem.Allocator, device: mtl.Device, w: *wts.Weights) !void {
+        const np = if (g.nax) |*p| p else return;
+        const slab_cap: usize = 1 << 30;
+        const Item = struct { entry: *Exl3Entry, kind: nax_mod.FastKind, bytes: usize };
+        var items: std.ArrayList(Item) = .empty;
+        defer items.deinit(a);
+        for (w.exl3_runs.items) |runs| {
+            for (runs) |*run| switch (run.mat) {
+                .exl3 => |*em| {
+                    const m = em.mat;
+                    if (m.k % 128 != 0 or m.n % 32 != 0) continue;
+                    const kind = nax_mod.FastKind.from(m.codebook, m.width.halves) orelse continue;
+                    const bytes = (m.k / 16) * (m.n / 16) * @as(usize, m.width.halves) * 16;
+                    try items.append(a, .{ .entry = em, .kind = kind, .bytes = bytes });
+                },
+                .bf16 => {},
+            };
+        }
+        if (items.items.len == 0) return;
+        var idx: usize = 0;
+        var slabs: usize = 0;
+        while (idx < items.items.len) {
+            var end = idx;
+            var total: usize = 0;
+            while (end < items.items.len) : (end += 1) {
+                const off = std.mem.alignForward(usize, total, 256);
+                if (end > idx and off + items.items[end].bytes > slab_cap) break;
+                total = off + items.items[end].bytes;
+            }
+            const buf = try device.buffer(total, mtl.ResourceOptions.private | mtl.ResourceOptions.untracked);
+            try ownBuffer(a, &w.owned, buf);
+            slabs += 1;
+            var cursor: usize = 0;
+            for (items.items[idx..end]) |it| {
+                const off = std.mem.alignForward(usize, cursor, 256);
+                it.entry.nax = .{ .kind = it.kind, .buf = buf, .offset = off };
+                cursor = off + it.bytes;
+            }
+            idx = end;
+        }
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const q = try device.queue();
+        defer q.deinit();
+        const cb = q.commandBuffer();
+        const enc = cb.compute(.concurrent);
+        for (items.items) |it| {
+            const nr = it.entry.nax.?;
+            try np.encodeRepack(enc, it.entry.mat, nr.buf, nr.offset);
+        }
+        enc.end();
+        cb.commit();
+        cb.wait();
+        if (cb.status() != .completed) return error.MetalRepackFailed;
+        std.log.info("qwen27: repacked {d} EXL3 matrices into {d} Metal 4 NAX slabs", .{ items.items.len, slabs });
+    }
+
     pub fn encode(g: *const Gpu, profiler: ?*profile.Trace, e: mtl.ComputeEncoder, lin: Exl3Linear, x: projection.Ref, y: projection.Ref, rows: u32) !void {
         if (lin.runs.len == 0 or rows == 0) return error.BadCoreProjectionRows;
         var span = profile.begin(profiler, e, .dense);
         const first_bits: u8 = switch (lin.runs[0].mat) {
-            .exl3 => |m| @intCast(m.width.halves / 2),
+            .exl3 => |em| @intCast(em.mat.width.halves / 2),
             .bf16 => 16,
         };
         span.shape = .{ .n = lin.n, .k = lin.k, .sk = 1, .bits = first_bits };
@@ -122,7 +196,8 @@ pub const Gpu = struct {
         const enc = span.encoder;
         for (lin.runs) |run| {
             switch (run.mat) {
-                .exl3 => |mat| {
+                .exl3 => |em| {
+                    const mat = em.mat;
                     const per_row = mat.k * 2 + mat.n * 4 + 16;
                     const max_r: u32 = @intCast(@max(@as(usize, 1), g.scratch.length() / per_row));
                     var done: u32 = 0;
@@ -131,7 +206,13 @@ pub const Gpu = struct {
                         const xv = proj.View{ .buffer = x.buffer, .offset = x.offset + @as(usize, done) * lin.k * 2 };
                         const yv = proj.View{ .buffer = y.buffer, .offset = y.offset + (@as(usize, done) * lin.n + run.first) * 2 };
                         const sv = proj.View{ .buffer = g.scratch, .offset = 0 };
-                        try proj.encode(&g.pipes, enc, mat, xv, yv, sv, .{ .count = take, .x_stride = lin.k, .y_stride = lin.n, .output = .bf16 });
+                        const r = proj.Rows{ .count = take, .x_stride = lin.k, .y_stride = lin.n, .output = .bf16 };
+                        if (g.nax) |*np| if (em.nax) |nr| {
+                            try np.encode(&g.pipes, enc, mat, nr.kind, nr.buf, nr.offset, xv, yv, sv, r);
+                            done += take;
+                            continue;
+                        };
+                        try proj.encode(&g.pipes, enc, mat, xv, yv, sv, r);
                         done += take;
                     }
                 },
@@ -281,7 +362,7 @@ fn loadMat(a: std.mem.Allocator, device: mtl.Device, ck: *const cp.Checkpoint, s
             .svh_format = if (su_packed) .packed_signs else .f16,
         };
         try mat.validate();
-        return .{ .exl3 = mat };
+        return .{ .exl3 = .{ .mat = mat } };
     }
     const wname = try std.mem.concat(ta, u8, &.{ module, ".weight" });
     const resident = ck.tensors.contains(wname);

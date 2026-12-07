@@ -187,6 +187,7 @@ pub const Model = struct {
         const pipelines = timing.span(.weight_pipelines);
         m.kernels = .{ .allocator = a, .device = m.device, .raw_tiles = !m.device.tensorUnits(), .long_prompt = quant.longPrompt(std.mem.span(m.device.name()), m.device.tensorUnits()), .sn = if (shard.local.looped) core.sensenova_loop.linear_gpu.LinearGpu.init(a, m.device) else null, .sn_xs128_mode = shard.local.looped and ws.head.kind == .awq, .exl3 = if (comptime @hasDecl(core, "exl3_projection")) (if (shard.local.exl3) try @import("exl3.zig").Gpu.init(m.device) else null) else null };
         errdefer m.kernels.deinit();
+        if (comptime @hasDecl(core, "exl3_projection")) if (m.kernels.exl3) |*ex| try ex.repackWeights(a, m.device, &m.weights);
         if (m.kernels.sn) |*sn| try sn.reserve(@import("gpu_frame.zig").max_rows, ws.head.kind == .awq);
         m.glue = try glue.Kernels.init(m.device);
         errdefer m.glue.deinit();

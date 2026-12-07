@@ -160,6 +160,7 @@ pub const Pipelines = struct {
         exl3.bind(e, scratch, 5);
         exl3.bind(e, scratch, 6);
         e.dispatchGroups(mtl.Size.of(m.k / 128, r.count, 1), mtl.Size.of(32, 1, 1));
+        e.barrier();
 
         // Stage 2: Metal 4 NAX K-contiguous matmul (m8 for <=8 rows, m16 for 9..16, prefill for >16).
         const kp = &self.kinds[@backingInt(kind)];
@@ -186,6 +187,7 @@ pub const Pipelines = struct {
             e.setValue(na, 3);
             e.dispatchGroups(mtl.Size.of(m.n / 32, (r.count + 31) / 32, 1), mtl.Size.of(128, 1, 1));
         }
+        e.barrier();
 
         // Stage 3: rotate_out (same exact kernel as exl3_projection).
         e.setPipeline(base.rotate_out);
@@ -198,5 +200,6 @@ pub const Pipelines = struct {
         exl3.bind(e, scratch, 6);
         exl3.bind(e, scratch, 7);
         e.dispatchGroups(mtl.Size.of(m.n / 128, r.count, 1), mtl.Size.of(32, 1, 1));
+        e.barrier();
     }
 };
