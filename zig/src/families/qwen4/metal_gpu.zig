@@ -168,6 +168,27 @@ pub fn Gpu(comptime M: type) type {
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
             try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, y));
         }
+        pub fn projectPack(g: *Self, x: Tensor, matrices: []const Model.Matrix, out: Tensor) !bool {
+            if (x.rows > projection_rows) return false;
+            const xv = try view(Projection.View, x);
+            for (matrices) |m| {
+                var p = m.params;
+                p.rows = @intCast(x.rows);
+                if (!Projection.Kernels.canFastBf16(p, xv, raw(Projection.View, m.weight))) return false;
+            }
+            const enc = try g.encoder();
+            const ov = try view(Projection.View, out);
+            const stride: u32 = @intCast(out.width);
+            var col: u32 = 0;
+            for (matrices) |m| {
+                var p = m.params;
+                p.rows = @intCast(x.rows);
+                try g.projection.?.encodeOpt(enc, p, xv, raw(Projection.View, m.weight), raw(Projection.View, m.scales), raw(Projection.View, m.biases), ov, stride, col, false);
+                col += @intCast(m.params.n);
+            }
+            enc.barrier();
+            return true;
+        }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
             if (!n.prepared) return error.Qwen4NormNotPrepared;
             const p: @import("hc_layout.zig").Call = .{ .rows = x.rows, .eps = eps };

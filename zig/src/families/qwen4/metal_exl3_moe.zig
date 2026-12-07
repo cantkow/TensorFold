@@ -395,11 +395,6 @@ pub fn Experts(comptime M: type) type {
                 .has_shared = 1,
             };
             const enc = try g.backend.commands.?.encoder();
-            enc.setPipeline(s.route);
-            inline for (.{ logits, picks, weights }, 0..) |t, i| enc.setBuffer(t.buffer, t.offset, i);
-            enc.setBytes(std.mem.asBytes(&route), 3);
-            enc.dispatchThreads(.{ .width = rows }, .{ .width = 1 });
-            enc.barrier();
             switch (s.layers.items[layer]) {
                 .exl3_slab => |sl| {
                     if (rows > s.max_rows) return error.Qwen4BatchRows;
@@ -412,6 +407,7 @@ pub fn Experts(comptime M: type) type {
                     const sums_d: V = .{ .buffer = sc_buf, .offset = 0, .len = sc.sums_base };
                     const sums_g: V = .{ .buffer = sc_buf, .offset = sc.sums_base, .len = sc.sums_each };
                     const sums_u: V = .{ .buffer = sc_buf, .offset = sc.sums_base + sc.sums_each, .len = sc.sums_each };
+                    me.encodeRoute(enc, args, .{ .buffer = logits.buffer, .offset = logits.offset }, .{ .buffer = picks.buffer, .offset = picks.offset }, .{ .buffer = weights.buffer, .offset = weights.offset });
                     enc.useResource(sl.slab, M.ResourceUsage.read);
                     me.encodeRotGuIn(enc, args, .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = sl.gate }, .{ .buffer = sl.up }, .{ .buffer = picks.buffer, .offset = picks.offset }, x_rot_g, x_rot_u);
                     me.encodeGuMatmul(enc, args, x_rot_g, x_rot_u, .{ .buffer = sl.gate }, .{ .buffer = sl.up }, .{ .buffer = picks.buffer, .offset = picks.offset }, sums_g, sums_u);
@@ -420,6 +416,11 @@ pub fn Experts(comptime M: type) type {
                     me.encodeRotOutCombine(enc, args, sums_d, .{ .buffer = sl.down }, .{ .buffer = picks.buffer, .offset = picks.offset }, .{ .buffer = weights.buffer, .offset = weights.offset }, .{ .buffer = shared.buffer, .offset = shared.offset }, .{ .buffer = shared_gate.buffer, .offset = shared_gate.offset }, .{ .buffer = y.buffer, .offset = y.offset });
                 },
                 .bf16_stacked => |st_exp| {
+                    enc.setPipeline(s.route);
+                    inline for (.{ logits, picks, weights }, 0..) |t, i| enc.setBuffer(t.buffer, t.offset, i);
+                    enc.setBytes(std.mem.asBytes(&route), 3);
+                    enc.dispatchThreads(.{ .width = rows }, .{ .width = 1 });
+                    enc.barrier();
                     const mk = &(s.moe_bf16 orelse return error.Qwen4RoutedLayer);
                     mk.encodeBf16GateUpSwiglu(enc, args, .{ .buffer = x.buffer, .offset = x.offset, .len = try x.bytes() }, .{ .buffer = st_exp.gate_up, .len = st_exp.gate_up.length() }, .{ .buffer = picks.buffer, .offset = picks.offset, .len = try picks.bytes() }, .{ .buffer = acts.buffer, .offset = acts.offset, .len = try acts.bytes() });
                     mk.encodeBf16Down(enc, args, .{ .buffer = acts.buffer, .offset = acts.offset, .len = try acts.bytes() }, .{ .buffer = st_exp.down, .len = st_exp.down.length() }, .{ .buffer = picks.buffer, .offset = picks.offset, .len = try picks.bytes() }, .{ .buffer = expert_out.buffer, .offset = expert_out.offset, .len = try expert_out.bytes() });

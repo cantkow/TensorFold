@@ -9,6 +9,7 @@ pub fn Kernels(comptime M: type) type {
     return struct {
         const Self = @This();
         pub const View = struct { buffer: M.Buffer, offset: usize = 0, len: usize = 0 };
+        route: M.Pipeline,
         rot_gu_in: M.Pipeline,
         gu_matmul: M.Pipeline,
         swiglu_rot_in: M.Pipeline,
@@ -20,6 +21,8 @@ pub fn Kernels(comptime M: type) type {
             defer pool.pop();
             const lib = try M.Library.fromSource(device, source, M.CompileOptions.mlx());
             defer lib.deinit();
+            const route = try M.Pipeline.init(device, lib, "qwen4_moe_exl3_route", false);
+            errdefer route.deinit();
             const rot_gu_in = try M.Pipeline.init(device, lib, "qwen4_moe_exl3_rot_gu_in", false);
             errdefer rot_gu_in.deinit();
             const gu_matmul = try M.Pipeline.init(device, lib, "qwen4_moe_exl3_gu_matmul", false);
@@ -30,12 +33,17 @@ pub fn Kernels(comptime M: type) type {
             errdefer down_matmul.deinit();
             const rot_out_combine = try M.Pipeline.init(device, lib, "qwen4_moe_exl3_rot_out_combine", false);
             errdefer rot_out_combine.deinit();
-            if (gu_matmul.simdWidth() != 32 or gu_matmul.maxThreads() < 128) return error.Qwen4MoeThreads;
-            for ([_]M.Pipeline{ rot_gu_in, swiglu_rot_in, down_matmul }) |p| {
+            for ([_]M.Pipeline{ gu_matmul, down_matmul }) |p| {
+                if (p.simdWidth() != 32 or p.maxThreads() < 128) return error.Qwen4MoeThreads;
+            }
+            for ([_]M.Pipeline{ rot_gu_in, swiglu_rot_in }) |p| {
                 if (p.simdWidth() != 32 or p.maxThreads() < 64) return error.Qwen4MoeThreads;
             }
-            if (rot_out_combine.simdWidth() != 32 or rot_out_combine.maxThreads() < 32) return error.Qwen4MoeThreads;
+            for ([_]M.Pipeline{ route, rot_out_combine }) |p| {
+                if (p.simdWidth() != 32 or p.maxThreads() < 32) return error.Qwen4MoeThreads;
+            }
             return .{
+                .route = route,
                 .rot_gu_in = rot_gu_in,
                 .gu_matmul = gu_matmul,
                 .swiglu_rot_in = swiglu_rot_in,
@@ -50,11 +58,22 @@ pub fn Kernels(comptime M: type) type {
             k.swiglu_rot_in.deinit();
             k.gu_matmul.deinit();
             k.rot_gu_in.deinit();
+            k.route.deinit();
             k.* = undefined;
         }
 
         fn bind(e: M.ComputeEncoder, v: View, slot: usize) void {
             e.setBuffer(v.buffer, v.offset, slot);
+        }
+
+        pub fn encodeRoute(k: *const Self, e: M.ComputeEncoder, a: Args, logits: View, picks: View, weights: View) void {
+            e.setPipeline(k.route);
+            bind(e, logits, 0);
+            bind(e, picks, 1);
+            bind(e, weights, 2);
+            e.setBytes(std.mem.asBytes(&a), 3);
+            e.dispatchGroups(.{ .width = a.rows, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+            e.barrier();
         }
 
         pub fn encodeRotGuIn(
@@ -145,7 +164,7 @@ pub fn Kernels(comptime M: type) type {
             bind(e, picks, 2);
             bind(e, sums_d, 3);
             e.setBytes(std.mem.asBytes(&a), 4);
-            e.dispatchGroups(.{ .width = a.hidden / 32, .height = a.rows * a.top_k, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
+            e.dispatchGroups(.{ .width = a.hidden / 32, .height = a.rows * a.top_k, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             e.barrier();
         }
 

@@ -179,6 +179,9 @@ pub fn Ops(comptime G: type) type {
             var width: usize = 0;
             for (matrices) |m| width = try std.math.add(usize, width, @intCast(m.params.n));
             const out = try o.take(x.rows, width);
+            if (comptime @hasDecl(G, "projectPack")) {
+                if (try o.gpu.projectPack(x, matrices, out)) return out;
+            }
             const mark = o.scratch.used;
             var col: usize = 0;
             for (matrices) |m| {
