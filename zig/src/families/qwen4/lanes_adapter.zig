@@ -8,6 +8,11 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         const Self = @This();
         pub const Stream = L.Stream;
         pub const Snap = @import("snapshot.zig").Snapshot(B);
+        pub const VisionHook = struct {
+            ctx: *anyopaque,
+            encode: *const fn (ctx: *anyopaque, s: *L.Stream, slot_idx: usize) anyerror!E.State.Vision,
+            release: *const fn (ctx: *anyopaque, slot_idx: usize) void,
+        };
         pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null };
         a: std.mem.Allocator,
         e: *E,
@@ -16,6 +21,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         next_handle: u64 = 1,
         key: [32]u8,
         mtp_attached: bool = false,
+        vision: ?VisionHook = null,
         pub fn init(a: std.mem.Allocator, e: *E, d: *D) !Self {
             const lanes = try a.alloc(Lane, e.o.streams);
             @memset(lanes, .{});
@@ -77,13 +83,22 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         pub fn acquire(l: *Self, s: *L.Stream) !*Lane {
             if (!l.e.healthy()) return error.Qwen4EngineFailed;
             if (s.prompt_len == 0 or s.prompt_len > l.e.o.capacity or s.max_new > l.e.o.capacity - s.prompt_len) return error.Qwen4Context;
-            if (s.images.len > 0 or s.embedding != null) return error.Qwen4TextOnly;
+            if (s.embedding != null) return error.Qwen4TextOnly;
+            if (s.images.len > 0 and l.vision == null) return error.Qwen4TextOnly;
             if (s.logprobs != null or s.prompt_logprobs != null) return error.Qwen4LogprobsUnsupported;
             for (s.prompt()) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
             for (l.lanes) |*lane| if (lane.stream == null) {
                 const slot = try l.e.lease();
+                const slot_idx = (@intFromPtr(slot) - @intFromPtr(l.e.slots.ptr)) / @sizeOf(E.Slot);
+                if (s.images.len > 0) {
+                    const vh = l.vision.?;
+                    slot.state.vision = vh.encode(vh.ctx, s, slot_idx) catch |err| {
+                        l.e.release(slot) catch {};
+                        return err;
+                    };
+                }
                 lane.* = .{ .stream = s, .slot = slot };
-                if (s.reuse.saved) |ptr| {
+                if (s.images.len == 0) if (s.reuse.saved) |ptr| {
                     const snap: *Snap = @ptrCast(@alignCast(ptr));
                     l.restore(lane, snap) catch |err| {
                         if (!l.e.healthy()) return err;
@@ -92,7 +107,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                         try slot.state.reset();
                         slot.has_logits = false;
                     };
-                }
+                };
                 lane.filled = slot.state.pos;
                 s.cached = @intCast(lane.filled);
                 // Target snapshots carry no MTP rows; this reply uses the same target's plain decoder.
@@ -137,7 +152,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 end = @min(end, cut);
                 break;
             };
-            for (s.reuse.marks) |cut| if (cut > lane.filled) {
+            if (s.images.len == 0) for (s.reuse.marks) |cut| if (cut > lane.filled) {
                 end = @min(end, cut);
                 break;
             };
@@ -151,7 +166,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             if (comptime E.Gpu.kind == .metal) L.prefill_widths.completed(l.a, s, end - lane.filled);
             lane.filled = end;
             s.fill_at.store(@intCast(end), .release);
-            for (s.reuse.marks) |cut| if (cut == end) {
+            if (s.images.len == 0) for (s.reuse.marks) |cut| if (cut == end) {
                 if (s.reuse.hook) |hook| hook.at(hook.ptr, s, @intCast(end));
                 break;
             };
@@ -304,9 +319,12 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         fn release(p: *anyopaque, s: *L.Stream) void {
             const l = self(p);
             const lane = l.find(s) catch return;
-            l.e.release(lane.slot.?) catch {
+            const slot = lane.slot.?;
+            const slot_idx = (@intFromPtr(slot) - @intFromPtr(l.e.slots.ptr)) / @sizeOf(E.Slot);
+            l.e.release(slot) catch {
                 l.e.fail();
             };
+            if (l.vision) |vh| vh.release(vh.ctx, slot_idx);
             lane.* = .{};
         }
     };

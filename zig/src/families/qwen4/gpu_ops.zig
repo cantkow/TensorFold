@@ -12,6 +12,7 @@ pub fn Ops(comptime G: type) type {
     return struct {
         const Self = @This();
         pub const Tensor = Scratch.Tensor;
+        pub const EmbedPatch = struct { dst_row: usize, src: B.Buffer, src_row: usize, count: usize };
         gpu: *G,
         model: *Model,
         scratch: *Scratch,
@@ -26,6 +27,7 @@ pub fn Ops(comptime G: type) type {
         part: Group = .hc_attention,
         tap_stage: ?B.Buffer = null,
         taps: []const u32 = &.{},
+        embed_patches: []const EmbedPatch = &.{},
         layer_idx: usize = 0,
         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
             const sink = o.trace orelse return;
@@ -74,22 +76,26 @@ pub fn Ops(comptime G: type) type {
         pub fn embed(o: *Self, tokens: []const u32, hidden: usize, streams: usize) !Tensor {
             try o.at(.embed);
             const h = try o.take(tokens.len, hidden * streams);
+            const bytes = try std.math.mul(usize, hidden, 2);
             if (o.model.weights.input.buffer) |table| {
-                const bytes = try std.math.mul(usize, hidden, 2);
                 for (tokens, 0..) |token, r| {
                     if (token >= o.model.c.vocab) return error.TokenOutOfRange;
                     for (0..streams) |s| try o.scratch.backend.copy(h.buffer, h.offset + (r * streams + s) * bytes, table, token * bytes, bytes);
                 }
-                try o.note(null, "", "embed", h);
-                o.hidden = h;
-                o.layer_mark = o.scratch.used;
-                return h;
+            } else {
+                const row = try o.host.alloc(u16, hidden);
+                defer o.host.free(row);
+                for (tokens, 0..) |token, r| {
+                    try o.model.weights.lookup(o.model.embedding, token, row, o.problem);
+                    for (0..streams) |s| try o.scratch.backend.write(h.buffer, h.offset + (r * streams + s) * bytes, std.mem.sliceAsBytes(row));
+                }
             }
-            const row = try o.host.alloc(u16, hidden);
-            defer o.host.free(row);
-            for (tokens, 0..) |token, r| {
-                try o.model.weights.lookup(o.model.embedding, token, row, o.problem);
-                for (0..streams) |s| try o.scratch.backend.write(h.buffer, h.offset + (r * streams + s) * hidden * 2, std.mem.sliceAsBytes(row));
+            for (o.embed_patches) |pt| {
+                for (0..pt.count) |k| {
+                    const dst_r = pt.dst_row + k;
+                    const src_off = (pt.src_row + k) * bytes;
+                    for (0..streams) |s| try o.scratch.backend.copy(h.buffer, h.offset + (dst_r * streams + s) * bytes, pt.src, src_off, bytes);
+                }
             }
             try o.note(null, "", "embed", h);
             o.hidden = h;

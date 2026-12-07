@@ -115,3 +115,28 @@ test "Qwen4 frames: missing rows, cancellation, phase, capacity and failed drain
     try s.close();
     try std.testing.expectEqual(@as(usize, 0), b.live);
 }
+test "Qwen4 vision state survives keep and abort across prefill chunks and clears on reset" {
+    var p: cfg.Problem = .{};
+    var c = try cfg.parse(a, @embedFile("fixtures/tiny-dense.json"), &p);
+    defer c.deinit();
+    var b: Backend = .{};
+    var s = try State.open(a, &b, &c, 32, 4, std.math.maxInt(u64));
+    defer s.close() catch unreachable;
+    try s.reset();
+    const pos3 = [_]i32{ 0, 0, 0, 1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2 };
+    const spans = [_]State.VisionSpan{.{ .at = 1, .n = 4, .row = 0 }};
+    const dummy = try b.allocate(16);
+    defer b.release(dummy);
+    s.vision = .{ .rows = dummy, .spans = &spans, .pos3 = &pos3, .frame_end = 5, .delta = -2 };
+    try std.testing.expectEqual([3]i32{ 1, 2, 1 }, s.vision.?.atPos(3));
+    try std.testing.expectEqual([3]i32{ 3, 3, 3 }, s.vision.?.atPos(5));
+    try s.begin(2);
+    try complete(&s, &.{ 1, 2 });
+    try s.keep(2);
+    try std.testing.expect(s.vision != null);
+    try s.begin(2);
+    try s.abort();
+    try std.testing.expect(s.vision != null);
+    try s.reset();
+    try std.testing.expect(s.vision == null);
+}

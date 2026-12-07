@@ -8,15 +8,16 @@ pub fn Engine(comptime G: type) type {
     const Placed = @import("device_weights.zig").Placed(B);
     const Model = @import("model.zig").Model(B);
     const Scratch = @import("arena.zig").Arena(B);
-    const State = @import("state.zig").State(B);
-    const Batch = @import("batch_state.zig").Batch(State);
+    const State_ = @import("state.zig").State(B);
+    const Batch = @import("batch_state.zig").Batch(State_);
     return struct {
         const Self = @This();
         pub const Storage = B;
         pub const Gpu = G;
+        pub const State = State_;
         pub const Segment = Batch.Segment;
         pub const Tensor = Scratch.Tensor;
-        pub const Slot = struct { state: State, last: B.Buffer, leased: bool = false, has_logits: bool = false, rows: ?B.Buffer = null, rows_end: usize = 0, tap_rows: ?B.Buffer = null, tap_end: usize = 0 };
+        pub const Slot = struct { state: State_, last: B.Buffer, leased: bool = false, has_logits: bool = false, rows: ?B.Buffer = null, rows_end: usize = 0, tap_rows: ?B.Buffer = null, tap_end: usize = 0 };
         const Stage = enum { empty, text, config, reader, weights, model, gpu, scratch, slots };
         a: std.mem.Allocator,
         backend: *B,
@@ -208,7 +209,27 @@ pub fn Engine(comptime G: type) type {
             }
             try e.scratch.rewind(0);
             try batch.begin();
-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .profile = profile, .tap_stage = e.tap_stage, .taps = e.taps[0..e.tap_count] };
+            const Ops = @import("gpu_ops.zig").Ops(G);
+            var patches: [64]Ops.EmbedPatch = undefined;
+            var patch_count: usize = 0;
+            var patch_off: usize = 0;
+            for (items) |item| {
+                if (item.state.vision) |vis| {
+                    const p0 = item.state.base_pos;
+                    const n = item.tokens.len;
+                    for (vis.spans) |sp| {
+                        const lo = @max(p0, sp.at);
+                        const hi = @min(p0 + n, @as(usize, sp.at) + sp.n);
+                        if (lo < hi) {
+                            if (patch_count >= patches.len) return error.Qwen4BatchRows;
+                            patches[patch_count] = .{ .dst_row = patch_off + (lo - p0), .src = vis.rows, .src_row = sp.row + (lo - sp.at), .count = hi - lo };
+                            patch_count += 1;
+                        }
+                    }
+                }
+                patch_off += item.tokens.len;
+            }
+            var ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .profile = profile, .tap_stage = e.tap_stage, .taps = e.taps[0..e.tap_count], .embed_patches = patches[0..patch_count] };
             const logits = try graph.forward(&ops, geometry, &batch, tokens);
             if (e.features) try e.keepRows(items, ops.hidden orelse return error.Qwen4ResidualMissing);
             if (e.tap_count > 0) try e.keepTapRows(items);
@@ -314,6 +335,7 @@ pub fn Engine(comptime G: type) type {
         pub fn release(e: *Self, slot: *Slot) !void {
             _ = try e.own(&slot.state);
             if (slot.state.rows != 0) try e.keep(slot, 0);
+            slot.state.vision = null;
             slot.leased = false;
             slot.has_logits = false;
         }

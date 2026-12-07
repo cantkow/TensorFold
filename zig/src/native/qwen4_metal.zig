@@ -10,6 +10,7 @@ const P = struct {
     const Self = @This();
     pub const Engine = F.engine.Engine(G);
     pub const Drawer = F.metal_draw.Drawer(M, L, B);
+    pub const Vision = @import("qwen4_vision.zig").Vision;
     a: std.mem.Allocator,
     commands: M.CommandSession,
     storage: B,
@@ -43,6 +44,9 @@ const P = struct {
     }
     pub fn drawer(p: *Self, a: std.mem.Allocator, vocab: usize, rows: usize, streams: usize) !Drawer {
         return Drawer.load(a, &p.storage, vocab, rows, streams);
+    }
+    pub fn openVision(p: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, slots: usize, vo: Api.VisionOpen, prob: *F.Problem) !*Vision {
+        return Vision.open(a, io, p.storage.device, p.storage.queue, dir, hidden, slots, vo, prob);
     }
     pub fn healthy(_: *const Self) bool {
         return true;
