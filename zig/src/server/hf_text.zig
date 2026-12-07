@@ -313,15 +313,9 @@ pub const HfText = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    fn mapPiece(tok: anytype, piece: []const u8) []const u8 {
-        if (@import("hf_hy4.zig").active(tok)) return @import("hf_hy4.zig").spelling(piece) orelse piece;
-        if (@import("hf_ergo.zig").active(tok)) return @import("hf_ergo.zig").spelling(piece) orelse piece;
-        return piece;
-    }
-
     fn encodeFn(ctx: *anyopaque, a: Allocator, s: []const u8, add_special: bool) model_text.Error![]u32 {
         const t = self(ctx);
-        const ids = t.tok.encode(a, mapPiece(&t.tok, s)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Template;
+        const ids = t.tok.encode(a, @import("hf_ergo.zig").mapPiece(&t.tok, s)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Template;
         if (!add_special or (t.prefix.len == 0 and t.suffix.len == 0)) return ids;
         return std.mem.concat(a, u32, &.{ t.prefix, ids, t.suffix });
     }
@@ -344,13 +338,11 @@ pub const HfText = struct {
     }
 
     fn decodeFn(ctx: *anyopaque, a: Allocator, ids: []const u32) Allocator.Error![]u8 {
-        const tok = &self(ctx).tok;
-        const raw = tok.decode(a, ids, false) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}");
-        return @import("hf_ergo.zig").mapped(tok, a, try @import("hf_hy4.zig").mapped(tok, a, raw));
+        return @import("hf_ergo.zig").mapped(&self(ctx).tok, a, self(ctx).tok.decode(a, ids, false) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}"));
     }
 
     fn tokenIdFn(ctx: *anyopaque, piece: []const u8) ?u32 {
-        return self(ctx).tok.specialTokenId(mapPiece(&self(ctx).tok, piece));
+        return self(ctx).tok.specialTokenId(@import("hf_ergo.zig").mapPiece(&self(ctx).tok, piece));
     }
 
     fn tokenStringFn(ctx: *anyopaque, a: Allocator, id: u32) Allocator.Error![]u8 {

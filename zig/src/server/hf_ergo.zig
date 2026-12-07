@@ -23,9 +23,17 @@ pub fn active(tok: anytype) bool {
         tok.specialTokenId("<ctrl100>") != null;
 }
 
-/// `raw` decoded text, with Ergo reasoning/tool tokens mapped to the server's standard spellings.
+/// `raw` decoded text, with Hy4 and Ergo reasoning/tool tokens mapped to the server's standard spellings.
 pub fn mapped(tok: anytype, a: std.mem.Allocator, raw: []u8) std.mem.Allocator.Error![]u8 {
-    return if (active(tok)) decode(a, raw) else raw;
+    const step = try @import("hf_hy4.zig").mapped(tok, a, raw);
+    return if (active(tok)) decode(a, step) else step;
+}
+
+/// Maps a server marker spelling back to the tokenizer's Hy4 or Ergo control token when active.
+pub fn mapPiece(tok: anytype, piece: []const u8) []const u8 {
+    if (@import("hf_hy4.zig").active(tok)) return @import("hf_hy4.zig").spelling(piece) orelse piece;
+    if (active(tok)) return spelling(piece) orelse piece;
+    return piece;
 }
 
 /// Decoded text with each Ergo control marker mapped to `<think>`/`</think>`/`<tool_call>`/`</tool_call>`.
