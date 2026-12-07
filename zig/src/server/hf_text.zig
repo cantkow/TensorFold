@@ -132,10 +132,7 @@ pub const HfText = struct {
                 return error.Load;
             };
             t.overridden = true;
-        } else {
-            try t.readTemplates(io, a, dir, config);
-            if (t.source.len == 0 and !std.mem.eql(u8, read, dir)) try t.readTemplates(io, a, read, readJson(io, a, read, "tokenizer_config.json"));
-        }
+        } else try t.readTemplates(io, a, dir, config);
         if (template_override == null and t.source.len == 0) if (opened.release) |b| {
             t.source = b.jinja;
         };
@@ -153,7 +150,7 @@ pub const HfText = struct {
             problem.* = try std.fmt.allocPrint(pa, "invalid checkpoint EOS ({s})", .{@errorName(e)});
             return error.Load;
         };
-        try t.readPostProcessor(io, a, read);
+        try t.readPostProcessor(io, a, dir);
         if (t.source.len > 0) {
             var diag: template.Diag = .{};
             defer if (diag.msg.len > 0) gpa.free(diag.msg);
