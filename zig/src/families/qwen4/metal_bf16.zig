@@ -41,8 +41,11 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_qsa_cache_write",
             "qwen4_hc_writeback_norm",
             "qwen4_qsa_merge_gated",
+            "qwen4_bf16_gu_swiglu_r1",
+            "qwen4_bf16_gu_swiglu_r4",
+            "qwen4_bf16_gu_swiglu_r8",
         };
-        const min_threads = [_]usize{ 128, 64, 64, 128, 128, 128, 256, 128, 64, 64, 1024, 32, 256, 256, 256, 256, 256 };
+        const min_threads = [_]usize{ 128, 64, 64, 128, 128, 128, 256, 128, 64, 64, 1024, 32, 256, 256, 256, 256, 256, 128, 128, 128 };
         pipes: [names.len]M.Pipeline = undefined,
         count: usize = 0,
 
@@ -125,6 +128,32 @@ pub fn Kernels(comptime M: type) type {
             enc.setBuffer(y_buf, y_off, 2);
             enc.setBytes(std.mem.asBytes(&args), 3);
             enc.dispatchGroups(M.Size.of(grid_x, 1, 1), M.Size.of(tg_threads, 1, 1));
+            if (with_barrier) enc.barrier();
+        }
+
+        pub fn encodeGuSwiglu(
+            k: *const Self,
+            enc: M.ComputeEncoder,
+            p: wo.Params,
+            x_buf: M.Buffer,
+            x_off: usize,
+            wg_buf: M.Buffer,
+            wu_buf: M.Buffer,
+            act_buf: M.Buffer,
+            act_off: usize,
+            with_barrier: bool,
+        ) void {
+            const rows: u32 = @intCast(p.rows);
+            const n: u32 = @intCast(p.n);
+            const args: Args = .{ .rows = rows, .n = n, .k = @intCast(p.k), .ldy = n, .col_off = 0 };
+            const pipe_idx: usize = 17 + @as(usize, if (rows == 1) 0 else if (rows <= 4) 1 else 2);
+            enc.setPipeline(k.pipes[pipe_idx]);
+            enc.setBuffer(x_buf, x_off, 0);
+            enc.setBuffer(wg_buf, 0, 1);
+            enc.setBuffer(wu_buf, 0, 2);
+            enc.setBuffer(act_buf, act_off, 3);
+            enc.setBytes(std.mem.asBytes(&args), 4);
+            enc.dispatchGroups(M.Size.of(n, 1, 1), M.Size.of(128, 1, 1));
             if (with_barrier) enc.barrier();
         }
 

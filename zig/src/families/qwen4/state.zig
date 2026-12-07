@@ -66,8 +66,9 @@ pub fn State(comptime B: type) type {
             return s.tokens[0..s.pos];
         }
         fn frame(s: *const Self, slot: usize, range: layout_.Range) !View {
-            if (slot > s.window + 1 or range.offset > s.layout.state_bytes or range.bytes > s.layout.state_bytes - range.offset) return error.Qwen4StateRange;
-            return .{ .buffer = s.buffer, .offset = s.layout.kv_bytes + slot * s.layout.state_bytes + range.offset, .len = range.bytes };
+            const slots = s.window + 2;
+            if (slot >= slots or range.offset > s.layout.state_bytes or range.bytes > s.layout.state_bytes - range.offset) return error.Qwen4StateRange;
+            return .{ .buffer = s.buffer, .offset = s.layout.kv_bytes + slots * range.offset + slot * range.bytes, .len = range.bytes };
         }
         pub fn current(s: *const Self, range: layout_.Range) !View {
             return s.frame(s.current_slot, range);
@@ -79,10 +80,10 @@ pub fn State(comptime B: type) type {
             if ((s.phase != .working and s.phase != .verified) or index >= s.rows) return error.Qwen4StateRow;
             return s.frame(s.row_base + index, range);
         }
-        /// One layer's outputs occupy the same range in each complete kept frame, separated by the frame stride.
+        /// One layer's outputs occupy consecutive slots of its per-range stripe (contiguous range.bytes stride).
         pub fn rowSpan(s: *const Self, range: layout_.Range) !View {
             var out = try s.row(0, range);
-            out.len = try std.math.add(usize, try std.math.mul(usize, s.rows - 1, s.layout.state_bytes), range.bytes);
+            out.len = try std.math.mul(usize, s.rows, range.bytes);
             if (out.offset > s.bytes or out.len > s.bytes - out.offset) return error.Qwen4StateRange;
             return out;
         }
@@ -110,7 +111,14 @@ pub fn State(comptime B: type) type {
             } else if (rows <= cur) {
                 s.row_base = 0;
             } else {
-                try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + cur * s.layout.state_bytes, s.layout.state_bytes);
+                for (s.layout.layers[0..s.layout.count]) |layer| {
+                    for ([_]layout_.Range{ layer.conv, layer.recurrent, layer.ple }) |r| {
+                        if (r.bytes == 0) continue;
+                        const dst = try s.frame(0, r);
+                        const src = try s.frame(cur, r);
+                        try s.backend.copy(s.buffer, dst.offset, s.buffer, src.offset, r.bytes);
+                    }
+                }
                 s.current_slot = 0;
                 s.row_base = if (rows == s.window) slots - rows else 1;
             }

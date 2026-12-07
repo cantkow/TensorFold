@@ -36,17 +36,28 @@ pub const Backend = struct {
     }
 };
 const State = @import("state.zig").State(Backend);
+const Range = @import("state_layout.zig").Range;
 pub fn complete(s: *State, tokens: []const u32) !void {
     for (0..s.rows) |row| {
-        const view = try s.row(row, .{ .bytes = s.layout.state_bytes });
-        @memset(view.buffer[view.offset..][0..view.len], @intCast(17 + row));
+        for (s.layout.layers[0..s.layout.count]) |l| {
+            for ([_]Range{ l.conv, l.recurrent, l.ple }) |r| {
+                if (r.bytes == 0) continue;
+                const view = try s.row(row, r);
+                @memset(view.buffer[view.offset..][0..view.len], @intCast(17 + row));
+            }
+        }
     }
     for (0..s.layers()) |layer| try s.captured(layer);
     try s.advanced(tokens);
 }
 fn stateIs(s: *State, value: u8) !void {
-    const v = try s.current(.{ .bytes = s.layout.state_bytes });
-    for (v.buffer[v.offset..][0..v.len]) |byte| try std.testing.expectEqual(value, byte);
+    for (s.layout.layers[0..s.layout.count]) |l| {
+        for ([_]Range{ l.conv, l.recurrent, l.ple }) |r| {
+            if (r.bytes == 0) continue;
+            const v = try s.current(r);
+            for (v.buffer[v.offset..][0..v.len]) |byte| try std.testing.expectEqual(value, byte);
+        }
+    }
 }
 test "Qwen4 frames: every partial keep and rejection picks its exact frame; another stream remains unchanged" {
     var problem: cfg.Problem = .{};

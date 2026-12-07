@@ -103,6 +103,111 @@ struct Qwen4Exl3Bucket {
     }
 }
 
+inline bool q4_nax_route_better(float v, int id, float best_v, int best_id) {
+    if (best_id < 0) return id >= 0;
+    if (id < 0) return false;
+    if (isnan(v)) return !isnan(best_v) || id < best_id;
+    if (isnan(best_v)) return false;
+    return v > best_v || (v == best_v && id < best_id);
+}
+
+// Fused 1-TG 256-thread router + NAX expert bucketer for rows<=8, num_experts<=256, top_k<=8 (0-ULP softmax parity).
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_moe_exl3_route_bucket(
+    const device bfloat* logits [[buffer(0)]],
+    device int* picks [[buffer(1)]],
+    device bfloat* weights [[buffer(2)]],
+    device Qwen4Exl3Bucket* buckets [[buffer(3)]],
+    device uint* bucket_pairs [[buffer(4)]],
+    device uint* bucket_count [[buffer(5)]],
+    constant Qwen4Exl3NaxArgs& a [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup atomic_uint counts[256];
+    threadgroup atomic_uint cursors[256];
+    threadgroup int tg_picks[64];
+    threadgroup uint sg_cnt[8], sg_bkt[8];
+    const uint ne = min(a.num_experts, 256u);
+    if (tid < ne) atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < a.rows && a.top_k > 0u && a.top_k <= 8u && ne >= a.top_k) {
+        const device bfloat* row_logits = logits + ulong(sg) * a.num_experts;
+        float lv[8];
+        bool alive[8];
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint idx = lane + j * 32u;
+            alive[j] = idx < ne;
+            lv[j] = alive[j] ? float(row_logits[idx]) : -INFINITY;
+        }
+        int out_ids[8];
+        float out_vals[8];
+        for (uint k = 0u; k < a.top_k; ++k) {
+            float best_v = -INFINITY;
+            int best_id = -1;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                if (!alive[j]) continue;
+                const int id = int(lane + j * 32u);
+                if (q4_nax_route_better(lv[j], id, best_v, best_id)) { best_v = lv[j]; best_id = id; }
+            }
+            #pragma unroll
+            for (ushort off = 16u; off > 0u; off >>= 1) {
+                const float ov = simd_shuffle_xor(best_v, off);
+                const int oid = simd_shuffle_xor(best_id, off);
+                if (q4_nax_route_better(ov, oid, best_v, best_id)) { best_v = ov; best_id = oid; }
+            }
+            out_ids[k] = best_id;
+            out_vals[k] = best_v;
+            if (best_id >= 0 && (uint(best_id) & 31u) == lane) alive[uint(best_id) >> 5] = false;
+        }
+        if (lane == 0u) {
+            const float hi = out_vals[0];
+            float sum = 0.0f;
+            for (uint k = 0u; k < a.top_k; ++k) { out_vals[k] = precise::exp(out_vals[k] - hi); sum += out_vals[k]; }
+            const uint base = sg * a.top_k;
+            for (uint k = 0u; k < a.top_k; ++k) {
+                const int id = out_ids[k];
+                picks[base + k] = id;
+                weights[base + k] = bfloat(out_vals[k] / sum);
+                tg_picks[base + k] = id;
+                if (id >= 0 && uint(id) < ne) atomic_fetch_add_explicit(&counts[uint(id)], 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint c0 = tid < ne ? atomic_load_explicit(&counts[tid], memory_order_relaxed) : 0u;
+    const uint nb0 = (c0 + 7u) >> 3;
+    const uint pc = simd_prefix_exclusive_sum(c0);
+    const uint pb = simd_prefix_exclusive_sum(nb0);
+    if (lane == 31u) { sg_cnt[sg] = pc + c0; sg_bkt[sg] = pb + nb0; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 8u) {
+        const uint tc = sg_cnt[lane], tb = sg_bkt[lane];
+        sg_cnt[lane] = simd_prefix_exclusive_sum(tc);
+        const uint pb_sg = simd_prefix_exclusive_sum(tb);
+        sg_bkt[lane] = pb_sg;
+        if (lane == 7u) bucket_count[0] = pb_sg + tb;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < ne && c0 > 0u) {
+        const uint off0 = sg_cnt[sg] + pc;
+        atomic_store_explicit(&cursors[tid], off0, memory_order_relaxed);
+        uint rem = c0, cur = off0, bi = sg_bkt[sg] + pb;
+        while (rem > 0u) { const uint take = min(rem, 8u); buckets[bi++] = { tid, cur, take, 0u }; cur += take; rem -= take; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint pairs = a.rows * a.top_k;
+    if (tid < pairs) {
+        const int e = tg_picks[tid];
+        if (e >= 0 && uint(e) < ne) {
+            const uint slot = atomic_fetch_add_explicit(&cursors[uint(e)], 1u, memory_order_relaxed);
+            bucket_pairs[slot] = tid;
+        }
+    }
+}
+
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 inline short2 q4_nax_frag_home(ushort l) {
     return short2(short((l & 8) + ((l & 1) << 2)), short(((l & 16) >> 2) | ((l >> 1) & 3)));

@@ -159,21 +159,24 @@ pub fn Gpu(comptime M: type) type {
             gp.rows = @intCast(x.rows);
             up.rows = @intCast(x.rows);
             dp.rows = @intCast(x.rows);
-            if (!Bf16.canHandle(rp, x.offset) or !Bf16.canHandle(srp, x.offset) or !Bf16.canHandle(gp, x.offset) or !Bf16.canHandle(up, x.offset) or !Bf16.canHandle(dp, shared_act.offset)) return false;
+            if (!Bf16.canHandle(rp, x.offset) or !Bf16.canHandle(srp, x.offset) or !Bf16.canHandle(gp, x.offset) or !Bf16.canHandle(up, x.offset) or !Bf16.canHandle(dp, shared_act.offset) or gp.n != up.n or gp.k != up.k) return false;
+            _ = .{ shared_g, shared_u };
             const enc = try g.encoder();
             fast.encode(enc, rp, x.buffer, x.offset, router_w.weight, logits.buffer, logits.offset, logits.width, 0, false);
             fast.encode(enc, srp, x.buffer, x.offset, shared_router_w.weight, shared_gate.buffer, shared_gate.offset, shared_gate.width, 0, false);
-            fast.encode(enc, gp, x.buffer, x.offset, dense.gate.weight, shared_g.buffer, shared_g.offset, shared_g.width, 0, false);
-            fast.encode(enc, up, x.buffer, x.offset, dense.up.weight, shared_u.buffer, shared_u.offset, shared_u.width, 0, true);
+            fast.encodeGuSwiglu(enc, gp, x.buffer, x.offset, dense.gate.weight, dense.up.weight, shared_act.buffer, shared_act.offset, true);
             if (x.rows == 1 and g.c.experts <= 256) {
-                ex.encodeRouteAndPreMatmul(enc, g, layer, x, logits, picks, weights);
-                try g.hc.?.encode(enc, .act, .{ .rows = shared_g.rows, .width = shared_g.width }, &.{ try view(Hc.View, shared_g), try view(Hc.View, shared_u), try view(Hc.View, shared_act) });
-                fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, false);
+                ex.encodeRouteRotGuR1(enc, g, layer, x, logits, picks, weights, false);
+                fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, true);
+                ex.encodeGu(enc, g, layer, x.rows, picks, true);
+            } else if (ex.canRouteBucket(g, layer, x.rows)) {
+                ex.encodeRouteBucket(enc, g, x.rows, logits, picks, weights, false);
+                fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, true);
+                ex.encodeRotGuIn(enc, g, layer, x, picks, true);
                 ex.encodeGu(enc, g, layer, x.rows, picks, true);
             } else {
                 ex.encodeRoute(enc, g, x.rows, logits, picks, weights, false);
-                try g.hc.?.encode(enc, .act, .{ .rows = shared_g.rows, .width = shared_g.width }, &.{ try view(Hc.View, shared_g), try view(Hc.View, shared_u), try view(Hc.View, shared_act) });
-                fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, false);
+                fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, true);
                 ex.encodePreMatmul(enc, g, layer, x, picks, true);
                 ex.encodeGu(enc, g, layer, x.rows, picks, true);
             }
@@ -463,7 +466,7 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn delta(g: *Self, w: Model.Linear, state: anytype, layer: usize, x: Tensor, y: Tensor, _: Tensor) !void {
             const l = state.layout.layers[layer];
-            const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
+            const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = 0, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
             try g.gdn.?.encode(try g.encoder(), p, .{
                 try view(Gdn.View, x),                               stateView(Gdn.View, try state.current(l.conv)), stateView(Gdn.View, try state.current(l.recurrent)),
                 raw(Gdn.View, w.conv),                               raw(Gdn.View, w.alog),                          raw(Gdn.View, w.dt),
@@ -538,7 +541,7 @@ pub fn Gpu(comptime M: type) type {
                 try view(Ple.View, projections),               try view(Ple.View, h),      raw(Ple.View, w.key_norm.buffer), raw(Ple.View, w.query_norm.buffer), raw(Ple.View, w.conv_norm.buffer),
                 try view(Ple.View, gated),                     try view(Ple.View, normed), try view(Ple.View, cin),          raw(Ple.View, w.conv),              stateView(Ple.View, try state.current(l.ple)),
                 stateView(Ple.View, try state.rowSpan(l.ple)),
-            }, state.layout.state_bytes);
+            }, l.ple.bytes);
         }
     };
 }

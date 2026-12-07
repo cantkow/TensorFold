@@ -5,9 +5,16 @@ const support = @import("state_test.zig");
 const State = @import("state.zig").State(support.Backend);
 const Snap = @import("snapshot.zig").Snapshot(support.Backend);
 const a = std.testing.allocator;
-fn prefix(s: *State) ![]u8 {
-    const v = try s.current(.{ .bytes = s.layout.state_bytes });
-    return v.buffer[v.offset..][0..v.len];
+fn expectSameState(x: *State, y: *State) !void {
+    const Range = @import("state_layout.zig").Range;
+    for (x.layout.layers[0..x.layout.count], y.layout.layers[0..y.layout.count]) |lx, ly| {
+        for ([_]Range{ lx.conv, lx.recurrent, lx.ple }, [_]Range{ ly.conv, ly.recurrent, ly.ple }) |rx, ry| {
+            if (rx.bytes == 0) continue;
+            const vx = try x.current(rx);
+            const vy = try y.current(ry);
+            try std.testing.expectEqualSlices(u8, vx.buffer[vx.offset..][0..vx.len], vy.buffer[vy.offset..][0..vy.len]);
+        }
+    }
 }
 test "Qwen4 prompt state: exact frame and KV prefix, complete pooled blocks, different destination capacity" {
     var p: cfg.Problem = .{};
@@ -30,7 +37,7 @@ test "Qwen4 prompt state: exact frame and KV prefix, complete pooled blocks, dif
     defer snap.close() catch unreachable;
     try snap.capture(&s, @splat(1));
     try snap.restore(&dest, @splat(1));
-    try std.testing.expectEqualSlices(u8, try prefix(&s), try prefix(&dest));
+    try expectSameState(&s, &dest);
     try std.testing.expectEqualSlices(u32, s.history(), dest.history());
     const lengths = [_]usize{ 3 * c.kv_heads * c.head_dim * 2, 3 * c.kv_heads * c.head_dim * 2, 3 * c.index_dim * 2, 3 / c.index_ratio * c.index_dim * 2 };
     for ([_]@import("state_layout.zig").Range{ d.key, d.value, d.index, d.pooled }, lengths, 0..) |range, n, i| {
