@@ -37,8 +37,9 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_mtp_route",
             "qwen4_mtp_moe_gu_swiglu",
             "qwen4_mtp_moe_down_combine",
+            "qwen4_qsa_cache_write",
         };
-        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 256, 256, 256, 1024, 32, 256, 256 };
+        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 128, 256, 256, 1024, 32, 256, 256, 256 };
         pipes: [names.len]M.Pipeline = undefined,
         count: usize = 0,
 
@@ -138,13 +139,14 @@ pub fn Kernels(comptime M: type) type {
         pub fn hcUpMix(k: *const Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, kdim: usize, streams: usize, low_buf: M.Buffer, low_off: usize, w_buf: M.Buffer, normed_buf: M.Buffer, normed_off: usize, y_buf: M.Buffer, y_off: usize) void {
             const args: HcUpMixArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .k = @intCast(kdim), .streams = @intCast(streams) };
             const pipe_idx: usize = if (rows == 1) 7 else if (rows <= 4) 8 else 9;
+            const tg_threads: usize = if (rows == 1) 128 else 256;
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(low_buf, low_off, 0);
             enc.setBuffer(w_buf, 0, 1);
             enc.setBuffer(normed_buf, normed_off, 2);
             enc.setBuffer(y_buf, y_off, 3);
             enc.setBytes(std.mem.asBytes(&args), 4);
-            enc.dispatchGroups(M.Size.of((hidden + 7) / 8, 1, 1), M.Size.of(256, 1, 1));
+            enc.dispatchGroups(M.Size.of((hidden + 7) / 8, 1, 1), M.Size.of(tg_threads, 1, 1));
             enc.barrier();
         }
 
@@ -156,6 +158,10 @@ pub fn Kernels(comptime M: type) type {
             enc.setBytes(std.mem.asBytes(&v), 2);
             enc.dispatchGroups(M.Size.of(1, 1, 1), M.Size.of(1024, 1, 1));
             enc.barrier();
+        }
+
+        pub fn qsaCachePipe(k: *const Self) M.Pipeline {
+            return k.pipes[14];
         }
 
         pub fn mtpMoe(

@@ -124,6 +124,49 @@ pub fn Gpu(comptime M: type) type {
             if (Routed == void) return error.Qwen4RoutedLayer;
             try g.experts.?.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
         }
+        pub fn routedFused(
+            g: *Self,
+            layer: usize,
+            router_w: Model.Matrix,
+            shared_router_w: Model.Matrix,
+            dense: Model.Dense,
+            x: Tensor,
+            logits: Tensor,
+            shared_gate: Tensor,
+            shared_g: Tensor,
+            shared_u: Tensor,
+            shared_act: Tensor,
+            shared: Tensor,
+            picks: Tensor,
+            weights: Tensor,
+            y: Tensor,
+        ) !bool {
+            const ex = if (g.exl3) |*v| v else return false;
+            const fast = if (g.bf16) |*f| f else return false;
+            if (layer >= ex.layers.items.len or x.rows == 0 or x.rows > ex.max_rows or x.rows > projection_rows) return false;
+            var rp = router_w.params;
+            var srp = shared_router_w.params;
+            var gp = dense.gate.params;
+            var up = dense.up.params;
+            var dp = dense.down.params;
+            rp.rows = @intCast(x.rows);
+            srp.rows = @intCast(x.rows);
+            gp.rows = @intCast(x.rows);
+            up.rows = @intCast(x.rows);
+            dp.rows = @intCast(x.rows);
+            if (!Bf16.canHandle(rp, x.offset) or !Bf16.canHandle(srp, x.offset) or !Bf16.canHandle(gp, x.offset) or !Bf16.canHandle(up, x.offset) or !Bf16.canHandle(dp, shared_act.offset)) return false;
+            const enc = try g.encoder();
+            fast.encode(enc, rp, x.buffer, x.offset, router_w.weight, logits.buffer, logits.offset, logits.width, 0, false);
+            fast.encode(enc, srp, x.buffer, x.offset, shared_router_w.weight, shared_gate.buffer, shared_gate.offset, shared_gate.width, 0, false);
+            fast.encode(enc, gp, x.buffer, x.offset, dense.gate.weight, shared_g.buffer, shared_g.offset, shared_g.width, 0, false);
+            fast.encode(enc, up, x.buffer, x.offset, dense.up.weight, shared_u.buffer, shared_u.offset, shared_u.width, 0, true);
+            ex.encodeRoute(enc, g, x.rows, logits, picks, weights, false);
+            try g.hc.?.encode(enc, .act, .{ .rows = shared_g.rows, .width = shared_g.width }, &.{ try view(Hc.View, shared_g), try view(Hc.View, shared_u), try view(Hc.View, shared_act) });
+            ex.encodePreMatmul(enc, g, layer, x, picks, false);
+            fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, true);
+            ex.encodeMatmulsAndCombine(enc, g, layer, x.rows, shared_gate, shared, picks, weights, y);
+            return true;
+        }
         fn drop(g: *Self) void {
             if (g.exl3) |*e| e.deinit(g.backend);
             if (Routed != void) if (g.experts) |*e| e.deinit();
@@ -359,7 +402,8 @@ pub fn Gpu(comptime M: type) type {
                 const buffer = try scratch.take(1, (z.bytes[i] + 3) / 4, .f32);
                 v[i] = try view(Attention.View, buffer);
             }
-            try k.encode(g.backend.commands.?, p, v);
+            const cache_pipe = if (g.bf16) |*f| f.qsaCachePipe() else null;
+            try k.encodeFast(g.backend.commands.?, p, v, cache_pipe, g.trace != null);
             if (g.trace != null) {
                 try g.note(layer, "self_attn", "query", v[6], x.rows, g.c.heads * 256, .bf16, 0);
                 try g.note(layer, "self_attn", "key", v[7], x.rows, g.c.kv_heads * 256, .bf16, 0);

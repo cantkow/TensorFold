@@ -7,6 +7,7 @@ struct Qwen4HcNormArgs { uint rows, hidden, streams; float eps; };
 struct Qwen4HcUpMixArgs { uint rows, hidden, k, streams; };
 struct Qwen4MtpExpert { const device bfloat* gate; const device bfloat* up; const device bfloat* down; };
 struct Qwen4MtpMoeArgs { uint hidden, inter, num_experts, top_k; };
+struct Qwen4QsaCacheArgs { uint rows, start, kv, proj_w, index_dim, v_off, ik_off, pad0; };
 
 inline bfloat q4_bf16_post(float x, uint act_mode, uint streams) {
     if (act_mode == 0u) return bfloat(x);
@@ -22,13 +23,9 @@ inline bfloat q4_bf16_post(float x, uint act_mode, uint streams) {
 
 // Decode single-row GEMV: 4 simdgroups x 2 cols/sg = 8 cols/TG, reusing X loads across 2 weight rows.
 [[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_bf16_gemv_r1(
-    const device bfloat* X [[buffer(0)]],
-    const device bfloat* W [[buffer(1)]],
-    device bfloat* Y [[buffer(2)]],
-    constant Qwen4Bf16Args& a [[buffer(3)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]], device bfloat* Y [[buffer(2)]],
+    constant Qwen4Bf16Args& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint j0 = tg * 8u + sg * 2u;
     if (a.rows == 0u || j0 >= a.n) return;
@@ -56,14 +53,8 @@ inline bfloat q4_bf16_post(float x, uint act_mode, uint streams) {
 
 template <uint ROWS, bool FULL>
 inline void q4_bf16_gemv_chunk(
-    const device bfloat* X,
-    const device bfloat* w,
-    constant Qwen4Bf16Args& a,
-    device bfloat* Y,
-    uint j,
-    uint lane,
-    uint base,
-    uint active
+    const device bfloat* X, const device bfloat* w, constant Qwen4Bf16Args& a, device bfloat* Y,
+    uint j, uint lane, uint base, uint active
 ) {
     float acc[ROWS];
     #pragma unroll
@@ -87,13 +78,8 @@ inline void q4_bf16_gemv_chunk(
 
 template <uint ROWS>
 inline void q4_bf16_gemv_multi(
-    const device bfloat* X,
-    const device bfloat* W,
-    device bfloat* Y,
-    constant Qwen4Bf16Args& a,
-    uint tg,
-    uint sg,
-    uint lane
+    const device bfloat* X, const device bfloat* W, device bfloat* Y, constant Qwen4Bf16Args& a,
+    uint tg, uint sg, uint lane
 ) {
     const uint j = tg * 8u + sg;
     if (a.rows == 0u || j >= a.n) return;
@@ -118,17 +104,8 @@ Q4_BF16_GEMV_KERNEL(qwen4_bf16_gemv_r8, 8u)
 // K-split GEMV for small-N / large-K projections (HC down/inject, router, shared gate/up): 1 col/TG, 4 SGs split K.
 template <uint ROWS, bool FULL>
 inline void q4_bf16_ksplit_chunk(
-    const device bfloat* X,
-    const device bfloat* w,
-    constant Qwen4Bf16Args& a,
-    device bfloat* Y,
-    uint j,
-    uint sg,
-    uint lane,
-    uint tid,
-    uint base,
-    uint active,
-    threadgroup float (&part)[4][ROWS]
+    const device bfloat* X, const device bfloat* w, constant Qwen4Bf16Args& a, device bfloat* Y,
+    uint j, uint sg, uint lane, uint tid, uint base, uint active, threadgroup float (&part)[4][ROWS]
 ) {
     float acc[ROWS];
     #pragma unroll
@@ -157,15 +134,8 @@ inline void q4_bf16_ksplit_chunk(
 
 template <uint ROWS>
 inline void q4_bf16_ksplit_multi(
-    const device bfloat* X,
-    const device bfloat* W,
-    device bfloat* Y,
-    constant Qwen4Bf16Args& a,
-    uint tg,
-    uint sg,
-    uint lane,
-    uint tid,
-    threadgroup float (&part)[4][ROWS]
+    const device bfloat* X, const device bfloat* W, device bfloat* Y, constant Qwen4Bf16Args& a,
+    uint tg, uint sg, uint lane, uint tid, threadgroup float (&part)[4][ROWS]
 ) {
     const uint j = tg;
     if (a.rows == 0u || j >= a.n) return;
@@ -190,53 +160,51 @@ Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r1, 1u)
 Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r4, 4u)
 Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r8, 8u)
 
-// Single-pass fused HC stream RMS norm: replaces hc_sums + hc_normed with one kernel and one read of H.
+// Single-pass register-cached HC stream RMS norm: reads H once when hidden==2048.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_hc_norm_fused(
-    const device bfloat* H [[buffer(0)]],
-    const device float* NW [[buffer(1)]],
-    device bfloat* NORMED [[buffer(2)]],
-    constant Qwen4HcNormArgs& a [[buffer(3)]],
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint tid [[thread_index_in_threadgroup]]
+    const device bfloat* H [[buffer(0)]], const device float* NW [[buffer(1)]], device bfloat* NORMED [[buffer(2)]],
+    constant Qwen4HcNormArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]
 ) {
-    const uint s = tg.x;
-    const uint r = tg.y;
+    const uint s = tg.x, r = tg.y;
     if (s >= a.streams || r >= a.rows) return;
     const ulong base = ulong(r * a.streams + s) * a.hidden;
     const ulong wbase = ulong(s) * a.hidden;
+    threadgroup float tg_sum[8];
+    if (a.hidden == 2048u) {
+        const uint i0 = tid * 4u, i1 = i0 + 1024u;
+        const float4 v0 = float4(*(const device bfloat4*)(H + base + i0));
+        const float4 v1 = float4(*(const device bfloat4*)(H + base + i1));
+        const float ssum = simd_sum(dot(v0, v0) + dot(v1, v1));
+        if (lane == 0u) tg_sum[sg] = ssum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float total = tg_sum[0] + tg_sum[1] + tg_sum[2] + tg_sum[3] + tg_sum[4] + tg_sum[5] + tg_sum[6] + tg_sum[7];
+        const float rv = metal::rsqrt(total * (1.0f / 2048.0f) + a.eps);
+        *(device bfloat4*)(NORMED + base + i0) = bfloat4((v0 * rv) * *(const device float4*)(NW + wbase + i0));
+        *(device bfloat4*)(NORMED + base + i1) = bfloat4((v1 * rv) * *(const device float4*)(NW + wbase + i1));
+        return;
+    }
     float acc = 0.0f;
     for (uint i = tid * 4u; i < a.hidden; i += 1024u) {
         const float4 v = float4(*(const device bfloat4*)(H + base + i));
         acc += dot(v, v);
     }
     const float ssum = simd_sum(acc);
-    threadgroup float tg_sum[8];
     if (lane == 0u) tg_sum[sg] = ssum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float total = tg_sum[0] + tg_sum[1] + tg_sum[2] + tg_sum[3] + tg_sum[4] + tg_sum[5] + tg_sum[6] + tg_sum[7];
     const float rv = metal::rsqrt(total / float(a.hidden) + a.eps);
     for (uint i = tid * 4u; i < a.hidden; i += 1024u) {
         const float4 v = float4(*(const device bfloat4*)(H + base + i));
-        const float4 w = *(const device float4*)(NW + wbase + i);
-        const bfloat4 out = bfloat4((v * rv) * w);
-        *(device bfloat4*)(NORMED + base + i) = out;
+        *(device bfloat4*)(NORMED + base + i) = bfloat4((v * rv) * *(const device float4*)(NW + wbase + i));
     }
 }
 
 // Fused HC up-projection + stream sigmoid mix: eliminates the [rows, S*D] intermediate buffer and 1 barrier.
 template <uint ROWS, bool FULL>
 inline void q4_hc_up_mix_chunk(
-    const device bfloat* LOW,
-    const device bfloat* W,
-    const device bfloat* NORMED,
-    device bfloat* MIXED,
-    constant Qwen4HcUpMixArgs& a,
-    uint d,
-    uint lane,
-    uint base,
-    uint active
+    const device bfloat* LOW, const device bfloat* W, const device bfloat* NORMED, device bfloat* MIXED,
+    constant Qwen4HcUpMixArgs& a, uint d, uint lane, uint base, uint active
 ) {
     float total[ROWS];
     #pragma unroll
@@ -279,14 +247,8 @@ inline void q4_hc_up_mix_chunk(
 
 template <uint ROWS>
 inline void q4_hc_up_mix_multi(
-    const device bfloat* LOW,
-    const device bfloat* W,
-    const device bfloat* NORMED,
-    device bfloat* MIXED,
-    constant Qwen4HcUpMixArgs& a,
-    uint tg,
-    uint sg,
-    uint lane
+    const device bfloat* LOW, const device bfloat* W, const device bfloat* NORMED, device bfloat* MIXED,
+    constant Qwen4HcUpMixArgs& a, uint tg, uint sg, uint lane
 ) {
     const uint d = tg * 8u + sg;
     if (a.rows == 0u || d >= a.hidden) return;
@@ -305,7 +267,53 @@ inline void q4_hc_up_mix_multi(
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     q4_hc_up_mix_multi<ROWS>(LOW, W, NORMED, MIXED, a, tg, sg, lane); \
 }
-Q4_HC_UP_MIX_KERNEL(qwen4_hc_up_mix_r1, 1u)
+// Fast rows=1 HC up-mix: 4 SGs x 2 cols/SG, keeps LOW[0..255] in registers and pipelines all 4 streams.
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_hc_up_mix_r1(
+    const device bfloat* LOW [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    const device bfloat* NORMED [[buffer(2)]], device bfloat* MIXED [[buffer(3)]],
+    constant Qwen4HcUpMixArgs& a [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint d0 = tg * 8u + sg * 2u;
+    if (a.rows == 0u || d0 >= a.hidden) return;
+    const uint d1 = d0 + 1u;
+    const bool has1 = d1 < a.hidden;
+    if (a.k == 256u && a.streams == 4u) {
+        const uint i = 8u * lane;
+        const float4 x0 = float4(*(const device bfloat4*)(LOW + i));
+        const float4 x1 = float4(*(const device bfloat4*)(LOW + i + 4u));
+        float a0[4], a1[4];
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            const device bfloat* w0 = W + ulong(s * a.hidden + d0) * 256u + i;
+            const device bfloat* w1 = has1 ? (W + ulong(s * a.hidden + d1) * 256u + i) : w0;
+            a0[s] = dot(float4(*(const device bfloat4*)w0), x0) + dot(float4(*(const device bfloat4*)(w0 + 4u)), x1);
+            a1[s] = has1 ? (dot(float4(*(const device bfloat4*)w1), x0) + dot(float4(*(const device bfloat4*)(w1 + 4u)), x1)) : 0.0f;
+        }
+        float t0 = 0.0f, t1 = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            const float u0 = simd_sum(a0[s]);
+            const float u1 = simd_sum(a1[s]);
+            if (lane == 0u) {
+                const float sig0 = float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u0))))));
+                t0 += float(bfloat(sig0 * float(NORMED[ulong(s) * a.hidden + d0])));
+                if (has1) {
+                    const float sig1 = float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u1))))));
+                    t1 += float(bfloat(sig1 * float(NORMED[ulong(s) * a.hidden + d1])));
+                }
+            }
+        }
+        if (lane == 0u) {
+            MIXED[d0] = bfloat(t0 * 0.25f);
+            if (has1) MIXED[d1] = bfloat(t1 * 0.25f);
+        }
+        return;
+    }
+    q4_hc_up_mix_chunk<1u, true>(LOW, W, NORMED, MIXED, a, d0, lane, 0u, 1u);
+    if (has1) q4_hc_up_mix_chunk<1u, true>(LOW, W, NORMED, MIXED, a, d1, lane, 0u, 1u);
+}
+
 Q4_HC_UP_MIX_KERNEL(qwen4_hc_up_mix_r4, 4u)
 Q4_HC_UP_MIX_KERNEL(qwen4_hc_up_mix_r8, 8u)
 
@@ -501,5 +509,25 @@ inline bool q4_mtp_route_better(float v, int id, float best_v, int best_id) {
     if (lane == 0u) {
         const float g = 1.0f / (1.0f + metal::precise::exp(-float(shared_gate[0])));
         out[j] = bfloat(total + g * float(shared[j]));
+    }
+}
+
+// In-encoder QSA KV and index_k cache scatter: eliminates 3 blit encoder switches per QSA layer.
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_qsa_cache_write(
+    const device ushort* GP [[buffer(0)]], const device ushort* Kin [[buffer(1)]],
+    device ushort* Kc [[buffer(2)]], device ushort* Vc [[buffer(3)]], device ushort* Ic [[buffer(4)]],
+    constant Qwen4QsaCacheArgs& a [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint r = tg.y;
+    if (r >= a.rows) return;
+    if (tg.x < a.kv) {
+        const uint h = tg.x;
+        const ulong dst = (ulong(a.start + r) * a.kv + h) * 256u + tid;
+        Kc[dst] = Kin[(ulong(r) * a.kv + h) * 256u + tid];
+        Vc[dst] = GP[ulong(r) * a.proj_w + a.v_off + h * 256u + tid];
+    } else {
+        const ulong src = ulong(r) * a.proj_w + a.ik_off;
+        const ulong dst = ulong(a.start + r) * a.index_dim;
+        for (uint d = tid; d < a.index_dim; d += 256u) Ic[dst + d] = GP[src + d];
     }
 }

@@ -326,9 +326,28 @@ pub fn Ops(comptime G: type) type {
         pub fn routed(o: *Self, layer: usize, x: Tensor) !Tensor {
             if (!@hasDecl(G, "expertsForward")) return error.Qwen4RoutedLayer;
             const l = o.model.layers[layer];
-            try o.at(.router);
             const router_w = l.router orelse return error.Qwen4RoutedLayer;
             const shared_router_w = l.shared_router orelse return error.Qwen4RoutedLayer;
+            if (comptime @hasDecl(G, "routedFused")) {
+                if (o.profile == null) if (l.dense) |dense| {
+                    const mark = o.scratch.used;
+                    const logits = try o.take(x.rows, @intCast(router_w.params.n));
+                    const shared_gate = try o.take(x.rows, @intCast(shared_router_w.params.n));
+                    const shared_g = try o.take(x.rows, @intCast(dense.gate.params.n));
+                    const shared_u = try o.take(x.rows, @intCast(dense.up.params.n));
+                    const shared_act = try o.take(x.rows, @intCast(dense.gate.params.n));
+                    const shared = try o.take(x.rows, x.width);
+                    const top = o.model.c.top_k;
+                    const picks = try o.scratch.take(x.rows, top, .i32);
+                    const weights = try o.take(x.rows, top);
+                    const y = try o.take(x.rows, x.width);
+                    if (try o.gpu.routedFused(layer, router_w, shared_router_w, dense, x, logits, shared_gate, shared_g, shared_u, shared_act, shared, picks, weights, y)) {
+                        return y;
+                    }
+                    try o.scratch.rewind(mark);
+                };
+            }
+            try o.at(.router);
             const router_pair = blk: {
                 if (comptime @hasDecl(G, "projectPair")) {
                     const mark = o.scratch.used;

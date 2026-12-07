@@ -51,7 +51,11 @@ pub fn Kernels(comptime metal: type) type {
         fn ints(e: metal.ComputeEncoder, values: []const i32, index: usize) void {
             e.setBytes(std.mem.sliceAsBytes(values), index);
         }
+        const CacheArgs = extern struct { rows: u32, start: u32, kv: u32, proj_w: u32, index_dim: u32, v_off: u32, ik_off: u32, pad0: u32 = 0 };
         pub fn encode(k: *const Self, session: anytype, p: qsa.Call, v: [18]View) !void {
+            return k.encodeFast(session, p, v, null, true);
+        }
+        pub fn encodeFast(k: *const Self, session: anytype, p: qsa.Call, v: [18]View, cache_pipe: ?metal.Pipeline, need_scores: bool) !void {
             const g = k.geometry;
             const z = try sizes(g, p);
             const plan = try Plan.init(g, p);
@@ -79,14 +83,31 @@ pub fn Kernels(comptime metal: type) type {
             e.setBytes(std.mem.asBytes(&p.eps), 5);
             e.dispatchGroups(metal.Size.of(1, g.heads + g.kv + g.index_heads, p.rows), metal.Size.of(256, 1, 1));
             e.barrier();
-            const kv_row = g.kv * 256 * 2;
-            try session.copy(v[8].buffer, v[8].offset + p.start * kv_row, v[7].buffer, v[7].offset, p.rows * kv_row);
-            for (0..p.rows) |r| {
-                const pack_row = v[0].offset + r * g.projectionWidth() * 2;
-                try session.copy(v[9].buffer, v[9].offset + (p.start + r) * kv_row, v[0].buffer, pack_row + (2 * g.heads + g.kv) * 256 * 2, kv_row);
-                try session.copy(v[11].buffer, v[11].offset + (p.start + r) * g.index_dim * 2, v[0].buffer, pack_row + (2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim) * 2, g.index_dim * 2);
+            if (cache_pipe) |cp| {
+                const ca: CacheArgs = .{
+                    .rows = @intCast(p.rows),
+                    .start = @intCast(p.start),
+                    .kv = @intCast(g.kv),
+                    .proj_w = @intCast(g.projectionWidth()),
+                    .index_dim = @intCast(g.index_dim),
+                    .v_off = @intCast((2 * g.heads + g.kv) * 256),
+                    .ik_off = @intCast(2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim),
+                };
+                e.setPipeline(cp);
+                bind(e, &.{ v[0], v[7], v[8], v[9], v[11] }, &.{ 0, 1, 2, 3, 4 });
+                e.setBytes(std.mem.asBytes(&ca), 5);
+                e.dispatchGroups(metal.Size.of(g.kv + 1, p.rows, 1), metal.Size.of(256, 1, 1));
+                e.barrier();
+            } else {
+                const kv_row = g.kv * 256 * 2;
+                try session.copy(v[8].buffer, v[8].offset + p.start * kv_row, v[7].buffer, v[7].offset, p.rows * kv_row);
+                for (0..p.rows) |r| {
+                    const pack_row = v[0].offset + r * g.projectionWidth() * 2;
+                    try session.copy(v[9].buffer, v[9].offset + (p.start + r) * kv_row, v[0].buffer, pack_row + (2 * g.heads + g.kv) * 256 * 2, kv_row);
+                    try session.copy(v[11].buffer, v[11].offset + (p.start + r) * g.index_dim * 2, v[0].buffer, pack_row + (2 * (g.heads + g.kv) * 256 + g.index_heads * g.index_dim) * 2, g.index_dim * 2);
+                }
+                e = try session.encoder();
             }
-            e = try session.encoder();
             if (plan.pool_count > 0) {
                 e.setPipeline(k.pipes[1]);
                 bind(e, &.{ v[11], v[4], v[5] }, &.{ 0, 2, 4 });
@@ -97,21 +118,30 @@ pub fn Kernels(comptime metal: type) type {
                 e.dispatchGroups(metal.Size.of(1, plan.pool_count, 1), metal.Size.of(128, 1, 1));
                 e.barrier();
             }
-            const shape = [_]i32{ @intCast(p.rows), @intCast(z.score_stride) };
-            e.setPipeline(k.pipes[2]);
-            bind(e, &.{ v[10], v[12], v[13] }, &.{ 0, 2, 5 });
-            ints(e, &.{@intCast(p.rows)}, 1);
-            ints(e, &.{@intCast(z.score_stride)}, 3);
-            ints(e, plan.complete[0..p.rows], 4);
-            e.dispatchGroups(metal.Size.of((z.score_stride + 7) / 8, (p.rows + 7) / 8, 1), metal.Size.of(256, 1, 1));
-            e.barrier();
-            e.setPipeline(k.pipes[3]);
-            bind(e, &.{ v[13], v[14] }, &.{ 0, 4 });
-            ints(e, &shape, 1);
-            ints(e, plan.complete[0..p.rows], 2);
-            ints(e, plan.ends[0..p.rows], 3);
-            e.dispatchGroups(metal.Size.of(p.rows, 1, 1), metal.Size.of(1024, 1, 1));
-            e.barrier();
+            var any_sparse = need_scores;
+            if (!any_sparse) {
+                for (plan.sparse[0..p.rows]) |flag| if (flag != 0) {
+                    any_sparse = true;
+                    break;
+                };
+            }
+            if (any_sparse) {
+                const shape = [_]i32{ @intCast(p.rows), @intCast(z.score_stride) };
+                e.setPipeline(k.pipes[2]);
+                bind(e, &.{ v[10], v[12], v[13] }, &.{ 0, 2, 5 });
+                ints(e, &.{@intCast(p.rows)}, 1);
+                ints(e, &.{@intCast(z.score_stride)}, 3);
+                ints(e, plan.complete[0..p.rows], 4);
+                e.dispatchGroups(metal.Size.of((z.score_stride + 7) / 8, (p.rows + 7) / 8, 1), metal.Size.of(256, 1, 1));
+                e.barrier();
+                e.setPipeline(k.pipes[3]);
+                bind(e, &.{ v[13], v[14] }, &.{ 0, 4 });
+                ints(e, &shape, 1);
+                ints(e, plan.complete[0..p.rows], 2);
+                ints(e, plan.ends[0..p.rows], 3);
+                e.dispatchGroups(metal.Size.of(p.rows, 1, 1), metal.Size.of(1024, 1, 1));
+                e.barrier();
+            }
             e.setPipeline(k.pipes[4]);
             bind(e, &.{ v[6], v[8], v[9], v[14], v[15], v[16] }, &.{ 0, 1, 3, 4, 9, 10 });
             ints(e, &.{ 1, @intCast(g.kv), @intCast(p.capacity), 256 }, 2);

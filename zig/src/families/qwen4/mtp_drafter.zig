@@ -135,7 +135,8 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
         }
         fn facts(p: *anyopaque) dr.Facts {
             const d = self(p);
-            return .{ .depth = d.depth, .step_ms = 2, .stream_bytes = d.lanes[0].state.bytes + d.e.c.wide() * 2, .shared_heads = !d.lone_only };
+            const step_ms: f64 = if (comptime @hasDecl(G, "mtpExperts")) 1.1 else 2;
+            return .{ .depth = d.depth, .step_ms = step_ms, .stream_bytes = d.lanes[0].state.bytes + d.e.c.wide() * 2, .shared_heads = !d.lone_only };
         }
         fn laneOf(d: *Self, s: *L.Stream) !struct { lane: *Lane, slot: *E.Slot } {
             const slot = (try d.adapter.find(s)).slot orelse return error.Qwen4ForeignStream;

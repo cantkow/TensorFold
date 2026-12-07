@@ -454,8 +454,8 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     q4_exl3_matmul_ksplit<2u>(act_rot, desc_d, picks, sums_d, a.moe_inter, a.hidden, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
 }
 
-// 5. Fused down rotate_out + BF16 weighted top-k combine + sigmoid-gated shared expert add into final BF16 y.
-[[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_moe_exl3_rot_out_combine(
+// 5. Parallel 8-SG down rotate_out + BF16 weighted top-k combine + sigmoid-gated shared expert add into final BF16 y.
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_moe_exl3_rot_out_combine(
     const device float* sums_d [[buffer(0)]],
     const device Qwen4Exl3Expert* desc_d [[buffer(1)]],
     const device int* picks [[buffer(2)]],
@@ -464,42 +464,58 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     const device bfloat* shared_gate [[buffer(5)]],
     device bfloat* out [[buffer(6)]],
     constant Qwen4Exl3Args& a [[buffer(7)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
     const uint row = tg.y;
     if (row >= a.rows) return;
     const uint base = tg.x * 128u;
     const ulong pair_base = ulong(row) * a.top_k;
-    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for (uint s = 0u; s < a.top_k; ++s) {
-        const ulong pair = pair_base + s;
-        const int expert_i = picks[pair];
-        if (expert_i < 0 || uint(expert_i) >= a.num_experts) continue;
-        const device Qwen4Exl3Expert* dd = desc_d + uint(expert_i);
-        const device float* sr = sums_d + pair * a.hidden;
-        float v[4];
-        for (uint j = 0u; j < 4u; ++j) v[j] = sr[base + lane + 32u * j];
-        q4_exl3_hadamard(v, lane);
-        const float w = float(weights[pair]);
-        for (uint j = 0u; j < 4u; ++j) {
-            const uint col = base + lane + 32u * j;
-            float val = (v[j] * 0.08838834764831845f) * q4_exl3_scale(dd->sv, col, dd->sv_signs);
-            if (dd->has_bias) val += float(dd->bias[col]);
-            acc[j] += float(bfloat(float(bfloat(val)) * w));
+    threadgroup float slot_vals[8][128];
+    const uint chunks = (a.top_k + 7u) >> 3;
+    float acc_hi[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint ch = 0u; ch < chunks; ++ch) {
+        const uint s = ch * 8u + sg;
+        if (s < a.top_k) {
+            const ulong pair = pair_base + s;
+            const int expert_i = picks[pair];
+            if (expert_i >= 0 && uint(expert_i) < a.num_experts) {
+                const device Qwen4Exl3Expert* dd = desc_d + uint(expert_i);
+                const device float* sr = sums_d + pair * a.hidden;
+                float v[4];
+                for (uint j = 0u; j < 4u; ++j) v[j] = sr[base + lane + 32u * j];
+                q4_exl3_hadamard(v, lane);
+                const float w = float(weights[pair]);
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint col = base + lane + 32u * j;
+                    float val = (v[j] * 0.08838834764831845f) * q4_exl3_scale(dd->sv, col, dd->sv_signs);
+                    if (dd->has_bias) val += float(dd->bias[col]);
+                    slot_vals[sg][lane + 32u * j] = float(bfloat(float(bfloat(val)) * w));
+                }
+            } else {
+                for (uint j = 0u; j < 4u; ++j) slot_vals[sg][lane + 32u * j] = 0.0f;
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 128u) {
+            const uint take = min(8u, a.top_k - ch * 8u);
+            float acc = (ch == 0u) ? 0.0f : acc_hi[0];
+            for (uint i = 0u; i < take; ++i) acc += slot_vals[i][tid];
+            acc_hi[0] = acc;
+        }
+        if (ch + 1u < chunks) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    device bfloat* yr = out + ulong(row) * a.hidden;
-    if (a.has_shared != 0u) {
-        const bfloat g = bfloat(1.0f / (1.0f + precise::exp(-float(shared_gate[row]))));
-        const device bfloat* sh = shared_out + ulong(row) * a.hidden;
-        for (uint j = 0u; j < 4u; ++j) {
-            const bfloat gated = bfloat(float(sh[base + lane + 32u * j]) * float(g));
-            yr[base + lane + 32u * j] = bfloat(float(bfloat(acc[j])) + float(gated));
-        }
-    } else {
-        for (uint j = 0u; j < 4u; ++j) {
-            yr[base + lane + 32u * j] = bfloat(acc[j]);
+    if (tid < 128u) {
+        device bfloat* yr = out + ulong(row) * a.hidden;
+        if (a.has_shared != 0u) {
+            const bfloat g = bfloat(1.0f / (1.0f + precise::exp(-float(shared_gate[row]))));
+            const device bfloat* sh = shared_out + ulong(row) * a.hidden;
+            const bfloat gated = bfloat(float(sh[base + tid]) * float(g));
+            yr[base + tid] = bfloat(float(bfloat(acc_hi[0])) + float(gated));
+        } else {
+            yr[base + tid] = bfloat(acc_hi[0]);
         }
     }
 }
