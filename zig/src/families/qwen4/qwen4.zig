@@ -59,6 +59,7 @@ pub const metal_gdn = @import("metal_gdn.zig");
 pub const moe_metal = @import("moe_metal.zig");
 pub const moe_exl3_metal = @import("moe_exl3_metal.zig");
 pub const metal_exl3_moe = @import("metal_exl3_moe.zig");
+pub const dflash2_drafter = @import("dflash2_drafter.zig");
 pub const Config = config.Config;
 pub const Problem = config.Problem;
 test {

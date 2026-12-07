@@ -8,7 +8,6 @@ pub fn refusal(o: anytype) ?[]const u8 {
     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
     if (o.precision) |p| if (p != .full) return "Qwen4: --precision checkpoint is unsupported; use full for bf16 activations";
-    if (o.drafter != null) return "Qwen4: --drafter needs a published draft-model schema; a pack's own MTP head drafts by default";
     if (o.mtp_confidence != null) return "Qwen4: --mtp-confidence is unsupported; the MTP head drafts at a fixed depth";
     if (o.mtp_drafts) |n| if (n > 15) return "Qwen4: --mtp-drafts must be 0 (off) through 15";
     if (o.slide) return "Qwen4: --slide is unsupported";
@@ -28,6 +27,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
     const D = P.Drawer;
     const A = @import("lanes_adapter.zig").Adapter(E, D, L);
     const Mtp = @import("mtp_drafter.zig").Drafter(E, A, L);
+    const has_dflash = E.Gpu.kind == .metal and @hasDecl(E.Gpu, "Metal");
+    const DFlash = if (has_dflash) @import("dflash2_drafter.zig").Drafter(E, A, L) else void;
     const Hooks = @import("lane_snapshots.zig").Hooks(A, Api.prompt_cache);
     return struct {
         const Self = @This();
@@ -43,6 +44,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
         core: L.Engine = undefined,
         host: Api.LaneHost = undefined,
         mtp: ?*Mtp = null,
+        dflash: if (has_dflash) ?*DFlash else void = if (has_dflash) null else {},
         wrap: L.drafted.Drafted = undefined,
         wrap_ready: bool = false,
         drawer_ready: bool = false,
@@ -145,8 +147,16 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             var facts = h.adapter.facts();
             facts.copy_drafts = o.drafts;
             var backend = h.adapter.backend();
-            // A pack's own MTP head drafts by default; without one (or refused by name) copied drafts remain.
-            if (o.drafts and c.mtp_layers > 0 and (o.mtp_drafts orelse default_mtp_depth) > 0) mtp: {
+            // External DFlash2 drafter (--drafter) takes precedence; otherwise the pack's MTP head drafts by default.
+            if (o.drafts and o.drafter != null) {
+                if (comptime !has_dflash) return p.reject("Qwen4: --drafter DFlash2 requires the Metal backend");
+                const room_now = platform.room(a, io) catch 0;
+                h.dflash = try DFlash.load(a, io, o.drafter.?, e, &h.adapter, room_now -| cache, p);
+                h.wrap = try L.drafted.Drafted.init(a, backend, h.dflash.?.drafter());
+                h.wrap_ready = true;
+                facts = h.wrap.facts(facts);
+                backend = h.wrap.backend();
+            } else if (o.drafts and c.mtp_layers > 0 and (o.mtp_drafts orelse default_mtp_depth) > 0) mtp: {
                 var why: cfg.Problem = .{};
                 const room_now = platform.room(a, io) catch 0;
                 // the default reads the prompt in long head passes; an explicit depth keeps a pass a prompt step
@@ -226,6 +236,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 m.deinitDrained();
                 h.mtp = null;
             }
+            if (comptime has_dflash) if (h.dflash) |df| {
+                df.deinitDrained();
+                h.dflash = null;
+            };
             if (h.adapter_ready) {
                 h.hooks.reclaimDrained();
                 h.adapter.deinitDrained();

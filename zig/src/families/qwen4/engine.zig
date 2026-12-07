@@ -16,7 +16,7 @@ pub fn Engine(comptime G: type) type {
         pub const Gpu = G;
         pub const Segment = Batch.Segment;
         pub const Tensor = Scratch.Tensor;
-        pub const Slot = struct { state: State, last: B.Buffer, leased: bool = false, has_logits: bool = false, rows: ?B.Buffer = null, rows_end: usize = 0 };
+        pub const Slot = struct { state: State, last: B.Buffer, leased: bool = false, has_logits: bool = false, rows: ?B.Buffer = null, rows_end: usize = 0, tap_rows: ?B.Buffer = null, tap_end: usize = 0 };
         const Stage = enum { empty, text, config, reader, weights, model, gpu, scratch, slots };
         a: std.mem.Allocator,
         backend: *B,
@@ -34,6 +34,9 @@ pub fn Engine(comptime G: type) type {
         slots: []Slot = undefined,
         created: usize = 0,
         features: bool = false,
+        taps: [5]u32 = @splat(0),
+        tap_count: usize = 0,
+        tap_stage: ?B.Buffer = null,
         absorb_rows: usize = 0, // a drafter's longest pass over kept rows (0: a window); the ring holds it and a window
         failed: std.atomic.Value(bool) = .init(false),
         pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, b: *B, o: admission.Options, p: *cfg.Problem, loader: anytype) !*Self {
@@ -123,12 +126,14 @@ pub fn Engine(comptime G: type) type {
         fn drop(e: *Self) void {
             if (e.stage == .slots) {
                 for (e.slots[0..e.created]) |*slot| {
+                    if (slot.tap_rows) |r| e.backend.release(r);
                     if (slot.rows) |r| e.backend.release(r);
                     e.backend.release(slot.last);
                     slot.state.deinitDrained();
                 }
                 e.a.free(e.slots);
             }
+            if (e.tap_stage) |b| e.backend.release(b);
             if (e.atLeast(.scratch)) e.backend.release(e.scratch.buffer);
             if (e.atLeast(.gpu)) e.gpu.deinitDrained();
             if (e.atLeast(.model)) e.model.deinit();
@@ -155,6 +160,7 @@ pub fn Engine(comptime G: type) type {
                 slot.leased = true;
                 slot.has_logits = false;
                 slot.rows_end = 0;
+                slot.tap_end = 0;
                 slot.state.reset() catch |err| {
                     e.fail();
                     return err;
@@ -202,9 +208,10 @@ pub fn Engine(comptime G: type) type {
             }
             try e.scratch.rewind(0);
             try batch.begin();
-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .profile = profile };
+            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .profile = profile, .tap_stage = e.tap_stage, .taps = e.taps[0..e.tap_count] };
             const logits = try graph.forward(&ops, geometry, &batch, tokens);
             if (e.features) try e.keepRows(items, ops.hidden orelse return error.Qwen4ResidualMissing);
+            if (e.tap_count > 0) try e.keepTapRows(items);
             try ops.at(.draw);
             off = 0;
             for (items) |item| {
@@ -256,6 +263,41 @@ pub fn Engine(comptime G: type) type {
         /// Ring row of position `pos`, if the last forwards still hold it (the drafter copies rows out in order).
         pub fn featureRow(e: *const Self, slot: *const Slot, pos: usize) !usize {
             if (!e.features or pos >= slot.rows_end or slot.rows_end - pos > e.featureRows()) return error.Qwen4FeatureRows;
+            return pos % e.featureRows();
+        }
+        pub fn keepTaps(e: *Self, tap_ids: []const u32) !void {
+            if (tap_ids.len == 0 or tap_ids.len > e.taps.len) return error.Qwen4FeatureTaps;
+            if (e.tap_count != 0) {
+                if (e.tap_count != tap_ids.len or !std.mem.eql(u32, e.taps[0..e.tap_count], tap_ids)) return error.Qwen4FeatureTaps;
+                return;
+            }
+            @memcpy(e.taps[0..tap_ids.len], tap_ids);
+            e.tap_count = tap_ids.len;
+            const row_bytes = try std.math.mul(usize, tap_ids.len, e.c.hidden * 2);
+            e.tap_stage = try e.backend.allocate(try std.math.mul(usize, e.plan.rows, row_bytes));
+            const ring_bytes = try std.math.mul(usize, e.featureRows(), row_bytes);
+            for (e.slots) |*slot| if (slot.tap_rows == null) {
+                slot.tap_rows = try e.backend.allocate(ring_bytes);
+            };
+        }
+        fn keepTapRows(e: *Self, items: []const Segment) !void {
+            const stage = e.tap_stage orelse return;
+            const width = e.tap_count * e.c.hidden * 2;
+            const ring = e.featureRows();
+            var off: usize = 0;
+            for (items) |item| {
+                const slot = try e.own(item.state);
+                const base = item.state.base_pos;
+                const n = item.tokens.len;
+                const first = @min(n, ring - base % ring);
+                try e.backend.copy(slot.tap_rows.?, (base % ring) * width, stage, off * width, first * width);
+                if (n > first) try e.backend.copy(slot.tap_rows.?, 0, stage, (off + first) * width, (n - first) * width);
+                slot.tap_end = base + n;
+                off += item.tokens.len;
+            }
+        }
+        pub fn tapRow(e: *const Self, slot: *const Slot, pos: usize) !usize {
+            if (e.tap_count == 0 or pos >= slot.tap_end or slot.tap_end - pos > e.featureRows()) return error.Qwen4FeatureRows;
             return pos % e.featureRows();
         }
         pub fn keep(e: *Self, slot: *Slot, count: usize) !void {

@@ -23,6 +23,7 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
     for (0..3) |i| try add(a, &list, try std.fmt.allocPrint(a, "draw-{d}", .{i}), try @import("metal_draw.zig").source(a, i, @import("../flashnext/replay_glue_source.zig").text));
     try add(a, &list, "moe", @embedFile("../../../kernels/metal/qwen4/moe.metal"));
     try add(a, &list, "moe_exl3", @embedFile("../../../kernels/metal/qwen4/moe_exl3.metal"));
+    try add(a, &list, "dflash2", @embedFile("../../../kernels/metal/qwen4/dflash2.metal"));
     for (0..2) |geometry| {
         var problem: cfg.Problem = .{};
         var c = try cfg.parse(a, @embedFile("fixtures/native-dense.json"), &problem);

@@ -24,6 +24,9 @@ pub fn Ops(comptime G: type) type {
         trace_scope: []const u8 = "",
         profile: ?*Profile = null,
         part: Group = .hc_attention,
+        tap_stage: ?B.Buffer = null,
+        taps: []const u32 = &.{},
+        layer_idx: usize = 0,
         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
             const sink = o.trace orelse return;
             var buffer: [192]u8 = undefined;
@@ -113,6 +116,7 @@ pub fn Ops(comptime G: type) type {
             try o.gpu.hcNorm(o.hc(layer, b).norm, h, sums, out, eps);
             o.trace_layer = if (b == .readout) null else layer;
             o.trace_scope = hcScope(b);
+            if (b == .attention) o.layer_idx = layer;
             try o.note(o.trace_layer, o.trace_scope, "sums", sums);
             try o.note(o.trace_layer, o.trace_scope, "norm", out);
             return out;
@@ -147,6 +151,15 @@ pub fn Ops(comptime G: type) type {
             const sums = try o.scratch.take(up.rows, o.model.c.hidden / 32, .f32);
             try o.gpu.hcMix(up, normed, out, sums);
             try o.note(o.trace_layer, o.trace_scope, "mix", out);
+            if (o.tap_stage) |stage| if (std.mem.eql(u8, o.trace_scope, "attn_hyper_connection") and o.layer_idx > 0) {
+                const prev = o.layer_idx - 1;
+                for (o.taps, 0..) |tid, slot| if (tid == prev) {
+                    const row_b = o.model.c.hidden * 2;
+                    for (0..out.rows) |r| {
+                        try o.scratch.backend.copy(stage, (r * o.taps.len + slot) * row_b, out.buffer, out.offset + r * row_b, row_b);
+                    }
+                };
+            };
             return out;
         }
         pub fn writeback(o: *Self, h: Tensor, branch: Tensor, injection: Tensor) !Tensor {
