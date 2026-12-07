@@ -207,10 +207,13 @@ pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void
         const e = map.get(name) orelse return p.reject(name);
         // The drafter runs each expert's slices in the stored BF16; other expert encodings are refused, not converted.
         if (w.role == .expert_stack) return if (same(e, .bf16, w.shape.dims[0..w.shape.rank])) {} else p.reject(name);
-        if (w.role == .fp8_table or w.role == .bf16_table or w.role == .table_scale) {
+        if (w.role == .table_scale) {
+            if (!same(e, .bf16, &.{1}) and !same(e, .f32, &.{}) and !same(e, .f32, &.{1})) return p.reject(name);
+            return;
+        }
+        if (w.role == .fp8_table or w.role == .bf16_table) {
             if (!same(e, if (w.role == .fp8_table) .f8_e4m3 else .bf16, w.shape.dims[0..w.shape.rank])) {
-                if (w.role != .table_scale) return @import("moe_quant.zig").fileError(p, name, error.Qwen4MoeTableShardShape);
-                return p.reject(name);
+                return @import("moe_quant.zig").fileError(p, name, error.Qwen4MoeTableShardShape);
             }
         } else if (w.role == .integer_vector) {
             if (!same(e, .i64, w.shape.dims[0..w.shape.rank])) return p.reject(name);
@@ -284,10 +287,12 @@ fn packedPleOf(c: *const cfg.Config, ns: Namespace, map: st.Header, p: *cfg.Prob
     }
     return found orelse .scaled_fp8;
 }
-/// What the reference text model never reads: the vision tower beside it and the MTP draft layers.
+/// What the reference text model never reads: the vision tower beside it, MTP draft layers, and EXL3 routed experts.
 fn unread(c: *const cfg.Config, ns: Namespace, name: []const u8) bool {
     if (c.vision and ns == .conditional and std.mem.startsWith(u8, name, "model.visual.")) return true;
-    return c.mtp_layers > 0 and std.mem.startsWith(u8, name, "mtp.");
+    if (c.mtp_layers > 0 and std.mem.startsWith(u8, name, "mtp.")) return true;
+    if (c.quant.mode == .exl3 and c.experts > 0 and std.mem.startsWith(u8, name, ns.prefix()) and std.mem.indexOf(u8, name, ".mlp.experts.") != null) return true;
+    return false;
 }
 const HeaderSink = struct {
     a: std.mem.Allocator,

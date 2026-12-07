@@ -44,8 +44,8 @@ const affine_widths = blk: {
     const done = out;
     break :blk &done;
 };
-/// Flash Next's: the MLX affine widths, and TFQ3 when the checkpoint holds its .tffpw records (tfq3_files.hasRecords).
-const flashnext_formats = affine_widths.* ++ [_][]const u8{@import("flashnext_memory").tfq3_files.format};
+/// Flash Next's: the MLX affine widths, TFQ3, and Qwen4 MoE EXL3 routed to native Qwen4.
+const flashnext_formats = affine_widths.* ++ [_][]const u8{ @import("flashnext_memory").tfq3_files.format, "exl3" };
 /// Gemma 4's: MLX affine 2-6 or 8 bits in groups of 64, uniform or per module (oQ packs).
 const gemma4_widths: []const []const u8 = &.{ "mlx-q2g64", "mlx-q3g64", "mlx-q4g64", "mlx-q5g64", "mlx-q6g64", "mlx-q8g64" };
 pub const families: []const api.Family = &.{
@@ -156,7 +156,8 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         return @import("kimi_metal.zig").open(a, gpa, io, o, problem);
     const qwen4 = @import("qwen4").family;
     if (std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text") or
-        qwen4.metal_tfq6.matches(gpa, io, o.dir, o.model_type) or qwen4.moe_quant.matches(gpa, io, o.dir, o.model_type))
+        qwen4.metal_tfq6.matches(gpa, io, o.dir, o.model_type) or qwen4.moe_quant.matches(gpa, io, o.dir, o.model_type) or
+        qwen4.metal_exl3.matches(gpa, io, o.dir, o.model_type))
         return @import("qwen4_metal.zig").open(a, gpa, io, o, problem);
     if (std.mem.eql(u8, o.model_type, "qwen3")) return @import("qwen3_metal.zig").open(a, gpa, io, o, problem);
     if (std.mem.eql(u8, o.model_type, "hy_v4_flash")) return @import("hy4_metal.zig").open(a, gpa, io, o, problem);

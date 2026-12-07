@@ -20,6 +20,7 @@ pub const cuda_draw = @import("cuda_draw.zig");
 pub const metal_draw = @import("metal_draw.zig");
 pub const metal_tfq6 = @import("metal_tfq6.zig");
 pub const metal_tfq6_layout = @import("metal_tfq6_layout.zig");
+pub const metal_exl3 = @import("metal_exl3.zig");
 pub const metal_experts = @import("metal_experts.zig");
 pub const metal_gpu = @import("metal_gpu.zig");
 pub const cuda_tfq6_pack = @import("cuda_tfq6_pack.zig");

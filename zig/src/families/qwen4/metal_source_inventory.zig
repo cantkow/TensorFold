@@ -53,5 +53,6 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
             try add(a, &list, try std.fmt.allocPrint(a, "qsa-attention-{d}-{t}", .{ geometry, fault }), try control.attention(a, qsa, fault));
         }
     }
+    try add(a, &list, "moe-exl3", @import("metal_exl3.zig").source);
     return list.toOwnedSlice(a);
 }

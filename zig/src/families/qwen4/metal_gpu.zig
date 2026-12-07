@@ -10,6 +10,7 @@ pub fn Gpu(comptime M: type) type {
     const Routed = if (@hasDecl(core, "tfq5_store")) @import("metal_experts.zig").Experts(M, core.tfq5_metal, core.tfq5_store) else void;
     const packed_moe = @import("metal_tfq6.zig");
     const Tfp6 = if (@hasDecl(core, "tfq5_store") and @hasDecl(core, "tfq6_format")) packed_moe.Experts(M) else void;
+    const Exl3 = @import("metal_exl3.zig").Experts(M);
     const Projection = core.weight_only_metal_adapter(core.weight_only, M);
     const Activation = core.hc_activation_metal_adapter(core.hc_activation, M);
     const Pointwise = core.hc_pointwise_metal_adapter(core.hc_pointwise, M);
@@ -24,6 +25,7 @@ pub fn Gpu(comptime M: type) type {
         pub const projection_rows = core.weight_only.max_rows; // Ops.project slices longer calls
         experts: ?Routed = null,
         tfp6: ?Tfp6 = null,
+        exl3: ?Exl3 = null,
         backend: *B,
         c: *const cfg.Config,
         rounding: core.hc_pointwise.Rounding,
@@ -91,18 +93,30 @@ pub fn Gpu(comptime M: type) type {
             if (Tfp6 == void) return error.Qwen4RoutedLayer;
             g.tfp6 = try Tfp6.load(a, io, dir, g, rows, budget, p);
         }
+        pub fn usesExl3(c: *const cfg.Config) bool {
+            return c.experts > 0 and c.quant.mode == .exl3;
+        }
+        pub fn exl3Bytes(reader: *const @import("reader.zig").Reader, c: *const cfg.Config, rows: usize, p: *cfg.Problem) !usize {
+            return @import("metal_exl3.zig").bytes(reader, c, rows, p);
+        }
+        pub fn loadExl3(g: *Self, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, rows: usize, p: *cfg.Problem) !void {
+            g.exl3 = try Exl3.load(a, reader, g, rows, p);
+        }
         pub fn sharedExpertForward(g: *Self, layer: usize, x: Tensor, acts: Tensor, out: Tensor) !void {
             if (Tfp6 == void) return error.Qwen4RoutedLayer;
             const packed_experts = if (g.tfp6) |*v| v else return error.Qwen4RoutedLayer;
             try packed_experts.shared(g, layer, x, acts, out);
         }
         pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
+            if (g.exl3) |*v|
+                return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Tfp6 != void) if (g.tfp6) |*v|
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Routed == void) return error.Qwen4RoutedLayer;
             try g.experts.?.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
         }
         fn drop(g: *Self) void {
+            if (g.exl3) |*e| e.deinit(g.backend);
             if (Routed != void) if (g.experts) |*e| e.deinit();
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
             inline for (.{ "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();

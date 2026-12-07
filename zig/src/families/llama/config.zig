@@ -37,7 +37,7 @@ pub const Yarn = struct { factor: f64, trained: usize };
 
 /// Admission records for geometry-validated TFQ5, EXL3, and BF16 Qwen2 checkpoints.
 pub const tfq5_qualified: Qualified = .{ .name = "TFQ5-Dense", .role = .served, .weights = .tfq5, .drafted = false, .hidden = 0, .intermediate = 0, .layers = 0, .heads = 0, .kv_heads = 0, .vocab = 0, .theta = 0, .context = 0 };
-pub const exl3_qualified: Qualified = .{ .name = "EXL3-Dense", .role = .served, .weights = .exl3, .drafted = false, .hidden = 0, .intermediate = 0, .layers = 0, .heads = 0, .kv_heads = 0, .vocab = 0, .theta = 0, .context = 0 };
+pub const exl3_qualified: Qualified = .{ .name = "EXL3-Dense", .role = .served, .weights = .exl3, .drafted = true, .hidden = 0, .intermediate = 0, .layers = 0, .heads = 0, .kv_heads = 0, .vocab = 0, .theta = 0, .context = 0 };
 pub const qwen2_bf16_qualified: Qualified = .{ .name = "Qwen2-BF16", .role = .served, .weights = .bf16, .drafted = false, .hidden = 0, .intermediate = 0, .layers = 0, .heads = 0, .kv_heads = 0, .vocab = 0, .theta = 0, .context = 0 };
 
 /// A checkpoint checked on the device, by the geometry and weights its config names.

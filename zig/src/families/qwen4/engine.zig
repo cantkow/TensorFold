@@ -58,6 +58,7 @@ pub fn Engine(comptime G: type) type {
             e.stage = .config;
             _ = try admission.check(&e.c, G.kind, p);
             const use_tfp6 = if (@hasDecl(G, "usesTfp6")) e.c.experts > 0 and G.usesTfp6(a, io, dir) else false;
+            const use_exl3 = !use_tfp6 and (if (@hasDecl(G, "usesExl3")) G.usesExl3(&e.c) else false);
             // A named packed shard must fail before opening the dense checkpoint.
             const packed_expert_bytes: ?usize = if (use_tfp6) blk: {
                 if (!@hasDecl(G, "tfp6Bytes")) return error.Qwen4RoutedLayer;
@@ -68,7 +69,10 @@ pub fn Engine(comptime G: type) type {
             if (o.embedding_residency != .auto and G.kind != .cuda) return p.reject("--embedding-residency: explicit Qwen4 placement requires CUDA");
             const placement = try Placed.measureFor(a, &e.reader, &e.c, o.embedding_residency, p);
             const bytes = placement.device;
-            const expert_bytes = packed_expert_bytes orelse try @import("moe_quant.zig").bytes(a, io, dir, &e.c, p);
+            const expert_bytes = packed_expert_bytes orelse if (use_exl3) blk: {
+                if (!@hasDecl(G, "exl3Bytes")) return error.Qwen4RoutedLayer;
+                break :blk try G.exl3Bytes(&e.reader, &e.c, try admission.maxBatchRows(o), p);
+            } else try @import("moe_quant.zig").bytes(a, io, dir, &e.c, p);
             const total = try std.math.add(usize, bytes, expert_bytes);
             var placed_options = o;
             placed_options.embedding = placement.embedding;
@@ -90,6 +94,9 @@ pub fn Engine(comptime G: type) type {
                 if (use_tfp6) {
                     if (!@hasDecl(G, "loadTfp6")) return error.Qwen4RoutedLayer;
                     try e.gpu.loadTfp6(a, io, dir, e.plan.rows, expert_bytes, p);
+                } else if (use_exl3) {
+                    if (!@hasDecl(G, "loadExl3")) return error.Qwen4RoutedLayer;
+                    try e.gpu.loadExl3(a, &e.reader, e.plan.rows, p);
                 } else if (@hasDecl(G, "loadExperts")) {
                     try e.gpu.loadExperts(a, io, dir, e.plan.rows, p);
                 } else return error.Qwen4RoutedLayer;

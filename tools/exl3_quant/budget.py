@@ -22,7 +22,7 @@ _SKIP_SUBSTRINGS = (
     "rotary_emb", "inv_freq", "vision_model", "vision_tower", "visual.", "multi_modal_projector",
     "mm_projector", "ngram_embedding", "ple_embedding", "shared_expert_gate", "hyper_connection",
     "block_inject_weight", "input_mix_weight", "in_proj_a", "in_proj_b", "indexer.",
-    "patch_embed", "pos_embed", "gate_kernel", "router_bias",
+    "patch_embed", "pos_embed", "gate_kernel", "router_bias", "mtp.",
 )
 
 _ROUTER_RE = re.compile(r"(?:^|\.)(?:router|gate|block_sparse_moe\.gate|mlp\.gate)\.weight$")
@@ -106,7 +106,7 @@ def is_stacked_expert_tensor(name: str, shape: Sequence[int], min_dim: int = 64)
     if m is None and ergo_m is None:
         return False
     low = name.lower()
-    if any(tok in low for tok in ("vision_model", "vision_tower", "visual.")):
+    if any(tok in low for tok in ("vision_model", "vision_tower", "visual.", "mtp.")):
         return False
     num_e, d1, d2 = int(shape[0]), int(shape[1]), int(shape[2])
     if num_e <= 0 or d1 <= 0 or d2 <= 0:

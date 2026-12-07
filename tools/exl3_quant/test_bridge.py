@@ -583,6 +583,13 @@ class TestLiveMetalBridge(unittest.TestCase):
                 self.assertIsNotNone(re.search(r"groups:\s+6\b", inspect_res["stdout"]))
                 self.assertIsNotNone(re.search(r"bad:\s+0\b", inspect_res["stdout"]))
 
+    def test_mtp_tensors_skipped_for_drafting(self):
+        from tools.exl3_quant.budget import is_quantizable_tensor, is_stacked_expert_tensor
+        self.assertFalse(is_quantizable_tensor("mtp.fc_embedding.weight", (2048, 2048)))
+        self.assertFalse(is_quantizable_tensor("mtp.layers.0.self_attn.o_proj.weight", (2048, 4096)))
+        self.assertFalse(is_stacked_expert_tensor("mtp.layers.0.mlp.experts.gate_up_proj", (256, 1024, 2048)))
+        self.assertTrue(is_stacked_expert_tensor("model.language_model.layers.0.mlp.experts.gate_up_proj", (256, 1024, 2048)))
+
 
 if __name__ == "__main__":
     unittest.main()
