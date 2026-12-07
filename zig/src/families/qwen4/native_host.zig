@@ -8,7 +8,9 @@ pub fn refusal(o: anytype) ?[]const u8 {
     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
     if (o.precision) |p| if (p != .full) return "Qwen4: --precision checkpoint is unsupported; use full for bf16 activations";
-    if (o.drafter != null or o.mtp_drafts != null or o.mtp_confidence != null) return "Qwen4: --drafter and --mtp-* need a published dense draft-head schema";
+    if (o.drafter != null) return "Qwen4: --drafter is unsupported";
+    if (o.mtp_drafts) |n| if (n > 15) return "Qwen4: --mtp-drafts must be 0 through 15";
+    if (o.mtp_confidence) |c| if (!std.math.isFinite(c) or c < 0 or c > 1) return "Qwen4: --mtp-confidence must be between 0 and 1";
     if (o.slide) return "Qwen4: --slide is unsupported";
     if (o.learn != null or o.learn_conversations) return "Qwen4: --learn and --learn-conversations are unsupported";
     if (o.recall or o.record != null) return "Qwen4: --recall and --record are unsupported";
@@ -113,6 +115,11 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.drawer_ready = true;
             h.adapter = try A.init(a, e, &h.d);
             h.adapter_ready = true;
+            if (o.drafts and e.c.mtp_layers > 0) {
+                const depth = o.mtp_drafts orelse 4;
+                const conf: f32 = @floatCast(o.mtp_confidence orelse 0.25);
+                if (depth > 0) _ = h.adapter.enableMtp(depth, conf) catch false;
+            }
             h.hooks = .{ .adapter = &h.adapter };
             h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
             h.store_ready = true;

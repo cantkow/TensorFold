@@ -4,6 +4,8 @@ const M = @import("metal");
 const tf = @import("tensorfold");
 const F = @import("qwen4").family;
 const calib = @import("calib.zig");
+const parity = @import("parity.zig");
+const mtp_bench = @import("mtp_bench.zig");
 const G = F.metal_gpu.Gpu(M);
 const B = G.Storage;
 const E = F.engine.Engine(G);
@@ -11,9 +13,10 @@ const D = F.metal_draw.Drawer(M, tf.lanes, B);
 
 const usage =
     \\usage:
-    \\  tf-qwen4-eval logits <model_dir> <tokens.json> <out_logits.bin>
-    \\  tf-qwen4-eval bench  <model_dir> <tokens.json> <decode_steps>
-    \\  tf-qwen4-eval calib  <model_dir> <tokens.json> <out_hessians_dir> [window]
+    \\  tf-qwen4-eval logits    <model_dir> <tokens.json> <out_logits.bin>
+    \\  tf-qwen4-eval bench     <model_dir> <tokens.json> <decode_steps>
+    \\  tf-qwen4-eval bench-mtp <model_dir> <tokens.json> <decode_steps> [depth] [min_prob]
+    \\  tf-qwen4-eval calib     <model_dir> <tokens.json> <out_hessians_dir> [streams]
     \\  tf-qwen4-eval selftest
     \\
 ;
@@ -24,11 +27,8 @@ const Loader = struct {
     }
 };
 
-fn nowNs() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-}
+const nowNs = mtp_bench.nowNs;
+const bf16Argmax = mtp_bench.bf16Argmax;
 
 fn readTokens(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]u32 {
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
@@ -129,20 +129,6 @@ fn runLogits(a: std.mem.Allocator, io: std.Io, dir: []const u8, tok_path: []cons
     std.debug.print("logits: rows={d} vocab={d} bytes={d} time={d:.1}ms ({d:.2} tok/s) -> {s}\n", .{
         tokens.len, vocab, all_bytes.len, elapsed_ms, @as(f64, @floatFromInt(tokens.len)) * 1e3 / @max(elapsed_ms, 1e-6), out_path,
     });
-}
-
-fn bf16Argmax(raw: []const u8, vocab: usize) u32 {
-    var best_i: usize = 0;
-    var best_v: f32 = -std.math.inf(f32);
-    for (0..vocab) |i| {
-        const w = std.mem.readInt(u16, raw[2 * i ..][0..2], .little);
-        const v: f32 = @bitCast(@as(u32, w) << 16);
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
-        }
-    }
-    return @intCast(best_i);
 }
 
 fn runBench(a: std.mem.Allocator, io: std.Io, dir: []const u8, tok_path: []const u8, steps: usize) !void {
@@ -567,6 +553,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 2) return failUsage(error.InvalidArgs);
     if (std.mem.eql(u8, args[1], "selftest")) {
         try verifyMoeKernelParity(init.gpa);
+        try parity.verifyMoeExl3Parity(init.gpa);
         try verifySyntheticModel(init.gpa, init.io, false);
         try verifySyntheticModel(init.gpa, init.io, true);
         std.debug.print("ALL QWEN4 MOE BF16+EXL3 METAL SELFTESTS PASSED!\n", .{});
@@ -580,6 +567,15 @@ pub fn main(init: std.process.Init) !void {
         if (args.len != 5) return failUsage(error.InvalidArgs);
         const steps = try std.fmt.parseInt(usize, args[4], 10);
         return runBench(init.gpa, init.io, args[2], args[3], steps);
+    }
+    if (std.mem.eql(u8, args[1], "bench-mtp")) {
+        if (args.len < 5 or args.len > 7) return failUsage(error.InvalidArgs);
+        const steps = try std.fmt.parseInt(usize, args[4], 10);
+        const depth = if (args.len >= 6) try std.fmt.parseInt(usize, args[5], 10) else 4;
+        const min_p = if (args.len == 7) try std.fmt.parseFloat(f32, args[6]) else 0.30;
+        const tokens = try readTokens(init.gpa, init.io, args[3]);
+        defer init.gpa.free(tokens);
+        return mtp_bench.run(init.gpa, init.io, args[2], tokens, steps, depth, min_p, Session);
     }
     if (std.mem.eql(u8, args[1], "calib")) {
         if (args.len < 5 or args.len > 6) return failUsage(error.InvalidArgs);

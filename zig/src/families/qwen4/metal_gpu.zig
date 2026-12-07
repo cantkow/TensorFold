@@ -16,6 +16,8 @@ pub fn Gpu(comptime M: type) type {
     const Ple = @import("metal_ple.zig").Kernels(M);
     const Moe = @import("moe_metal.zig");
     const MoeKernels = Moe.Kernels(M);
+    const MoeExl3 = @import("moe_exl3_metal.zig");
+    const MoeExl3Kernels = MoeExl3.Kernels(M);
     const has_exl3 = @hasDecl(core, "exl3_projection");
     const Exl3 = if (has_exl3) core.exl3_projection else struct {
         pub const Pipelines = struct {
@@ -43,6 +45,7 @@ pub fn Gpu(comptime M: type) type {
         attention: ?Attention = null,
         lexical: ?Ple = null,
         moe: ?MoeKernels = null,
+        moe_exl3: ?MoeExl3Kernels = null,
         exl3: ?Exl3.Pipelines = null,
         expert_tables: ?[]?ExpertTable = null,
         rope: ?M.Buffer = null,
@@ -87,6 +90,7 @@ pub fn Gpu(comptime M: type) type {
             if (c.is_moe) {
                 out.moe = try MoeKernels.load(b.device);
                 if (c.quant.mode == .exl3) {
+                    out.moe_exl3 = try MoeExl3Kernels.load(b.device);
                     const tables = try a.alloc(?ExpertTable, c.layers);
                     @memset(tables, null);
                     out.expert_tables = tables;
@@ -109,7 +113,7 @@ pub fn Gpu(comptime M: type) type {
                 };
                 g.a.free(tables);
             }
-            inline for (.{ "exl3", "moe", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+            inline for (.{ "exl3", "moe_exl3", "moe", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
             if (g.rope) |b| g.backend.release(b);
             g.* = undefined;
         }
@@ -245,38 +249,42 @@ pub fn Gpu(comptime M: type) type {
                 try g.swiglu(sg, su, sa);
                 try g.projectScratch(scratch, sh.down, sa, shared_out);
             }
-            const down_out = try scratch.take(pairs, c.hidden, .bf16);
             switch (w.experts) {
                 .bf16_stacked => |st_exp| {
+                    const down_out = try scratch.take(pairs, c.hidden, .bf16);
                     const act = try scratch.take(pairs, c.moe_intermediate, .bf16);
                     const e2 = try g.encoder();
                     k.encodeBf16GateUpSwiglu(e2, args, try view(MoeKernels.View, x), raw(MoeKernels.View, st_exp.gate_up), try view(MoeKernels.View, picks), try view(MoeKernels.View, act));
                     k.encodeBf16Down(e2, args, try view(MoeKernels.View, act), raw(MoeKernels.View, st_exp.down), try view(MoeKernels.View, picks), try view(MoeKernels.View, down_out));
                     if (g.moe_calib) |cb| try cb.record(cb.ctx, g.backend, layer, x.buffer, x.offset, picks.buffer, picks.offset, act.buffer, act.offset, rows, pairs);
+                    k.encodeCombine(try g.encoder(), args, try view(MoeKernels.View, down_out), try view(MoeKernels.View, weights), try view(MoeKernels.View, shared_out), try view(MoeKernels.View, shared_scales), try view(MoeKernels.View, y));
                 },
                 .exl3_slab => |slab| {
                     if (comptime !has_exl3) return error.Qwen4Exl3Unavailable;
-                    const pipes = &(g.exl3 orelse return error.Qwen4Exl3Unavailable);
+                    const me = &(g.moe_exl3 orelse return error.Qwen4Exl3Unavailable);
                     const tbl = try g.expertTable(layer, slab);
-                    const gate_out = try scratch.take(pairs, c.moe_intermediate, .bf16);
-                    const up_out = try scratch.take(pairs, c.moe_intermediate, .bf16);
-                    const act = try scratch.take(pairs, c.moe_intermediate, .bf16);
-                    const need_gu = try Exl3.scratchBytes(c.hidden, c.moe_intermediate, pairs);
-                    const need_dn = try Exl3.scratchBytes(c.moe_intermediate, c.hidden, pairs);
-                    const ex_tmp = try scratch.take(1, (@max(need_gu, need_dn) + 3) / 4, .f32);
-                    const picks_v: Exl3.View = .{ .buffer = picks.buffer, .offset = picks.offset };
-                    const tmp_v: Exl3.View = .{ .buffer = ex_tmp.buffer, .offset = ex_tmp.offset };
-                    const e_gu = try g.encoder();
-                    e_gu.useResource(slab.slab, M.ResourceUsage.read);
-                    try Exl3.encodeIndexedRoute32(pipes, e_gu, .{ .descriptors = .{ .buffer = tbl.gate }, .count = c.num_experts, .k = c.hidden, .n = c.moe_intermediate }, .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = gate_out.buffer, .offset = gate_out.offset }, tmp_v, .{ .count = pairs, .x_stride = c.hidden, .y_stride = c.moe_intermediate, .output = .bf16, .routes = .{ .ids = picks_v, .repeat = top_k } });
-                    try Exl3.encodeIndexedRoute32(pipes, e_gu, .{ .descriptors = .{ .buffer = tbl.up }, .count = c.num_experts, .k = c.hidden, .n = c.moe_intermediate }, .{ .buffer = x.buffer, .offset = x.offset }, .{ .buffer = up_out.buffer, .offset = up_out.offset }, tmp_v, .{ .count = pairs, .x_stride = c.hidden, .y_stride = c.moe_intermediate, .output = .bf16, .routes = .{ .ids = picks_v, .repeat = top_k } });
-                    try g.hc.?.encode(try g.encoder(), .act, .{ .rows = rows, .width = top_k * c.moe_intermediate }, &.{ try view(Hc.View, gate_out), try view(Hc.View, up_out), try view(Hc.View, act) });
+                    const MeV = MoeExl3Kernels.View;
+                    const act_rot = try scratch.take(pairs, c.moe_intermediate, .bf16);
+                    {
+                        const gu_mark = scratch.used;
+                        defer scratch.rewind(gu_mark) catch unreachable;
+                        const x_rot_g = try scratch.take(pairs, c.hidden, .bf16);
+                        const x_rot_u = try scratch.take(pairs, c.hidden, .bf16);
+                        const sums_g = try scratch.take(pairs, c.moe_intermediate, .f32);
+                        const sums_u = try scratch.take(pairs, c.moe_intermediate, .f32);
+                        const e_gu = try g.encoder();
+                        e_gu.useResource(slab.slab, M.ResourceUsage.read);
+                        me.encodeRotGuIn(e_gu, args, try view(MeV, x), .{ .buffer = tbl.gate }, .{ .buffer = tbl.up }, try view(MeV, picks), try view(MeV, x_rot_g), try view(MeV, x_rot_u));
+                        me.encodeGuMatmul(e_gu, args, try view(MeV, x_rot_g), try view(MeV, x_rot_u), .{ .buffer = tbl.gate }, .{ .buffer = tbl.up }, try view(MeV, picks), try view(MeV, sums_g), try view(MeV, sums_u));
+                        me.encodeSwigluRotIn(e_gu, args, try view(MeV, sums_g), try view(MeV, sums_u), .{ .buffer = tbl.gate }, .{ .buffer = tbl.up }, .{ .buffer = tbl.down }, try view(MeV, picks), try view(MeV, act_rot));
+                    }
+                    const sums_d = try scratch.take(pairs, c.hidden, .f32);
                     const e_dn = try g.encoder();
                     e_dn.useResource(slab.slab, M.ResourceUsage.read);
-                    try Exl3.encodeIndexedRoute32(pipes, e_dn, .{ .descriptors = .{ .buffer = tbl.down }, .count = c.num_experts, .k = c.moe_intermediate, .n = c.hidden }, .{ .buffer = act.buffer, .offset = act.offset }, .{ .buffer = down_out.buffer, .offset = down_out.offset }, tmp_v, .{ .count = pairs, .x_stride = c.moe_intermediate, .y_stride = c.hidden, .output = .bf16, .routes = .{ .ids = picks_v, .repeat = 1 } });
+                    me.encodeDownMatmul(e_dn, args, try view(MeV, act_rot), .{ .buffer = tbl.down }, try view(MeV, picks), try view(MeV, sums_d));
+                    me.encodeRotOutCombine(e_dn, args, try view(MeV, sums_d), .{ .buffer = tbl.down }, try view(MeV, picks), try view(MeV, weights), try view(MeV, shared_out), try view(MeV, shared_scales), try view(MeV, y));
                 },
             }
-            k.encodeCombine(try g.encoder(), args, try view(MoeKernels.View, down_out), try view(MoeKernels.View, weights), try view(MoeKernels.View, shared_out), try view(MoeKernels.View, shared_scales), try view(MoeKernels.View, y));
         }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
             if (!n.prepared) return error.Qwen4NormNotPrepared;

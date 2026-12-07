@@ -181,7 +181,10 @@ def quantize_layer_experts(
 def write_backbone_bf16(bf16_dir: Path, bf_wm: Dict[str, str], out_dir: Path) -> Dict[str, str]:
     out_name = "backbone-bf16.safetensors"
     out_path = out_dir / out_name
-    backbone_keys = [k for k in sorted(bf_wm) if ".mlp.experts." not in k and "ngram_embedding" not in k]
+    backbone_keys = [
+        k for k in sorted(bf_wm)
+        if not (k.startswith("model.language_model.layers.") and ".mlp.experts." in k) and "ngram_embedding" not in k
+    ]
     if out_path.is_file():
         with safe_open(out_path, framework="pt") as f:
             if len(f.keys()) == len(backbone_keys):
@@ -330,8 +333,11 @@ def main() -> int:
         "processor_config.json",
         "video_preprocessor_config.json",
     ):
-        if (args.bf16_dir / aux).is_file():
-            shutil.copy2(args.bf16_dir / aux, args.out_dir / aux)
+        src_aux = args.bf16_dir / aux
+        if not src_aux.is_file() and (tok_compat / aux).is_file():
+            src_aux = tok_compat / aux
+        if src_aux.is_file():
+            shutil.copy2(src_aux, args.out_dir / aux)
 
     (args.out_dir / "conversion_stats.json").write_text(json.dumps(all_stats, indent=2) + "\n")
     elapsed = time.monotonic() - t_total

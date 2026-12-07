@@ -29,6 +29,7 @@ pub fn Engine(comptime G: type) type {
         model: Model = undefined,
         gpu: G = undefined,
         trace: ?@import("node_trace.zig").Sink(B) = null,
+        hidden_capture: ?B.Buffer = null,
         scratch: Scratch = undefined,
         plan: admission.Plan = undefined,
         slots: []Slot = undefined,
@@ -165,6 +166,9 @@ pub fn Engine(comptime G: type) type {
             try batch.begin();
             var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace };
             const logits = try graph.forward(&ops, geometry, &batch, tokens);
+            if (e.hidden_capture) |hcap| if (ops.hidden) |hv| {
+                try e.backend.copy(hcap, 0, hv.buffer, hv.offset, count * e.c.wide() * 2);
+            };
             off = 0;
             for (items) |item| {
                 const slot = try e.own(item.state);
