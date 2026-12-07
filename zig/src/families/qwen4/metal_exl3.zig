@@ -228,7 +228,7 @@ pub fn Experts(comptime M: type) type {
             errdefer down_matmul.deinit();
             const rot_out_combine = try M.Pipeline.init(device, elib, "qwen4_moe_exl3_rot_out_combine", false);
             errdefer rot_out_combine.deinit();
-            if (route.maxThreads() < 32 or gu_matmul.simdWidth() != 32 or gu_matmul.maxThreads() < 128 or rot_out_combine.maxThreads() < 256) return error.Qwen4RouteThreadLimit;
+            if (route.maxThreads() < 32 or gu_matmul.simdWidth() != 32 or gu_matmul.maxThreads() < 256 or down_matmul.maxThreads() < 128 or rot_out_combine.maxThreads() < 256) return error.Qwen4RouteThreadLimit;
             const sc_bytes = try scratchBytes(g.c, rows);
             const scratch = try g.backend.allocate(sc_bytes);
             errdefer g.backend.release(scratch);
@@ -432,7 +432,7 @@ pub fn Experts(comptime M: type) type {
             if (with_barrier) enc.barrier();
         }
 
-        pub fn encodeMatmulsAndCombine(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype) void {
+        pub fn encodeGu(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, picks: anytype, with_barrier: bool) void {
             const hidden = g.c.hidden;
             const inter = g.c.intermediate;
             const pairs = rows * g.c.top_k;
@@ -441,7 +441,6 @@ pub fn Experts(comptime M: type) type {
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             const use_nax = s.nax != null and l.nax_cb != 0;
             const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .use_buckets = @intFromBool(rows > 1) };
-
             if (use_nax) {
                 const nax = s.nax.?;
                 const cb_i: usize = if (l.nax_cb == 1) 0 else 1;
@@ -469,10 +468,18 @@ pub fn Experts(comptime M: type) type {
                 enc.setBuffer(s.scratch, off.sg, 5);
                 enc.setBuffer(s.scratch, off.su, 6);
                 enc.setBytes(std.mem.asBytes(&args), 7);
-                enc.dispatchGroups(.{ .width = inter / 32, .height = pairs, .depth = 2 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.dispatchGroups(.{ .width = inter / 32, .height = pairs, .depth = 2 }, .{ .width = 256, .height = 1, .depth = 1 });
             }
-            enc.barrier();
+            if (with_barrier) enc.barrier();
+        }
 
+        pub fn encodeSwigluRot(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, picks: anytype, with_barrier: bool) void {
+            const hidden = g.c.hidden;
+            const inter = g.c.intermediate;
+            const pairs = rows * g.c.top_k;
+            const off = scratchOffsets(pairs, hidden, inter);
+            const l = s.layers.items[layer];
+            const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             enc.setPipeline(s.swiglu_rot_in);
             enc.setBuffer(s.scratch, off.sg, 0);
             enc.setBuffer(s.scratch, off.su, 1);
@@ -483,8 +490,18 @@ pub fn Experts(comptime M: type) type {
             enc.setBuffer(s.scratch, off.act, 6);
             enc.setBytes(std.mem.asBytes(&args), 7);
             enc.dispatchGroups(.{ .width = inter / 128, .height = pairs, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
-            enc.barrier();
+            if (with_barrier) enc.barrier();
+        }
 
+        pub fn encodeDown(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, picks: anytype, with_barrier: bool) void {
+            const hidden = g.c.hidden;
+            const inter = g.c.intermediate;
+            const pairs = rows * g.c.top_k;
+            const off = scratchOffsets(pairs, hidden, inter);
+            const l = s.layers.items[layer];
+            const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
+            const use_nax = s.nax != null and l.nax_cb != 0;
+            const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .use_buckets = @intFromBool(rows > 1) };
             if (use_nax) {
                 const nax = s.nax.?;
                 const cb_i: usize = if (l.nax_cb == 1) 0 else 1;
@@ -506,10 +523,18 @@ pub fn Experts(comptime M: type) type {
                 enc.setBuffer(picks.buffer, picks.offset, 2);
                 enc.setBuffer(s.scratch, off.sd, 3);
                 enc.setBytes(std.mem.asBytes(&args), 4);
-                enc.dispatchGroups(.{ .width = hidden / 32, .height = pairs, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
+                enc.dispatchGroups(.{ .width = hidden / 32, .height = pairs, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             }
-            enc.barrier();
+            if (with_barrier) enc.barrier();
+        }
 
+        pub fn encodeCombine(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype) void {
+            const hidden = g.c.hidden;
+            const inter = g.c.intermediate;
+            const pairs = rows * g.c.top_k;
+            const off = scratchOffsets(pairs, hidden, inter);
+            const l = s.layers.items[layer];
+            const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             enc.setPipeline(s.rot_out_combine);
             enc.setBuffer(s.scratch, off.sd, 0);
             enc.setBuffer(l.down, 0, 1);
@@ -521,6 +546,13 @@ pub fn Experts(comptime M: type) type {
             enc.setBytes(std.mem.asBytes(&args), 7);
             enc.dispatchGroups(.{ .width = hidden / 128, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
             enc.barrier();
+        }
+
+        pub fn encodeMatmulsAndCombine(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype) void {
+            s.encodeGu(enc, g, layer, rows, picks, true);
+            s.encodeSwigluRot(enc, g, layer, rows, picks, true);
+            s.encodeDown(enc, g, layer, rows, picks, true);
+            s.encodeCombine(enc, g, layer, rows, shared_gate, shared, picks, weights, y);
         }
 
         pub fn forward(s: *Self, g: anytype, layer: usize, x: anytype, logits: anytype, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, _: anytype, _: anytype, y: anytype) !void {

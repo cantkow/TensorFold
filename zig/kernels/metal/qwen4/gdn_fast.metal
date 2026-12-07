@@ -348,12 +348,6 @@ inline float q4_gdn_softplus(float x) {
         #pragma unroll
         for (uint j = 0u; j < RPS; ++j) ys[sg * RPS + j] = bfloat(out[j]);
     }
-    device float4* SO4 = reinterpret_cast<device float4*>(SO);
-    #pragma unroll
-    for (uint j = 0u; j < RPS; ++j) {
-        SO4[((ulong(hv) * DV + sg * RPS + j) * DK) / 4u + lane] =
-            float4(state[j][0], state[j][1], state[j][2], state[j][3]);
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg == 0u) {
@@ -375,5 +369,11 @@ inline float q4_gdn_softplus(float x) {
             const float z = float(zp[d]);
             row_out[d] = bfloat(y * (a.is_sigmoid != 0u ? q4_gdn_fsig(z) : q4_gdn_fsilu(z)));
         }
+    }
+    device float4* SO4 = reinterpret_cast<device float4*>(SO);
+    #pragma unroll
+    for (uint j = 0u; j < RPS; ++j) {
+        SO4[((ulong(hv) * DV + sg * RPS + j) * DK) / 4u + lane] =
+            float4(state[j][0], state[j][1], state[j][2], state[j][3]);
     }
 }

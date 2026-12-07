@@ -69,26 +69,27 @@ inline void q4_exl3_hadamard(thread float (&v)[4], uint lane) {
 }
 
 template <uint CB>
-inline float q4_exl3_val_t(uint state) {
-    const uint s = state & 0xFFFFu;
-    if constexpr (CB == 1u) {
-        uint x = s * 0xCBAC1FEDu;
-        x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
-        const half2 h = as_type<half2>(x);
-        return float(h.x + h.y);
-    } else if constexpr (CB == 2u) {
-        const uint x = s * 0x83DCD12Du;
-        const uint h = 1024u + (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
-        return float(half(fma(float(h), float(as_type<half>(ushort(0x1EEE))), float(as_type<half>(ushort(0xC931))))));
+inline half2 q4_exl3_val_h2(uint sa, uint sb) {
+    const uint s0 = sa & 0xFFFFu, s1 = sb & 0xFFFFu;
+    if constexpr (CB == 2u) {
+        const uint x0 = s0 * 0x83DCD12Du, x1 = s1 * 0x83DCD12Du;
+        const uint t0 = (x0 & 0x00FF00FFu) + ((x0 >> 8) & 0x00FF00FFu);
+        const uint t1 = (x1 & 0x00FF00FFu) + ((x1 >> 8) & 0x00FF00FFu);
+        const uint h0 = (t0 + (t0 >> 16)) & 0xFFFFu, h1 = (t1 + (t1 >> 16)) & 0xFFFFu;
+        return fma(as_type<half2>(0x64006400u | h0 | (h1 << 16)),
+                   half2(as_type<half>(ushort(0x1EEE))), half2(as_type<half>(ushort(0xC931))));
+    } else if constexpr (CB == 1u) {
+        const half2 a = as_type<half2>(((s0 * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+        const half2 b = as_type<half2>(((s1 * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+        return half2(a.x + a.y, b.x + b.y);
     } else {
-        uint x = s * 89226354u + 64248484u;
-        x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
-        const half2 h = as_type<half2>(x);
-        return float(h.x + h.y);
+        const half2 a = as_type<half2>(((s0 * 89226354u + 64248484u) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+        const half2 b = as_type<half2>(((s1 * 89226354u + 64248484u) & 0x8FFF8FFFu) ^ 0x3B603B60u);
+        return half2(a.x + a.y, b.x + b.y);
     }
 }
 
-// Fast 4.0 bpw (halves == 8) tile dot: 8 uint4 loads via simd_shuffle, 32-bit shifts, compile-time codebook.
+// Fast 4.0 bpw (halves == 8) tile dot: coalesced uint4 + simd_shuffle, 32-bit shifts, packed half2 decode.
 template <uint CB>
 inline float q4_exl3_tile_4bpw_t(
     const device uint* tile,
@@ -112,22 +113,15 @@ inline float q4_exl3_tile_4bpw_t(
     const uint p2 = (cc >= 8u) ? w3 : ((w2 << 16) | (w3 >> 16));
     const uint p3 = (cc >= 8u) ? w4 : ((w3 << 16) | (w4 >> 16));
     float acc = 0.0f;
-    acc = fma(fx0[0], q4_exl3_val_t<CB>(p0 >> 12), acc);
-    acc = fma(fx0[1], q4_exl3_val_t<CB>(p0 >> 8), acc);
-    acc = fma(fx2[0], q4_exl3_val_t<CB>(p0 >> 4), acc);
-    acc = fma(fx2[1], q4_exl3_val_t<CB>(p0), acc);
-    acc = fma(fx0[2], q4_exl3_val_t<CB>(p1 >> 12), acc);
-    acc = fma(fx0[3], q4_exl3_val_t<CB>(p1 >> 8), acc);
-    acc = fma(fx2[2], q4_exl3_val_t<CB>(p1 >> 4), acc);
-    acc = fma(fx2[3], q4_exl3_val_t<CB>(p1), acc);
-    acc = fma(fx1[0], q4_exl3_val_t<CB>(p2 >> 12), acc);
-    acc = fma(fx1[1], q4_exl3_val_t<CB>(p2 >> 8), acc);
-    acc = fma(fx3[0], q4_exl3_val_t<CB>(p2 >> 4), acc);
-    acc = fma(fx3[1], q4_exl3_val_t<CB>(p2), acc);
-    acc = fma(fx1[2], q4_exl3_val_t<CB>(p3 >> 12), acc);
-    acc = fma(fx1[3], q4_exl3_val_t<CB>(p3 >> 8), acc);
-    acc = fma(fx3[2], q4_exl3_val_t<CB>(p3 >> 4), acc);
-    acc = fma(fx3[3], q4_exl3_val_t<CB>(p3), acc);
+    float2 v;
+    v = float2(q4_exl3_val_h2<CB>(p0 >> 12, p0 >> 8)); acc = fma(fx0[0], v.x, fma(fx0[1], v.y, acc));
+    v = float2(q4_exl3_val_h2<CB>(p0 >> 4,  p0));      acc = fma(fx2[0], v.x, fma(fx2[1], v.y, acc));
+    v = float2(q4_exl3_val_h2<CB>(p1 >> 12, p1 >> 8)); acc = fma(fx0[2], v.x, fma(fx0[3], v.y, acc));
+    v = float2(q4_exl3_val_h2<CB>(p1 >> 4,  p1));      acc = fma(fx2[2], v.x, fma(fx2[3], v.y, acc));
+    v = float2(q4_exl3_val_h2<CB>(p2 >> 12, p2 >> 8)); acc = fma(fx1[0], v.x, fma(fx1[1], v.y, acc));
+    v = float2(q4_exl3_val_h2<CB>(p2 >> 4,  p2));      acc = fma(fx3[0], v.x, fma(fx3[1], v.y, acc));
+    v = float2(q4_exl3_val_h2<CB>(p3 >> 12, p3 >> 8)); acc = fma(fx1[2], v.x, fma(fx1[3], v.y, acc));
+    v = float2(q4_exl3_val_h2<CB>(p3 >> 4,  p3));      acc = fma(fx3[2], v.x, fma(fx3[3], v.y, acc));
     return acc;
 }
 
@@ -356,8 +350,8 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     }
 }
 
-// 2. Unified gate + up EXL3 matmul (tg.z = 0 gate, tg.z = 1 up), 4-simdgroup K-split, zero-LUT decode.
-[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_moe_exl3_gu_matmul(
+// 2. Unified gate + up EXL3 matmul (tg.z = 0 gate, tg.z = 1 up), 8-simdgroup K-split, zero-LUT decode.
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_moe_exl3_gu_matmul(
     const device half* x_rot_g [[buffer(0)]],
     const device half* x_rot_u [[buffer(1)]],
     const device Qwen4Exl3Expert* desc_g [[buffer(2)]],
@@ -372,11 +366,11 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
 ) {
     const uint pairs = a.rows * a.top_k;
     if (tg.y >= pairs) return;
-    threadgroup float part[4][32];
+    threadgroup float part[8][32];
     if (tg.z == 0u) {
-        q4_exl3_matmul_ksplit<4u>(x_rot_g, desc_g, picks, sums_g, a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
+        q4_exl3_matmul_ksplit<8u>(x_rot_g, desc_g, picks, sums_g, a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
     } else {
-        q4_exl3_matmul_ksplit<4u>(x_rot_u, desc_u, picks, sums_u, a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
+        q4_exl3_matmul_ksplit<8u>(x_rot_u, desc_u, picks, sums_u, a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
     }
 }
 
@@ -437,8 +431,8 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     }
 }
 
-// 4. Down projection EXL3 matmul, 2-simdgroup K-split, zero-LUT decode.
-[[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_moe_exl3_down_matmul(
+// 4. Down projection EXL3 matmul, 4-simdgroup K-split, zero-LUT decode.
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_moe_exl3_down_matmul(
     const device half* act_rot [[buffer(0)]],
     const device Qwen4Exl3Expert* desc_d [[buffer(1)]],
     const device int* picks [[buffer(2)]],
@@ -450,8 +444,8 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
 ) {
     const uint pairs = a.rows * a.top_k;
     if (tg.y >= pairs) return;
-    threadgroup float part[2][32];
-    q4_exl3_matmul_ksplit<2u>(act_rot, desc_d, picks, sums_d, a.moe_inter, a.hidden, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
+    threadgroup float part[4][32];
+    q4_exl3_matmul_ksplit<4u>(act_rot, desc_d, picks, sums_d, a.moe_inter, a.hidden, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
 }
 
 // 5. Parallel 8-SG down rotate_out + BF16 weighted top-k combine + sigmoid-gated shared expert add into final BF16 y.
