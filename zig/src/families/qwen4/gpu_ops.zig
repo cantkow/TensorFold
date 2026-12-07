@@ -26,6 +26,8 @@ pub fn Ops(comptime G: type) type {
         part: Group = .hc_attention,
         pre_norm: ?struct { layer: usize, boundary: graph.Boundary, rows: usize } = null,
         layers_done: usize = 0,
+        tap_layers: []const u32 = &.{},
+        tap_buf: ?B.Buffer = null,
         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
             const sink = o.trace orelse return;
             var buffer: [192]u8 = undefined;
@@ -122,6 +124,7 @@ pub fn Ops(comptime G: type) type {
                     const mixed = try o.take(h.rows, c.hidden);
                     const inj_t: ?Tensor = if (inject) try o.take(h.rows, c.streams) else null;
                     if (try o.gpu.hcFusedPreNormed(o.hc(layer, b), h.rows, low, mixed, inj_t)) {
+                        try o.maybeTapMixed(layer, b, mixed);
                         return .{ .mixed = mixed, .injection = inj_t };
                     }
                     try o.scratch.rewind(mark);
@@ -132,6 +135,7 @@ pub fn Ops(comptime G: type) type {
             const mixed = try o.take(h.rows, c.hidden);
             const inj_t: ?Tensor = if (inject) try o.take(h.rows, c.streams) else null;
             if (try o.gpu.hcFused(o.hc(layer, b), h, normed, low, mixed, inj_t, c.eps)) {
+                try o.maybeTapMixed(layer, b, mixed);
                 return .{ .mixed = mixed, .injection = inj_t };
             }
             try o.scratch.rewind(mark);
@@ -184,6 +188,8 @@ pub fn Ops(comptime G: type) type {
             const sums = try o.scratch.take(up.rows, o.model.c.hidden / 32, .f32);
             try o.gpu.hcMix(up, normed, out, sums);
             try o.note(o.trace_layer, o.trace_scope, "mix", out);
+            const boundary: graph.Boundary = if (o.trace_layer == null) .readout else if (std.mem.eql(u8, o.trace_scope, "mlp_hyper_connection")) .mlp else .attention;
+            try o.maybeTapMixed(o.trace_layer orelse 0, boundary, out);
             return out;
         }
         pub fn writeback(o: *Self, h: Tensor, branch: Tensor, injection: Tensor) !Tensor {
@@ -424,6 +430,20 @@ pub fn Ops(comptime G: type) type {
             try o.at(.experts);
             try o.gpu.expertsForward(layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             return y;
+        }
+        fn maybeTapMixed(o: *Self, layer: usize, b: graph.Boundary, mixed: Tensor) !void {
+            if (comptime !@hasDecl(G, "recordTap")) return;
+            const dst = o.tap_buf orelse return;
+            const tap_layer: u32 = if (b == .attention and layer > 0)
+                @intCast(layer - 1)
+            else if (b == .readout)
+                @intCast(o.model.c.layers - 1)
+            else
+                return;
+            for (o.tap_layers, 0..) |t, tap_idx| if (t == tap_layer) {
+                try o.gpu.recordTap(mixed, dst, o.tap_layers.len, tap_idx);
+                break;
+            };
         }
         /// Every boundary writes the persistent residual in place before temporary ranges can be reused.
         pub fn finishLayer(o: *Self, h: Tensor) !void {

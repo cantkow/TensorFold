@@ -21,6 +21,7 @@ pub fn Gpu(comptime M: type) type {
     const Ple = @import("metal_ple.zig").Kernels(M);
     return struct {
         const Self = @This();
+        pub const Metal = M;
         pub const Storage = B;
         pub const kind: @import("native_admission.zig").Backend = .metal;
         pub const projection_rows = core.weight_only.max_rows; // Ops.project slices longer calls
@@ -38,6 +39,8 @@ pub fn Gpu(comptime M: type) type {
         bf16: ?Bf16 = null,
         argmax_out: ?M.Buffer = null,
         pre_normed: ?M.Buffer = null,
+        tap_pipe: ?M.Pipeline = null,
+        tap_mode: u32 = 0,
         activation: ?Activation.Kernels = null,
         pointwise: ?Pointwise.Kernels = null,
         hc: ?Hc = null,
@@ -336,6 +339,29 @@ pub fn Gpu(comptime M: type) type {
             }
             fast.hcUpMix(enc, rows, g.c.hidden, low.width, g.c.streams, low.buffer, low.offset, hc.up.weight, pn, 0, mixed.buffer, mixed.offset);
             return true;
+        }
+        pub fn setTapPipe(g: *Self, pipe: ?M.Pipeline, mode: u32) void {
+            g.tap_pipe = pipe;
+            g.tap_mode = mode;
+        }
+        pub fn recordTap(g: *Self, h: Tensor, dst: M.Buffer, taps: usize, at: usize) !void {
+            const pipe = g.tap_pipe orelse return error.Qwen4FeatureTaps;
+            const TapArgs = extern struct { rows: u32, hidden: u32, streams: u32, taps: u32, at: u32, mode: u32 };
+            const args: TapArgs = .{
+                .rows = @intCast(h.rows),
+                .hidden = @intCast(g.c.hidden),
+                .streams = @intCast(g.c.streams),
+                .taps = @intCast(taps),
+                .at = @intCast(at),
+                .mode = 0,
+            };
+            const enc = try g.encoder();
+            enc.setPipeline(pipe);
+            enc.setBuffer(h.buffer, h.offset, 0);
+            enc.setBuffer(dst, 0, 1);
+            enc.setBytes(std.mem.asBytes(&args), 2);
+            enc.dispatchGroups(M.Size.of((g.c.hidden + 255) / 256, h.rows, 1), M.Size.of(256, 1, 1));
+            enc.barrier();
         }
         pub fn argmax(g: *Self, logits: Tensor) !u32 {
             const fast = if (g.bf16) |*f| f else return error.Qwen4ProjectionShape;

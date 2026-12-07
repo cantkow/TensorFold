@@ -16,6 +16,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         next_handle: u64 = 1,
         key: [32]u8,
         mtp_attached: bool = false,
+        dflash_attached: bool = false,
         pub fn init(a: std.mem.Allocator, e: *E, d: *D) !Self {
             const lanes = try a.alloc(Lane, e.o.streams);
             @memset(lanes, .{});
@@ -40,18 +41,23 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         }
         fn prepareFeatures(p: *anyopaque, taps: []const u32) !void {
             const l = self(p);
-            if (taps.len != 1 or taps[0] != l.finalTap()) return error.Qwen4FeatureTaps;
-            try l.e.keepFeatures();
+            if (taps.len == 1 and taps[0] == l.finalTap()) return l.e.keepFeatures();
+            try l.e.keepTaps(taps);
         }
         /// Rows [start, start + count) must still be in the slot's ring; Qwen4's drafter reads them from the slot.
         fn features(p: *anyopaque, s: *L.Stream, taps: []const u32, start: u64, count: u32) !be.Features {
             const l = self(p);
-            if (taps.len != 1 or taps[0] != l.finalTap()) return error.Qwen4FeatureTaps;
             if (count == 0) return error.Qwen4FeatureRows;
             const slot = (try l.find(s)).slot.?;
-            _ = try l.e.featureRow(slot, @intCast(start));
-            _ = try l.e.featureRow(slot, @intCast(start + count - 1));
-            return .{ .buffer = 0, .rows = count, .row_bytes = @intCast(l.e.c.wide() * 2), .space = .device, .dtype = .bf16 };
+            if (taps.len == 1 and taps[0] == l.finalTap()) {
+                _ = try l.e.featureRow(slot, @intCast(start));
+                _ = try l.e.featureRow(slot, @intCast(start + count - 1));
+                return .{ .buffer = 0, .rows = count, .row_bytes = @intCast(l.e.c.wide() * 2), .space = .device, .dtype = .bf16 };
+            }
+            if (l.e.tap_count != taps.len or !std.mem.eql(u32, l.e.tap_layers[0..l.e.tap_count], taps)) return error.Qwen4FeatureTaps;
+            _ = try l.e.tapRow(slot, @intCast(start));
+            _ = try l.e.tapRow(slot, @intCast(start + count - 1));
+            return .{ .buffer = 0, .rows = count, .row_bytes = @intCast(l.e.tap_count * l.e.c.hidden * 2), .space = .device, .dtype = .bf16 };
         }
         fn self(p: *anyopaque) *Self {
             return @ptrCast(@alignCast(p));

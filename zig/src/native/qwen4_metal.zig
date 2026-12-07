@@ -72,7 +72,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Ope
         problem.* = why;
         return null;
     }
-    if (F.native_host.refusal(o)) |why| {
+    if (F.native_host.refusalFor(o, .metal)) |why| {
         problem.* = why;
         return null;
     }

@@ -57,6 +57,9 @@ pub const qsa_control_source = @import("qsa_control_source.zig");
 pub const cuda_ple = @import("cuda_ple.zig");
 pub const metal_ple = @import("metal_ple.zig");
 pub const metal_gdn = @import("metal_gdn.zig");
+pub const mtp_drafter = @import("mtp_drafter.zig");
+pub const dflash2_config = @import("dflash2_config.zig");
+pub const dflash2_drafter = @import("dflash2_drafter.zig");
 pub const Config = config.Config;
 pub const Problem = config.Problem;
 test {
@@ -85,6 +88,7 @@ test {
     _ = @import("drafted_lanes_test.zig");
     _ = @import("mtp_host.zig");
     _ = @import("mtp_drafter_test.zig");
+    _ = @import("dflash2_config.zig");
     _ = @import("numeric_engine_test.zig");
     _ = @import("numeric_lanes_test.zig");
     _ = @import("device_gate_test.zig");
