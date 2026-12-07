@@ -223,9 +223,10 @@ pub fn Engine(comptime G: type) type {
                 .tap_buf = e.tap_scratch,
             };
             const logits = try graph.forward(&ops, geometry, &batch, tokens);
+            try ops.at(.draw);
+            try after.encode(&e.gpu, logits, items);
             if (e.features) try e.keepRows(items, ops.hidden orelse return error.Qwen4ResidualMissing);
             if (e.tap_count > 0) try e.keepTapRows(items);
-            try ops.at(.draw);
             off = 0;
             for (items) |item| {
                 const slot = try e.own(item.state);
@@ -233,7 +234,6 @@ pub fn Engine(comptime G: type) type {
                 try e.backend.copy(slot.last, 0, logits.buffer, logits.offset + row * e.c.vocab * 2, e.plan.last_logits);
                 off += item.tokens.len;
             }
-            try after.encode(&e.gpu, logits, items);
             if (comptime @hasDecl(G, "profileCut")) if (profile) |q| try q.token(&e.gpu);
             try e.gpu.submit();
             for (items) |item| (try e.own(item.state)).has_logits = true;

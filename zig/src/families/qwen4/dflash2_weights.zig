@@ -205,8 +205,9 @@ pub fn Weights(comptime B: type, comptime M: type) type {
             if (use_ks) {
                 enc.dispatchGroups(M.Size.of(n, 1, 1), M.Size.of(128, 1, 1));
             } else {
-                const tg: usize = if (rows == 1) 128 else 256;
-                const gx: usize = if (rows == 1) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 15) / 16;
+                const small = rows == 1 or n <= 4096;
+                const tg: usize = if (small) 128 else 256;
+                const gx: usize = if (small) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 15) / 16;
                 enc.dispatchGroups(M.Size.of(gx, 1, 1), M.Size.of(tg, 1, 1));
             }
             if (barrier) enc.barrier();

@@ -519,7 +519,7 @@ pub fn Experts(comptime M: type) type {
             enc.setBuffer(picks.buffer, picks.offset, 5);
             enc.setBuffer(s.scratch, off.act, 6);
             enc.setBytes(std.mem.asBytes(&args), 7);
-            enc.dispatchGroups(.{ .width = inter / 128, .height = pairs, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
+            enc.dispatchGroups(.{ .width = inter / 128, .height = pairs, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
             if (with_barrier) enc.barrier();
         }
 

@@ -56,7 +56,8 @@ pub fn Snapshot(comptime B: type) type {
         }
         fn move(s: *Self, state: *State, save: bool) !void {
             var cursor: usize = 0;
-            try s.piece(state, state.layout.kv_bytes, state.layout.state_bytes, &cursor, save);
+            const cur = try state.current(.{ .bytes = state.layout.state_bytes });
+            try s.piece(state, cur.offset, state.layout.state_bytes, &cursor, save);
             for (state.layout.layers[0..state.layout.count]) |layer| {
                 if (layer.key.bytes == 0) continue;
                 const kv = s.at * s.c.kv_heads * s.c.head_dim * 2;
@@ -91,6 +92,9 @@ pub fn Snapshot(comptime B: type) type {
         pub fn restore(s: *Self, state: *State, key: [32]u8) !void {
             try s.admitRestore(state, key);
             state.poison();
+            state.current_slot = 0;
+            state.base_slot = 0;
+            state.row_base = 1;
             try s.move(state, false);
             @memcpy(state.tokens[0..s.at], s.tokens);
             state.pos = s.at;

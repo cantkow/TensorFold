@@ -30,6 +30,7 @@ pub fn Placed(comptime B: type) type {
             cols: usize,
             is_bf16: bool,
             scale: f32,
+            fp8_lut: [256]u16,
         };
         const CachedEmbed = struct {
             bytes: []const u8,
@@ -232,7 +233,11 @@ pub fn Placed(comptime B: type) type {
                         if (!is_bf16 and part.dtype != .f8_e4m3) return error.Qwen4MoeTableShardShape;
                         shards[s] = part.bytes;
                     }
-                    const entry: CachedPle = .{ .shards = shards, .rows_per_shard = first.shape[0], .cols = first.shape[1], .is_bf16 = is_bf16, .scale = scale };
+                    var lut: [256]u16 = @splat(0);
+                    if (!is_bf16) for (&lut, 0..) |*dst, code| {
+                        dst.* = quant.convert.bf16(@as(f32, @floatCast(quant.fp8.e4m3(@intCast(code)))) * scale);
+                    };
+                    const entry: CachedPle = .{ .shards = shards, .rows_per_shard = first.shape[0], .cols = first.shape[1], .is_bf16 = is_bf16, .scale = scale, .fp8_lut = lut };
                     try self.ple_cache.put(mem, try mem.dupe(u8, name), entry);
                     break :blk entry;
                 };
@@ -249,8 +254,7 @@ pub fn Placed(comptime B: type) type {
                     for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
                     return;
                 }
-                for (out, row) |*v, code|
-                    v.* = quant.convert.bf16(@as(f32, @floatCast(quant.fp8.e4m3(code))) * cached.scale);
+                for (out, row) |*v, code| v.* = cached.fp8_lut[code];
                 return;
             }
             if (self.embed_cache.get(name)) |cached| {

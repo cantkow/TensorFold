@@ -450,61 +450,45 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     }
 }
 
-// 3. Fused gate/up rotate_out + SwiGLU + down rotate_in: replaces 4 kernels with 1 pass.
-[[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_moe_exl3_swiglu_rot_in(
-    const device float* sums_g [[buffer(0)]],
-    const device float* sums_u [[buffer(1)]],
-    const device Qwen4Exl3Expert* desc_g [[buffer(2)]],
-    const device Qwen4Exl3Expert* desc_u [[buffer(3)]],
-    const device Qwen4Exl3Expert* desc_d [[buffer(4)]],
-    const device int* picks [[buffer(5)]],
-    device half* act_rot [[buffer(6)]],
-    constant Qwen4Exl3Args& a [[buffer(7)]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint t [[thread_index_in_threadgroup]],
-    uint2 tg [[threadgroup_position_in_grid]]
+// 3. Zero-barrier 32-thread register-only gate/up rotate_out + SwiGLU + down rotate_in.
+[[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_moe_exl3_swiglu_rot_in(
+    const device float* sums_g [[buffer(0)]], const device float* sums_u [[buffer(1)]],
+    const device Qwen4Exl3Expert* desc_g [[buffer(2)]], const device Qwen4Exl3Expert* desc_u [[buffer(3)]],
+    const device Qwen4Exl3Expert* desc_d [[buffer(4)]], const device int* picks [[buffer(5)]],
+    device half* act_rot [[buffer(6)]], constant Qwen4Exl3Args& a [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]
 ) {
-    const uint pair = tg.y;
-    const uint pairs = a.rows * a.top_k;
+    const uint pair = tg.y, pairs = a.rows * a.top_k;
     if (pair >= pairs) return;
     const int expert_i = picks[pair];
     if (expert_i < 0 || uint(expert_i) >= a.num_experts) return;
-    const uint expert = uint(expert_i);
-    const uint base = tg.x * 128u;
-    const device Qwen4Exl3Expert* d = (sg == 0u ? desc_g : desc_u) + expert;
-    const device float* sums = (sg == 0u ? sums_g : sums_u) + ulong(pair) * a.moe_inter;
-    threadgroup float rot[2][128];
-    threadgroup ushort act_bf[128];
-    float v[4];
-    for (uint j = 0u; j < 4u; ++j) v[j] = sums[base + lane + 32u * j];
-    q4_exl3_hadamard(v, lane);
+    const uint expert = uint(expert_i), base = tg.x * 128u;
+    const device Qwen4Exl3Expert* dg = desc_g + expert;
+    const device Qwen4Exl3Expert* du = desc_u + expert;
+    const device Qwen4Exl3Expert* dd = desc_d + expert;
+    const device float* pg = sums_g + ulong(pair) * a.moe_inter;
+    const device float* pu = sums_u + ulong(pair) * a.moe_inter;
+    float vg[4], vu[4];
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) { const uint idx = base + lane + 32u * j; vg[j] = pg[idx]; vu[j] = pu[idx]; }
+    q4_exl3_hadamard(vg, lane);
+    q4_exl3_hadamard(vu, lane);
+    #pragma unroll
     for (uint j = 0u; j < 4u; ++j) {
         const uint n = base + lane + 32u * j;
-        float out = (v[j] * 0.08838834764831845f) * q4_exl3_scale(d->sv, n, d->sv_signs);
-        if (d->has_bias) out += float(d->bias[n]);
-        rot[sg][lane + 32u * j] = out;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint c = t; c < 128u; c += 64u) {
-        const float gv = float(bfloat(rot[0][c]));
-        const float uv = float(bfloat(rot[1][c]));
+        float og = (vg[j] * 0.08838834764831845f) * q4_exl3_scale(dg->sv, n, dg->sv_signs);
+        float ou = (vu[j] * 0.08838834764831845f) * q4_exl3_scale(du->sv, n, du->sv_signs);
+        if (dg->has_bias) og += float(dg->bias[n]);
+        if (du->has_bias) ou += float(du->bias[n]);
+        const float gv = float(bfloat(og)), uv = float(bfloat(ou));
         const float e = exp(-abs(gv));
         const float silu = float(bfloat((gv < 0.0f ? gv * e : gv) / (1.0f + e)));
-        act_bf[c] = as_type<ushort>(bfloat(silu * uv));
+        vg[j] = float(bfloat(silu * uv)) * q4_exl3_scale(dd->su, n, dd->su_signs);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0u) return;
-    const device Qwen4Exl3Expert* dd = desc_d + expert;
-    for (uint j = 0u; j < 4u; ++j) {
-        const uint k = base + lane + 32u * j;
-        v[j] = as_type<float>(uint(act_bf[lane + 32u * j]) << 16) * q4_exl3_scale(dd->su, k, dd->su_signs);
-    }
-    q4_exl3_hadamard(v, lane);
+    q4_exl3_hadamard(vg, lane);
     device half* dst = act_rot + ulong(pair) * a.moe_inter;
-    for (uint j = 0u; j < 4u; ++j) {
-        dst[base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
-    }
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) dst[base + lane + 32u * j] = half(vg[j] * 0.08838834764831845f);
 }
 
 // 4. Down projection EXL3 matmul, 4-simdgroup K-split, zero-LUT decode.

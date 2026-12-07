@@ -42,7 +42,7 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_hc_writeback_norm",
             "qwen4_qsa_merge_gated",
         };
-        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 128, 256, 256, 1024, 32, 256, 256, 256, 256, 256 };
+        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 128, 64, 64, 1024, 32, 256, 256, 256, 256, 256 };
         pipes: [names.len]M.Pipeline = undefined,
         count: usize = 0,
 
@@ -117,8 +117,9 @@ pub fn Kernels(comptime M: type) type {
             const use_ksplit = n <= 640 and kdim >= 1024;
             const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else 2;
             const pipe_idx: usize = (if (use_ksplit) @as(usize, 3) else 0) + row_idx;
-            const tg_threads: usize = if (use_ksplit or rows == 1) 128 else 256;
-            const grid_x: usize = if (use_ksplit) @as(usize, n) else if (rows == 1) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 15) / 16;
+            const small_multi = !use_ksplit and rows > 1 and n <= 4096;
+            const tg_threads: usize = if (use_ksplit or rows == 1 or small_multi) 128 else 256;
+            const grid_x: usize = if (use_ksplit) @as(usize, n) else if (rows == 1 or small_multi) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 15) / 16;
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(x_buf, x_off, 0);
             enc.setBuffer(w_buf, 0, 1);
@@ -142,14 +143,15 @@ pub fn Kernels(comptime M: type) type {
         pub fn hcUpMix(k: *const Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, kdim: usize, streams: usize, low_buf: M.Buffer, low_off: usize, w_buf: M.Buffer, normed_buf: M.Buffer, normed_off: usize, y_buf: M.Buffer, y_off: usize) void {
             const args: HcUpMixArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .k = @intCast(kdim), .streams = @intCast(streams) };
             const pipe_idx: usize = if (rows == 1) 7 else if (rows <= 4) 8 else 9;
-            const tg_threads: usize = if (rows == 1) 128 else 256;
+            const tg_threads: usize = if (rows == 1) 128 else 64;
+            const grid_x: usize = if (rows == 1) (hidden + 7) / 8 else (hidden + 1) / 2;
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(low_buf, low_off, 0);
             enc.setBuffer(w_buf, 0, 1);
             enc.setBuffer(normed_buf, normed_off, 2);
             enc.setBuffer(y_buf, y_off, 3);
             enc.setBytes(std.mem.asBytes(&args), 4);
-            enc.dispatchGroups(M.Size.of((hidden + 7) / 8, 1, 1), M.Size.of(tg_threads, 1, 1));
+            enc.dispatchGroups(M.Size.of(grid_x, 1, 1), M.Size.of(tg_threads, 1, 1));
             enc.barrier();
         }
 

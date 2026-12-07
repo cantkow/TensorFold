@@ -10,7 +10,7 @@ const ck = core.checkpoint;
 pub const source: []const u8 = @embedFile("../../../kernels/metal/qwen4/dflash2.metal");
 
 const absorb_rows: usize = 16;
-const head_chunks: u32 = 160;
+const head_chunks: u32 = 240;
 
 const kernel_names = [_][:0]const u8{
     "qwen4_df_tap",  "qwen4_df_norm", "qwen4_df_conv_norm", "qwen4_df_norm16", "qwen4_df_prep",
@@ -538,7 +538,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             }
             for (1..limit + 1) |rows| {
                 var best: f64 = std.math.inf(f64);
-                for (0..3) |_| {
+                for (0..5) |_| {
                     const t0 = msNow();
                     try d.e.forward(&.{.{ .state = &slot.state, .tokens = toks[0..rows] }}, E.NoDraw{}, &d.problem);
                     try d.e.backend.drain();
@@ -549,8 +549,8 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 d.window_costs[rows - 1] = .{ .width = @intCast(rows), .ms = best };
             }
             d.window_costs_len = limit;
-            std.log.info("Qwen4 DFlash2: block={d:.2}ms target(1={d:.2}ms, {d}={d:.2}ms)", .{
-                ms, d.window_costs[0].ms, limit, d.window_costs[limit - 1].ms,
+            std.log.info("Qwen4 DFlash2: block={d:.2}ms target(1={d:.2}ms, 4={d:.2}ms, {d}={d:.2}ms)", .{
+                ms, d.window_costs[0].ms, d.window_costs[@min(3, limit - 1)].ms, limit, d.window_costs[limit - 1].ms,
             });
         }
     };

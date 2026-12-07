@@ -38,47 +38,60 @@ struct Qwen4Exl3Bucket {
     uint pad;
 };
 
-// Groups active (row, slot) pairs by expert id into <=8-row NAX buckets so shared experts decode once per batch.
+// Groups active (row, slot) pairs by expert id into <=8-row NAX buckets using a parallel 256-thread prefix scan.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_moe_exl3_bucket(
     const device int* picks [[buffer(0)]],
     device Qwen4Exl3Bucket* buckets [[buffer(1)]],
     device uint* bucket_pairs [[buffer(2)]],
     device uint* bucket_count [[buffer(3)]],
     constant Qwen4Exl3NaxArgs& a [[buffer(4)]],
-    uint tid [[thread_index_in_threadgroup]]
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
     threadgroup atomic_uint counts[512];
     threadgroup atomic_uint cursors[512];
+    threadgroup uint sg_cnt[8];
+    threadgroup uint sg_bkt[8];
     const uint ne = min(a.num_experts, 512u);
     const uint pairs = a.rows * a.top_k;
-    for (uint e = tid; e < ne; e += 256u) {
-        atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
-    }
+    for (uint e = tid; e < ne; e += 256u) atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint p = tid; p < pairs; p += 256u) {
         const int e = picks[p];
-        if (e >= 0 && uint(e) < ne) {
-            atomic_fetch_add_explicit(&counts[uint(e)], 1u, memory_order_relaxed);
-        }
+        if (e >= 0 && uint(e) < ne) atomic_fetch_add_explicit(&counts[uint(e)], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        uint off = 0u;
-        uint nb = 0u;
-        for (uint e = 0u; e < ne; ++e) {
-            const uint c = atomic_load_explicit(&counts[e], memory_order_relaxed);
-            atomic_store_explicit(&cursors[e], off, memory_order_relaxed);
-            uint rem = c;
-            uint cur = off;
-            while (rem > 0u) {
-                const uint take = min(rem, 8u);
-                buckets[nb++] = { e, cur, take, 0u };
-                cur += take;
-                rem -= take;
-            }
-            off += c;
-        }
-        bucket_count[0] = nb;
+    const uint e0 = tid, e1 = tid + 256u;
+    const uint c0 = e0 < ne ? atomic_load_explicit(&counts[e0], memory_order_relaxed) : 0u;
+    const uint c1 = e1 < ne ? atomic_load_explicit(&counts[e1], memory_order_relaxed) : 0u;
+    const uint c_sum = c0 + c1;
+    const uint nb0 = (c0 + 7u) >> 3, nb1 = (c1 + 7u) >> 3;
+    const uint nb_sum = nb0 + nb1;
+    const uint pc = simd_prefix_exclusive_sum(c_sum);
+    const uint pb = simd_prefix_exclusive_sum(nb_sum);
+    if (lane == 31u) { sg_cnt[sg] = pc + c_sum; sg_bkt[sg] = pb + nb_sum; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 8u) {
+        const uint tc = sg_cnt[lane], tb = sg_bkt[lane];
+        sg_cnt[lane] = simd_prefix_exclusive_sum(tc);
+        const uint pb_sg = simd_prefix_exclusive_sum(tb);
+        sg_bkt[lane] = pb_sg;
+        if (lane == 7u) bucket_count[0] = pb_sg + tb;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint off0 = sg_cnt[sg] + pc;
+    const uint bo0 = sg_bkt[sg] + pb;
+    if (e0 < ne) {
+        atomic_store_explicit(&cursors[e0], off0, memory_order_relaxed);
+        uint rem = c0, cur = off0, bi = bo0;
+        while (rem > 0u) { const uint take = min(rem, 8u); buckets[bi++] = { e0, cur, take, 0u }; cur += take; rem -= take; }
+    }
+    if (e1 < ne) {
+        const uint off1 = off0 + c0;
+        atomic_store_explicit(&cursors[e1], off1, memory_order_relaxed);
+        uint rem = c1, cur = off1, bi = bo0 + nb0;
+        while (rem > 0u) { const uint take = min(rem, 8u); buckets[bi++] = { e1, cur, take, 0u }; cur += take; rem -= take; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint p = tid; p < pairs; p += 256u) {

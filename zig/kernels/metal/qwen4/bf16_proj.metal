@@ -82,9 +82,9 @@ inline void q4_bf16_gemv_chunk(
 template <uint ROWS>
 inline void q4_bf16_gemv_multi(
     const device bfloat* X, const device bfloat* W, device bfloat* Y, constant Qwen4Bf16Args& a,
-    uint tg, uint sg, uint lane
+    uint tg, uint sgs, uint sg, uint lane
 ) {
-    const uint j0 = tg * 16u + sg * 2u;
+    const uint j0 = (tg * sgs + sg) * 2u;
     if (a.rows == 0u || j0 >= a.n) return;
     const bool has1 = (j0 + 1u) < a.n;
     const device bfloat* w0 = W + ulong(j0) * a.k;
@@ -100,8 +100,9 @@ inline void q4_bf16_gemv_multi(
 [[kernel, max_total_threads_per_threadgroup(256)]] void NAME( \
     const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]], device bfloat* Y [[buffer(2)]], \
     constant Qwen4Bf16Args& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], \
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
-    q4_bf16_gemv_multi<ROWS>(X, W, Y, a, tg, sg, lane); \
+    uint sgs [[simdgroups_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]) { \
+    q4_bf16_gemv_multi<ROWS>(X, W, Y, a, tg, sgs, sg, lane); \
 }
 Q4_BF16_GEMV_KERNEL(qwen4_bf16_gemv_r4, 4u)
 Q4_BF16_GEMV_KERNEL(qwen4_bf16_gemv_r8, 8u)
@@ -250,13 +251,43 @@ inline void q4_hc_up_mix_chunk(
     }
 }
 
+inline float4 q4_hc_up_row(const bfloat4 (&wa)[4], const bfloat4 (&wb)[4], const device bfloat* xr) {
+    const float4 x0 = float4(*(const device bfloat4*)xr), x1 = float4(*(const device bfloat4*)(xr + 4u));
+    return float4(simd_sum(dot(float4(wa[0]), x0) + dot(float4(wb[0]), x1)), simd_sum(dot(float4(wa[1]), x0) + dot(float4(wb[1]), x1)),
+                  simd_sum(dot(float4(wa[2]), x0) + dot(float4(wb[2]), x1)), simd_sum(dot(float4(wa[3]), x0) + dot(float4(wb[3]), x1)));
+}
+
 template <uint ROWS>
 inline void q4_hc_up_mix_multi(
     const device bfloat* LOW, const device bfloat* W, const device bfloat* NORMED, device bfloat* MIXED,
     constant Qwen4HcUpMixArgs& a, uint tg, uint sg, uint lane
 ) {
-    const uint d = tg * 8u + sg;
+    const uint d = tg * 2u + sg;
     if (a.rows == 0u || d >= a.hidden) return;
+    if (a.k == 256u && a.streams == 4u) {
+        const uint i = 8u * lane;
+        const ulong wide = 4ul * a.hidden;
+        bfloat4 wa[4], wb[4];
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) { const device bfloat* wp = W + ulong(s * a.hidden + d) * 256u + i; wa[s] = *(const device bfloat4*)wp; wb[s] = *(const device bfloat4*)(wp + 4u); }
+        for (uint base = 0u; base < a.rows; base += ROWS) {
+            const uint active = min(ROWS, a.rows - base);
+            float4 my_u = float4(0.0f);
+            if (active == ROWS) {
+                #pragma unroll
+                for (uint r = 0u; r < ROWS; ++r) { const float4 u4 = q4_hc_up_row(wa, wb, LOW + ulong(base + r) * 256u + i); if (lane == r) my_u = u4; }
+            } else {
+                for (uint r = 0u; r < active; ++r) { const float4 u4 = q4_hc_up_row(wa, wb, LOW + ulong(base + r) * 256u + i); if (lane == r) my_u = u4; }
+            }
+            if (lane < active) {
+                float tot = 0.0f;
+                #pragma unroll
+                for (uint s = 0u; s < 4u; ++s) tot += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(my_u[s])))))) * float(NORMED[ulong(base + lane) * wide + ulong(s) * a.hidden + d])));
+                MIXED[ulong(base + lane) * a.hidden + d] = bfloat(tot * 0.25f);
+            }
+        }
+        return;
+    }
     for (uint base = 0u; base < a.rows; base += ROWS) {
         const uint active = min(ROWS, a.rows - base);
         if (active == ROWS) q4_hc_up_mix_chunk<ROWS, true>(LOW, W, NORMED, MIXED, a, d, lane, base, ROWS);
@@ -265,7 +296,7 @@ inline void q4_hc_up_mix_multi(
 }
 
 #define Q4_HC_UP_MIX_KERNEL(NAME, ROWS) \
-[[kernel, max_total_threads_per_threadgroup(256)]] void NAME( \
+[[kernel, max_total_threads_per_threadgroup(64)]] void NAME( \
     const device bfloat* LOW [[buffer(0)]], const device bfloat* W [[buffer(1)]], \
     const device bfloat* NORMED [[buffer(2)]], device bfloat* MIXED [[buffer(3)]], \
     constant Qwen4HcUpMixArgs& a [[buffer(4)]], uint tg [[threadgroup_position_in_grid]], \
@@ -325,38 +356,20 @@ inline bool q4_argmax_better(float a, uint ia, float b, uint ib) {
 
 // GPU argmax for MTP greedy draft readout: 1 TG of 1024 threads, returns single u32 token id.
 [[kernel, max_total_threads_per_threadgroup(1024)]] void qwen4_bf16_argmax(
-    const device bfloat* logits [[buffer(0)]],
-    device uint* out_id [[buffer(1)]],
-    constant uint& vocab [[buffer(2)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+    const device bfloat* logits [[buffer(0)]], device uint* out_id [[buffer(1)]], constant uint& vocab [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float vals[32];
-    threadgroup uint idxs[32];
-    float best = -INFINITY;
-    uint at = 0xffffffffu;
-    for (uint i = tid; i < vocab; i += 1024u) {
-        const float v = float(logits[i]);
-        if (q4_argmax_better(v, i, best, at)) { best = v; at = i; }
-    }
+    threadgroup float vals[32]; threadgroup uint idxs[32];
+    float best = -INFINITY; uint at = 0xffffffffu;
+    for (uint i = tid; i < vocab; i += 1024u) { const float v = float(logits[i]); if (q4_argmax_better(v, i, best, at)) { best = v; at = i; } }
     #pragma unroll
-    for (ushort d = 16u; d > 0u; d >>= 1) {
-        const float ov = simd_shuffle_xor(best, d);
-        const uint oi = simd_shuffle_xor(at, d);
-        if (q4_argmax_better(ov, oi, best, at)) { best = ov; at = oi; }
-    }
+    for (ushort d = 16u; d > 0u; d >>= 1) { const float ov = simd_shuffle_xor(best, d); const uint oi = simd_shuffle_xor(at, d); if (q4_argmax_better(ov, oi, best, at)) { best = ov; at = oi; } }
     if (lane == 0u) { vals[sg] = best; idxs[sg] = at; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg != 0u) return;
-    best = vals[lane];
-    at = idxs[lane];
+    best = vals[lane]; at = idxs[lane];
     #pragma unroll
-    for (ushort d = 16u; d > 0u; d >>= 1) {
-        const float ov = simd_shuffle_xor(best, d);
-        const uint oi = simd_shuffle_xor(at, d);
-        if (q4_argmax_better(ov, oi, best, at)) { best = ov; at = oi; }
-    }
+    for (ushort d = 16u; d > 0u; d >>= 1) { const float ov = simd_shuffle_xor(best, d); const uint oi = simd_shuffle_xor(at, d); if (q4_argmax_better(ov, oi, best, at)) { best = ov; at = oi; } }
     if (lane == 0u) out_id[0] = at;
 }
 
@@ -370,68 +383,38 @@ inline bool q4_mtp_route_better(float v, int id, float best_v, int best_id) {
 
 // GPU top-k router for single-row MTP experts (matches mtp_host.route tie-breaking and FP32 softmax).
 [[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_mtp_route(
-    const device bfloat* logits [[buffer(0)]],
-    device int* picks [[buffer(1)]],
-    device float* weights [[buffer(2)]],
-    constant Qwen4MtpMoeArgs& a [[buffer(3)]],
-    uint lane [[thread_index_in_simdgroup]]
+    const device bfloat* logits [[buffer(0)]], device int* picks [[buffer(1)]], device float* weights [[buffer(2)]],
+    constant Qwen4MtpMoeArgs& a [[buffer(3)]], uint lane [[thread_index_in_simdgroup]]
 ) {
     if (a.top_k == 0u || a.top_k > 16u || a.num_experts < a.top_k) return;
-    float lv[8];
-    bool alive[8];
+    float lv[8]; bool alive[8];
     const bool cached = a.num_experts <= 256u;
     if (cached) {
         #pragma unroll
-        for (uint j = 0u; j < 8u; ++j) {
-            const uint idx = lane + j * 32u;
-            alive[j] = idx < a.num_experts;
-            lv[j] = alive[j] ? float(logits[idx]) : -INFINITY;
-        }
+        for (uint j = 0u; j < 8u; ++j) { const uint idx = lane + j * 32u; alive[j] = idx < a.num_experts; lv[j] = alive[j] ? float(logits[idx]) : -INFINITY; }
     }
-    int out_ids[16];
-    float out_vals[16];
+    int out_ids[16]; float out_vals[16];
     for (uint k = 0u; k < a.top_k; ++k) {
-        float best_v = -INFINITY;
-        int best_id = -1;
+        float best_v = -INFINITY; int best_id = -1;
         if (cached) {
             #pragma unroll
-            for (uint j = 0u; j < 8u; ++j) {
-                if (!alive[j]) continue;
-                const int id = int(lane + j * 32u);
-                if (q4_mtp_route_better(lv[j], id, best_v, best_id)) { best_v = lv[j]; best_id = id; }
-            }
+            for (uint j = 0u; j < 8u; ++j) { if (!alive[j]) continue; const int id = int(lane + j * 32u); if (q4_mtp_route_better(lv[j], id, best_v, best_id)) { best_v = lv[j]; best_id = id; } }
         } else {
             for (uint idx = lane; idx < a.num_experts; idx += 32u) {
-                bool taken = false;
-                for (uint prev = 0u; prev < k; ++prev) {
-                    if (out_ids[prev] == int(idx)) { taken = true; break; }
-                }
+                bool taken = false; for (uint prev = 0u; prev < k; ++prev) if (out_ids[prev] == int(idx)) { taken = true; break; }
                 if (taken) continue;
-                const float v = float(logits[idx]);
-                if (q4_mtp_route_better(v, int(idx), best_v, best_id)) { best_v = v; best_id = int(idx); }
+                const float v = float(logits[idx]); if (q4_mtp_route_better(v, int(idx), best_v, best_id)) { best_v = v; best_id = int(idx); }
             }
         }
         #pragma unroll
-        for (ushort off = 16u; off > 0u; off >>= 1) {
-            const float ov = simd_shuffle_xor(best_v, off);
-            const int oid = simd_shuffle_xor(best_id, off);
-            if (q4_mtp_route_better(ov, oid, best_v, best_id)) { best_v = ov; best_id = oid; }
-        }
-        out_ids[k] = best_id;
-        out_vals[k] = best_v;
+        for (ushort off = 16u; off > 0u; off >>= 1) { const float ov = simd_shuffle_xor(best_v, off); const int oid = simd_shuffle_xor(best_id, off); if (q4_mtp_route_better(ov, oid, best_v, best_id)) { best_v = ov; best_id = oid; } }
+        out_ids[k] = best_id; out_vals[k] = best_v;
         if (cached && best_id >= 0 && (uint(best_id) & 31u) == lane) alive[uint(best_id) >> 5] = false;
     }
     if (lane == 0u) {
-        const float hi = out_vals[0];
-        float sum = 0.0f;
-        for (uint k = 0u; k < a.top_k; ++k) {
-            out_vals[k] = precise::exp(out_vals[k] - hi);
-            sum += out_vals[k];
-        }
-        for (uint k = 0u; k < a.top_k; ++k) {
-            picks[k] = out_ids[k];
-            weights[k] = out_vals[k] / sum;
-        }
+        const float hi = out_vals[0]; float sum = 0.0f;
+        for (uint k = 0u; k < a.top_k; ++k) { out_vals[k] = precise::exp(out_vals[k] - hi); sum += out_vals[k]; }
+        for (uint k = 0u; k < a.top_k; ++k) { picks[k] = out_ids[k]; weights[k] = out_vals[k] / sum; }
     }
 }
 
