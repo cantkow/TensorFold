@@ -18,7 +18,7 @@ pub const runWithTaps = taps.runWithTaps;
 /// The glue kernels' constants (glue.metal's ll_args).
 pub const Args = extern struct { rows: u32 = 0, width: u32 = 0, heads: u32 = 0, eps: f32 = 0 };
 /// The q, k and v preparation's constants (glue.metal's ll_prep_args).
-pub const PArgs = extern struct { rows: u32, heads: u32, kv_heads: u32, pos: u32, stride: u32 };
+pub const PArgs = extern struct { rows: u32, heads: u32, kv_heads: u32, pos: u32, stride: u32, mscale: f32 = 1.0 };
 /// The bf16 row projection's constants (core/bf16_matvec.metal's tf_bf16_mv_args).
 const MArgs = extern struct { rows: u32, n: u32, k: u32, ldy: u32 };
 /// The int4 row projection's constants (glue.metal's ll_q4_args).
@@ -79,6 +79,24 @@ pub const Enc = struct {
             return;
         }
         if (d.exl3) |ex| {
+            const rows_spec: exl3_proj.Rows = .{ .count = n_rows, .x_stride = d.k, .y_stride = ldy, .output = .bf16 };
+            if (d.exl3_fast) |fk| {
+                if (x.m.exl3_nax) |*nax| {
+                    nax.encode(
+                        &x.m.exl3_pipes.?,
+                        e,
+                        ex,
+                        fk,
+                        x.m.weights.exl3_repack.?,
+                        d.exl3_repack_off,
+                        .{ .buffer = in },
+                        .{ .buffer = out, .offset = out_off },
+                        .{ .buffer = x.s.exl3_scratch },
+                        rows_spec,
+                    ) catch unreachable;
+                    return;
+                }
+            }
             exl3_proj.encode(
                 &x.m.exl3_pipes.?,
                 e,
@@ -86,7 +104,7 @@ pub const Enc = struct {
                 .{ .buffer = in },
                 .{ .buffer = out, .offset = out_off },
                 .{ .buffer = x.s.exl3_scratch },
-                .{ .count = n_rows, .x_stride = d.k, .y_stride = ldy, .output = .bf16 },
+                rows_spec,
             ) catch unreachable;
             return;
         }
@@ -403,7 +421,7 @@ pub fn attention(x: Enc, cache: *st.Cache, i: usize, base: usize, n: usize) !voi
     const qn = bo(s.qn, base * qrow);
     const o = bo(s.att, base * qrow);
     const nr: u32 = @intCast(n);
-    const pa = PArgs{ .rows = nr, .heads = @intCast(c.heads), .kv_heads = @intCast(c.kv_heads), .pos = @intCast(start), .stride = @intCast(c.qkvWidth()) };
+    const pa = PArgs{ .rows = nr, .heads = @intCast(c.heads), .kv_heads = @intCast(c.kv_heads), .pos = @intCast(start), .stride = @intCast(c.qkvWidth()), .mscale = c.ropeScale() };
     const keys = bo(cache.kv, cache.keys(i));
     const values = bo(cache.kv, cache.values(i));
     x.glue(.prep, pa, &.{ bo(s.q, base * c.qkvWidth() * 2), b(x.m.inv), A, qn, keys, values }, .{ c.heads + c.kv_heads, n, 1 }, .{ 32, 1, 1 }, true);

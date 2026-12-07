@@ -14,6 +14,7 @@ pub fn hold(h: anytype) !void {
         for (s.buffers.items) |buf| try list.append(h.gpa, buf);
     }
     if (m.exl3_pipes) |*p| try list.append(h.gpa, p.lut);
+    if (m.weights.exl3_repack) |buf| try list.append(h.gpa, buf);
     try list.append(h.gpa, m.inv);
     try mtl.resident.fields.append(h.gpa, &list, &h.metal.scratch);
     try mtl.resident.fields.append(h.gpa, &list, &h.metal.prompt);

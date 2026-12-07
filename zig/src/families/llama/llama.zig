@@ -17,6 +17,7 @@ pub const memory_adapter = @import("memory_adapter.zig");
 test {
     _ = exact;
     _ = config;
+    _ = @import("config_test.zig");
     _ = contracts;
     _ = state;
     _ = budget;

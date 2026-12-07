@@ -5,6 +5,7 @@ const ck = @import("../../core/checkpoint_metal.zig");
 const tfq5_metal = @import("../../core/tfq5_metal.zig");
 const tfq5_store = @import("../../core/tfq5_metal_store.zig");
 const exl3_proj = @import("../../core/exl3_projection.zig");
+const exl3_nax = @import("../../core/exl3_nax.zig");
 const exl3_load = @import("../../core/exl3_load.zig");
 const cfg = @import("config.zig");
 
@@ -19,6 +20,8 @@ pub const Dense = struct {
     int4: ?Int4 = null,
     tfq5: ?tfq5_metal.Weight = null,
     exl3: ?exl3_proj.Matrix = null,
+    exl3_fast: ?exl3_nax.FastKind = null,
+    exl3_repack_off: usize = 0,
 };
 
 /// compressed-tensors' int4 [n, k]: codes at Dense.buf (i32 [n, k / 8], element 8c + e in bits 4e of word c, + 8).
@@ -48,9 +51,67 @@ pub const Weights = struct {
     head: Dense,
     norm: Tensor,
     layers: []Layer,
+    exl3_repack: ?mtl.Buffer = null,
 
     pub fn deinit(w: *Weights, gpa: std.mem.Allocator) void {
+        if (w.exl3_repack) |buf| buf.deinit();
         gpa.free(w.layers);
+    }
+
+    /// One-shot GPU repack of eligible EXL3 trellis weights into K-contiguous pair layout for Metal 4 NAX.
+    pub fn repackExl3(w: *Weights, device: mtl.Device, queue: mtl.Queue, nax: *const exl3_nax.Pipelines) !void {
+        var total: usize = 0;
+        const plan = struct {
+            fn add(d: *Dense, cur: *usize) !void {
+                const ex = d.exl3 orelse return;
+                const fk = exl3_nax.FastKind.from(ex.codebook, ex.width.halves) orelse return;
+                d.exl3_fast = fk;
+                cur.* = std.mem.alignForward(usize, cur.*, 256);
+                d.exl3_repack_off = cur.*;
+                cur.* += try ex.storageBytes();
+            }
+        }.add;
+        try plan(&w.head, &total);
+        for (w.layers) |*l| {
+            try plan(&l.attn.q, &total);
+            try plan(&l.attn.k, &total);
+            try plan(&l.attn.v, &total);
+            try plan(&l.attn.o, &total);
+            try plan(&l.mlp.gate, &total);
+            try plan(&l.mlp.up, &total);
+            try plan(&l.mlp.down, &total);
+        }
+        if (total == 0) return;
+        const buf = try device.buffer(total, mtl.ResourceOptions.private);
+        errdefer buf.deinit();
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBuffer();
+        const e = cb.compute(.serial);
+        const emit = struct {
+            fn go(n: *const exl3_nax.Pipelines, enc: mtl.ComputeEncoder, d: Dense, dst: mtl.Buffer) !void {
+                if (d.exl3_fast == null) return;
+                try n.encodeRepack(enc, d.exl3.?, dst, d.exl3_repack_off);
+            }
+        }.go;
+        try emit(nax, e, w.head, buf);
+        for (w.layers) |l| {
+            try emit(nax, e, l.attn.q, buf);
+            try emit(nax, e, l.attn.k, buf);
+            try emit(nax, e, l.attn.v, buf);
+            try emit(nax, e, l.attn.o, buf);
+            try emit(nax, e, l.mlp.gate, buf);
+            try emit(nax, e, l.mlp.up, buf);
+            try emit(nax, e, l.mlp.down, buf);
+        }
+        e.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure()) |msg| {
+            std.log.err("llama exl3 repack: {s}", .{msg});
+            return error.GpuFailed;
+        }
+        w.exl3_repack = buf;
     }
 };
 

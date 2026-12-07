@@ -9,6 +9,7 @@ const frags = @import("../../core/frags.zig");
 const tfq5_metal = @import("../../core/tfq5_metal.zig");
 const tfq5_store = @import("../../core/tfq5_metal_store.zig");
 const exl3_proj = @import("../../core/exl3_projection.zig");
+const exl3_nax = @import("../../core/exl3_nax.zig");
 const weights = @import("weights.zig");
 const contracts = @import("contracts.zig");
 
@@ -40,6 +41,7 @@ pub const Model = struct {
     tfq5_pipes: ?tfq5_metal.Pipelines = null,
     /// Optional EXL3 Metal projection pipelines when serving an EXL3 checkpoint.
     exl3_pipes: ?exl3_proj.Pipelines = null,
+    exl3_nax: ?exl3_nax.Pipelines = null,
 
     pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !*Model {
         return loadOn(gpa, io, dir, null);
@@ -62,6 +64,7 @@ pub const Model = struct {
         m.tfq5_store = null;
         m.tfq5_pipes = null;
         m.exl3_pipes = null;
+        m.exl3_nax = null;
         m.device = try mtl.Device.init();
         errdefer m.device.deinit();
         // prompt chunks' GEMM and attention run on Metal 4 tensor units: an M5 or later
@@ -78,6 +81,7 @@ pub const Model = struct {
         defer shards.freeShardFiles(gpa, files);
         for (files) |path| try m.checkpoint.addFile(m.device, path, "");
         errdefer {
+            if (m.exl3_nax) |*p| p.deinit();
             if (m.exl3_pipes) |*p| p.deinit();
             if (m.tfq5_pipes) |*p| p.deinit();
             if (m.tfq5_store) |*s| s.deinit();
@@ -88,7 +92,9 @@ pub const Model = struct {
             m.weights = try weights.loadTfq5(gpa, &m.checkpoint, &m.tfq5_store.?, &m.config);
         } else if (config.weights == .exl3) {
             m.exl3_pipes = try exl3_proj.Pipelines.load(m.device);
+            m.exl3_nax = try exl3_nax.Pipelines.load(m.device);
             m.weights = try weights.loadExl3(gpa, &m.checkpoint, &m.config);
+            try m.weights.repackExl3(m.device, m.queue, &m.exl3_nax.?);
         } else {
             m.weights = try read_weights(gpa, &m.checkpoint, &m.config);
         }
@@ -145,7 +151,9 @@ pub const Model = struct {
     }
 
     pub fn residentBytes(m: *const Model) u64 {
-        return m.checkpoint.residentBytes() + if (m.tfq5_store) |*s| s.bytes else 0;
+        const tfq5_b: u64 = if (m.tfq5_store) |*s| s.bytes else 0;
+        const repack_b: u64 = if (m.weights.exl3_repack) |b| b.length() else 0;
+        return m.checkpoint.residentBytes() + tfq5_b + repack_b;
     }
 
     pub fn deinit(m: *Model) void {
@@ -156,6 +164,7 @@ pub const Model = struct {
         m.prompt_attn.deinit();
         for (m.glue) |p| p.deinit();
         m.weights.deinit(m.gpa);
+        if (m.exl3_nax) |*p| p.deinit();
         if (m.exl3_pipes) |*p| p.deinit();
         if (m.tfq5_pipes) |*p| p.deinit();
         if (m.tfq5_store) |*s| s.deinit();

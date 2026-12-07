@@ -1,28 +1,38 @@
-//! transformers' static YaRN rope for 64 rotary dims: the frequencies and the attention factor cos and sin carry.
+//! transformers' static YaRN rope for 64 or 128 rotary dims: the frequencies, and the factor cos and sin carry.
 const std = @import("std");
 
-/// _compute_yarn_parameters (beta 32, 1; truncated ends) in fp32; flashnext keeps its copy, which its receipts hash.
-pub fn yarn(base: f64, factor: f64, trained: usize) struct { freq: [32]f32, scale: f32 } {
-    const dim: f64 = 64;
+/// The table for `dims` rotary dims: dims / 2 inverse frequencies as fp32, and the factor the cosines and sines carry.
+pub fn Table(comptime dims: usize) type {
+    return struct { freq: [dims / 2]f32, scale: f32 };
+}
+
+/// _compute_yarn_parameters (beta 32, 1; truncated ends) in fp32 over `dims` dims; flashnext keeps its own hashed copy.
+pub fn yarnOf(comptime dims: usize, base: f64, factor: f64, trained: usize) Table(dims) {
+    const dim: f64 = @floatFromInt(dims);
     const tp: f64 = @floatFromInt(trained);
     const dimOf = struct {
-        fn f(rot: f64, b: f64, max_pos: f64) f64 {
-            return 64 * @log(max_pos / (rot * 2 * std.math.pi)) / (2 * @log(b));
+        fn f(rot: f64, b: f64, max_pos: f64, d: f64) f64 {
+            return d * @log(max_pos / (rot * 2 * std.math.pi)) / (2 * @log(b));
         }
     }.f;
-    const low = @max(@floor(dimOf(32, base, tp)), 0);
-    var high = @min(@ceil(dimOf(1, base, tp)), dim - 1);
+    const low = @max(@floor(dimOf(32, base, tp, dim)), 0);
+    var high = @min(@ceil(dimOf(1, base, tp, dim)), dim - 1);
     if (low == high) high += 0.001;
-    var out: [32]f32 = undefined;
-    for (0..32) |k| {
+    var out: Table(dims) = .{ .freq = undefined, .scale = @floatCast(0.1 * @log(factor) + 1) };
+    for (&out.freq, 0..) |*f, k| {
         const kf: f64 = @floatFromInt(k);
         const pos_freq: f32 = @floatCast(std.math.pow(f64, base, @as(f64, @as(f32, @floatCast(2 * kf / dim)))));
         const extra: f32 = 1.0 / pos_freq;
         const inter: f32 = 1.0 / (@as(f32, @floatCast(factor)) * pos_freq);
         const ef: f32 = 1 - @as(f32, @floatCast(std.math.clamp((kf - low) / (high - low), 0, 1)));
-        out[k] = inter * (1 - ef) + extra * ef;
+        f.* = inter * (1 - ef) + extra * ef;
     }
-    return .{ .freq = out, .scale = @floatCast(0.1 * @log(factor) + 1) };
+    return out;
+}
+
+/// The 64-dim table (Qwen3.5's heads): the frequencies and the attention factor.
+pub fn yarn(base: f64, factor: f64, trained: usize) Table(64) {
+    return yarnOf(64, base, factor, trained);
 }
 
 test "Qwen3.6's YaRN table (theta 1e7, factor 4 over 262,144) equals transformers 5.19.0's, word for word" {

@@ -485,6 +485,9 @@ def convert_model(
                 "name": prefix, "bits": bits, "k": qt.k, "n": qt.n, "snr_db": qt.stats.snr_db,
                 "rel_err": qt.stats.rel_err, "proxy_err": qt.stats.proxy_err, "data_free": qt.stats.data_free,
             })
+            if verbose:
+                mode = "data-free" if qt.stats.data_free else "ldlq"
+                print(f"  [{len(layer_reports)}/{len(layers)}] {prefix} ({qt.k}x{qt.n}, {bits:.1f}bpw) snr={qt.stats.snr_db:.2f} dB ({mode})", flush=True)
         bias_name = f"{prefix}.bias"
         bias_f16 = (
             encode_to_f16_bytes(reader.read_bytes(bias_name), reader.tensors[bias_name].dtype, pad_len=qt.n)

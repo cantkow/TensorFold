@@ -105,9 +105,9 @@ inline void ll_norm_held(thread const bfloat* v, const device bfloat* w, constan
   ll_norm_row(x, w, a, out + (size_t)row * a.width, sum, t, n, part);
 }
 
-struct ll_prep_args { uint rows, heads, kv_heads, pos, stride; };
+struct ll_prep_args { uint rows, heads, kv_heads, pos, stride; float mscale; };
 
-// HF's apply_rotary_pos_emb, pairs (d, d + DH / 2): bf16(bf16(x * c) + bf16(o * s)), c and s the angle's cos and sin
+// HF's apply_rotary_pos_emb, pairs (d, d + DH / 2): bf16(bf16(x * c) + bf16(o * s)), c and s bf16(cos or sin * mscale)
 [[kernel]] void ll_prep(const device bfloat* X [[buffer(0)]], const device float* inv [[buffer(1)]],
     constant ll_prep_args& a [[buffer(2)]], device bfloat* QN [[buffer(3)]], device bfloat* KC [[buffer(4)]],
     device bfloat* VC [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
@@ -126,7 +126,7 @@ struct ll_prep_args { uint rows, heads, kv_heads, pos, stride; };
     const uint d = lane + 32 * j;
     const uint i = d % HALF;
     const float angle = position * inv[i];
-    const float c = float(bfloat(precise::cos(angle))), s = float(bfloat(precise::sin(angle)));
+    const float c = float(bfloat(precise::cos(angle) * a.mscale)), s = float(bfloat(precise::sin(angle) * a.mscale));
     const float x = float(src[d]);
     const float other = d < HALF ? -float(src[d + HALF]) : float(src[d - HALF]);
     y[d] = bfloat(float(bfloat(x * c)) + float(bfloat(other * s)));

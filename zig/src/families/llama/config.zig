@@ -1,5 +1,6 @@
 //! Llama (model_type llama) admission: dense GQA, 128-wide heads, default RoPE; `qualified` checkpoints only.
 const std = @import("std");
+const rope_yarn = @import("../../core/rope_yarn.zig");
 
 pub const head_dim = 128;
 pub const max_layers = 128;
@@ -30,6 +31,9 @@ pub const Llama3Rope = struct {
     high_freq_factor: f64,
     original_max_position_embeddings: f64,
 };
+
+/// Static YaRN RoPE scaling parameters (HF `rope_type: "yarn"`).
+pub const Yarn = struct { factor: f64, trained: usize };
 
 /// Admission records for geometry-validated TFQ5, EXL3, and BF16 Qwen2 checkpoints.
 pub const tfq5_qualified: Qualified = .{ .name = "TFQ5-Dense", .role = .served, .weights = .tfq5, .drafted = false, .hidden = 0, .intermediate = 0, .layers = 0, .heads = 0, .kv_heads = 0, .vocab = 0, .theta = 0, .context = 0 };
@@ -83,6 +87,7 @@ pub const Config = struct {
     tie_word_embeddings: bool = false,
     attention_bias: bool = false,
     llama3_rope: ?Llama3Rope = null,
+    yarn: ?Yarn = null,
     eos: [max_eos]u32 = @splat(0),
     eos_count: usize = 0,
 
@@ -143,8 +148,12 @@ pub const Config = struct {
         return false;
     }
 
-    /// RoPE inverse frequencies [head_dim / 2] as fp32: HF's 1 / theta^(2i / head_dim), plus optional llama3 scaling.
+    /// RoPE inverse frequencies [head_dim / 2] as fp32: HF's 1 / theta^(2i / head_dim), YaRN, or llama3 scaling.
     pub fn inverseFrequencies(c: Config, out: []f32) void {
+        if (c.yarn) |y| {
+            @memcpy(out, &rope_yarn.yarnOf(head_dim, c.theta, y.factor, y.trained).freq);
+            return;
+        }
         for (out, 0..) |*f, i| {
             const e: f64 = @as(f64, @floatFromInt(2 * i)) / @as(f64, head_dim);
             const inv_freq = 1.0 / std.math.pow(f64, c.theta, e);
@@ -164,6 +173,12 @@ pub const Config = struct {
                 f.* = @floatCast(inv_freq);
             }
         }
+    }
+
+    /// Factor cosines and sines carry before bf16 rounding: YaRN's 0.1 ln(factor) + 1, else 1.
+    pub fn ropeScale(c: Config) f32 {
+        const y = c.yarn orelse return 1.0;
+        return rope_yarn.yarnOf(head_dim, c.theta, y.factor, y.trained).scale;
     }
 };
 
@@ -323,19 +338,32 @@ pub fn hasTfq5Dense(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     return false;
 }
 
-fn parseTfq5Rotary(o: std.json.ObjectMap) Error!?Llama3Rope {
-    const v = o.get("rope_scaling") orelse return null;
-    if (v == .null) return null;
+fn parseDenseRotary(o: std.json.ObjectMap, c: *Config) Error!void {
+    const v = o.get("rope_parameters") orelse o.get("rope_scaling") orelse return;
+    if (v == .null) return;
     const r = try object(v);
     const kind = r.get("rope_type") orelse r.get("type") orelse return error.UnsupportedLlamaRotary;
-    if (isString(kind, "default")) return null;
+    if (isString(kind, "default")) return;
+    if (isString(kind, "yarn")) {
+        const factor = try number(r.get("factor") orelse return error.UnsupportedLlamaRotary);
+        const trained = try integer(r, "original_max_position_embeddings");
+        if (!(factor > 1) or trained < 1) return error.UnsupportedLlamaRotary;
+        c.yarn = .{ .factor = factor, .trained = @intCast(trained) };
+        return;
+    }
     if (!isString(kind, "llama3")) return error.UnsupportedLlamaRotary;
-    return .{
+    c.llama3_rope = .{
         .factor = try number(r.get("factor") orelse return error.UnsupportedLlamaRotary),
         .low_freq_factor = try number(r.get("low_freq_factor") orelse .{ .float = 1.0 }),
         .high_freq_factor = try number(r.get("high_freq_factor") orelse .{ .float = 4.0 }),
         .original_max_position_embeddings = try number(r.get("original_max_position_embeddings") orelse .{ .float = 8192.0 }),
     };
+}
+
+fn denseTheta(root: std.json.ObjectMap) Error!f64 {
+    if (root.get("rope_theta")) |t| return number(t);
+    if (root.get("rope_parameters")) |p| if (p == .object) if (p.object.get("rope_theta")) |t| return number(t);
+    return 10000.0;
 }
 
 /// Returns true when `config.json` bytes declare `quantization_config.quant_method == "exl3"`.
@@ -395,14 +423,14 @@ fn parseDense(gpa: std.mem.Allocator, bytes: []const u8, weights: Weights) Error
         .kv_heads = 0,
         .vocab = try size(root, "vocab_size"),
         .eps = @floatCast(try number(root.get("rms_norm_eps") orelse return error.BadLlamaConfig)),
-        .theta = try number(root.get("rope_theta") orelse .{ .float = 10000.0 }),
+        .theta = try denseTheta(root),
         .context = 0,
         .weights = weights,
         .is_qwen2 = is_qwen2,
         .tie_word_embeddings = isTrue(root, "tie_word_embeddings"),
         .attention_bias = attn_bias,
-        .llama3_rope = try parseTfq5Rotary(root),
     };
+    try parseDenseRotary(root, &c);
     const kv_heads = try integerOr(root, "num_key_value_heads", @intCast(c.heads));
     if (kv_heads < 1 or kv_heads > c.heads) return error.UnsupportedLlamaGeometry;
     c.kv_heads = @intCast(kv_heads);
@@ -417,175 +445,4 @@ fn parseDense(gpa: std.mem.Allocator, bytes: []const u8, weights: Weights) Error
     try eosIds(root.get("eos_token_id") orelse return error.BadLlamaEos, &c);
     if (c.eos_count == 0) return error.BadLlamaEos;
     return c;
-}
-
-const fixture = @embedFile("fixtures/config.json");
-
-test "Nanbeige4.3-33B's config is admitted with its geometry, context and end token" {
-    const c = try parse(std.testing.allocator, fixture);
-    try std.testing.expectEqual(@as(usize, 7168), c.hidden);
-    try std.testing.expectEqual(@as(usize, 22016), c.intermediate);
-    try std.testing.expectEqual(@as(usize, 52), c.layers);
-    try std.testing.expectEqual(@as(usize, 56), c.heads);
-    try std.testing.expectEqual(@as(usize, 8), c.kv_heads);
-    try std.testing.expectEqual(@as(usize, 166912), c.vocab);
-    try std.testing.expectEqual(@as(usize, 9216), c.qkvWidth());
-    try std.testing.expectEqual(@as(usize, 7), c.group());
-    try std.testing.expectEqual(@as(f32, 1e-5), c.eps);
-    try std.testing.expectEqual(@as(f64, 120000000), c.theta);
-    try std.testing.expectEqual(@as(usize, 524288), c.context);
-    try std.testing.expectEqualSlices(u32, &.{166101}, c.eos[0..c.eos_count]);
-    try std.testing.expect(c.isEos(166101) and !c.isEos(166100));
-}
-
-test "only the qualified checkpoint is admitted: a llama of another geometry parses but is refused" {
-    const gpa = std.testing.allocator;
-    const c = try parse(gpa, fixture);
-    try std.testing.expectEqualStrings("Nanbeige4.3-33B", (try c.qualification()).name);
-    const cases = .{
-        .{ "\"hidden_size\": 7168", "\"hidden_size\": 4096" },
-        .{ "\"num_hidden_layers\": 52", "\"num_hidden_layers\": 32" },
-        .{ "\"num_key_value_heads\": 8", "\"num_key_value_heads\": 7" },
-        .{ "\"rope_theta\": 120000000", "\"rope_theta\": 500000" },
-        .{ "\"max_position_embeddings\": 524288", "\"max_position_embeddings\": 131072" },
-    };
-    inline for (cases) |k| {
-        const bytes = try std.mem.replaceOwned(u8, gpa, fixture, k[0], k[1]);
-        defer gpa.free(bytes);
-        try std.testing.expect(!std.mem.eql(u8, bytes, fixture));
-        const d = try parse(gpa, bytes);
-        try std.testing.expectError(error.UnqualifiedLlamaCheckpoint, d.qualification());
-    }
-}
-
-test "Nanbeige4.1-3B's geometry is admitted as a drafter, not as a served model" {
-    const gpa = std.testing.allocator;
-    var bytes = try gpa.dupe(u8, fixture);
-    defer gpa.free(bytes);
-    const geometry = .{
-        .{ "\"hidden_size\": 7168", "\"hidden_size\": 2560" },
-        .{ "\"intermediate_size\": 22016", "\"intermediate_size\": 10496" },
-        .{ "\"num_hidden_layers\": 52", "\"num_hidden_layers\": 32" },
-        .{ "\"num_attention_heads\": 56", "\"num_attention_heads\": 20" },
-        .{ "\"num_key_value_heads\": 8", "\"num_key_value_heads\": 4" },
-        .{ "\"vocab_size\": 166912", "\"vocab_size\": 166144" },
-        .{ "\"rope_theta\": 120000000", "\"rope_theta\": 70000000" },
-        .{ "\"max_position_embeddings\": 524288", "\"max_position_embeddings\": 262144" },
-    };
-    inline for (geometry) |k| {
-        const next = try std.mem.replaceOwned(u8, gpa, bytes, k[0], k[1]);
-        try std.testing.expect(!std.mem.eql(u8, next, bytes));
-        gpa.free(bytes);
-        bytes = next;
-    }
-    const q = try (try parse(gpa, bytes)).qualification();
-    try std.testing.expectEqualStrings("Nanbeige4.1-3B", q.name);
-    try std.testing.expectEqual(Role.drafter, q.role);
-}
-
-test "other layouts are refused by name" {
-    const gpa = std.testing.allocator;
-    const cases = .{
-        .{ "\"hidden_act\": \"silu\"", "\"hidden_act\": \"gelu\"", error.UnsupportedLlamaGeometry },
-        .{ "\"head_dim\": 128", "\"head_dim\": 64", error.UnsupportedLlamaGeometry },
-        .{ "\"tie_word_embeddings\": false", "\"tie_word_embeddings\": true", error.UnsupportedLlamaGeometry },
-        .{ "\"attention_bias\": false", "\"attention_bias\": true", error.UnsupportedLlamaGeometry },
-        .{ "\"num_key_value_heads\": 8", "\"num_key_value_heads\": 3", error.UnsupportedLlamaGeometry },
-        .{ "\"num_key_value_heads\": 8", "\"num_key_value_heads\": -1", error.UnsupportedLlamaGeometry },
-        .{ "\"num_key_value_heads\": 8", "\"num_key_value_heads\": 112", error.UnsupportedLlamaGeometry },
-        .{ "\"eos_token_id\": 166101", "\"eos_token_id\": [166101, 166102, 166103, 166104, 166105]", error.BadLlamaEos },
-        .{ "\"rope_scaling\": null", "\"rope_scaling\": {\"rope_type\": \"llama3\", \"factor\": 8.0}", error.UnsupportedLlamaRotary },
-        .{ "\"torch_dtype\": \"bfloat16\"", "\"torch_dtype\": \"float16\"", error.UnsupportedLlamaPrecision },
-        .{ "\"torch_dtype\": \"bfloat16\"", "\"torch_dtype\": \"bfloat16\", \"quantization\": {\"bits\": 4, \"group_size\": 64}", error.UnsupportedLlamaPrecision },
-        .{ "\"model_type\": \"llama\"", "\"model_type\": \"mistral\"", error.BadLlamaConfig },
-        .{ "\"max_position_embeddings\": 524288", "\"max_position_embeddings\": 0", error.BadLlamaContext },
-    };
-    inline for (cases) |c| {
-        const bytes = try std.mem.replaceOwned(u8, gpa, fixture, c[0], c[1]);
-        defer gpa.free(bytes);
-        try std.testing.expect(!std.mem.eql(u8, bytes, fixture));
-        try std.testing.expectError(c[2], parse(gpa, bytes));
-    }
-}
-
-const fixture_int4 = @embedFile("fixtures/config-int4.json");
-
-test "Nanbeige4.3-33B-INT4's pack-quantized config is admitted as int4 groups of 32, the bf16 release as bf16" {
-    const gpa = std.testing.allocator;
-    const c = try parse(gpa, fixture_int4);
-    try std.testing.expectEqual(Weights.int4_g32, c.weights);
-    try std.testing.expectEqualStrings("Nanbeige4.3-33B-INT4", (try c.qualification()).name);
-    const r = try parse(gpa, fixture);
-    try std.testing.expectEqual(Weights.bf16, r.weights);
-    // the release's geometry with int4 weights is not the bf16 release, and the reverse
-    var swapped = r;
-    swapped.weights = .int4_g32;
-    try std.testing.expectEqualStrings("Nanbeige4.3-33B-INT4", (try swapped.qualification()).name);
-    swapped.weights = .bf16;
-    swapped.hidden = 4096;
-    try std.testing.expectError(error.UnqualifiedLlamaCheckpoint, swapped.qualification());
-}
-
-test "other compressed-tensors schemes are refused by name" {
-    const gpa = std.testing.allocator;
-    const cases = .{
-        .{ "\"group_size\": 32", "\"group_size\": 128" },
-        .{ "\"num_bits\": 4", "\"num_bits\": 8" },
-        .{ "\"symmetric\": false", "\"symmetric\": true" },
-        .{ "\"dynamic\": false", "\"dynamic\": true" },
-        .{ "\"strategy\": \"group\"", "\"strategy\": \"channel\"" },
-        .{ "\"type\": \"int\"", "\"type\": \"float\"" },
-        .{ "\"actorder\": null", "\"actorder\": \"group\"" },
-        .{ "\"format\": \"pack-quantized\"", "\"format\": \"int-quantized\"" },
-        .{ "\"quant_method\": \"compressed-tensors\"", "\"quant_method\": \"gptq\"" },
-        .{ "\"kv_cache_scheme\": null", "\"kv_cache_scheme\": {\"num_bits\": 8}" },
-        .{ "\"input_activations\": null", "\"input_activations\": {\"num_bits\": 8}" },
-        .{ "\"lm_head\",", "\"lm_head\", \"model.layers.0.mlp.down_proj\"," },
-        .{ "\"lm_head\",", "" },
-        .{ "\"quantization_status\": \"compressed\"", "\"quantization_status\": \"frozen\"" },
-    };
-    inline for (cases) |k| {
-        const bytes = try std.mem.replaceOwned(u8, gpa, fixture_int4, k[0], k[1]);
-        defer gpa.free(bytes);
-        try std.testing.expect(!std.mem.eql(u8, bytes, fixture_int4));
-        try std.testing.expectError(error.UnsupportedLlamaPrecision, parse(gpa, bytes));
-    }
-}
-
-test "absent fields take HF's defaults: head_dim from the hidden size, every head its own key head, default rope" {
-    const gpa = std.testing.allocator;
-    const bare = try std.mem.replaceOwned(u8, gpa, fixture, "  \"head_dim\": 128,\n", "");
-    defer gpa.free(bare);
-    const c = try parse(gpa, bare);
-    try std.testing.expectEqual(@as(usize, 56), c.heads);
-    const every = try std.mem.replaceOwned(u8, gpa, bare, "  \"num_key_value_heads\": 8,\n", "");
-    defer gpa.free(every);
-    const d = try parse(gpa, every);
-    try std.testing.expectEqual(@as(usize, 56), d.kv_heads);
-    const typed = try std.mem.replaceOwned(u8, gpa, bare, "\"rope_scaling\": null", "\"rope_scaling\": {\"type\": \"default\"}");
-    defer gpa.free(typed);
-    _ = try parse(gpa, typed);
-}
-
-test "RoPE's inverse frequencies: 1 at the first pair, falling to theta^-(1 - 1/64)" {
-    const c = try parse(std.testing.allocator, fixture);
-    var f: [head_dim / 2]f32 = undefined;
-    c.inverseFrequencies(&f);
-    try std.testing.expectEqual(@as(f32, 1), f[0]);
-    try std.testing.expect(f[1] < 1 and f[63] > 0 and f[63] < f[62]);
-    try std.testing.expectApproxEqRel(@as(f32, @floatCast(std.math.pow(f64, 120000000.0, -126.0 / 128.0))), f[63], 1e-6);
-}
-
-test "Qwen2 BF16 and EXL3 configs parse and qualify with tied embeddings and attention bias" {
-    const gpa = std.testing.allocator;
-    const qwen2_bf16 = "{\"model_type\":\"qwen2\",\"torch_dtype\":\"bfloat16\",\"hidden_act\":\"silu\",\"hidden_size\":1536,\"intermediate_size\":8960,\"num_hidden_layers\":28,\"num_attention_heads\":12,\"num_key_value_heads\":2,\"vocab_size\":151936,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"max_position_embeddings\":32768,\"tie_word_embeddings\":true,\"eos_token_id\":151645}";
-    try std.testing.expect(isQwen2Config(gpa, qwen2_bf16) and !hasExl3Config(gpa, qwen2_bf16));
-    const qb = try parseQwen2Bf16(gpa, qwen2_bf16);
-    try std.testing.expect(qb.is_qwen2 and qb.tie_word_embeddings and qb.attention_bias and qb.weights == .bf16);
-    try std.testing.expectEqualStrings("Qwen2-BF16", (try qb.qualification()).name);
-    const qwen2_exl3 = "{\"model_type\":\"qwen2\",\"torch_dtype\":\"bfloat16\",\"hidden_act\":\"silu\",\"hidden_size\":1536,\"intermediate_size\":8960,\"num_hidden_layers\":28,\"num_attention_heads\":12,\"num_key_value_heads\":2,\"vocab_size\":151936,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"max_position_embeddings\":32768,\"tie_word_embeddings\":true,\"eos_token_id\":151645,\"quantization_config\":{\"quant_method\":\"exl3\",\"bits\":4.0}}";
-    try std.testing.expect(hasExl3Config(gpa, qwen2_exl3) and !isQwen2Config(gpa, qwen2_exl3));
-    const qe = try parseExl3(gpa, qwen2_exl3);
-    try std.testing.expect(qe.weights == .exl3 and qe.attention_bias and qe.tie_word_embeddings);
-    try std.testing.expectEqualStrings("EXL3-Dense", (try qe.qualification()).name);
 }
