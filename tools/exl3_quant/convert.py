@@ -38,7 +38,7 @@ else:
 
 _AUXILIARY_FILES = (
     "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "generation_config.json",
-    "vocab.json", "merges.txt", "tokenizer.model", "added_tokens.json", "chat_template.jinja",
+    "vocab.json", "merges.txt", "tokenizer.model", "added_tokens.json", "chat_template.jinja", "tiktoken.model",
 )
 _DTYPE_SIZES: Dict[str, int] = {
     "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1,
@@ -527,6 +527,12 @@ def convert_model(
     for aux in _AUXILIARY_FILES:
         if (src_dir / aux).is_file():
             shutil.copy2(src_dir / aux, dst_dir / aux)
+    if (compat_src := src_dir / "tokenizer-compat").is_dir():
+        (dst_dir / "tokenizer-compat").mkdir(parents=True, exist_ok=True)
+        for aux in [f for f in _AUXILIARY_FILES if (compat_src / f).is_file()]:
+            shutil.copy2(compat_src / aux, dst_dir / "tokenizer-compat" / aux)
+            if not (dst_dir / aux).exists():
+                shutil.copy2(compat_src / aux, dst_dir / aux)
     summary: Dict[str, Any] = {
         "out_dir": str(dst_dir), "shards": [p.name for p in shards], "quantized_layers": len(layers),
         "effective_bpw": avg_bpw, "codebook": codebook.lower(), "backend": runner.backend_name,
