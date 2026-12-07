@@ -439,7 +439,7 @@ pub fn Experts(comptime M: type) type {
             enc.setPipeline(s.rot_gu_in);
             inline for (.{ .{ x.buffer, x.offset }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.xrg }, .{ s.scratch, off.xru } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
             enc.setBytes(std.mem.asBytes(&args), 6);
-            enc.dispatchGroups(.{ .width = g.c.hidden / 128, .height = pairs, .depth = 1 }, .{ .width = 64, .height = 1, .depth = 1 });
+            enc.dispatchGroups(.{ .width = g.c.hidden / 128, .height = pairs, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
             if (with_barrier) enc.barrier();
         }
 

@@ -10,7 +10,9 @@ const ck = core.checkpoint;
 pub const source: []const u8 = @embedFile("../../../kernels/metal/qwen4/dflash2.metal");
 
 const absorb_rows: usize = 16;
-const head_chunks: u32 = 240;
+const q8_head_chunks: u32 = 240;
+const nax_head_chunks: u32 = 320;
+const max_head_chunks: u32 = 320;
 
 const kernel_names = [_][:0]const u8{
     "qwen4_df_tap",  "qwen4_df_norm", "qwen4_df_conv_norm", "qwen4_df_norm16",  "qwen4_df_prep",
@@ -21,7 +23,7 @@ const Kernel = enum { tap, norm, conv_norm, norm16, prep, conv, attn, attn_2h2r,
 const fields = [_][]const u8{
     "tap_in", "fcx",  "hctx", "kv",  "resid", "x",  "xc", "dyn", "qkv",
     "q",      "attn", "y",    "act", "hid",   "tv", "ti", "uv",  "ui",
-    "seq",
+    "seq",    "xh",
 };
 
 const NormArgs = extern struct { rows: u32, width: u32, eps: f32, add: u32 };
@@ -54,7 +56,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
         c: dc.Config,
         w: Weights = undefined,
         w_ready: bool = false,
-        mask_embed: []u16,
+        mask_embed_f32: []f32,
         tmp_embed: []u16,
         pipes: [kernel_names.len]M.Pipeline = undefined,
         pipes_made: usize = 0,
@@ -91,14 +93,15 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 .e = e,
                 .adapter = adapter,
                 .c = c,
-                .mask_embed = &.{},
+                .mask_embed_f32 = &.{},
                 .tmp_embed = &.{},
             };
             errdefer d.deinitDrained();
-            d.mask_embed = try a.alloc(u16, c.hidden);
+            d.mask_embed_f32 = try a.alloc(f32, c.hidden);
             d.tmp_embed = try a.alloc(u16, c.hidden);
 
-            try e.model.weights.lookup(e.model.embedding, c.mask, d.mask_embed, why);
+            try e.model.weights.lookup(e.model.embedding, c.mask, d.tmp_embed, why);
+            for (d.tmp_embed, d.mask_embed_f32) |bf, *dst| dst.* = @bitCast(@as(u32, bf) << 16);
             d.w = try Weights.load(a, e.backend, &e.gpu, &model_ck, e.model.head.weight, &c, why);
             d.w_ready = true;
             {
@@ -157,7 +160,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             for (d.s[0..d.s_made]) |b| d.e.backend.release(b);
             for (d.pipes[0..d.pipes_made]) |p| p.deinit();
             if (d.w_ready) d.w.deinit(d.a, d.e.backend);
-            if (d.mask_embed.len > 0) d.a.free(d.mask_embed);
+            if (d.mask_embed_f32.len > 0) d.a.free(d.mask_embed_f32);
             if (d.tmp_embed.len > 0) d.a.free(d.tmp_embed);
             d.a.destroy(d);
         }
@@ -173,9 +176,9 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 @as(usize, c.layers) * absorb_rows * 2 * kvw * 2, r * h * 4,            r * h * 2,
                 r * h * 2,                                        r * c.dynWidth() * 2, r * (qw + 2 * kvw) * 2,
                 r * qw * 2,                                       r * qw * 2,           r * h * 2,
-                r * c.intermediate * 2,                           slots * c.rank * 2,   slots * head_chunks * c.topk * 4,
-                slots * head_chunks * c.topk * 4,                 slots * c.topk * 4,   slots * c.topk * 4,
-                dc.max_block * 8,
+                r * c.intermediate * 2,                           slots * c.rank * 2,   slots * max_head_chunks * c.topk * 4,
+                slots * max_head_chunks * c.topk * 4,             slots * c.topk * 4,   slots * c.topk * 4,
+                dc.max_block * 8,                                 slots * h * 2,
             };
         }
 
@@ -361,10 +364,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             try d.e.model.weights.lookup(d.e.model.embedding, pending, d.tmp_embed, &d.problem);
             const resid = std.mem.bytesAsSlice(f32, d.buf("resid").contents()[0 .. n * h * 4]);
             for (0..h) |j| resid[j] = @bitCast(@as(u32, d.tmp_embed[j]) << 16);
-            for (1..n) |r| {
-                const dst = resid[r * h ..][0..h];
-                for (0..h) |j| dst[j] = @bitCast(@as(u32, d.mask_embed[j]) << 16);
-            }
+            for (1..n) |r| @memcpy(resid[r * h ..][0..h], d.mask_embed_f32);
             const seq = std.mem.bytesAsSlice(u32, d.buf("seq").contents()[0 .. dc.max_block * 4]);
             seq[0] = pending;
         }
@@ -426,13 +426,15 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 d.encodeConvNorm(enc, Lyr.mlp_conv, next_norm);
             }
 
-            // Rows 1..block-1: fused Q8 draft lm_head + per-TG top-k || selector projection, 256-thread merge, walk.
+            // Rows 1..block-1: fused Q6 NAX (or Q8) draft lm_head + per-TG top-k || selector projection, merge, walk.
             const slots: u32 = c.depth();
             const x_off: usize = @as(usize, h) * 2;
-            d.w.headTopkQ8(enc, c.vocab, h, d.buf("x"), x_off, d.buf("tv"), d.buf("ti"), slots, head_chunks, c.topk, false);
+            const chunks: u32 = if (d.w.usesNax()) nax_head_chunks else q8_head_chunks;
+            if (d.w.usesNax()) d.w.bf16ToF16(enc, d.buf("x"), x_off, d.buf("xh"), slots * h, true);
+            d.w.headTopkQ(enc, c.vocab, h, d.buf("x"), x_off, d.buf("xh"), d.buf("tv"), d.buf("ti"), slots, chunks, c.topk, false);
             d.project(enc, d.w.hproj, c.rank, h, d.buf("x"), x_off, d.buf("hid"), 0, slots, c.rank, 0, true);
 
-            const p2: TopkP2Args = .{ .rows = slots, .n = head_chunks * c.topk, .k = c.topk };
+            const p2: TopkP2Args = .{ .rows = slots, .n = chunks * c.topk, .k = c.topk };
             dispatch(enc, d.pipe(.topk_p2), &.{ d.buf("tv"), d.buf("ti"), null, d.buf("uv"), d.buf("ui") }, 2, p2, .{ slots, 1, 1 }, .{ 256, 1, 1 }, true);
             const wa: WalkArgs = .{ .slots = slots, .rank = c.rank, .top = c.topk, .stride = c.topk, .vocab = c.vocab };
             dispatch(enc, d.pipe(.walk), &.{ d.buf("uv"), d.buf("ui"), d.buf("hid"), d.w.pred, d.w.succ, null, d.buf("seq") }, 5, wa, .{ 1, 1, 1 }, .{ c.rank, 1, 1 }, true);

@@ -316,8 +316,8 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     }
 }
 
-// 1. Fused gate + up input rotation: reads x once and emits rotated half inputs for both projections.
-[[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_moe_exl3_rot_gu_in(
+// 1. Fused gate + up input rotation: 1 SG reads x once and emits rotated half inputs for both projections.
+[[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_moe_exl3_rot_gu_in(
     const device ushort* x [[buffer(0)]],
     const device Qwen4Exl3Expert* desc_g [[buffer(1)]],
     const device Qwen4Exl3Expert* desc_u [[buffer(2)]],
@@ -325,28 +325,32 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     device half* x_rot_g [[buffer(4)]],
     device half* x_rot_u [[buffer(5)]],
     constant Qwen4Exl3Args& a [[buffer(6)]],
-    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
-    const uint pair = tg.y;
-    const uint pairs = a.rows * a.top_k;
+    const uint pair = tg.y, pairs = a.rows * a.top_k;
     if (pair >= pairs) return;
     const int expert_i = picks[pair];
     if (expert_i < 0 || uint(expert_i) >= a.num_experts) return;
-    const uint expert = uint(expert_i);
-    const uint row = pair / a.top_k;
-    const uint base = tg.x * 128u;
-    const device Qwen4Exl3Expert* d = (sg == 0u ? desc_g : desc_u) + expert;
-    device half* dst = (sg == 0u ? x_rot_g : x_rot_u) + ulong(pair) * a.hidden;
-    float v[4];
+    const uint expert = uint(expert_i), row = pair / a.top_k, base = tg.x * 128u;
+    const device Qwen4Exl3Expert* dg = desc_g + expert, *du = desc_u + expert;
+    float vg[4], vu[4];
+    #pragma unroll
     for (uint j = 0u; j < 4u; ++j) {
         const uint k = base + lane + 32u * j;
-        v[j] = as_type<float>(uint(x[ulong(row) * a.hidden + k]) << 16) * q4_exl3_scale(d->su, k, d->su_signs);
+        const float xv = as_type<float>(uint(x[ulong(row) * a.hidden + k]) << 16);
+        vg[j] = xv * q4_exl3_scale(dg->su, k, dg->su_signs);
+        vu[j] = xv * q4_exl3_scale(du->su, k, du->su_signs);
     }
-    q4_exl3_hadamard(v, lane);
+    q4_exl3_hadamard(vg, lane);
+    q4_exl3_hadamard(vu, lane);
+    device half* out_g = x_rot_g + ulong(pair) * a.hidden;
+    device half* out_u = x_rot_u + ulong(pair) * a.hidden;
+    #pragma unroll
     for (uint j = 0u; j < 4u; ++j) {
-        dst[base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
+        const uint k = base + lane + 32u * j;
+        out_g[k] = half(vg[j] * 0.08838834764831845f);
+        out_u[k] = half(vu[j] * 0.08838834764831845f);
     }
 }
 
