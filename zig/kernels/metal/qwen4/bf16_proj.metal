@@ -8,7 +8,8 @@ struct Qwen4HcWbNormArgs { uint rows, hidden, streams, round_mid; float eps; uin
 struct Qwen4HcUpMixArgs { uint rows, hidden, k, streams; };
 struct Qwen4MtpExpert { const device bfloat* gate; const device bfloat* up; const device bfloat* down; };
 struct Qwen4MtpMoeArgs { uint hidden, inter, num_experts, top_k; };
-struct Qwen4QsaCacheArgs { uint rows, start, kv, proj_w, index_dim, v_off, ik_off, pad0; };
+struct Qwen4QsaCacheArgs { uint rows, start, kv, proj_w, index_dim, v_off, ik_off, write_k; };
+struct Qwen4QsaMergeArgs { uint rows, heads, parts, proj_w, round_mid, pad0; };
 
 inline bfloat q4_bf16_post(float x, uint act_mode, uint streams) {
     if (act_mode == 0u) return bfloat(x);
@@ -40,12 +41,9 @@ inline bfloat q4_bf16_post(float x, uint act_mode, uint streams) {
         const float4 x0 = float4(*(const device bfloat4*)(X + i));
         const float4 x1 = float4(*(const device bfloat4*)(X + i + 4u));
         acc0 += dot(float4(*(const device bfloat4*)(w0 + i)), x0) + dot(float4(*(const device bfloat4*)(w0 + i + 4u)), x1);
-        if (has1) {
-            acc1 += dot(float4(*(const device bfloat4*)(w1 + i)), x0) + dot(float4(*(const device bfloat4*)(w1 + i + 4u)), x1);
-        }
+        if (has1) acc1 += dot(float4(*(const device bfloat4*)(w1 + i)), x0) + dot(float4(*(const device bfloat4*)(w1 + i + 4u)), x1);
     }
-    const float s0 = simd_sum(acc0);
-    const float s1 = simd_sum(acc1);
+    const float s0 = simd_sum(acc0), s1 = simd_sum(acc1);
     if (lane == 0u) {
         Y[a.col_off + j0] = q4_bf16_post(s0, a.act_mode, a.streams);
         if (has1) Y[a.col_off + j1] = q4_bf16_post(s1, a.act_mode, a.streams);
@@ -294,15 +292,10 @@ inline void q4_hc_up_mix_multi(
         float t0 = 0.0f, t1 = 0.0f;
         #pragma unroll
         for (uint s = 0u; s < 4u; ++s) {
-            const float u0 = simd_sum(a0[s]);
-            const float u1 = simd_sum(a1[s]);
+            const float u0 = simd_sum(a0[s]), u1 = simd_sum(a1[s]);
             if (lane == 0u) {
-                const float sig0 = float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u0))))));
-                t0 += float(bfloat(sig0 * float(NORMED[ulong(s) * a.hidden + d0])));
-                if (has1) {
-                    const float sig1 = float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u1))))));
-                    t1 += float(bfloat(sig1 * float(NORMED[ulong(s) * a.hidden + d1])));
-                }
+                t0 += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u0)))))) * float(NORMED[ulong(s) * a.hidden + d0])));
+                if (has1) t1 += float(bfloat(float(bfloat(1.0f / (1.0f + metal::exp(-float(bfloat(u1)))))) * float(NORMED[ulong(s) * a.hidden + d1])));
             }
         }
         if (lane == 0u) {
@@ -478,17 +471,11 @@ inline bool q4_mtp_route_better(float v, int id, float best_v, int best_id) {
 
 // GPU-resident MTP routed down-proj + weighted top-k sum + sigmoid-gated shared expert add.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_mtp_moe_down_combine(
-    const device bfloat* acts [[buffer(0)]],
-    const device Qwen4MtpExpert* experts [[buffer(1)]],
-    const device int* picks [[buffer(2)]],
-    const device float* weights [[buffer(3)]],
-    const device bfloat* shared [[buffer(4)]],
-    const device bfloat* shared_gate [[buffer(5)]],
-    device bfloat* out [[buffer(6)]],
-    constant Qwen4MtpMoeArgs& a [[buffer(7)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+    const device bfloat* acts [[buffer(0)]], const device Qwen4MtpExpert* experts [[buffer(1)]],
+    const device int* picks [[buffer(2)]], const device float* weights [[buffer(3)]],
+    const device bfloat* shared [[buffer(4)]], const device bfloat* shared_gate [[buffer(5)]],
+    device bfloat* out [[buffer(6)]], constant Qwen4MtpMoeArgs& a [[buffer(7)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     const uint j = tg * 8u + sg;
     if (j >= a.hidden) return;
@@ -524,13 +511,39 @@ inline bool q4_mtp_route_better(float v, int id, float best_v, int best_id) {
     if (tg.x < a.kv) {
         const uint h = tg.x;
         const ulong dst = (ulong(a.start + r) * a.kv + h) * 256u + tid;
-        Kc[dst] = Kin[(ulong(r) * a.kv + h) * 256u + tid];
+        if (a.write_k != 0u) Kc[dst] = Kin[(ulong(r) * a.kv + h) * 256u + tid];
         Vc[dst] = GP[ulong(r) * a.proj_w + a.v_off + h * 256u + tid];
     } else {
         const ulong src = ulong(r) * a.proj_w + a.ik_off;
         const ulong dst = ulong(a.start + r) * a.index_dim;
         for (uint d = tid; d < a.index_dim; d += 256u) Ic[dst + d] = GP[src + d];
     }
+}
+
+// Fused QSA part-merge + output gate: eliminates the separate hc_pointwise output_gate dispatch and barrier.
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_qsa_merge_gated(
+    const device float* PO [[buffer(0)]], const device float* PM [[buffer(1)]],
+    const device bfloat* GP [[buffer(2)]], device bfloat* OUT [[buffer(3)]],
+    constant Qwen4QsaMergeArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint h = tg.x, r = tg.y;
+    if (h >= a.heads || r >= a.rows) return;
+    const ulong at = (ulong(r) * a.heads + h) * a.parts;
+    float top = -INFINITY;
+    for (uint k = 0u; k < a.parts; ++k) top = metal::max(top, PM[(at + k) * 2u]);
+    float total = 0.0f, acc = 0.0f;
+    for (uint k = 0u; k < a.parts; ++k) {
+        const float mk = PM[(at + k) * 2u];
+        const float w = mk == -INFINITY ? 0.0f : metal::exp(mk - top);
+        total = fma(PM[(at + k) * 2u + 1u], w, total);
+        acc = fma(PO[(at + k) * 256u + tid], w, acc);
+    }
+    const float x = float(bfloat(acc / total));
+    const float g = float(GP[ulong(r) * a.proj_w + h * 512u + 256u + tid]);
+    const float e = metal::precise::exp(a.round_mid != 0u ? -metal::abs(g) : (g < 0.0f ? 0.5f * g : -g));
+    const float res = (a.round_mid != 0u) ? (x * float(bfloat((g < 0.0f ? e : 1.0f) / (1.0f + e))))
+        : ((g < 0.0f) ? (((x * e) * e) / (1.0f + e * e)) : (x * (1.0f / (1.0f + e))));
+    OUT[(ulong(r) * a.heads + h) * 256u + tid] = bfloat(res);
 }
 
 inline bfloat4 q4_hc_branch4(bfloat4 h, bfloat4 br, float g, uint round_mid) {

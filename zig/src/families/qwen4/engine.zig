@@ -190,6 +190,7 @@ pub fn Engine(comptime G: type) type {
             var ls: [cfg.max_layers]graph.Layer = undefined;
             const geometry = try graph.geometry(&e.c, try graph.layers(&e.c, &ls));
             const profile = e.profiled(count);
+            if (comptime @hasDecl(G, "roundBegin")) e.gpu.roundBegin(count);
             e.gpu.begin() catch |err| {
                 e.fail();
                 return err;

@@ -160,13 +160,13 @@ pub fn Gpu(comptime M: type) type {
             const enc = try g.encoder();
             fast.encode(enc, rp, x.buffer, x.offset, router_w.weight, logits.buffer, logits.offset, logits.width, 0, false);
             fast.encode(enc, srp, x.buffer, x.offset, shared_router_w.weight, shared_gate.buffer, shared_gate.offset, shared_gate.width, 0, true);
-            ex.encodeRouteAndPreMatmul(enc, g, layer, x, logits, picks, weights);
             fast.encode(enc, gp, x.buffer, x.offset, dense.gate.weight, shared_g.buffer, shared_g.offset, shared_g.width, 0, false);
             fast.encode(enc, up, x.buffer, x.offset, dense.up.weight, shared_u.buffer, shared_u.offset, shared_u.width, 0, false);
-            ex.encodeGu(enc, g, layer, x.rows, picks, true);
-            ex.encodeSwigluRot(enc, g, layer, x.rows, picks, false);
+            ex.encodeRouteAndPreMatmul(enc, g, layer, x, logits, picks, weights);
+            ex.encodeGu(enc, g, layer, x.rows, picks, false);
             try g.hc.?.encode(enc, .act, .{ .rows = shared_g.rows, .width = shared_g.width }, &.{ try view(Hc.View, shared_g), try view(Hc.View, shared_u), try view(Hc.View, shared_act) });
             fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, false);
+            ex.encodeSwigluRot(enc, g, layer, x.rows, picks, true);
             ex.encodeDown(enc, g, layer, x.rows, picks, true);
             ex.encodeCombine(enc, g, layer, x.rows, shared_gate, shared, picks, weights, y);
             return true;
@@ -190,6 +190,10 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn begin(g: *Self) !void {
             try g.backend.commands.?.begin();
+        }
+        pub fn roundBegin(g: *Self, rows: usize) void {
+            var buf: [24]u8 = undefined;
+            g.backend.commands.?.roundBegin(std.fmt.bufPrint(&buf, "decode {d} rows", .{rows}) catch "decode");
         }
         pub fn submit(g: *Self) !void {
             try g.backend.commands.?.submit();
@@ -462,7 +466,10 @@ pub fn Gpu(comptime M: type) type {
                 v[i] = try view(Attention.View, buffer);
             }
             const cache_pipe = if (g.bf16) |*f| f.qsaCachePipe() else null;
-            try k.encodeFast(g.backend.commands.?, p, v, cache_pipe, g.trace != null);
+            const fuse_gate = g.trace == null and g.bf16 != null;
+            const merge_pipe = if (fuse_gate) g.bf16.?.qsaMergePipe() else null;
+            const gated_view: ?Attention.View = if (fuse_gate) try view(Attention.View, y) else null;
+            try k.encodeFast(g.backend.commands.?, p, v, cache_pipe, merge_pipe, gated_view, @intFromBool(g.rounding == .hf), g.trace != null);
             if (g.trace != null) {
                 try g.note(layer, "self_attn", "query", v[6], x.rows, g.c.heads * 256, .bf16, 0);
                 try g.note(layer, "self_attn", "key", v[7], x.rows, g.c.kv_heads * 256, .bf16, 0);
@@ -486,8 +493,10 @@ pub fn Gpu(comptime M: type) type {
                 for (plan.sparse[0..p.rows]) |flag| sparse += @intFromBool(flag != 0);
                 std.debug.print("QWEN4_SELECTION start={d} dense_rows={d} sparse_rows={d}\n", .{ p.start, p.rows - sparse, sparse });
             }
-            const pt: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 };
-            try g.pointwise.?.encode(try g.encoder(), pt, .{ .{ .buffer = v[17].buffer, .offset = v[17].offset, .len = v[17].len }, try view(Pointwise.View, x), raw(Pointwise.View, w.qn.buffer), try view(Pointwise.View, y) });
+            if (!fuse_gate) {
+                const pt: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 };
+                try g.pointwise.?.encode(try g.encoder(), pt, .{ .{ .buffer = v[17].buffer, .offset = v[17].offset, .len = v[17].len }, try view(Pointwise.View, x), raw(Pointwise.View, w.qn.buffer), try view(Pointwise.View, y) });
+            }
         }
         pub fn ple(g: *Self, _: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
             const l = state.layout.layers[layer];

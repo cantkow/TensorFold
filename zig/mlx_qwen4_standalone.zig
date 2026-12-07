@@ -42,7 +42,8 @@ pub const Session = struct {
         s.capacity = opts.context;
         const device = try M.Device.init();
         errdefer device.deinit();
-        const queue = try device.queue();
+        const want_m4 = try @import("sys").environment.read(bool, "TF_METAL4", true);
+        const queue = if (want_m4) device.queue4() catch try device.queue() else try device.queue();
         errdefer queue.deinit();
         s.commands = M.CommandSession.init(a, queue);
         errdefer s.commands.deinit() catch {};

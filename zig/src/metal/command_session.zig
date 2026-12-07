@@ -7,11 +7,21 @@ pub fn Session(comptime M: type) type {
         queue: M.Queue,
         active: ?M.CommandBuffer = null,
         encoding: ?M.ComputeEncoder = null,
+        blitting: ?M.BlitEncoder = null,
         pool: ?M.objc.Pool = null,
         pending: std.ArrayList(M.CommandBuffer) = .empty,
         failed: bool = false,
+        round_open: bool = false,
         pub fn init(a: std.mem.Allocator, queue: M.Queue) Self {
             return .{ .a = a, .queue = queue };
+        }
+        pub fn roundBegin(s: *Self, name: []const u8) void {
+            if (comptime @hasDecl(M.Queue, "roundBegin")) {
+                if (!s.round_open) {
+                    s.queue.roundBegin(name);
+                    s.round_open = true;
+                }
+            }
         }
         pub fn begin(s: *Self) !void {
             if (s.active != null) return error.MetalCommandActive;
@@ -26,11 +36,23 @@ pub fn Session(comptime M: type) type {
                 s.encoding = null;
             }
         }
+        fn endBlit(s: *Self) void {
+            if (s.blitting) |e| {
+                e.end();
+                s.blitting = null;
+            }
+        }
         pub fn encoder(s: *Self) !M.ComputeEncoder {
             if (s.failed) return error.MetalDeviceFailed;
             const cb = s.active orelse return error.MetalCommandMissing;
+            s.endBlit();
             if (s.encoding == null) s.encoding = cb.compute(.concurrent);
             return s.encoding.?;
+        }
+        fn blitEncoder(s: *Self) M.BlitEncoder {
+            s.endCompute();
+            if (s.blitting == null) s.blitting = s.active.?.blit();
+            return s.blitting.?;
         }
         /// Non-blocking mid-pass split: commits work encoded so far and opens the next buffer so CPU/GPU overlap.
         pub fn flush(s: *Self) !void {
@@ -42,6 +64,7 @@ pub fn Session(comptime M: type) type {
             if (s.failed) return error.MetalDeviceFailed;
             const cb = s.active orelse return error.MetalCommandMissing;
             s.endCompute();
+            s.endBlit();
             try s.pending.ensureUnusedCapacity(s.a, 1);
             s.pending.appendAssumeCapacity(cb);
             cb.commit();
@@ -61,6 +84,7 @@ pub fn Session(comptime M: type) type {
         }
         pub fn discard(s: *Self) void {
             s.endCompute();
+            s.endBlit();
             if (s.active) |cb| cb.release();
             s.active = null;
             if (s.pool) |pool| pool.pop();
@@ -72,10 +96,8 @@ pub fn Session(comptime M: type) type {
             const own = s.active == null;
             if (own) try s.begin();
             errdefer if (own) s.discard();
-            s.endCompute();
-            const e = s.active.?.blit();
+            const e = s.blitEncoder();
             e.copy(from, from_offset, to, to_offset, n);
-            e.end();
             if (own) try s.submit();
         }
         pub fn zero(s: *Self, b: M.Buffer, offset: usize, n: usize) !void {
@@ -84,10 +106,8 @@ pub fn Session(comptime M: type) type {
             const own = s.active == null;
             if (own) try s.begin();
             errdefer if (own) s.discard();
-            s.endCompute();
-            const e = s.active.?.blit();
+            const e = s.blitEncoder();
             e.fill(b, offset, n, 0);
-            e.end();
             if (own) try s.submit();
         }
         fn retire(s: *Self, wait: bool) !void {
@@ -112,6 +132,12 @@ pub fn Session(comptime M: type) type {
             if (s.active != null) return error.MetalCommandUnsubmitted;
             try s.retire(true);
             if (s.pending.items.len != 0) return error.MetalCommandIncomplete;
+            if (comptime @hasDecl(M.Queue, "roundEnd")) {
+                if (s.round_open) {
+                    s.queue.roundEnd();
+                    s.round_open = false;
+                }
+            }
         }
         /// A reported completed fault permits teardown on retry; failed completion retains every owner.
         pub fn deinit(s: *Self) !void {

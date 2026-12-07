@@ -368,6 +368,8 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     const uint slot = tg.y;
     if (slot >= a.top_k || a.top_k == 0u || a.top_k > 16u || a.num_experts > 256u || a.num_experts < a.top_k) return;
     threadgroup int picked;
+    threadgroup int tg_ids[16];
+    threadgroup float tg_vals[16];
     if (sg == 0u) {
         float lv[8];
         bool alive[8];
@@ -377,10 +379,9 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
             alive[j] = idx < a.num_experts;
             lv[j] = alive[j] ? float(logits[idx]) : -INFINITY;
         }
-        int out_ids[16];
-        float out_vals[16];
         const bool write_route = (tg.x == 0u && slot == 0u);
         const uint rounds = write_route ? a.top_k : (slot + 1u);
+        int last_id = -1;
         for (uint k = 0u; k < rounds; ++k) {
             float best_v = -INFINITY;
             int best_id = -1;
@@ -396,17 +397,17 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
                 const int oid = simd_shuffle_xor(best_id, off);
                 if (q4_route_better(ov, oid, best_v, best_id)) { best_v = ov; best_id = oid; }
             }
-            out_ids[k] = best_id;
-            out_vals[k] = best_v;
+            if (write_route && lane == 0u) { tg_ids[k] = best_id; tg_vals[k] = best_v; }
+            if (k == slot) last_id = best_id;
             if (best_id >= 0 && (uint(best_id) & 31u) == lane) alive[uint(best_id) >> 5] = false;
         }
         if (lane == 0u) {
-            picked = out_ids[slot];
+            picked = last_id;
             if (write_route) {
-                const float hi = out_vals[0];
+                const float hi = tg_vals[0];
                 float sum = 0.0f;
-                for (uint k = 0u; k < a.top_k; ++k) { out_vals[k] = precise::exp(out_vals[k] - hi); sum += out_vals[k]; }
-                for (uint k = 0u; k < a.top_k; ++k) { picks[k] = out_ids[k]; weights[k] = bfloat(out_vals[k] / sum); }
+                for (uint k = 0u; k < a.top_k; ++k) { tg_vals[k] = precise::exp(tg_vals[k] - hi); sum += tg_vals[k]; }
+                for (uint k = 0u; k < a.top_k; ++k) { picks[k] = tg_ids[k]; weights[k] = bfloat(tg_vals[k] / sum); }
             }
         }
     }

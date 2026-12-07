@@ -40,8 +40,9 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_mtp_moe_down_combine",
             "qwen4_qsa_cache_write",
             "qwen4_hc_writeback_norm",
+            "qwen4_qsa_merge_gated",
         };
-        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 128, 256, 256, 1024, 32, 256, 256, 256, 256 };
+        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 128, 256, 256, 1024, 32, 256, 256, 256, 256, 256 };
         pipes: [names.len]M.Pipeline = undefined,
         count: usize = 0,
 
@@ -164,6 +165,10 @@ pub fn Kernels(comptime M: type) type {
 
         pub fn qsaCachePipe(k: *const Self) M.Pipeline {
             return k.pipes[14];
+        }
+
+        pub fn qsaMergePipe(k: *const Self) M.Pipeline {
+            return k.pipes[16];
         }
 
         pub fn hcWritebackNorm(

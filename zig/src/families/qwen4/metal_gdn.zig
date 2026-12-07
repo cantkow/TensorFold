@@ -55,13 +55,13 @@ pub fn Kernels(comptime metal: type) type {
             if (control == .production) {
                 const flib = try metal.Library.fromSource(device, fast_source, metal.CompileOptions.mlx());
                 defer flib.deinit();
-                const fr1 = try metal.Pipeline.init(device, flib, "qwen4_gdn_step_r1", false);
+                const fr1 = try metal.Pipeline.init(device, flib, "qwen4_gdn_step_r1_split", false);
                 errdefer fr1.deinit();
                 const fs = try metal.Pipeline.init(device, flib, "qwen4_gdn_step_split", false);
                 errdefer fs.deinit();
                 const fn_p = try metal.Pipeline.init(device, flib, "qwen4_gdn_norm_gate", false);
                 errdefer fn_p.deinit();
-                if (fr1.maxThreads() >= 1024 and fs.maxThreads() >= 128 and fn_p.maxThreads() >= 32) {
+                if (fr1.maxThreads() >= 256 and fs.maxThreads() >= 128 and fn_p.maxThreads() >= 32) {
                     fast_r1 = fr1;
                     fast_step = fs;
                     fast_norm = fn_p;
@@ -114,7 +114,7 @@ pub fn Kernels(comptime metal: type) type {
                 const overlap = if (x.address <= y.address) y.address - x.address < x.len else x.address - y.address < y.len;
                 if (overlap) return error.Qwen4GdnAlias;
             };
-            if (self.control == .production and p.rows == 1) if (self.fast_r1) |fr1| {
+            if (self.control == .production and p.rows == 1) if (self.fast_r1) |fr1| if (self.fast_norm) |fn_p| {
                 const args: FastArgs = .{
                     .nk = @intCast(self.keys),
                     .nv = @intCast(self.values),
@@ -126,9 +126,18 @@ pub fn Kernels(comptime metal: type) type {
                     .state_stride = @intCast(p.row_stride),
                 };
                 encoder.setPipeline(fr1);
-                for (views, 0..) |v, bi| encoder.setBuffer(v.buffer, v.offset, bi);
-                encoder.setBytes(std.mem.asBytes(&args), 10);
-                encoder.dispatchGroups(metal.Size.of(p.values, 1, 1), metal.Size.of(1024, 1, 1));
+                for ([_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9 }, 0..) |vi, bi| {
+                    encoder.setBuffer(views[vi].buffer, views[vi].offset, bi);
+                }
+                encoder.setBytes(std.mem.asBytes(&args), 9);
+                encoder.dispatchGroups(metal.Size.of(p.values, 4, 1), metal.Size.of(256, 1, 1));
+                encoder.barrier();
+                encoder.setPipeline(fn_p);
+                encoder.setBuffer(views[0].buffer, views[0].offset, 0);
+                encoder.setBuffer(views[6].buffer, views[6].offset, 1);
+                encoder.setBuffer(views[7].buffer, views[7].offset, 2);
+                encoder.setBytes(std.mem.asBytes(&args), 3);
+                encoder.dispatchGroups(metal.Size.of(p.values, 1, 1), metal.Size.of(32, 1, 1));
                 encoder.barrier();
                 return;
             };

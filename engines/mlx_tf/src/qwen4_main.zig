@@ -2,6 +2,7 @@
 const std = @import("std");
 const legacy = @import("main.zig");
 pub const qwen4_ultra = @import("qwen4_ultra");
+pub const tf_metal4 = true;
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());

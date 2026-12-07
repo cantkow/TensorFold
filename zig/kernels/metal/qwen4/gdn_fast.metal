@@ -219,23 +219,19 @@ inline float q4_gdn_softplus(float x) {
     const uint C = (2u * a.nk + a.nv) * DK;
     const uint PW = C + a.nv * DV + 2u * a.nv;
     device bfloat* row_out = OUT + (ulong(r) * a.nv + hv) * DV;
-    float ys[4];
-    float ss = 0.0f;
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        ys[i] = float(row_out[lane * 4u + i]);
-        ss = fma(ys[i], ys[i], ss);
-    }
-    const float red = metal::rsqrt(simd_sum(ss) / float(DV) + a.eps);
+    const float4 yv = float4(*(const device bfloat4*)(row_out + lane * 4u));
+    const float red = metal::rsqrt(simd_sum(dot(yv, yv)) / float(DV) + a.eps);
     const device bfloat* zp = P + ulong(r) * PW + C + ulong(hv) * DV;
+    const float4 nw = *(const device float4*)(NW + lane * 4u);
+    const float4 zv = float4(*(const device bfloat4*)(zp + lane * 4u));
+    float4 out4;
     #pragma unroll
     for (uint i = 0u; i < 4u; ++i) {
-        const uint d = lane * 4u + i;
-        const float weighted = NW[d] * float(bfloat(ys[i] * red));
+        const float weighted = nw[i] * float(bfloat(yv[i] * red));
         const float y = (a.norm_round != 0u) ? float(bfloat(weighted)) : weighted;
-        const float z = float(zp[d]);
-        row_out[d] = bfloat(y * (a.is_sigmoid != 0u ? q4_gdn_fsig(z) : q4_gdn_fsilu(z)));
+        out4[i] = y * (a.is_sigmoid != 0u ? q4_gdn_fsig(zv[i]) : q4_gdn_fsilu(zv[i]));
     }
+    *(device bfloat4*)(row_out + lane * 4u) = bfloat4(out4);
 }
 
 // Single-dispatch rows=1 GDN recurrence: 1 KB TG memory (vs 16 KB) and compile-time R=1.
@@ -374,6 +370,136 @@ inline float q4_gdn_softplus(float x) {
     #pragma unroll
     for (uint j = 0u; j < RPS; ++j) {
         SO4[((ulong(hv) * DV + sg * RPS + j) * DK) / 4u + lane] =
+            float4(state[j][0], state[j][1], state[j][2], state[j][3]);
+    }
+}
+
+// 4-TG/head rows=1 GDN recurrence (128 TGs x 256 threads = 8 SGs x 4 rows): saturates all 80 M5 Ultra cores.
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_gdn_step_r1_split(
+    const device bfloat* P [[buffer(0)]],
+    const device bfloat* CS [[buffer(1)]],
+    const device float* S [[buffer(2)]],
+    const device float* CW [[buffer(3)]],
+    const device float* ALOG [[buffer(4)]],
+    const device float* DT [[buffer(5)]],
+    device bfloat* OUT [[buffer(6)]],
+    device bfloat* CSO [[buffer(7)]],
+    device float* SO [[buffer(8)]],
+    constant Qwen4GdnFastArgs& a [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr uint DK = 128u, DV = 128u, TAPS = 4u, RPS = 4u, RPT = 32u;
+    const uint hv = tg.x, sub = tg.y;
+    if (hv >= a.nv || sub >= 4u) return;
+    const uint NK = a.nk, NV = a.nv;
+    const uint ratio = NV / NK;
+    const uint hk = hv / ratio;
+    const uint C = (2u * NK + NV) * DK;
+    const uint v0 = sub * RPT;
+    const uint row_base = v0 + sg * RPS;
+    const bool writes_qk = (sub == 0u) && ((hv % ratio) == 0u);
+
+    float state[RPS][4];
+    const device float4* S4 = reinterpret_cast<const device float4*>(S);
+    #pragma unroll
+    for (uint j = 0u; j < RPS; ++j) {
+        const float4 v = S4[((ulong(hv) * DV + row_base + j) * DK) / 4u + lane];
+        state[j][0] = v.x; state[j][1] = v.y; state[j][2] = v.z; state[j][3] = v.w;
+    }
+
+    threadgroup bfloat xq[DK], xk[DK], xv[RPT];
+    threadgroup float sc[4];
+
+    if (tid == 32u) {
+        const float b = float(P[C + NV * DV + hv]);
+        const float av = float(P[C + NV * DV + NV + hv]);
+        sc[0] = metal::exp(-metal::exp(ALOG[hv]) * q4_gdn_softplus(av + DT[hv]));
+        sc[1] = q4_gdn_bsig(b);
+    }
+    {
+        const uint c = (tid < DK) ? (hk * DK + tid) : (NK * DK + hk * DK + (tid - DK));
+        const float4 cw = *(const device float4*)(CW + ulong(c) * TAPS);
+        float conv = fma(cw.x, float(CS[0u * C + c]), 0.0f);
+        conv = fma(cw.y, float(CS[1u * C + c]), conv);
+        conv = fma(cw.z, float(CS[2u * C + c]), conv);
+        conv = fma(cw.w, float(P[c]), conv);
+        const bfloat act = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
+        if (tid < DK) xq[tid] = act;
+        else xk[tid - DK] = act;
+        if (writes_qk) {
+            CSO[0u * C + c] = CS[1u * C + c];
+            CSO[1u * C + c] = CS[2u * C + c];
+            CSO[2u * C + c] = P[c];
+        }
+    }
+    if (tid < RPT) {
+        const uint c = 2u * NK * DK + hv * DV + v0 + tid;
+        const float4 cw = *(const device float4*)(CW + ulong(c) * TAPS);
+        float conv = fma(cw.x, float(CS[0u * C + c]), 0.0f);
+        conv = fma(cw.y, float(CS[1u * C + c]), conv);
+        conv = fma(cw.z, float(CS[2u * C + c]), conv);
+        conv = fma(cw.w, float(P[c]), conv);
+        xv[tid] = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
+        CSO[0u * C + c] = CS[1u * C + c];
+        CSO[1u * C + c] = CS[2u * C + c];
+        CSO[2u * C + c] = P[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < 2u) {
+        threadgroup bfloat* x = (sg == 0u) ? xq : xk;
+        float ss = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const float v = float(x[lane * 4u + i]);
+            ss = fma(v, v, ss);
+        }
+        ss = simd_sum(ss);
+        if (lane == 0u) sc[2u + sg] = metal::rsqrt(ss + 1e-6f) * ((sg == 0u) ? metal::rsqrt(float(DK)) : 1.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float g = sc[0], beta = sc[1], iq = sc[2], ik = sc[3];
+    float kk[4], qq[4], kv[RPS], out[RPS];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        kk[i] = float(xk[lane * 4u + i]) * ik;
+        qq[i] = float(xq[lane * 4u + i]) * iq;
+    }
+    #pragma unroll
+    for (uint j = 0u; j < RPS; ++j) {
+        kv[j] = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            state[j][i] = state[j][i] * g;
+            kv[j] += state[j][i] * kk[i];
+        }
+    }
+    #pragma unroll
+    for (uint j = 0u; j < RPS; ++j) kv[j] = simd_sum(kv[j]);
+    #pragma unroll
+    for (uint j = 0u; j < RPS; ++j) {
+        const float delta = (float(xv[sg * RPS + j]) - kv[j]) * beta;
+        out[j] = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            state[j][i] = state[j][i] + kk[i] * delta;
+            out[j] += state[j][i] * qq[i];
+        }
+    }
+    #pragma unroll
+    for (uint j = 0u; j < RPS; ++j) out[j] = simd_sum(out[j]);
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint j = 0u; j < RPS; ++j) OUT[ulong(hv) * DV + row_base + j] = bfloat(out[j]);
+    }
+    device float4* SO4 = reinterpret_cast<device float4*>(SO);
+    #pragma unroll
+    for (uint j = 0u; j < RPS; ++j) {
+        SO4[((ulong(hv) * DV + row_base + j) * DK) / 4u + lane] =
             float4(state[j][0], state[j][1], state[j][2], state[j][3]);
     }
 }

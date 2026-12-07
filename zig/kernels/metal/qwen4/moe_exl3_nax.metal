@@ -105,8 +105,8 @@ inline half2 q4_nax_mul1_h2(uint s0, uint s1) {
     const uint x0 = s0 * 0x83DCD12Du, x1 = s1 * 0x83DCD12Du;
     const uint t0 = (x0 & 0x00FF00FFu) + ((x0 >> 8) & 0x00FF00FFu);
     const uint t1 = (x1 & 0x00FF00FFu) + ((x1 >> 8) & 0x00FF00FFu);
-    const uint h0 = (t0 + (t0 >> 16)) & 0xFFFFu, h1 = (t1 + (t1 >> 16)) & 0xFFFFu;
-    return fma(as_type<half2>(0x64006400u | h0 | (h1 << 16)),
+    const uint h0 = (t0 + (t0 << 16)) >> 16, h1 = (t1 + (t1 << 16)) & 0xFFFF0000u;
+    return fma(as_type<half2>(0x64006400u | h0 | h1),
                half2(as_type<half>(ushort(0x1EEE))), half2(as_type<half>(ushort(0xC931))));
 }
 
@@ -120,23 +120,31 @@ inline void q4_nax_decode_4bpw_dev(
     const device uint* t1 = t0 + 32u;
     const uint a0 = t0[s0], a1 = t0[s1], a2 = t0[s2];
     const uint b0 = t1[s0], b1 = t1[s1], b2 = t1[s2];
-    const ulong p0 = ((ulong(a0) << 32) | ulong(a1)) << sl;
-    const ulong p1 = ((ulong(a1) << 32) | ulong(a2)) << sl;
-    const ulong q0 = ((ulong(b0) << 32) | ulong(b1)) << sl;
-    const ulong q1 = ((ulong(b1) << 32) | ulong(b2)) << sl;
     auto pair = [&](uint sa, uint sb) -> half2 {
         if constexpr (IS_MCG) return half2(q4_nax_mcg_half(sa), q4_nax_mcg_half(sb));
         else return q4_nax_mul1_h2(sa, sb);
     };
     half2 h;
-    h = pair(uint(ushort(p0 >> 28u)), uint(ushort(p0 >> 24u))); right[0] = h.x; right[1] = h.y;
-    h = pair(uint(ushort(p1 >> 28u)), uint(ushort(p1 >> 24u))); right[2] = h.x; right[3] = h.y;
-    h = pair(uint(ushort(p0 >> 12u)), uint(ushort(p0 >> 8u)));  right[4] = h.x; right[5] = h.y;
-    h = pair(uint(ushort(p1 >> 12u)), uint(ushort(p1 >> 8u)));  right[6] = h.x; right[7] = h.y;
-    h = pair(uint(ushort(q0 >> 28u)), uint(ushort(q0 >> 24u))); right[8] = h.x; right[9] = h.y;
-    h = pair(uint(ushort(q1 >> 28u)), uint(ushort(q1 >> 24u))); right[10] = h.x; right[11] = h.y;
-    h = pair(uint(ushort(q0 >> 12u)), uint(ushort(q0 >> 8u)));  right[12] = h.x; right[13] = h.y;
-    h = pair(uint(ushort(q1 >> 12u)), uint(ushort(q1 >> 8u)));  right[14] = h.x; right[15] = h.y;
+    {
+        const ulong p0 = ((ulong(a0) << 32) | ulong(a1)) << sl;
+        h = pair(uint(ushort(p0 >> 28u)), uint(ushort(p0 >> 24u))); right[0] = h.x; right[1] = h.y;
+        h = pair(uint(ushort(p0 >> 12u)), uint(ushort(p0 >> 8u)));  right[4] = h.x; right[5] = h.y;
+    }
+    {
+        const ulong p1 = ((ulong(a1) << 32) | ulong(a2)) << sl;
+        h = pair(uint(ushort(p1 >> 28u)), uint(ushort(p1 >> 24u))); right[2] = h.x; right[3] = h.y;
+        h = pair(uint(ushort(p1 >> 12u)), uint(ushort(p1 >> 8u)));  right[6] = h.x; right[7] = h.y;
+    }
+    {
+        const ulong q0 = ((ulong(b0) << 32) | ulong(b1)) << sl;
+        h = pair(uint(ushort(q0 >> 28u)), uint(ushort(q0 >> 24u))); right[8] = h.x; right[9] = h.y;
+        h = pair(uint(ushort(q0 >> 12u)), uint(ushort(q0 >> 8u)));  right[12] = h.x; right[13] = h.y;
+    }
+    {
+        const ulong q1 = ((ulong(b1) << 32) | ulong(b2)) << sl;
+        h = pair(uint(ushort(q1 >> 28u)), uint(ushort(q1 >> 24u))); right[10] = h.x; right[11] = h.y;
+        h = pair(uint(ushort(q1 >> 12u)), uint(ushort(q1 >> 8u)));  right[14] = h.x; right[15] = h.y;
+    }
 }
 
 template <bool IS_MCG, uint SK, uint MAX_M>
