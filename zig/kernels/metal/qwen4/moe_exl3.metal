@@ -137,6 +137,52 @@ inline float q4_exl3_tile_4bpw_mul1(
     return acc;
 }
 
+// Fast 8.0 bpw (halves == 16) mul1 inner tile dot: coalesced uint4 TG tile load, byte-aligned constant shifts.
+inline float q4_exl3_tile_8bpw_mul1(
+    const threadgroup uint* tile,
+    const threadgroup half* xp,
+    uint b0
+) {
+    const half4 xv0 = *(const threadgroup half4*)(xp + 0u);
+    const half4 xv1 = *(const threadgroup half4*)(xp + 4u);
+    const half4 xv2 = *(const threadgroup half4*)(xp + 8u);
+    const half4 xv3 = *(const threadgroup half4*)(xp + 12u);
+    float acc = 0.0f;
+    {
+        const uint prev = tile[(b0 - 1u) & 63u];
+        const uint cur = tile[b0];
+        acc = fma(float(xv0[0]), q4_exl3_mul1(ushort((prev << 8) | (cur >> 24))), acc);
+        acc = fma(float(xv0[1]), q4_exl3_mul1(ushort(cur >> 16)), acc);
+        acc = fma(float(xv2[0]), q4_exl3_mul1(ushort(cur >> 8)), acc);
+        acc = fma(float(xv2[1]), q4_exl3_mul1(ushort(cur)), acc);
+    }
+    {
+        const uint prev = tile[b0 + 1u];
+        const uint cur = tile[b0 + 2u];
+        acc = fma(float(xv0[2]), q4_exl3_mul1(ushort((prev << 8) | (cur >> 24))), acc);
+        acc = fma(float(xv0[3]), q4_exl3_mul1(ushort(cur >> 16)), acc);
+        acc = fma(float(xv2[2]), q4_exl3_mul1(ushort(cur >> 8)), acc);
+        acc = fma(float(xv2[3]), q4_exl3_mul1(ushort(cur)), acc);
+    }
+    {
+        const uint prev = tile[b0 + 3u];
+        const uint cur = tile[b0 + 4u];
+        acc = fma(float(xv1[0]), q4_exl3_mul1(ushort((prev << 8) | (cur >> 24))), acc);
+        acc = fma(float(xv1[1]), q4_exl3_mul1(ushort(cur >> 16)), acc);
+        acc = fma(float(xv3[0]), q4_exl3_mul1(ushort(cur >> 8)), acc);
+        acc = fma(float(xv3[1]), q4_exl3_mul1(ushort(cur)), acc);
+    }
+    {
+        const uint prev = tile[b0 + 5u];
+        const uint cur = tile[b0 + 6u];
+        acc = fma(float(xv1[2]), q4_exl3_mul1(ushort((prev << 8) | (cur >> 24))), acc);
+        acc = fma(float(xv1[3]), q4_exl3_mul1(ushort(cur >> 16)), acc);
+        acc = fma(float(xv3[2]), q4_exl3_mul1(ushort(cur >> 8)), acc);
+        acc = fma(float(xv3[3]), q4_exl3_mul1(ushort(cur)), acc);
+    }
+    return acc;
+}
+
 // Fast 4.0 bpw (halves == 8) generic codebook tile dot.
 inline float q4_exl3_tile_4bpw(
     const device uint* tile,
@@ -200,7 +246,7 @@ inline void q4_exl3_matmul_ksplit(
     uint sg,
     uint lane,
     threadgroup float (&part)[SG_COUNT][32],
-    threadgroup uint (&tile_s)[SG_COUNT][2][32],
+    threadgroup uint (&tile_s)[SG_COUNT][2][64],
     threadgroup half (&x_s)[SG_COUNT][16]
 ) {
     const uint expert = picks[pair];
@@ -235,6 +281,21 @@ inline void q4_exl3_matmul_ksplit(
             if (lane < 16u) x_s[sg][lane] = xr[(kt << 4) + lane];
             simdgroup_barrier(mem_flags::mem_threadgroup);
             acc += q4_exl3_tile_4bpw_mul1(tile_s[sg][half_id], x_s[sg], wi0, hi_half);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else if (halves == 16u && codebook == 2u && ((ks | ns) & 15u) == 0u) {
+        const uint b0 = 8u * (cc & 7u) + (cc >> 3);
+        const device uchar* col_base = data + tile_col * ns;
+        for (uint kt = kt0; kt < kt1; ++kt) {
+            const device uint4* t4 = reinterpret_cast<const device uint4*>(col_base + ulong(kt) * ks);
+            const uint4 v = t4[cc];
+            tile_s[sg][half_id][4u * cc + 0u] = v.x;
+            tile_s[sg][half_id][4u * cc + 1u] = v.y;
+            tile_s[sg][half_id][4u * cc + 2u] = v.z;
+            tile_s[sg][half_id][4u * cc + 3u] = v.w;
+            if (lane < 16u) x_s[sg][lane] = xr[(kt << 4) + lane];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            acc += q4_exl3_tile_8bpw_mul1(tile_s[sg][half_id], x_s[sg], b0);
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     } else if (halves == 8u && ((ks | ns) & 3u) == 0u) {
@@ -331,7 +392,7 @@ inline void q4_exl3_matmul_ksplit(
     const uint pairs = a.rows * a.top_k;
     if (tg.y >= pairs) return;
     threadgroup float part[4][32];
-    threadgroup uint tile_s[4][2][32];
+    threadgroup uint tile_s[4][2][64];
     threadgroup half x_s[4][16];
     if (tg.z == 0u) {
         q4_exl3_matmul_ksplit<4u>(x_rot_g, desc_g, picks, sums_g, a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part, tile_s, x_s);
@@ -410,7 +471,7 @@ inline void q4_exl3_matmul_ksplit(
     const uint pairs = a.rows * a.top_k;
     if (tg.y >= pairs) return;
     threadgroup float part[4][32];
-    threadgroup uint tile_s[4][2][32];
+    threadgroup uint tile_s[4][2][64];
     threadgroup half x_s[4][16];
     q4_exl3_matmul_ksplit<4u>(act_rot, desc_d, picks, sums_d, a.moe_inter, a.hidden, a.num_experts, tg.y, tg.x * 32u, sg, lane, part, tile_s, x_s);
 }

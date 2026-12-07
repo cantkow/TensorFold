@@ -7,6 +7,11 @@ const F = @import("qwen4").family;
 const B = F.metal_storage.Backend(M);
 
 pub fn verifyMoeExl3Parity(a: std.mem.Allocator) !void {
+    try verifyMoeExl3ParityWidth(a, 8);
+    try verifyMoeExl3ParityWidth(a, 16);
+}
+
+fn verifyMoeExl3ParityWidth(a: std.mem.Allocator, halves: u16) !void {
     const Exl3 = tf.exl3_projection;
     const Moe = F.moe_metal;
     const MoeExl3 = F.moe_exl3_metal;
@@ -38,7 +43,6 @@ pub fn verifyMoeExl3Parity(a: std.mem.Allocator) !void {
     const topk: usize = 8;
     const inter: usize = 512;
     const pairs = rows * topk;
-    const halves: u16 = 8;
 
     const Mk = struct {
         fn randBytes(alloc: std.mem.Allocator, n: usize, seed: u64) ![]u8 {
@@ -237,6 +241,6 @@ pub fn verifyMoeExl3Parity(a: std.mem.Allocator) !void {
         max_mag = @max(max_mag, @abs(rv));
         max_diff = @max(max_diff, @abs(rv - gv));
     }
-    std.debug.print("selftest[moe-exl3-fused-vs-route32]: max_mag={d:.4} max_abs_diff={d:.6}\n", .{ max_mag, max_diff });
+    std.debug.print("selftest[moe-exl3-fused-vs-route32 halves={d}]: max_mag={d:.4} max_abs_diff={d:.6}\n", .{ halves, max_mag, max_diff });
     if (max_diff > 0.02) return error.MoeExl3ParityFailed;
 }
