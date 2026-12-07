@@ -20,6 +20,7 @@ pub fn Ops(comptime G: type) type {
         problem: *cfg.Problem,
         hidden: ?Tensor = null,
         layer_mark: usize = 0,
+        head_rows: arena_.HeadRows = .all,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         trace_layer: ?usize = null,
         trace_scope: []const u8 = "",
@@ -84,12 +85,15 @@ pub fn Ops(comptime G: type) type {
                     for (0..streams) |s| try o.scratch.backend.copy(h.buffer, h.offset + (r * streams + s) * bytes, table, token * bytes, bytes);
                 }
             } else {
-                const row = try o.host.alloc(u16, hidden);
-                defer o.host.free(row);
+                // Every stream's copy of every row goes up in one staged write.
+                const rows = try o.host.alloc(u16, tokens.len * streams * hidden);
+                defer o.host.free(rows);
                 for (tokens, 0..) |token, r| {
-                    try o.model.weights.lookup(o.model.embedding, token, row, o.problem);
-                    for (0..streams) |s| try o.scratch.backend.write(h.buffer, h.offset + (r * streams + s) * bytes, std.mem.sliceAsBytes(row));
+                    const first = rows[r * streams * hidden ..][0..hidden];
+                    try o.model.weights.lookup(o.model.embedding, token, first, o.problem);
+                    for (1..streams) |s| @memcpy(rows[(r * streams + s) * hidden ..][0..hidden], first);
                 }
+                try o.scratch.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(rows));
             }
             for (o.embed_patches) |pt| {
                 for (0..pt.count) |k| {
@@ -244,6 +248,17 @@ pub fn Ops(comptime G: type) type {
             if (comptime @hasDecl(G, "projectPacked")) {
                 if (try o.gpu.projectPacked(matrices, x, out)) return out;
             }
+            // One row's columns are contiguous, so on Metal and CUDA each product is written into its own slice.
+            if (x.rows == 1 and G.kind != .vulkan) {
+                var col: usize = 0;
+                for (matrices) |m| {
+                    if (x.width != m.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
+                    const n: usize = @intCast(m.params.n);
+                    try o.gpu.project(m, x, .{ .buffer = out.buffer, .offset = out.offset + col * 2, .rows = 1, .width = n, .kind = .bf16 });
+                    col += n;
+                }
+                return out;
+            }
             const mark = o.scratch.used;
             var col: usize = 0;
             for (matrices) |m| {
@@ -359,7 +374,8 @@ pub fn Ops(comptime G: type) type {
         }
         pub fn head(o: *Self, x: Tensor) !Tensor {
             try o.at(.head);
-            const y = try o.project(o.model.head, x);
+            const rows = try o.head_rows.range(x.rows);
+            const y = try o.project(o.model.head, try x.subRows(rows.start, rows.count));
             try o.note(null, "", "head", y);
             return y;
         }

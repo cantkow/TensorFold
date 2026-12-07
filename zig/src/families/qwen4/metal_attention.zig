@@ -184,21 +184,23 @@ pub fn Kernels(comptime metal: type) type {
                 e.dispatchGroups(metal.Size.of(1, plan.pool_count, 1), metal.Size.of(128, 1, 1));
                 e.barrier();
             }
-            var any_sparse = need_scores;
-            if (!any_sparse) {
-                for (plan.sparse[0..p.rows]) |flag| if (flag != 0) {
-                    any_sparse = true;
-                    break;
-                };
+            // Scores and select write only for rows past top complete blocks, and parts reads ids only there.
+            var widest: usize = 0;
+            if (need_scores) {
+                widest = z.score_stride;
+            } else {
+                for (plan.complete[0..p.rows], plan.sparse[0..p.rows]) |blocks, sparse| {
+                    if (sparse != 0) widest = @max(widest, @as(usize, @intCast(blocks)));
+                }
             }
-            if (any_sparse) {
+            if (widest > 0) {
                 const shape = [_]i32{ @intCast(p.rows), @intCast(z.score_stride) };
                 e.setPipeline(k.pipes[2]);
                 bind(e, &.{ v[10], v[12], v[13] }, &.{ 0, 2, 5 });
                 ints(e, &.{@intCast(p.rows)}, 1);
                 ints(e, &.{@intCast(z.score_stride)}, 3);
                 ints(e, plan.complete[0..p.rows], 4);
-                e.dispatchGroups(metal.Size.of((z.score_stride + 7) / 8, (p.rows + 7) / 8, 1), metal.Size.of(256, 1, 1));
+                e.dispatchGroups(metal.Size.of((widest + 7) / 8, (p.rows + 7) / 8, 1), metal.Size.of(256, 1, 1));
                 e.barrier();
                 e.setPipeline(k.pipes[3]);
                 bind(e, &.{ v[13], v[14] }, &.{ 0, 4 });
