@@ -3,10 +3,15 @@ const std = @import("std");
 const cfg = @import("config.zig");
 pub const formats: []const []const u8 = &.{ "bf16", "exl3", "mlx-q4g32", "mlx-q4g64", "mlx-q4g128", "mlx-q8g32", "mlx-q8g64", "mlx-q8g128", "modelopt-fp8", "modelopt-nvfp4" };
 pub fn refusal(o: anytype) ?[]const u8 {
+    return refusalFor(o, .cuda);
+}
+pub fn refusalFor(o: anytype, backend: @import("native_admission.zig").Backend) ?[]const u8 {
     if (o.tp != 1 or o.rank != 0) return "Qwen4: --tp and --rank need the single-device path (1 and 0)";
+    if (o.vision != null and backend != .metal) return "Qwen4: --vision needs a published dense image schema";
     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
     if (o.precision) |p| if (p != .full) return "Qwen4: --precision checkpoint is unsupported; use full for bf16 activations";
+    if (o.drafter != null and backend != .metal) return "Qwen4: --drafter needs a published draft-model schema; a pack's own MTP head drafts by default";
     if (o.mtp_confidence != null) return "Qwen4: --mtp-confidence is unsupported; the MTP head drafts at a fixed depth";
     if (o.mtp_drafts) |n| if (n > 15) return "Qwen4: --mtp-drafts must be 0 (off) through 15";
     if (o.slide) return "Qwen4: --slide is unsupported";
@@ -27,7 +32,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
     const A = @import("lanes_adapter.zig").Adapter(E, D, L);
     const Mtp = @import("mtp_drafter.zig").Drafter(E, A, L);
     const has_dflash = E.Gpu.kind == .metal and @hasDecl(E.Gpu, "Metal");
-    const DFlash = if (has_dflash) @import("dflash2_drafter.zig").Drafter(E, A, L) else void;
+    const DFlash2 = if (has_dflash) @import("dflash2_drafter.zig").Drafter(E, A, L) else void;
     const has_vision = @hasDecl(P, "Vision");
     const Vis = if (has_vision) P.Vision else void;
     const Hooks = @import("lane_snapshots.zig").Hooks(A, Api.prompt_cache);
@@ -45,8 +50,9 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
         core: L.Engine = undefined,
         host: Api.LaneHost = undefined,
         mtp: ?*Mtp = null,
-        dflash: if (has_dflash) ?*DFlash else void = if (has_dflash) null else {},
+        dflash2: if (has_dflash) ?*DFlash2 else void = if (has_dflash) null else {},
         vis: if (has_vision) ?*Vis else void = if (has_vision) null else {},
+        drafter_name: ?[]u8 = null,
         wrap: L.drafted.Drafted = undefined,
         wrap_ready: bool = false,
         drawer_ready: bool = false,
@@ -160,16 +166,24 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             var facts = h.adapter.facts();
             facts.copy_drafts = o.drafts;
             var backend = h.adapter.backend();
-            // External DFlash2 drafter (--drafter) takes precedence; otherwise the pack's MTP head drafts by default.
-            if (o.drafts and o.drafter != null) {
-                if (comptime !has_dflash) return p.reject("Qwen4: --drafter DFlash2 requires the Metal backend");
-                const room_now = platform.room(a, io) catch 0;
-                h.dflash = try DFlash.load(a, io, o.drafter.?, e, &h.adapter, room_now -| cache, p);
-                h.wrap = try L.drafted.Drafted.init(a, backend, h.dflash.?.drafter());
-                h.wrap_ready = true;
-                facts = h.wrap.facts(facts);
-                backend = h.wrap.backend();
-            } else if (o.drafts and c.mtp_layers > 0 and (o.mtp_drafts orelse default_mtp_depth) > 0) mtp: {
+            // External DFlash2 drafter on Metal takes precedence over the checkpoint's MTP head.
+            var has_dflash2 = false;
+            if (comptime has_dflash) {
+                if (o.drafter) |draft_dir| {
+                    if (o.drafts) {
+                        const room_now = platform.room(a, io) catch 0;
+                        h.dflash2 = try DFlash2.load(a, io, e, &h.adapter, draft_dir, room_now -| cache, p);
+                        h.drafter_name = try a.dupe(u8, std.fs.path.basename(draft_dir));
+                        h.wrap = try L.drafted.Drafted.init(a, backend, h.dflash2.?.drafter());
+                        h.wrap_ready = true;
+                        facts = h.wrap.facts(facts);
+                        backend = h.wrap.backend();
+                        has_dflash2 = true;
+                    }
+                }
+            }
+            // A pack's own MTP head drafts by default; without one (or refused by name) copied drafts remain.
+            if (!has_dflash2 and o.drafts and c.mtp_layers > 0 and (o.mtp_drafts orelse default_mtp_depth) > 0) mtp: {
                 var why: cfg.Problem = .{};
                 const room_now = platform.room(a, io) catch 0;
                 // the default reads the prompt in long head passes; an explicit depth keeps a pass a prompt step
@@ -191,8 +205,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.core_ready = true;
             var state = e.slots[0].state;
             state.pos = 1;
-            const draft_src: @FieldType(Api.DraftSources, "drafter") = if (comptime has_dflash) (if (h.dflash != null) .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter.? } else null) else null;
-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .penalties = @hasDecl(D, "penalize"), .draft_sources = .{ .drafter = draft_src }, .prefill_step = 16, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .vision = vision_offer, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0 and c.quant.mode == .exl3) "Qwen4 MoE, EXL3 routed weights with bf16 activations" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
+            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .penalties = @hasDecl(D, "penalize"), .prefill_step = 16, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .vision = vision_offer, .draft_sources = if (has_dflash2) .{ .drafter = .{ .kind = "DFlash2", .name = h.drafter_name.? } } else .{}, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0 and c.quant.mode == .exl3) "Qwen4 MoE, EXL3 routed experts with bf16 activations" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
             h.host.health = .{ .ctx = h, .read = healthy };
             h.host.explain = .{ .ctx = h, .text = explain };
             h.host.cache = if (cache > 0) &h.store else null;
@@ -246,14 +259,20 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 h.store_ready = false;
             }
             if (h.p) |p| try p.storage.drain();
+            if (comptime has_dflash) {
+                if (h.dflash2) |df| {
+                    df.deinitDrained();
+                    h.dflash2 = null;
+                }
+            }
+            if (h.drafter_name) |n| {
+                h.a.free(n);
+                h.drafter_name = null;
+            }
             if (h.mtp) |m| {
                 m.deinitDrained();
                 h.mtp = null;
             }
-            if (comptime has_dflash) if (h.dflash) |df| {
-                df.deinitDrained();
-                h.dflash = null;
-            };
             if (comptime has_vision) if (h.vis) |v| {
                 v.deinitDrained();
                 h.vis = null;

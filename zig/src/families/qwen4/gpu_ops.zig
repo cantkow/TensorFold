@@ -25,10 +25,11 @@ pub fn Ops(comptime G: type) type {
         trace_scope: []const u8 = "",
         profile: ?*Profile = null,
         part: Group = .hc_attention,
-        tap_stage: ?B.Buffer = null,
-        taps: []const u32 = &.{},
+        pre_norm: ?struct { layer: usize, boundary: graph.Boundary, rows: usize } = null,
+        layers_done: usize = 0,
+        tap_layers: []const u32 = &.{},
+        tap_buf: ?B.Buffer = null,
         embed_patches: []const EmbedPatch = &.{},
-        layer_idx: usize = 0,
         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
             const sink = o.trace orelse return;
             var buffer: [192]u8 = undefined;
@@ -109,6 +110,43 @@ pub fn Ops(comptime G: type) type {
                 .mlp => o.model.layers[layer].mlp,
             };
         }
+        pub const HyperOut = struct { mixed: Tensor, injection: ?Tensor };
+        pub fn hyper(o: *Self, layer: usize, b: graph.Boundary, h: Tensor, inject: bool) !?HyperOut {
+            if (comptime !@hasDecl(G, "hcFused")) return null;
+            if (o.trace != null) return null;
+            o.part = switch (b) {
+                .attention => .hc_attention,
+                .mlp => .hc_mlp,
+                .readout => .readout,
+            };
+            try o.at(o.part);
+            const c = o.model.c;
+            const mark = o.scratch.used;
+            const pn_match = if (o.pre_norm) |pn| pn.layer == layer and pn.boundary == b and pn.rows == h.rows else false;
+            o.pre_norm = null;
+            if (comptime @hasDecl(G, "hcFusedPreNormed")) {
+                if (pn_match) {
+                    const low = try o.take(h.rows, c.lowrank);
+                    const mixed = try o.take(h.rows, c.hidden);
+                    const inj_t: ?Tensor = if (inject) try o.take(h.rows, c.streams) else null;
+                    if (try o.gpu.hcFusedPreNormed(o.hc(layer, b), h.rows, low, mixed, inj_t)) {
+                        try o.maybeTapMixed(layer, b, mixed);
+                        return .{ .mixed = mixed, .injection = inj_t };
+                    }
+                    try o.scratch.rewind(mark);
+                }
+            }
+            const normed = try o.take(h.rows, c.wide());
+            const low = try o.take(h.rows, c.lowrank);
+            const mixed = try o.take(h.rows, c.hidden);
+            const inj_t: ?Tensor = if (inject) try o.take(h.rows, c.streams) else null;
+            if (try o.gpu.hcFused(o.hc(layer, b), h, normed, low, mixed, inj_t, c.eps)) {
+                try o.maybeTapMixed(layer, b, mixed);
+                return .{ .mixed = mixed, .injection = inj_t };
+            }
+            try o.scratch.rewind(mark);
+            return null;
+        }
         pub fn hcNorm(o: *Self, layer: usize, b: graph.Boundary, h: Tensor, hidden: usize, eps: f32) !Tensor {
             if (hidden != o.model.c.hidden or h.width != o.model.c.wide()) return error.Qwen4HcGeometry;
             o.part = switch (b) {
@@ -122,7 +160,6 @@ pub fn Ops(comptime G: type) type {
             try o.gpu.hcNorm(o.hc(layer, b).norm, h, sums, out, eps);
             o.trace_layer = if (b == .readout) null else layer;
             o.trace_scope = hcScope(b);
-            if (b == .attention) o.layer_idx = layer;
             try o.note(o.trace_layer, o.trace_scope, "sums", sums);
             try o.note(o.trace_layer, o.trace_scope, "norm", out);
             return out;
@@ -157,23 +194,29 @@ pub fn Ops(comptime G: type) type {
             const sums = try o.scratch.take(up.rows, o.model.c.hidden / 32, .f32);
             try o.gpu.hcMix(up, normed, out, sums);
             try o.note(o.trace_layer, o.trace_scope, "mix", out);
-            if (o.tap_stage) |stage| if (std.mem.eql(u8, o.trace_scope, "attn_hyper_connection") and o.layer_idx > 0) {
-                const prev = o.layer_idx - 1;
-                for (o.taps, 0..) |tid, slot| if (tid == prev) {
-                    const row_b = o.model.c.hidden * 2;
-                    for (0..out.rows) |r| {
-                        try o.scratch.backend.copy(stage, (r * o.taps.len + slot) * row_b, out.buffer, out.offset + r * row_b, row_b);
-                    }
-                };
-            };
+            const boundary: graph.Boundary = if (o.trace_layer == null) .readout else if (std.mem.eql(u8, o.trace_scope, "mlp_hyper_connection")) .mlp else .attention;
+            try o.maybeTapMixed(o.trace_layer orelse 0, boundary, out);
             return out;
         }
         pub fn writeback(o: *Self, h: Tensor, branch: Tensor, injection: Tensor) !Tensor {
             // The residual is the only live input after its boundary, so this is the declared exact in-place view.
+            o.pre_norm = null;
             try o.at(o.part);
             try o.gpu.writeback(h, branch, injection, h);
             try o.note(o.trace_layer, o.trace_scope, "residual", h);
             return h;
+        }
+        pub fn writebackNext(o: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_layer: usize, next_b: graph.Boundary) !Tensor {
+            if (comptime @hasDecl(G, "hcWritebackNorm")) {
+                if (o.trace == null) {
+                    try o.at(o.part);
+                    if (try o.gpu.hcWritebackNorm(h, branch, injection, o.hc(next_layer, next_b).norm, o.model.c.eps)) {
+                        o.pre_norm = .{ .layer = next_layer, .boundary = next_b, .rows = h.rows };
+                        return h;
+                    }
+                }
+            }
+            return o.writeback(h, branch, injection);
         }
         pub fn denseProject(o: *Self, layer: usize, p: graph.Projection, x: Tensor) !Tensor {
             const d = o.model.layers[layer].dense orelse return error.Qwen4ProjectionRole;
@@ -198,8 +241,8 @@ pub fn Ops(comptime G: type) type {
             var width: usize = 0;
             for (matrices) |m| width = try std.math.add(usize, width, @intCast(m.params.n));
             const out = try o.take(x.rows, width);
-            if (comptime @hasDecl(G, "projectPack")) {
-                if (try o.gpu.projectPack(x, matrices, out)) return out;
+            if (comptime @hasDecl(G, "projectPacked")) {
+                if (try o.gpu.projectPacked(matrices, x, out)) return out;
             }
             const mark = o.scratch.used;
             var col: usize = 0;
@@ -323,12 +366,53 @@ pub fn Ops(comptime G: type) type {
         pub fn routed(o: *Self, layer: usize, x: Tensor) !Tensor {
             if (!@hasDecl(G, "expertsForward")) return error.Qwen4RoutedLayer;
             const l = o.model.layers[layer];
+            const router_w = l.router orelse return error.Qwen4RoutedLayer;
+            const shared_router_w = l.shared_router orelse return error.Qwen4RoutedLayer;
+            if (comptime @hasDecl(G, "routedFused")) {
+                if (o.profile == null) if (l.dense) |dense| {
+                    const mark = o.scratch.used;
+                    const logits = try o.take(x.rows, @intCast(router_w.params.n));
+                    const shared_gate = try o.take(x.rows, @intCast(shared_router_w.params.n));
+                    const shared_g = try o.take(x.rows, @intCast(dense.gate.params.n));
+                    const shared_u = try o.take(x.rows, @intCast(dense.up.params.n));
+                    const shared_act = try o.take(x.rows, @intCast(dense.gate.params.n));
+                    const shared = try o.take(x.rows, x.width);
+                    const top = o.model.c.top_k;
+                    const picks = try o.scratch.take(x.rows, top, .i32);
+                    const weights = try o.take(x.rows, top);
+                    const y = try o.take(x.rows, x.width);
+                    if (try o.gpu.routedFused(layer, router_w, shared_router_w, dense, x, logits, shared_gate, shared_g, shared_u, shared_act, shared, picks, weights, y)) {
+                        return y;
+                    }
+                    try o.scratch.rewind(mark);
+                };
+            }
             try o.at(.router);
-            const logits = try o.project(l.router orelse return error.Qwen4RoutedLayer, x);
-            const shared_gate = try o.project(l.shared_router orelse return error.Qwen4RoutedLayer, x);
+            const router_pair = blk: {
+                if (comptime @hasDecl(G, "projectPair")) {
+                    const mark = o.scratch.used;
+                    const l0 = try o.take(x.rows, @intCast(router_w.params.n));
+                    const l1 = try o.take(x.rows, @intCast(shared_router_w.params.n));
+                    if (try o.gpu.projectPair(router_w, shared_router_w, x, l0, l1)) break :blk .{ l0, l1 };
+                    try o.scratch.rewind(mark);
+                }
+                break :blk .{ try o.project(router_w, x), try o.project(shared_router_w, x) };
+            };
+            const logits = router_pair[0];
+            const shared_gate = router_pair[1];
             try o.at(.shared_expert);
             const shared = if (l.dense) |dense| blk: {
-                const gu = try o.swiglu(try o.project(dense.gate, x), try o.project(dense.up, x));
+                const gu_pair = gu: {
+                    if (comptime @hasDecl(G, "projectPair")) {
+                        const mark = o.scratch.used;
+                        const gate_t = try o.take(x.rows, @intCast(dense.gate.params.n));
+                        const up_t = try o.take(x.rows, @intCast(dense.up.params.n));
+                        if (try o.gpu.projectPair(dense.gate, dense.up, x, gate_t, up_t)) break :gu .{ gate_t, up_t };
+                        try o.scratch.rewind(mark);
+                    }
+                    break :gu .{ try o.project(dense.gate, x), try o.project(dense.up, x) };
+                };
+                const gu = try o.swiglu(gu_pair[0], gu_pair[1]);
                 break :blk try o.project(dense.down, gu);
             } else blk: {
                 if (!@hasDecl(G, "sharedExpertForward")) return error.Qwen4RoutedLayer;
@@ -353,11 +437,29 @@ pub fn Ops(comptime G: type) type {
             try o.gpu.expertsForward(layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             return y;
         }
+        fn maybeTapMixed(o: *Self, layer: usize, b: graph.Boundary, mixed: Tensor) !void {
+            if (comptime !@hasDecl(G, "recordTap")) return;
+            const dst = o.tap_buf orelse return;
+            const tap_layer: u32 = if (b == .attention and layer > 0)
+                @intCast(layer - 1)
+            else if (b == .readout)
+                @intCast(o.model.c.layers - 1)
+            else
+                return;
+            for (o.tap_layers, 0..) |t, tap_idx| if (t == tap_layer) {
+                try o.gpu.recordTap(mixed, dst, o.tap_layers.len, tap_idx);
+                break;
+            };
+        }
         /// Every boundary writes the persistent residual in place before temporary ranges can be reused.
         pub fn finishLayer(o: *Self, h: Tensor) !void {
             const live = o.hidden orelse return error.Qwen4ResidualMissing;
             if (h.offset != live.offset or h.width != live.width or h.rows != live.rows) return error.Qwen4ResidualMoved;
             try o.scratch.rewind(o.layer_mark);
+            o.layers_done += 1;
+            if (comptime @hasDecl(G, "flush")) {
+                if (o.profile == null and o.trace == null and (o.layers_done == 4 or o.layers_done == 16)) try o.gpu.flush();
+            }
         }
     };
 }

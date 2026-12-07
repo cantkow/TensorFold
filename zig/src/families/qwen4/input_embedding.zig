@@ -23,10 +23,10 @@ pub fn measure(comptime B: type, reader: *Reader, c: *const cfg.Config, mode: Re
     const name = try stem(reader, &buf);
     const recipe = try c.quant.of(name, p);
     if (mode == .host and c.tie_embeddings) return p.reject("--embedding-residency host: tied lm_head");
-    if (mode != .auto and recipe.format != .bf16 and recipe.format != .exl3) return p.reject("--embedding-residency: explicit placement requires BF16 input embeddings");
+    if (mode != .auto and recipe.format != .bf16) return p.reject("--embedding-residency: explicit placement requires BF16 input embeddings");
     var out: Bytes = .{ .shared_head = c.tie_embeddings };
     const tails: []const []const u8 = switch (recipe.format) {
-        .bf16, .exl3 => &.{"weight"},
+        .bf16 => &.{"weight"},
         .mlx4, .mlx8 => &.{ "weight", "scales", "biases" },
         .fp8 => &.{ "weight", "weight_scale" },
         .nvfp4 => &.{ "weight", "weight_scale", "weight_scale_2" },

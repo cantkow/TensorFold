@@ -2,7 +2,7 @@
 const std = @import("std");
 const f = @import("fields.zig");
 const keys = @import("core").quant.keys;
-pub const Format = enum { bf16, mlx4, mlx8, fp8, nvfp4, exl3 };
+pub const Format = enum { bf16, mlx4, mlx8, fp8, nvfp4 };
 pub const Recipe = struct { format: Format = .bf16, group: usize = 0 };
 pub const Config = struct {
     block: f.Object = .empty,
@@ -22,8 +22,7 @@ pub const Config = struct {
     }
 
     pub fn of(c: Config, name: []const u8, p: *f.Problem) !Recipe {
-        if (c.mode == .bf16) return .{};
-        if (c.mode == .exl3) return .{ .format = .exl3 };
+        if (c.mode == .bf16 or c.mode == .exl3) return .{};
         const wanted = keys.canonical(name);
         const block = if (c.mode == .modelopt and c.block.get("quantized_layers") != null)
             try f.object(c.block.get("quantized_layers").?, "quantized_layers", p)
@@ -102,7 +101,7 @@ pub fn parse(root: f.Object, text: f.Object, p: *f.Problem) !Config {
     }
     if (f.word(method.?, "exl3")) {
         try f.known(o, &.{ "quant_method", "bits", "head_bits", "out_scales", "codebook", "format", "version", "calibration", "group_size", "expert_bits", "kv_cache_quant_algo", "activation_quantization", "activation_quant_algo" }, p);
-        return .{ .block = o, .mode = .exl3, .default = .{ .format = .exl3 } };
+        return .{ .block = o, .mode = .exl3 };
     }
     if (!f.word(method.?, "modelopt")) return p.reject("quantization_config.quant_method");
     try f.known(o, &.{ "quant_method", "quant_algo", "quantized_layers", "group_size", "weight_scale_encoding", "kv_cache_quant_algo", "activation_quantization", "activation_quant_algo", "ignore", "exclude_modules" }, p);

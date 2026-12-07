@@ -22,9 +22,6 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
     }
     for (0..3) |i| try add(a, &list, try std.fmt.allocPrint(a, "draw-{d}", .{i}), try @import("metal_draw.zig").source(a, i, @import("../flashnext/replay_glue_source.zig").text));
     try add(a, &list, "draw-penalty", @import("metal_draw.zig").penalty_source);
-    try add(a, &list, "moe", @embedFile("../../../kernels/metal/qwen4/moe.metal"));
-    try add(a, &list, "moe_exl3", @embedFile("../../../kernels/metal/qwen4/moe_exl3.metal"));
-    try add(a, &list, "dflash2", @embedFile("../../../kernels/metal/qwen4/dflash2.metal"));
     for (0..2) |geometry| {
         var problem: cfg.Problem = .{};
         var c = try cfg.parse(a, @embedFile("fixtures/native-dense.json"), &problem);
@@ -59,5 +56,12 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
             try add(a, &list, try std.fmt.allocPrint(a, "qsa-attention-{d}-{t}", .{ geometry, fault }), try control.attention(a, qsa, fault));
         }
     }
+    try add(a, &list, "moe", @import("moe_metal.zig").source);
+    try add(a, &list, "moe-exl3", @import("metal_exl3.zig").source);
+    try add(a, &list, "moe-exl3-nax", @import("metal_exl3.zig").nax_source);
+    try add(a, &list, "bf16-proj", @import("metal_bf16.zig").source);
+    try add(a, &list, "gdn-fast", @import("metal_gdn.zig").fast_source);
+    try add(a, &list, "dflash2", @import("dflash2_drafter.zig").source);
+    try add(a, &list, "dflash2-q8", @import("dflash2_weights.zig").q8_source);
     return list.toOwnedSlice(a);
 }

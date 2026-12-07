@@ -39,6 +39,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
         /// The longest head pass over prompt rows (a window: one per prompt step), with its own scratch past a window.
         absorb_rows: usize,
         scratch: ?Scratch = null,
+        mtp_gpu: if (@hasDecl(G, "MtpExperts")) ?G.MtpExperts else void = if (@hasDecl(G, "MtpExperts")) null else {},
         prompt_passes: u64 = 0, // head passes over prompt rows
         tap: [1]u32,
         problem: cfg.Problem = .{},
@@ -85,6 +86,9 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 made += 1;
             }
             d.lanes = lanes;
+            if (comptime @hasDecl(G, "MtpExperts")) {
+                d.mtp_gpu = try e.gpu.prepareMtpExperts(a, d.head.experts);
+            }
             e.absorb_rows = rows;
             adapter.mtp_attached = true;
             return d;
@@ -109,6 +113,9 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
         /// The owner drains the engine's device work before this frees the head's buffers.
         pub fn deinitDrained(d: *Self) void {
             d.adapter.mtp_attached = false;
+            if (comptime @hasDecl(G, "MtpExperts")) {
+                if (d.mtp_gpu) |m| d.e.gpu.deinitMtpExperts(d.a, m);
+            }
             if (d.scratch) |x| d.e.backend.release(x.buffer);
             for (d.lanes) |*l| d.dropLane(l);
             d.a.free(d.lanes);
@@ -128,7 +135,8 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
         }
         fn facts(p: *anyopaque) dr.Facts {
             const d = self(p);
-            return .{ .depth = d.depth, .step_ms = 2, .stream_bytes = d.lanes[0].state.bytes + d.e.c.wide() * 2, .shared_heads = !d.lone_only };
+            const step_ms: f64 = if (comptime @hasDecl(G, "mtpExperts")) 1.1 else 2;
+            return .{ .depth = d.depth, .step_ms = step_ms, .stream_bytes = d.lanes[0].state.bytes + d.e.c.wide() * 2, .shared_heads = !d.lone_only };
         }
         fn laneOf(d: *Self, s: *L.Stream) !struct { lane: *Lane, slot: *E.Slot } {
             const slot = (try d.adapter.find(s)).slot orelse return error.Qwen4ForeignStream;
@@ -201,9 +209,11 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 if (x.lane.pend.rows > 0) try d.flush(x.lane, x.slot);
                 if (!x.lane.absorbed) return error.Qwen4NoDraftRow;
                 const depth = @min(item.depth, max_depth);
-                for (0..depth) |j| {
-                    x.lane.held[j] = try d.readout(x.lane);
-                    if (j + 1 < depth) try d.pass(x.lane, .last, x.lane.held[j .. j + 1], x.lane.state.pos);
+                if (depth > 0) {
+                    x.lane.held[0] = try d.readout(x.lane);
+                    for (1..depth) |j| {
+                        x.lane.held[j] = try d.passReadout(x.lane, x.lane.held[j - 1 .. j], x.lane.state.pos);
+                    }
                 }
                 x.lane.count = depth;
             }
@@ -230,12 +240,17 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             errdefer d.e.gpu.discard();
             try d.arena().rewind(0);
             var o = d.ops();
-            const h = try d.arena().take(1, c.wide(), .bf16);
-            try d.e.backend.copy(h.buffer, h.offset, lane.last, 0, c.wide() * 2);
-            const normed = try o.hcNorm(0, .readout, h, c.hidden, c.eps);
-            const low = try o.hcActivate(try o.hcProject(0, .readout, hybrid.Projection.down, normed), c.streams);
-            const mixed = try o.hcMix(try o.hcProject(0, .readout, hybrid.Projection.up, low), normed, c.streams);
+            const h: T = .{ .buffer = lane.last, .offset = 0, .rows = 1, .width = c.wide(), .kind = .bf16 };
+            const mixed = blk: {
+                if (try o.hyper(0, .readout, h, false)) |done| break :blk done.mixed;
+                const normed = try o.hcNorm(0, .readout, h, c.hidden, c.eps);
+                const low = try o.hcActivate(try o.hcProject(0, .readout, hybrid.Projection.down, normed), c.streams);
+                break :blk try o.hcMix(try o.hcProject(0, .readout, hybrid.Projection.up, low), normed, c.streams);
+            };
             const logits = try o.project(d.view.head, mixed);
+            if (comptime @hasDecl(G, "argmax")) {
+                return d.e.gpu.argmax(logits);
+            }
             try d.e.gpu.submit();
             const row = try d.a.alloc(u16, c.vocab);
             defer d.a.free(row);
@@ -244,6 +259,13 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
         }
         /// The head's layer over `tokens` at cache rows [start, start + n); its last row's output becomes `lane.last`.
         fn pass(d: *Self, lane: *Lane, src: Source, tokens: []const u32, start: usize) !void {
+            _ = try d.passCore(lane, src, tokens, start, false);
+        }
+        /// Fused single-token head pass + lm_head + argmax in one command buffer.
+        fn passReadout(d: *Self, lane: *Lane, tokens: []const u32, start: usize) !u32 {
+            return (try d.passCore(lane, .last, tokens, start, true)).?;
+        }
+        fn passCore(d: *Self, lane: *Lane, src: Source, tokens: []const u32, start: usize, do_readout: bool) !?u32 {
             const c = &d.c;
             const n = tokens.len;
             if (start > lane.state.pos) return error.Qwen4DraftRowGap;
@@ -272,14 +294,17 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             const embedded = try o.project(d.head.fc_embedding, xe);
             // The hidden input: the target's final streams (or the head's last row), one norm, fc_hidden per stream.
             const width = c.wide() * 2;
-            const hidden = try sc.take(n, c.wide(), .bf16);
-            switch (src) {
-                .last => try d.e.backend.copy(hidden.buffer, hidden.offset, lane.last, 0, width),
-                .ring => |r| for (0..n) |i| {
-                    const at = try d.e.featureRow(r.slot, r.start + i);
-                    try d.e.backend.copy(hidden.buffer, hidden.offset + i * width, r.slot.rows.?, at * width, width);
+            const hidden: T = switch (src) {
+                .last => .{ .buffer = lane.last, .offset = 0, .rows = 1, .width = c.wide(), .kind = .bf16 },
+                .ring => |r| blk: {
+                    const hb = try sc.take(n, c.wide(), .bf16);
+                    for (0..n) |i| {
+                        const at = try d.e.featureRow(r.slot, r.start + i);
+                        try d.e.backend.copy(hb.buffer, hb.offset + i * width, r.slot.rows.?, at * width, width);
+                    }
+                    break :blk hb;
                 },
-            }
+            };
             const sums = try sc.take(n, c.wide() / 256, .f32);
             const normed = try sc.take(n, c.wide(), .bf16);
             try d.e.gpu.hcNorm(d.head.hidden_norm, hidden, sums, normed, c.eps);
@@ -295,23 +320,70 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             var m: Head = .{ .o = &o, .d = d, .input = input };
             var ls: [1]graph.Layer = undefined;
             const geometry = try graph.geometry(c, try graph.layers(c, &ls));
-            _ = try graph.forward(&m, geometry, &lane.state, tokens);
+            const mixed = try graph.forward(&m, geometry, &lane.state, tokens);
             const h = o.hidden orelse return error.Qwen4ResidualMissing;
             try d.e.backend.copy(lane.last, 0, h.buffer, h.offset + (n - 1) * width, width);
-            try d.e.gpu.submit();
+            if (!do_readout) {
+                try d.e.gpu.submit();
+                try lane.state.keep(n);
+                return null;
+            }
+            const logits = try o.project(d.view.head, mixed);
+            const tok: u32 = if (comptime @hasDecl(G, "argmax"))
+                try d.e.gpu.argmax(logits)
+            else blk: {
+                try d.e.gpu.submit();
+                const row = try d.a.alloc(u16, c.vocab);
+                defer d.a.free(row);
+                try d.read(logits, row);
+                break :blk host.argmax(row);
+            };
             try lane.state.keep(n);
+            return tok;
         }
         /// The routed MLP of the head's last row: host routing, each picked expert's own projections, host combine.
         fn experts(d: *Self, o: *Ops, x: T) !T {
             const c = &d.c;
             const l = d.head.layer;
             const y = try d.arena().take(x.rows, c.hidden, .bf16);
-            try d.e.backend.zero(y.buffer, y.offset, try y.bytes());
+            if (x.rows > 1) try d.e.backend.zero(y.buffer, y.offset, try y.bytes());
             const last = try x.row(x.rows - 1);
-            const logits = try o.project(l.router.?, last);
-            const gate = try o.project(l.shared_router.?, last);
+            const router_w = l.router.?;
+            const shared_router_w = l.shared_router.?;
+            const router_pair = blk: {
+                if (comptime @hasDecl(G, "projectPair")) {
+                    const mark = o.scratch.used;
+                    const l0 = try d.arena().take(1, @intCast(router_w.params.n), .bf16);
+                    const l1 = try d.arena().take(1, @intCast(shared_router_w.params.n), .bf16);
+                    if (try d.e.gpu.projectPair(router_w, shared_router_w, last, l0, l1)) break :blk .{ l0, l1 };
+                    try o.scratch.rewind(mark);
+                }
+                break :blk .{ try o.project(router_w, last), try o.project(shared_router_w, last) };
+            };
+            const logits = router_pair[0];
+            const gate = router_pair[1];
             const dense = l.dense.?;
-            const shared = try o.project(dense.down, try o.swiglu(try o.project(dense.gate, last), try o.project(dense.up, last)));
+            const gu_pair = blk: {
+                if (comptime @hasDecl(G, "projectPair")) {
+                    const mark = o.scratch.used;
+                    const gate_t = try d.arena().take(1, @intCast(dense.gate.params.n), .bf16);
+                    const up_t = try d.arena().take(1, @intCast(dense.up.params.n), .bf16);
+                    if (try d.e.gpu.projectPair(dense.gate, dense.up, last, gate_t, up_t)) break :blk .{ gate_t, up_t };
+                    try o.scratch.rewind(mark);
+                }
+                break :blk .{ try o.project(dense.gate, last), try o.project(dense.up, last) };
+            };
+            const shared = try o.project(dense.down, try o.swiglu(gu_pair[0], gu_pair[1]));
+            if (comptime @hasDecl(G, "mtpExperts")) {
+                if (d.mtp_gpu) |*mg| {
+                    const picks = try d.arena().take(1, c.top_k, .i32);
+                    const weights = try d.arena().take(1, c.top_k, .f32);
+                    const acts = try d.arena().take(c.top_k, c.intermediate, .bf16);
+                    const y_last = try y.row(x.rows - 1);
+                    try d.e.gpu.mtpExperts(mg, last, logits, gate, shared, picks, weights, acts, y_last);
+                    return y;
+                }
+            }
             try d.e.gpu.submit();
             const scores = try d.a.alloc(u16, c.experts);
             defer d.a.free(scores);
@@ -359,6 +431,9 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 m.o.layer_mark = m.o.scratch.used;
                 return m.input;
             }
+            pub fn hyper(m: *Head, layer: usize, b: hybrid.Boundary, h: Ops.Tensor, inject: bool) !?Ops.HyperOut {
+                return m.o.hyper(layer, b, h, inject);
+            }
             pub fn hcNorm(m: *Head, layer: usize, b: hybrid.Boundary, h: Ops.Tensor, hidden: usize, eps: f32) !Ops.Tensor {
                 return m.o.hcNorm(layer, b, h, hidden, eps);
             }
@@ -376,6 +451,9 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             }
             pub fn writeback(m: *Head, h: Ops.Tensor, branch: Ops.Tensor, injection: Ops.Tensor) !Ops.Tensor {
                 return m.o.writeback(h, branch, injection);
+            }
+            pub fn writebackNext(m: *Head, h: Ops.Tensor, branch: Ops.Tensor, injection: Ops.Tensor, next_layer: usize, next_b: hybrid.Boundary) !Ops.Tensor {
+                return m.o.writebackNext(h, branch, injection, next_layer, next_b);
             }
             pub fn indexed(m: *Head, layer: usize, state: anytype, x: Ops.Tensor) !Ops.Tensor {
                 return m.o.indexed(layer, state, x);

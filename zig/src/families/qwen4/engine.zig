@@ -17,7 +17,8 @@ pub fn Engine(comptime G: type) type {
         pub const State = State_;
         pub const Segment = Batch.Segment;
         pub const Tensor = Scratch.Tensor;
-        pub const Slot = struct { state: State_, last: B.Buffer, leased: bool = false, has_logits: bool = false, rows: ?B.Buffer = null, rows_end: usize = 0, tap_rows: ?B.Buffer = null, tap_end: usize = 0 };
+        pub const max_taps = 8;
+        pub const Slot = struct { state: State_, last: B.Buffer, leased: bool = false, has_logits: bool = false, rows: ?B.Buffer = null, rows_end: usize = 0, taps: ?B.Buffer = null, taps_end: usize = 0 };
         const Stage = enum { empty, text, config, reader, weights, model, gpu, scratch, slots };
         a: std.mem.Allocator,
         backend: *B,
@@ -35,9 +36,9 @@ pub fn Engine(comptime G: type) type {
         slots: []Slot = undefined,
         created: usize = 0,
         features: bool = false,
-        taps: [5]u32 = @splat(0),
+        tap_layers: [max_taps]u32 = @splat(0),
         tap_count: usize = 0,
-        tap_stage: ?B.Buffer = null,
+        tap_scratch: ?B.Buffer = null,
         absorb_rows: usize = 0, // a drafter's longest pass over kept rows (0: a window); the ring holds it and a window
         failed: std.atomic.Value(bool) = .init(false),
         pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, b: *B, o: admission.Options, p: *cfg.Problem, loader: anytype) !*Self {
@@ -62,6 +63,7 @@ pub fn Engine(comptime G: type) type {
             e.stage = .config;
             _ = try admission.check(&e.c, G.kind, p);
             const use_tfp6 = if (@hasDecl(G, "usesTfp6")) e.c.experts > 0 and G.usesTfp6(a, io, dir) else false;
+            const use_exl3 = !use_tfp6 and (if (@hasDecl(G, "usesExl3")) G.usesExl3(&e.c) else false);
             // A named packed shard must fail before opening the dense checkpoint.
             const packed_expert_bytes: ?usize = if (use_tfp6) blk: {
                 if (!@hasDecl(G, "tfp6Bytes")) return error.Qwen4RoutedLayer;
@@ -72,11 +74,14 @@ pub fn Engine(comptime G: type) type {
             if (o.embedding_residency != .auto and G.kind != .cuda) return p.reject("--embedding-residency: explicit Qwen4 placement requires CUDA");
             const placement = try Placed.measureFor(a, &e.reader, &e.c, o.embedding_residency, p);
             const bytes = placement.device;
-            const use_st_moe = !use_tfp6 and e.c.experts > 0 and @hasDecl(G, "usesSafetensorsMoe") and G.usesSafetensorsMoe(&e.reader, &e.c);
-            const expert_bytes = packed_expert_bytes orelse if (use_st_moe)
-                try G.safetensorsMoeBytes(&e.reader, &e.c, try admission.maxBatchRows(o), p)
-            else
-                try @import("moe_quant.zig").bytes(a, io, dir, &e.c, p);
+            const use_bf16_moe = !use_tfp6 and !use_exl3 and (if (@hasDecl(G, "usesBf16Moe")) G.usesBf16Moe(&e.reader, &e.c) else false);
+            const expert_bytes = packed_expert_bytes orelse if (use_exl3) blk: {
+                if (!@hasDecl(G, "exl3Bytes")) return error.Qwen4RoutedLayer;
+                break :blk try G.exl3Bytes(&e.reader, &e.c, try admission.maxBatchRows(o), p);
+            } else if (use_bf16_moe) blk: {
+                if (!@hasDecl(G, "bf16MoeBytes")) return error.Qwen4RoutedLayer;
+                break :blk try G.bf16MoeBytes(&e.reader, &e.c, p);
+            } else try @import("moe_quant.zig").bytes(a, io, dir, &e.c, p);
             const total = try std.math.add(usize, bytes, expert_bytes);
             var placed_options = o;
             placed_options.embedding = placement.embedding;
@@ -98,8 +103,12 @@ pub fn Engine(comptime G: type) type {
                 if (use_tfp6) {
                     if (!@hasDecl(G, "loadTfp6")) return error.Qwen4RoutedLayer;
                     try e.gpu.loadTfp6(a, io, dir, e.plan.rows, expert_bytes, p);
-                } else if (use_st_moe) {
-                    try e.gpu.loadSafetensorsMoe(a, &e.reader, e.plan.rows, p);
+                } else if (use_exl3) {
+                    if (!@hasDecl(G, "loadExl3")) return error.Qwen4RoutedLayer;
+                    try e.gpu.loadExl3(a, &e.reader, e.plan.rows, p);
+                } else if (use_bf16_moe) {
+                    if (!@hasDecl(G, "loadBf16Moe")) return error.Qwen4RoutedLayer;
+                    try e.gpu.loadBf16Moe(a, &e.reader, p);
                 } else if (@hasDecl(G, "loadExperts")) {
                     try e.gpu.loadExperts(a, io, dir, e.plan.rows, p);
                 } else return error.Qwen4RoutedLayer;
@@ -110,7 +119,7 @@ pub fn Engine(comptime G: type) type {
             e.slots = try a.alloc(Slot, o.streams);
             e.stage = .slots;
             for (e.slots) |*slot| {
-                var state = try State.open(a, b, &e.c, o.capacity, o.window, e.plan.state);
+                var state = try State_.open(a, b, &e.c, o.capacity, o.window, e.plan.state);
                 const last = b.allocate(e.plan.last_logits) catch |err| {
                     state.deinitDrained();
                     return err;
@@ -127,14 +136,14 @@ pub fn Engine(comptime G: type) type {
         fn drop(e: *Self) void {
             if (e.stage == .slots) {
                 for (e.slots[0..e.created]) |*slot| {
-                    if (slot.tap_rows) |r| e.backend.release(r);
+                    if (slot.taps) |t| e.backend.release(t);
                     if (slot.rows) |r| e.backend.release(r);
                     e.backend.release(slot.last);
                     slot.state.deinitDrained();
                 }
                 e.a.free(e.slots);
             }
-            if (e.tap_stage) |b| e.backend.release(b);
+            if (e.tap_scratch) |t| e.backend.release(t);
             if (e.atLeast(.scratch)) e.backend.release(e.scratch.buffer);
             if (e.atLeast(.gpu)) e.gpu.deinitDrained();
             if (e.atLeast(.model)) e.model.deinit();
@@ -161,7 +170,7 @@ pub fn Engine(comptime G: type) type {
                 slot.leased = true;
                 slot.has_logits = false;
                 slot.rows_end = 0;
-                slot.tap_end = 0;
+                slot.taps_end = 0;
                 slot.state.reset() catch |err| {
                     e.fail();
                     return err;
@@ -171,7 +180,7 @@ pub fn Engine(comptime G: type) type {
             return error.Qwen4NoStreamSlot;
         }
         pub const slotOf = own;
-        fn own(e: *Self, state: *State) !*Slot {
+        fn own(e: *Self, state: *State_) !*Slot {
             for (e.slots) |*slot| if (&slot.state == state and slot.leased) return slot;
             return error.Qwen4ForeignStream;
         }
@@ -196,6 +205,7 @@ pub fn Engine(comptime G: type) type {
             var ls: [cfg.max_layers]graph.Layer = undefined;
             const geometry = try graph.geometry(&e.c, try graph.layers(&e.c, &ls));
             const profile = e.profiled(count);
+            if (comptime @hasDecl(G, "roundBegin")) e.gpu.roundBegin(count);
             e.gpu.begin() catch |err| {
                 e.fail();
                 return err;
@@ -229,7 +239,18 @@ pub fn Engine(comptime G: type) type {
                 }
                 patch_off += item.tokens.len;
             }
-            var ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .profile = profile, .tap_stage = e.tap_stage, .taps = e.taps[0..e.tap_count], .embed_patches = patches[0..patch_count] };
+            var ops: Ops = .{
+                .gpu = &e.gpu,
+                .model = &e.model,
+                .scratch = &e.scratch,
+                .host = e.a,
+                .problem = p,
+                .trace = e.trace,
+                .profile = profile,
+                .tap_layers = e.tap_layers[0..e.tap_count],
+                .tap_buf = e.tap_scratch,
+                .embed_patches = patches[0..patch_count],
+            };
             const logits = try graph.forward(&ops, geometry, &batch, tokens);
             if (e.features) try e.keepRows(items, ops.hidden orelse return error.Qwen4ResidualMissing);
             if (e.tap_count > 0) try e.keepTapRows(items);
@@ -286,23 +307,29 @@ pub fn Engine(comptime G: type) type {
             if (!e.features or pos >= slot.rows_end or slot.rows_end - pos > e.featureRows()) return error.Qwen4FeatureRows;
             return pos % e.featureRows();
         }
-        pub fn keepTaps(e: *Self, tap_ids: []const u32) !void {
-            if (tap_ids.len == 0 or tap_ids.len > e.taps.len) return error.Qwen4FeatureTaps;
-            if (e.tap_count != 0) {
-                if (e.tap_count != tap_ids.len or !std.mem.eql(u32, e.taps[0..e.tap_count], tap_ids)) return error.Qwen4FeatureTaps;
-                return;
+        /// Enable multi-layer hidden-state taps for an external drafter (e.g. DFlash2).
+        pub fn keepTaps(e: *Self, taps: []const u32) !void {
+            if (taps.len == 0 or taps.len > max_taps) return error.Qwen4FeatureTaps;
+            for (taps, 0..) |layer, i| {
+                if (layer >= e.c.layers) return error.Qwen4FeatureTaps;
+                for (taps[0..i]) |prev| if (prev == layer) return error.Qwen4FeatureTaps;
             }
-            @memcpy(e.taps[0..tap_ids.len], tap_ids);
-            e.tap_count = tap_ids.len;
-            const row_bytes = try std.math.mul(usize, tap_ids.len, e.c.hidden * 2);
-            e.tap_stage = try e.backend.allocate(try std.math.mul(usize, e.plan.rows, row_bytes));
+            if (e.tap_count > 0) {
+                if (e.tap_count == taps.len and std.mem.eql(u32, e.tap_layers[0..e.tap_count], taps)) return;
+                return error.Qwen4FeatureTaps;
+            }
+            const row_bytes = try std.math.mul(usize, taps.len, e.c.hidden * 2);
+            const scratch_bytes = try std.math.mul(usize, e.plan.rows, row_bytes);
             const ring_bytes = try std.math.mul(usize, e.featureRows(), row_bytes);
-            for (e.slots) |*slot| if (slot.tap_rows == null) {
-                slot.tap_rows = try e.backend.allocate(ring_bytes);
+            e.tap_scratch = try e.backend.allocate(scratch_bytes);
+            for (e.slots) |*slot| if (slot.taps == null) {
+                slot.taps = try e.backend.allocate(ring_bytes);
             };
+            @memcpy(e.tap_layers[0..taps.len], taps);
+            e.tap_count = taps.len;
         }
         fn keepTapRows(e: *Self, items: []const Segment) !void {
-            const stage = e.tap_stage orelse return;
+            const src = e.tap_scratch orelse return;
             const width = e.tap_count * e.c.hidden * 2;
             const ring = e.featureRows();
             var off: usize = 0;
@@ -311,14 +338,15 @@ pub fn Engine(comptime G: type) type {
                 const base = item.state.base_pos;
                 const n = item.tokens.len;
                 const first = @min(n, ring - base % ring);
-                try e.backend.copy(slot.tap_rows.?, (base % ring) * width, stage, off * width, first * width);
-                if (n > first) try e.backend.copy(slot.tap_rows.?, 0, stage, (off + first) * width, (n - first) * width);
-                slot.tap_end = base + n;
-                off += item.tokens.len;
+                try e.backend.copy(slot.taps.?, (base % ring) * width, src, off * width, first * width);
+                if (n > first) try e.backend.copy(slot.taps.?, 0, src, (off + first) * width, (n - first) * width);
+                slot.taps_end = base + n;
+                off += n;
             }
         }
+        /// Ring row of position `pos` in the multi-layer tap buffer.
         pub fn tapRow(e: *const Self, slot: *const Slot, pos: usize) !usize {
-            if (e.tap_count == 0 or pos >= slot.tap_end or slot.tap_end - pos > e.featureRows()) return error.Qwen4FeatureRows;
+            if (e.tap_count == 0 or pos >= slot.taps_end or slot.taps_end - pos > e.featureRows()) return error.Qwen4FeatureRows;
             return pos % e.featureRows();
         }
         pub fn keep(e: *Self, slot: *Slot, count: usize) !void {

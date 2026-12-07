@@ -24,6 +24,18 @@ pub fn Placed(comptime B: type) type {
             biases: B.Buffer,
             params: wo.Params,
         };
+        const CachedPle = struct {
+            shards: [][]const u8,
+            rows_per_shard: usize,
+            cols: usize,
+            is_bf16: bool,
+            scale: f32,
+        };
+        const CachedEmbed = struct {
+            bytes: []const u8,
+            rows: usize,
+            cols: usize,
+        };
         a: std.mem.Allocator,
         storage: std.heap.ArenaAllocator,
         backend: *B,
@@ -31,6 +43,8 @@ pub fn Placed(comptime B: type) type {
         c: *const cfg.Config,
         matrices: std.StringHashMapUnmanaged(Matrix) = .empty,
         vectors: std.StringHashMapUnmanaged(B.Buffer) = .empty,
+        ple_cache: std.StringHashMapUnmanaged(CachedPle) = .empty,
+        embed_cache: std.StringHashMapUnmanaged(CachedEmbed) = .empty,
         allocations: std.ArrayList(B.Buffer) = .empty,
         dummy: B.Buffer = undefined,
         bytes: u64 = 0,
@@ -168,32 +182,31 @@ pub fn Placed(comptime B: type) type {
                 return;
             }
             const recipe = want.recipe;
-            const eff_format = if (recipe.format == .exl3) @import("quant.zig").Format.bf16 else recipe.format;
-            const scale = switch (eff_format) {
-                .bf16, .exl3 => self.dummy,
+            const scale = switch (recipe.format) {
+                .bf16 => self.dummy,
                 .mlx4, .mlx8 => try self.raw(name, "scales"),
                 .fp8 => self.dummy,
                 .nvfp4 => try self.raw(name, "weight_scale"),
             };
-            const biases = if (eff_format == .mlx4 or eff_format == .mlx8) try self.raw(name, "biases") else self.dummy;
+            const biases = if (recipe.format == .mlx4 or recipe.format == .mlx8) try self.raw(name, "biases") else self.dummy;
             const weight = try self.raw(name, "weight");
             if (self.dry) return;
-            const kind: wo.Scale = if (eff_format == .mlx4 or eff_format == .mlx8) switch ((try self.tensor(name, "scales")).dtype) {
+            const kind: wo.Scale = if (recipe.format == .mlx4 or recipe.format == .mlx8) switch ((try self.tensor(name, "scales")).dtype) {
                 .bf16 => .bf16,
                 .f16 => .f16,
                 .f32 => .f32,
                 else => return error.Qwen4ScaleStorage,
             } else .bf16;
-            const global: f32 = if (eff_format == .fp8 or eff_format == .nvfp4) blk: {
-                const t = try self.tensor(name, if (eff_format == .fp8) "weight_scale" else "weight_scale_2");
+            const global: f32 = if (recipe.format == .fp8 or recipe.format == .nvfp4) blk: {
+                const t = try self.tensor(name, if (recipe.format == .fp8) "weight_scale" else "weight_scale_2");
                 break :blk @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
             } else 1;
             const p: wo.Params = .{
                 .rows = 1,
                 .n = @intCast(want.shape.dims[0]),
                 .k = @intCast(want.shape.dims[1]),
-                .format = @fromBackingInt(@intCast(@backingInt(eff_format))),
-                .group = if (eff_format == .mlx4 or eff_format == .mlx8) @intCast(recipe.group) else 64,
+                .format = @fromBackingInt(@intCast(@backingInt(recipe.format))),
+                .group = if (recipe.format == .mlx4 or recipe.format == .mlx8) @intCast(recipe.group) else 64,
                 .scale_kind = kind,
                 .global_scale = global,
             };
@@ -203,37 +216,56 @@ pub fn Placed(comptime B: type) type {
         /// The checkpoint's row is a lookup, not a projection: only the selected row is decoded and staged.
         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
             if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
-                const first = try self.tensor(name, "shard_0.weight");
-                if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
-                const shard_id = id / first.shape[0];
-                if (shard_id >= self.c.ngram_parts) return error.Qwen4LookupShape;
-                var buf: [96]u8 = undefined;
-                const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{shard_id}));
-                if (part.rank != 2 or part.shape[0] != first.shape[0] or part.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
-                const width = try std.math.mul(usize, out.len, part.dtype.size());
-                const start = try std.math.mul(usize, id % first.shape[0], width);
-                if (start > part.bytes.len or width > part.bytes.len - start) return error.Qwen4MoeTableShardShape;
-                const row = part.bytes[start..][0..width];
-                if (self.reader.stats.packed_ple == .bf16) {
-                    if (part.dtype != .bf16) return error.Qwen4MoeTableShardShape;
+                const cached = self.ple_cache.get(name) orelse blk: {
+                    const first = try self.tensor(name, "shard_0.weight");
+                    if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
+                    const is_bf16 = self.reader.stats.packed_ple == .bf16;
+                    const scale: f32 = if (is_bf16) 1 else scalar(try self.tensor(name, "weight_scale"), 0);
+                    if (!is_bf16 and (!std.math.isFinite(scale) or scale <= 0)) return error.Qwen4ScaleStorage;
+                    const mem = self.storage.allocator();
+                    const shards = try mem.alloc([]const u8, self.c.ngram_parts);
+                    var buf: [96]u8 = undefined;
+                    for (0..self.c.ngram_parts) |s| {
+                        const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{s}));
+                        if (part.rank != 2 or part.shape[0] != first.shape[0] or part.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
+                        if (is_bf16 and part.dtype != .bf16) return error.Qwen4MoeTableShardShape;
+                        if (!is_bf16 and part.dtype != .f8_e4m3) return error.Qwen4MoeTableShardShape;
+                        shards[s] = part.bytes;
+                    }
+                    const entry: CachedPle = .{ .shards = shards, .rows_per_shard = first.shape[0], .cols = first.shape[1], .is_bf16 = is_bf16, .scale = scale };
+                    try self.ple_cache.put(mem, try mem.dupe(u8, name), entry);
+                    break :blk entry;
+                };
+                if (cached.cols != out.len) return error.Qwen4MoeTableShardShape;
+                const shard_id = id / cached.rows_per_shard;
+                if (shard_id >= cached.shards.len) return error.Qwen4LookupShape;
+                const esz: usize = if (cached.is_bf16) 2 else 1;
+                const width = try std.math.mul(usize, out.len, esz);
+                const start = try std.math.mul(usize, id % cached.rows_per_shard, width);
+                const bytes = cached.shards[shard_id];
+                if (start > bytes.len or width > bytes.len - start) return error.Qwen4MoeTableShardShape;
+                const row = bytes[start..][0..width];
+                if (cached.is_bf16) {
                     for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
                     return;
                 }
-                if (part.dtype != .f8_e4m3) return error.Qwen4MoeTableShardShape;
-                const scale = scalar(try self.tensor(name, "weight_scale"), 0);
-                if (!std.math.isFinite(scale) or scale <= 0) return error.Qwen4ScaleStorage;
                 for (out, row) |*v, code|
-                    v.* = quant.convert.bf16(@as(f32, @floatCast(quant.fp8.e4m3(code))) * scale);
+                    v.* = quant.convert.bf16(@as(f32, @floatCast(quant.fp8.e4m3(code))) * cached.scale);
+                return;
+            }
+            if (self.embed_cache.get(name)) |cached| {
+                if (id >= cached.rows) return error.TokenOutOfRange;
+                if (out.len != cached.cols) return error.Qwen4LookupShape;
+                for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, cached.bytes[2 * (id * cached.cols + i) ..][0..2], .little);
                 return;
             }
             const w = try self.tensor(name, "weight");
             if (w.rank != 2) return error.Qwen4LookupShape;
             if (id >= w.shape[0]) return error.TokenOutOfRange;
-            const raw_recipe = try self.c.quant.of(name, problem);
-            const recipe: @import("quant.zig").Recipe = if (raw_recipe.format == .exl3) .{} else raw_recipe;
+            const recipe = try self.c.quant.of(name, problem);
             const width = out.len;
             const stored_width = switch (recipe.format) {
-                .bf16, .fp8, .exl3 => w.shape[1],
+                .bf16, .fp8 => w.shape[1],
                 .mlx4 => try std.math.mul(usize, w.shape[1], 8),
                 .mlx8 => try std.math.mul(usize, w.shape[1], 4),
                 .nvfp4 => try std.math.mul(usize, w.shape[1], 2),
@@ -241,6 +273,8 @@ pub fn Placed(comptime B: type) type {
             if (width != stored_width) return error.Qwen4LookupShape;
             if (recipe.format == .bf16) {
                 if (w.rank != 2 or w.shape[1] != width) return error.Qwen4LookupShape;
+                const mem = self.storage.allocator();
+                try self.embed_cache.put(mem, try mem.dupe(u8, name), .{ .bytes = w.bytes, .rows = w.shape[0], .cols = width });
                 for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, w.bytes[2 * (id * width + i) ..][0..2], .little);
                 return;
             }
@@ -254,7 +288,7 @@ pub fn Placed(comptime B: type) type {
             for (out, 0..) |*value, i| {
                 const at = id * width + i;
                 const decoded: f32 = switch (recipe.format) {
-                    .bf16, .exl3 => unreachable,
+                    .bf16 => unreachable,
                     .mlx4, .mlx8 => blk: {
                         const code = (w.bytes[at * bits / 8] >> @as(u3, @intCast((at * bits) % 8))) & (if (bits == 4) @as(u8, 15) else 255);
                         const g = id * (width / recipe.group) + i / recipe.group;
