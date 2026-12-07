@@ -7,9 +7,7 @@ struct Qwen4DfNormArgs { uint rows, width; float eps; uint add; };
 struct Qwen4DfConvNormArgs { uint rows, width, block, groups, taps; float eps; };
 struct Qwen4DfPrepArgs { uint rows, heads, kv_heads, pos0, stride, q_off, k_off, v_off, ring; float eps; };
 struct Qwen4DfConvArgs { uint rows, width, block, groups, side, taps; };
-struct Qwen4DfActArgs { uint rows, width; };
 struct Qwen4DfAttnArgs { uint rows, pos0, heads, kv_heads, hi, window, ring, floor, causal; float scale; };
-struct Qwen4DfTopkP1Args { uint rows, vocab, k, stride, chunks, chunk_size; };
 struct Qwen4DfTopkP2Args { uint rows, n, k; };
 struct Qwen4DfWalkArgs { uint slots, rank, top, stride, vocab; };
 
@@ -166,18 +164,6 @@ struct Qwen4DfWalkArgs { uint slots, rank, top, stride, vocab; };
   Y[(size_t)r * a.width + ch] = bfloat(y);
 }
 
-// SwiGLU on stacked [gate | up] row: bf16(bf16(silu(g)) * u).
-[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_df_silu(
-    const device bfloat* GU [[buffer(0)]], constant Qwen4DfActArgs& a [[buffer(1)]],
-    device bfloat* A [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
-  if (p.x >= a.width || p.y >= a.rows) return;
-  const size_t at = (size_t)p.y * 2u * a.width + p.x;
-  const float g = float(GU[at]);
-  const float e = precise::exp(-fabs(g)), y = 1.0f / (1.0f + e);
-  const float s = g < 0.0f ? e * y : y;
-  A[(size_t)p.y * a.width + p.x] = bfloat(float(bfloat(g * s)) * float(GU[at + a.width]));
-}
-
 // Single-pass sliding-window GQA attention: 1 TG per (head, row) = 128 TGs, 4 SGs split keys and merge in TG mem.
 [[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_df_attn(
     const device bfloat* Q [[buffer(0)]], const device bfloat* K [[buffer(1)]], const device bfloat* V [[buffer(2)]],
@@ -224,174 +210,47 @@ struct Qwen4DfWalkArgs { uint slots, rank, top, stride, vocab; };
   }
 }
 
-constant uint Q4_DF_P1_THREADS = 256u;
-constant uint Q4_DF_P1_SIMDS = 8u;
-constant uint Q4_DF_P1_PICKS = 64u;
-constant uint Q4_DF_MAX_K = 32u;
-
-inline uint q4_df_key(ushort raw) {
-  const uint bits = (raw & 0x7fffu) == 0u ? 0u : uint(raw);
-  return (bits & 0x8000u) != 0u ? (~bits & 0xffffu) : (bits | 0x8000u);
-}
-inline bool q4_df_before(uint key, uint id, uint ok, uint oid) {
-  return key > ok || (key == ok && id < oid);
-}
-inline void q4_df_bins(threadgroup atomic_uint* hist, threadgroup uint* bins, uint t) {
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t < 256u) {
-    uint n = 0u;
-    for (uint s = 0u; s < Q4_DF_P1_SIMDS; ++s)
-      n += (atomic_load_explicit(&hist[s * 128u + t / 2u], memory_order_relaxed) >> (16u * (t & 1u))) & 0xffffu;
-    bins[t] = n;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-inline uint2 q4_df_cut(const threadgroup uint* bins, uint above, uint k) {
-  uint cum = above;
-  for (int b = 255; b >= 0; --b) {
-    if (cum + bins[b] >= k) return uint2(uint(b), cum);
-    cum += bins[b];
-  }
-  return uint2(0u, cum);
-}
-
-// Parallel chunked radix histogram top-k (16 chunks/row = 112 TGs x 256 threads) for full GPU utilization.
-[[kernel, max_total_threads_per_threadgroup(Q4_DF_P1_THREADS)]] void qwen4_df_topk_p1(
-    const device ushort* logits [[buffer(0)]], constant Qwen4DfTopkP1Args& p [[buffer(1)]],
-    device float* vals_out [[buffer(2)]], device uint* ids_out [[buffer(3)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  const uint chunk = tg.x, row = tg.y;
-  if (row >= p.rows || chunk >= p.chunks) return;
-  const uint beg = chunk * p.chunk_size;
-  const uint end = min(beg + p.chunk_size, p.vocab);
-  threadgroup atomic_uint hist[Q4_DF_P1_SIMDS * 128u];
-  threadgroup uint bins[256], keys[Q4_DF_P1_PICKS], ids[Q4_DF_P1_PICKS], scores[Q4_DF_P1_PICKS], counts[Q4_DF_P1_SIMDS];
-  threadgroup atomic_uint flags, picked;
-  threadgroup uint cut[4];
-  const device ushort* x = logits + (size_t)row * p.stride;
-  for (uint i = t; i < Q4_DF_P1_SIMDS * 128u; i += Q4_DF_P1_THREADS)
-    atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
-  if (t == 0u) {
-    atomic_store_explicit(&flags, 0u, memory_order_relaxed);
-    atomic_store_explicit(&picked, 0u, memory_order_relaxed);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint mask = 0u;
-  for (uint tok = beg + t; tok < end; tok += Q4_DF_P1_THREADS) {
-    const ushort raw = x[tok];
-    if ((raw & 0x7f80u) == 0x7f80u) { mask |= 1u; continue; }
-    const uint b = q4_df_key(raw) >> 8u;
-    atomic_fetch_add_explicit(&hist[sg * 128u + b / 2u], 1u << (16u * (b & 1u)), memory_order_relaxed);
-  }
-  mask = simd_or(mask);
-  if (lane == 0u && mask != 0u) atomic_fetch_or_explicit(&flags, mask, memory_order_relaxed);
-  q4_df_bins(hist, bins, t);
-  const size_t out_base = ((size_t)row * p.chunks + chunk) * p.k;
-  if (atomic_load_explicit(&flags, memory_order_relaxed) != 0u) {
-    if (t < p.k) { vals_out[out_base + t] = -INFINITY; ids_out[out_base + t] = 0xffffffffu; }
-    return;
-  }
-  if (t == 0u) { const uint2 h = q4_df_cut(bins, 0u, p.k); cut[0] = h.x; cut[1] = h.y; }
-  for (uint i = t; i < Q4_DF_P1_SIMDS * 128u; i += Q4_DF_P1_THREADS)
-    atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint high = cut[0];
-  for (uint tok = beg + t; tok < end; tok += Q4_DF_P1_THREADS) {
-    const uint key = q4_df_key(x[tok]);
-    if ((key >> 8u) != high) continue;
-    const uint b = key & 0xffu;
-    atomic_fetch_add_explicit(&hist[sg * 128u + b / 2u], 1u << (16u * (b & 1u)), memory_order_relaxed);
-  }
-  q4_df_bins(hist, bins, t);
-  if (t == 0u) {
-    const uint2 l = q4_df_cut(bins, cut[1], p.k);
-    cut[2] = (high << 8u) | l.x;
-    cut[3] = l.y + bins[l.x];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint kth = cut[2];
-  if (cut[3] <= Q4_DF_P1_PICKS) {
-    for (uint tok = beg + t; tok < end; tok += Q4_DF_P1_THREADS) {
-      const ushort raw = x[tok];
-      const uint key = q4_df_key(raw);
-      if (key < kth) continue;
-      const uint at = atomic_fetch_add_explicit(&picked, 1u, memory_order_relaxed);
-      keys[at] = key; ids[at] = tok; scores[at] = uint(raw) << 16u;
-    }
-  } else {
-    uint taken = 0u;
-    for (uint first = beg; first < end; first += Q4_DF_P1_THREADS) {
-      const uint tok = first + t;
-      const ushort raw = tok < end ? x[tok] : ushort(0x7fc0);
-      const uint key = (raw & 0x7f80u) == 0x7f80u ? 0u : q4_df_key(raw);
-      const uint equal = key == kth ? 1u : 0u;
-      if (key > kth) {
-        const uint at = atomic_fetch_add_explicit(&picked, 1u, memory_order_relaxed);
-        keys[at] = key; ids[at] = tok; scores[at] = uint(raw) << 16u;
-      }
-      const uint before = simd_prefix_exclusive_sum(equal);
-      if (lane == 31u) counts[sg] = before + equal;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      uint rank = taken + before;
-      for (uint s = 0u; s < sg; ++s) rank += counts[s];
-      uint all = 0u;
-      for (uint s = 0u; s < Q4_DF_P1_SIMDS; ++s) all += counts[s];
-      if (equal != 0u && rank < Q4_DF_P1_PICKS - Q4_DF_MAX_K) {
-        keys[Q4_DF_P1_PICKS - 1u - rank] = key;
-        ids[Q4_DF_P1_PICKS - 1u - rank] = tok;
-        scores[Q4_DF_P1_PICKS - 1u - rank] = uint(raw) << 16u;
-      }
-      taken += all;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (t == 0u) {
-      const uint above = atomic_load_explicit(&picked, memory_order_relaxed);
-      const uint equal = min(taken, uint(Q4_DF_P1_PICKS - Q4_DF_MAX_K));
-      for (uint i = 0u; i < equal; ++i) {
-        keys[above + i] = keys[Q4_DF_P1_PICKS - 1u - i];
-        ids[above + i] = ids[Q4_DF_P1_PICKS - 1u - i];
-        scores[above + i] = scores[Q4_DF_P1_PICKS - 1u - i];
-      }
-      atomic_store_explicit(&picked, above + equal, memory_order_relaxed);
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint n = atomic_load_explicit(&picked, memory_order_relaxed);
-  if (t < n) {
-    uint place = 0u;
-    for (uint j = 0u; j < n; ++j) place += q4_df_before(keys[j], ids[j], keys[t], ids[t]) ? 1u : 0u;
-    if (place < p.k) {
-      vals_out[out_base + place] = as_type<float>(scores[t]);
-      ids_out[out_base + place] = ids[t];
-    }
-  }
-}
-
-// Merge <= 512 chunk winners per row into exact top-k (1 thread per candidate).
-[[kernel, max_total_threads_per_threadgroup(512)]] void qwen4_df_topk_p2(
+// Merge chunk winners per row (up to 4096 candidates) into exact top-k using 8 SGs (256 threads).
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_df_topk_p2(
     const device float* VIN [[buffer(0)]], const device uint* IIN [[buffer(1)]],
     constant Qwen4DfTopkP2Args& p [[buffer(2)]], device float* VOUT [[buffer(3)]], device uint* IOUT [[buffer(4)]],
-    uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   if (row >= p.rows) return;
-  threadgroup float sv[512];
-  threadgroup uint si[512];
   const size_t base = (size_t)row * p.n;
-  if (t < p.n) { sv[t] = VIN[base + t]; si[t] = IIN[base + t]; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t < p.n) {
-    const float vt = sv[t];
-    const uint it = si[t];
-    uint place = 0u;
-    for (uint j = 0u; j < p.n; ++j) {
-      const float vj = sv[j];
-      const uint ij = si[j];
-      if (vj > vt || (vj == vt && ij < it)) ++place;
+  threadgroup float sg_v[8];
+  threadgroup uint sg_i[8];
+  float lv[16];
+  uint li[16];
+  uint cnt = 0u;
+  for (uint idx = t; idx < p.n && cnt < 16u; idx += 256u) {
+    lv[cnt] = VIN[base + idx];
+    li[cnt] = IIN[base + idx];
+    ++cnt;
+  }
+  for (uint m = 0u; m < p.k; ++m) {
+    float bv = -INFINITY;
+    uint bi = 0xffffffffu, bp = 0u;
+    for (uint c = 0u; c < cnt; ++c) {
+      if (lv[c] > bv || (lv[c] == bv && li[c] < bi)) { bv = lv[c]; bi = li[c]; bp = c; }
     }
-    if (place < p.k) {
-      VOUT[(size_t)row * p.k + place] = vt;
-      IOUT[(size_t)row * p.k + place] = it;
+    const float sm = simd_max(bv);
+    const uint si = simd_min(bv == sm ? bi : 0xffffffffu);
+    if (lane == 0u) { sg_v[sg] = sm; sg_i[sg] = si; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      const float v = lane < 8u ? sg_v[lane] : -INFINITY;
+      const uint id = lane < 8u ? sg_i[lane] : 0xffffffffu;
+      const float gm = simd_max(v);
+      const uint gi = simd_min(v == gm ? id : 0xffffffffu);
+      if (lane == 0u) {
+        sg_v[0] = gm; sg_i[0] = gi;
+        VOUT[(size_t)row * p.k + m] = gm;
+        IOUT[(size_t)row * p.k + m] = gi;
+      }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (cnt > 0u && bi == sg_i[0]) lv[bp] = -INFINITY;
   }
 }
 

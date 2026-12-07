@@ -43,8 +43,8 @@ inline float q4_gdn_softplus(float x) {
     return x > 20.0f ? x : q4_gdn_log1p(metal::exp(x));
 }
 
-// 8 threadgroups per value head (256 TGs for NV=32), 128 threads (4 SGs x 4 state rows = 16 rows/TG).
-[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_gdn_step_split(
+// 4 threadgroups per value head (128 TGs for NV=32), 256 threads (8 SGs x 4 state rows = 32 rows/TG).
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_gdn_step_split(
     const device bfloat* P [[buffer(0)]],
     const device bfloat* CS [[buffer(1)]],
     const device float* S [[buffer(2)]],
@@ -60,9 +60,9 @@ inline float q4_gdn_softplus(float x) {
     uint lane [[thread_index_in_simdgroup]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    constexpr uint DK = 128u, DV = 128u, TAPS = 4u, RPS = 4u, RPT = 16u;
+    constexpr uint DK = 128u, DV = 128u, TAPS = 4u, RPS = 4u, RPT = 32u;
     const uint hv = tg.x, sub = tg.y;
-    if (hv >= a.nv || sub >= 8u || a.rows == 0u || a.rows > 8u) return;
+    if (hv >= a.nv || sub >= 4u || a.rows == 0u || a.rows > 8u) return;
     const uint NK = a.nk, NV = a.nv, R = a.rows;
     const uint ratio = NV / NK;
     const uint hk = hv / ratio;
@@ -95,54 +95,52 @@ inline float q4_gdn_softplus(float x) {
         gates[tid][1] = q4_gdn_bsig(b);
     }
 
-    // Q and K channels (256 per row)
-    for (uint i = tid; i < R * (2u * DK); i += 128u) {
-        const uint r = i / (2u * DK);
-        const uint j = i % (2u * DK);
-        const uint c = (j < DK) ? (hk * DK + j) : (NK * DK + hk * DK + (j - DK));
-        float conv = 0.0f;
-        #pragma unroll
-        for (uint tap = 0u; tap < TAPS; ++tap) {
-            const uint at = r + tap;
-            const float x = (at < TAPS - 1u) ? float(CS[ulong(at) * C + c]) : float(P[ulong(at - (TAPS - 1u)) * PW + c]);
-            conv = fma(CW[ulong(c) * TAPS + tap], x, conv);
-        }
-        const bfloat act = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
-        if (j < DK) xq[r][j] = act;
-        else xk[r][j - DK] = act;
-        if (writes_qk) {
-            #pragma unroll
-            for (uint q = 0u; q < TAPS - 1u; ++q) {
-                const uint at = r + 1u + q;
-                CSO[ulong(r) * cso_stride + ulong(q) * C + c] =
-                    (at < TAPS - 1u) ? CS[ulong(at) * C + c] : P[ulong(at - (TAPS - 1u)) * PW + c];
+    // Q and K channels (256 per row — exact 1 thread per channel, float4 conv weights loaded once per channel).
+    {
+        const uint c = (tid < DK) ? (hk * DK + tid) : (NK * DK + hk * DK + (tid - DK));
+        const float4 cw = *(const device float4*)(CW + ulong(c) * TAPS);
+        for (uint r = 0u; r < R; ++r) {
+            const float x0 = (r + 0u < 3u) ? float(CS[ulong(r) * C + c]) : float(P[ulong(r - 3u) * PW + c]);
+            const float x1 = (r + 1u < 3u) ? float(CS[ulong(r + 1u) * C + c]) : float(P[ulong(r - 2u) * PW + c]);
+            const float x2 = (r + 2u < 3u) ? float(CS[ulong(r + 2u) * C + c]) : float(P[ulong(r - 1u) * PW + c]);
+            const float x3 = float(P[ulong(r) * PW + c]);
+            float conv = fma(cw.x, x0, 0.0f);
+            conv = fma(cw.y, x1, conv);
+            conv = fma(cw.z, x2, conv);
+            conv = fma(cw.w, x3, conv);
+            const bfloat act = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
+            if (tid < DK) xq[r][tid] = act;
+            else xk[r][tid - DK] = act;
+            if (writes_qk) {
+                CSO[ulong(r) * cso_stride + 0u * C + c] = (r + 1u < 3u) ? CS[ulong(r + 1u) * C + c] : P[ulong(r - 2u) * PW + c];
+                CSO[ulong(r) * cso_stride + 1u * C + c] = (r + 2u < 3u) ? CS[ulong(r + 2u) * C + c] : P[ulong(r - 1u) * PW + c];
+                CSO[ulong(r) * cso_stride + 2u * C + c] = P[ulong(r) * PW + c];
             }
         }
     }
 
-    // V channels owned by this slice (16 per row)
-    for (uint i = tid; i < R * RPT; i += 128u) {
-        const uint r = i / RPT;
-        const uint j = i % RPT;
-        const uint c = 2u * NK * DK + hv * DV + v0 + j;
-        float conv = 0.0f;
-        #pragma unroll
-        for (uint tap = 0u; tap < TAPS; ++tap) {
-            const uint at = r + tap;
-            const float x = (at < TAPS - 1u) ? float(CS[ulong(at) * C + c]) : float(P[ulong(at - (TAPS - 1u)) * PW + c]);
-            conv = fma(CW[ulong(c) * TAPS + tap], x, conv);
-        }
-        xv[r][j] = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
-        #pragma unroll
-        for (uint q = 0u; q < TAPS - 1u; ++q) {
-            const uint at = r + 1u + q;
-            CSO[ulong(r) * cso_stride + ulong(q) * C + c] =
-                (at < TAPS - 1u) ? CS[ulong(at) * C + c] : P[ulong(at - (TAPS - 1u)) * PW + c];
+    // V channels owned by this slice (32 per row, 1 thread per channel).
+    if (tid < RPT) {
+        const uint c = 2u * NK * DK + hv * DV + v0 + tid;
+        const float4 cw = *(const device float4*)(CW + ulong(c) * TAPS);
+        for (uint r = 0u; r < R; ++r) {
+            const float x0 = (r + 0u < 3u) ? float(CS[ulong(r) * C + c]) : float(P[ulong(r - 3u) * PW + c]);
+            const float x1 = (r + 1u < 3u) ? float(CS[ulong(r + 1u) * C + c]) : float(P[ulong(r - 2u) * PW + c]);
+            const float x2 = (r + 2u < 3u) ? float(CS[ulong(r + 2u) * C + c]) : float(P[ulong(r - 1u) * PW + c]);
+            const float x3 = float(P[ulong(r) * PW + c]);
+            float conv = fma(cw.x, x0, 0.0f);
+            conv = fma(cw.y, x1, conv);
+            conv = fma(cw.z, x2, conv);
+            conv = fma(cw.w, x3, conv);
+            xv[r][tid] = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
+            CSO[ulong(r) * cso_stride + 0u * C + c] = (r + 1u < 3u) ? CS[ulong(r + 1u) * C + c] : P[ulong(r - 2u) * PW + c];
+            CSO[ulong(r) * cso_stride + 1u * C + c] = (r + 2u < 3u) ? CS[ulong(r + 2u) * C + c] : P[ulong(r - 1u) * PW + c];
+            CSO[ulong(r) * cso_stride + 2u * C + c] = P[ulong(r) * PW + c];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint s = sg; s < 2u * R; s += 4u) {
+    for (uint s = sg; s < 2u * R; s += 8u) {
         const uint r = s >> 1;
         const bool isq = (s & 1u) == 0u;
         threadgroup bfloat* x = isq ? xq[r] : xk[r];

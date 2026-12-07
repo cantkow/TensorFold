@@ -118,7 +118,7 @@ pub fn Kernels(comptime M: type) type {
             const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else 2;
             const pipe_idx: usize = (if (use_ksplit) @as(usize, 3) else 0) + row_idx;
             const tg_threads: usize = if (use_ksplit or rows == 1) 128 else 256;
-            const grid_x: usize = if (use_ksplit) @as(usize, n) else (@as(usize, n) + 7) / 8;
+            const grid_x: usize = if (use_ksplit) @as(usize, n) else if (rows == 1) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 15) / 16;
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(x_buf, x_off, 0);
             enc.setBuffer(w_buf, 0, 1);

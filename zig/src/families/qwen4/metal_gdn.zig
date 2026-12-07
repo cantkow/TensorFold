@@ -61,7 +61,7 @@ pub fn Kernels(comptime metal: type) type {
                 errdefer fs.deinit();
                 const fn_p = try metal.Pipeline.init(device, flib, "qwen4_gdn_norm_gate", false);
                 errdefer fn_p.deinit();
-                if (fr1.maxThreads() >= 256 and fs.maxThreads() >= 128 and fn_p.maxThreads() >= 32) {
+                if (fr1.maxThreads() >= 256 and fs.maxThreads() >= 256 and fn_p.maxThreads() >= 32) {
                     fast_r1 = fr1;
                     fast_step = fs;
                     fast_norm = fn_p;
@@ -157,7 +157,7 @@ pub fn Kernels(comptime metal: type) type {
                     encoder.setBuffer(views[vi].buffer, views[vi].offset, bi);
                 }
                 encoder.setBytes(std.mem.asBytes(&args), 9);
-                encoder.dispatchGroups(metal.Size.of(p.values, 8, 1), metal.Size.of(128, 1, 1));
+                encoder.dispatchGroups(metal.Size.of(p.values, 4, 1), metal.Size.of(256, 1, 1));
                 encoder.barrier();
                 encoder.setPipeline(fn_p);
                 encoder.setBuffer(views[0].buffer, views[0].offset, 0);
