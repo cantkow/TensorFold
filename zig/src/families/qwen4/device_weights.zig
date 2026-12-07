@@ -308,7 +308,10 @@ pub fn Placed(comptime B: type) type {
             if (w.rank != 2) return error.Qwen4LookupShape;
             if (id >= w.shape[0]) return error.TokenOutOfRange;
             const raw_recipe = try self.c.quant.of(name, problem);
-            const recipe = if (raw_recipe.format == .exl3) @import("quant.zig").Recipe{} else raw_recipe;
+            const recipe: @import("quant.zig").Recipe = if (raw_recipe.format == .exl3)
+                (if (w.dtype == .f8_e4m3) .{ .format = .fp8 } else .{})
+            else
+                raw_recipe;
             const width = out.len;
             const stored_width = switch (recipe.format) {
                 .bf16, .fp8, .exl3 => w.shape[1],
@@ -323,10 +326,19 @@ pub fn Placed(comptime B: type) type {
                 return;
             }
             const bits: usize = if (recipe.format == .mlx4) 4 else 8;
-            const s = if (recipe.format == .mlx4 or recipe.format == .mlx8) try self.tensor(name, "scales") else try self.tensor(name, "weight_scale");
+            const scale_tensor: st.Tensor = if (recipe.format == .mlx4 or recipe.format == .mlx8)
+                try self.tensor(name, "scales")
+            else blk: {
+                const marker = ".ngram_embedding.";
+                if (std.mem.indexOf(u8, name, marker)) |pos| {
+                    if (self.tensor(name[0 .. pos + marker.len - 1], "weight_scale")) |t| break :blk t else |_| {}
+                }
+                break :blk try self.tensor(name, "weight_scale");
+            };
+            const s = scale_tensor;
             const b: ?st.Tensor = if (recipe.format == .mlx4 or recipe.format == .mlx8) try self.tensor(name, "biases") else null;
             const global: f32 = if (recipe.format == .fp8 or recipe.format == .nvfp4) blk: {
-                const t = try self.tensor(name, if (recipe.format == .fp8) "weight_scale" else "weight_scale_2");
+                const t = if (recipe.format == .fp8) scale_tensor else try self.tensor(name, "weight_scale_2");
                 break :blk @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
             } else 1;
             for (out, 0..) |*value, i| {

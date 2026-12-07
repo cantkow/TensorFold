@@ -219,6 +219,13 @@ pub fn expertLayout(name: []const u8, map: st.Header) ?ExpertLayout {
     return null;
 }
 
+fn sharedPleScale(name: []const u8, buf: *[320]u8) ?[]const u8 {
+    const marker = ".ngram_embedding.";
+    const pos = std.mem.indexOf(u8, name, marker) orelse return null;
+    const prefix = name[0 .. pos + marker.len - 1];
+    return std.fmt.bufPrint(buf, "{s}.weight_scale", .{prefix}) catch null;
+}
+
 /// Validates stored headers only; does not dequantize, reinterpret, transpose or change the checkpoint.
 pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void {
     var b: [320]u8 = undefined;
@@ -277,6 +284,17 @@ pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void
         }
         const weight = try std.fmt.bufPrint(&b, "{s}.weight", .{name});
         const e = map.get(weight) orelse return p.reject(weight);
+        if (w.role == .embedding and e.dtype == .f8_e4m3) {
+            if (!same(e, .f8_e4m3, &.{ n, k })) return p.reject(weight);
+            var sb: [320]u8 = undefined;
+            const local_scale = try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{name});
+            if (map.contains(local_scale)) {
+                try scalar(map, local_scale, p);
+            } else if (sharedPleScale(name, &sb)) |sh_scale| {
+                try scalar(map, sh_scale, p);
+            } else return p.reject(local_scale);
+            return;
+        }
         if (!same(e, .bf16, &.{ n, k })) return p.reject(weight);
         return;
     }
@@ -406,6 +424,18 @@ const HeaderSink = struct {
             .nvfp4 => &.{ "weight", "weight_scale", "weight_scale_2" },
         };
         for (tails) |tail| try s.mark(try std.fmt.bufPrint(&b, "{s}.{s}", .{ name, tail }));
+        if (w.recipe.format == .exl3 and w.role == .embedding) {
+            const we = s.map.get(stored).?;
+            if (we.dtype == .f8_e4m3) {
+                var sb: [320]u8 = undefined;
+                const local_scale = try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{name});
+                if (s.map.contains(local_scale)) {
+                    try s.mark(local_scale);
+                } else if (sharedPleScale(name, &sb)) |sh_scale| {
+                    if (!s.used.contains(sh_scale)) try s.mark(sh_scale);
+                }
+            }
+        }
         // ModelOpt calibration can accompany A16 weights; it never enables activation quantization.
         if (w.recipe.format == .fp8 or w.recipe.format == .nvfp4) for ([_][]const u8{ "input_scale", "input_scale_2" }) |tail| {
             const calibration = try std.fmt.bufPrint(&b, "{s}.{s}", .{ name, tail });

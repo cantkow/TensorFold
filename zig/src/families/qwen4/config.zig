@@ -110,16 +110,17 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
         "vision_end_token_id",  "language_model_only",
     }, p);
     try f.known(text, &.{
-        "model_type",                   "architectures",                   "torch_dtype",           "dtype",                 "transformers_version",               "_name_or_path",         "_commit_hash",
-        "hidden_size",                  "vocab_size",                      "num_hidden_layers",     "intermediate_size",     "max_position_embeddings",            "rms_norm_eps",          "hidden_act",
-        "attention_bias",               "attention_dropout",               "attn_output_gate",      "use_cache",             "num_attention_heads",                "num_key_value_heads",   "head_dim",
-        "rope_parameters",              "rope_scaling",                    "partial_rotary_factor", "linear_num_key_heads",  "linear_num_value_heads",             "linear_key_head_dim",   "linear_value_head_dim",
-        "linear_conv_kernel_dim",       "mamba_ssm_dtype",                 "hc_count",              "hc_lowrank",            "indexer_n_heads",                    "indexer_kv_heads",      "indexer_head_dim",
-        "indexer_budget",               "indexer_compress_ratio",          "output_gate_type",      "layer_types",           "full_attention_interval",            "ple_layer_ids",         "ple_embed_dim",
-        "ple_conv_kernel_size",         "ngram_size",                      "heads_per_ngram",       "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "split_ngram_parts",     "seed",
-        "eos_token_id",                 "bos_token_id",                    "pad_token_id",          "tie_word_embeddings",   "initializer_range",                  "num_experts",           "num_experts_per_tok",
-        "moe_intermediate_size",        "shared_expert_intermediate_size", "decoder_sparse_step",   "mlp_only_layers",       "mlp_layer_types",                    "mtp_num_hidden_layers", "mtp",
-        "mtp_use_dedicated_embeddings", "router_aux_loss_coef",            "output_router_logits",  "quantization",          "quantization_config",                "vision_config",         "norm_weight_mode",
+        "model_type",             "architectures",                   "torch_dtype",           "dtype",                 "transformers_version",               "_name_or_path",         "_commit_hash",
+        "hidden_size",            "vocab_size",                      "num_hidden_layers",     "intermediate_size",     "max_position_embeddings",            "rms_norm_eps",          "hidden_act",
+        "attention_bias",         "attention_dropout",               "attn_output_gate",      "use_cache",             "num_attention_heads",                "num_key_value_heads",   "head_dim",
+        "rope_parameters",        "rope_scaling",                    "partial_rotary_factor", "linear_num_key_heads",  "linear_num_value_heads",             "linear_key_head_dim",   "linear_value_head_dim",
+        "linear_conv_kernel_dim", "mamba_ssm_dtype",                 "hc_count",              "hc_lowrank",            "indexer_n_heads",                    "indexer_kv_heads",      "indexer_head_dim",
+        "indexer_budget",         "indexer_compress_ratio",          "output_gate_type",      "layer_types",           "full_attention_interval",            "ple_layer_ids",         "ple_embed_dim",
+        "ple_conv_kernel_size",   "ngram_size",                      "heads_per_ngram",       "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "split_ngram_parts",     "seed",
+        "eos_token_id",           "bos_token_id",                    "pad_token_id",          "tie_word_embeddings",   "initializer_range",                  "num_experts",           "num_experts_per_tok",
+        "moe_intermediate_size",  "shared_expert_intermediate_size", "decoder_sparse_step",   "mlp_only_layers",       "mlp_layer_types",                    "mtp_num_hidden_layers", "mtp",
+        "mtp_layer_types",        "num_mtp_layers",                  "norm_topk_prob",        "number_of_conv_states", "mtp_use_dedicated_embeddings",       "router_aux_loss_coef",  "output_router_logits",
+        "quantization",           "quantization_config",             "vision_config",         "norm_weight_mode",
     }, p);
 
     if (!is_moe) {
@@ -133,9 +134,16 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
     }
     // MTP layers only draft; the reference text model ignores `mtp.*`, so plain decoding leaves them unread.
     var mtp_layers = try f.natural(text, "mtp_num_hidden_layers", 0, p);
+    if (mtp_layers == 0) mtp_layers = try f.natural(text, "num_mtp_layers", 0, p);
     if (text.get("mtp")) |v| if (v != .null) {
         if (!is_moe or v != .object) return p.reject("mtp");
         if (mtp_layers == 0) mtp_layers = try f.natural(v.object, "num_hidden_layers", 0, p);
+    };
+    if (text.get("norm_topk_prob")) |v| if (v != .null) {
+        if (!is_moe or v != .bool or !v.bool) return p.reject("norm_topk_prob");
+    };
+    if (text.get("number_of_conv_states")) |v| if (v != .null) {
+        _ = try f.int(text, "number_of_conv_states", p);
     };
     if (text.get("router_aux_loss_coef")) |v| if (v != .null) {
         if (!is_moe) return p.reject("router_aux_loss_coef");

@@ -291,7 +291,10 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
             .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tensorfold", .module = engine }, .{ .name = "core", .module = engine }, .{ .name = "cluster", .module = cluster }, .{ .name = "kernel_sources", .module = sources }, .{ .name = "native_engines", .module = engines }, .{ .name = "engine_api", .module = api }, .{ .name = "tokenizer", .module = tokenizer }, exlr8_build.cliImport(b, target, optimize, engine) },
         });
         if (std.mem.eql(u8, p.name, "tensorfold")) mod.addImport("glm_tfq3_check", engine);
-        if (std.mem.eql(u8, p.name, "tf-qwen4-eval")) @import("qwen4.zig").metalNative(b, target, mod);
+        if (std.mem.eql(u8, p.name, "tf-qwen4-eval")) {
+            @import("qwen4.zig").metalNative(b, target, mod);
+            if (target.result.os.tag == .macos) mod.linkFramework("Accelerate", .{});
+        }
         if (p.c_source) |file| {
             mod.addCSourceFile(.{ .file = b.path(file), .flags = &.{"-std=c11"} });
         }

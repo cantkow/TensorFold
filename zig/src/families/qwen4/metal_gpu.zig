@@ -27,6 +27,10 @@ pub fn Gpu(comptime M: type) type {
         const Self = @This();
         pub const Storage = B;
         pub const kind: @import("native_admission.zig").Backend = .metal;
+        pub const MoeCalibHook = struct {
+            ctx: *anyopaque,
+            record: *const fn (ctx: *anyopaque, backend: *B, layer: usize, x_buf: M.Buffer, x_off: usize, picks_buf: M.Buffer, picks_off: usize, act_buf: M.Buffer, act_off: usize, rows: usize, pairs: usize) anyerror!void,
+        };
         a: std.mem.Allocator,
         backend: *B,
         c: *const cfg.Config,
@@ -43,6 +47,7 @@ pub fn Gpu(comptime M: type) type {
         expert_tables: ?[]?ExpertTable = null,
         rope: ?M.Buffer = null,
         trace: ?@import("node_trace.zig").Sink(B) = null,
+        moe_calib: ?MoeCalibHook = null,
         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, rounding: core.hc_pointwise.Rounding) !Self {
             _ = b.commands orelse return error.Qwen4CommandSessionMissing;
             const g = try @import("native_admission.zig").check(c, .metal, p);
@@ -247,6 +252,7 @@ pub fn Gpu(comptime M: type) type {
                     const e2 = try g.encoder();
                     k.encodeBf16GateUpSwiglu(e2, args, try view(MoeKernels.View, x), raw(MoeKernels.View, st_exp.gate_up), try view(MoeKernels.View, picks), try view(MoeKernels.View, act));
                     k.encodeBf16Down(e2, args, try view(MoeKernels.View, act), raw(MoeKernels.View, st_exp.down), try view(MoeKernels.View, picks), try view(MoeKernels.View, down_out));
+                    if (g.moe_calib) |cb| try cb.record(cb.ctx, g.backend, layer, x.buffer, x.offset, picks.buffer, picks.offset, act.buffer, act.offset, rows, pairs);
                 },
                 .exl3_slab => |slab| {
                     if (comptime !has_exl3) return error.Qwen4Exl3Unavailable;

@@ -3,6 +3,7 @@ const std = @import("std");
 const M = @import("metal");
 const tf = @import("tensorfold");
 const F = @import("qwen4").family;
+const calib = @import("calib.zig");
 const G = F.metal_gpu.Gpu(M);
 const B = G.Storage;
 const E = F.engine.Engine(G);
@@ -12,6 +13,7 @@ const usage =
     \\usage:
     \\  tf-qwen4-eval logits <model_dir> <tokens.json> <out_logits.bin>
     \\  tf-qwen4-eval bench  <model_dir> <tokens.json> <decode_steps>
+    \\  tf-qwen4-eval calib  <model_dir> <tokens.json> <out_hessians_dir> [window]
     \\  tf-qwen4-eval selftest
     \\
 ;
@@ -53,7 +55,11 @@ const Session = struct {
     storage: B,
     engine: *E,
 
-    fn init(a: std.mem.Allocator, io: std.Io, dir: []const u8, capacity: usize, window: usize) !*Session {
+    pub fn init(a: std.mem.Allocator, io: std.Io, dir: []const u8, capacity: usize, window: usize) !*Session {
+        return initStreams(a, io, dir, capacity, window, 1);
+    }
+
+    pub fn initStreams(a: std.mem.Allocator, io: std.Io, dir: []const u8, capacity: usize, window: usize, streams: usize) !*Session {
         const s = try a.create(Session);
         errdefer a.destroy(s);
         s.device = try M.Device.init();
@@ -66,14 +72,14 @@ const Session = struct {
         const ceiling = s.device.maxWorkingSet();
         const budget = if (ceiling > 0) ceiling -| s.device.allocated() else std.math.maxInt(u64);
         var p: F.Problem = .{};
-        s.engine = E.open(a, io, dir, &s.storage, .{ .capacity = capacity, .window = window, .streams = 1, .budget = budget }, &p, Loader{}) catch |err| {
+        s.engine = E.open(a, io, dir, &s.storage, .{ .capacity = capacity, .window = window, .streams = streams, .budget = budget }, &p, Loader{}) catch |err| {
             std.debug.print("qwen4 open failed ({s}): {s}\n", .{ p.name(), @errorName(err) });
             return err;
         };
         return s;
     }
 
-    fn deinit(s: *Session, a: std.mem.Allocator) void {
+    pub fn deinit(s: *Session, a: std.mem.Allocator) void {
         s.engine.close() catch {};
         s.commands.deinit() catch {};
         s.queue.deinit();
@@ -551,12 +557,14 @@ fn verifySyntheticModel(a: std.mem.Allocator, io: std.Io, exl3: bool) !void {
     if (max_mag == 0.0 or max_diff > 0.05) return error.SyntheticModelParityFailed;
 }
 
+fn failUsage(err: anyerror) anyerror {
+    std.debug.print("{s}", .{usage});
+    return err;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len < 2) {
-        std.debug.print("{s}", .{usage});
-        return error.InvalidArgs;
-    }
+    if (args.len < 2) return failUsage(error.InvalidArgs);
     if (std.mem.eql(u8, args[1], "selftest")) {
         try verifyMoeKernelParity(init.gpa);
         try verifySyntheticModel(init.gpa, init.io, false);
@@ -565,22 +573,18 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, args[1], "logits")) {
-        if (args.len != 5) {
-            std.debug.print("{s}", .{usage});
-            return error.InvalidArgs;
-        }
-        try runLogits(init.gpa, init.io, args[2], args[3], args[4]);
-        return;
+        if (args.len != 5) return failUsage(error.InvalidArgs);
+        return runLogits(init.gpa, init.io, args[2], args[3], args[4]);
     }
     if (std.mem.eql(u8, args[1], "bench")) {
-        if (args.len != 5) {
-            std.debug.print("{s}", .{usage});
-            return error.InvalidArgs;
-        }
+        if (args.len != 5) return failUsage(error.InvalidArgs);
         const steps = try std.fmt.parseInt(usize, args[4], 10);
-        try runBench(init.gpa, init.io, args[2], args[3], steps);
-        return;
+        return runBench(init.gpa, init.io, args[2], args[3], steps);
     }
-    std.debug.print("{s}", .{usage});
-    return error.UnknownMode;
+    if (std.mem.eql(u8, args[1], "calib")) {
+        if (args.len < 5 or args.len > 6) return failUsage(error.InvalidArgs);
+        const streams = if (args.len == 6) try std.fmt.parseInt(usize, args[5], 10) else 8;
+        return calib.run(init.gpa, init.io, args[2], args[3], args[4], streams, Session);
+    }
+    return failUsage(error.UnknownMode);
 }
