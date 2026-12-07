@@ -583,6 +583,99 @@ class TestLiveMetalBridge(unittest.TestCase):
                 self.assertIsNotNone(re.search(r"groups:\s+6\b", inspect_res["stdout"]))
                 self.assertIsNotNone(re.search(r"bad:\s+0\b", inspect_res["stdout"]))
 
+    def test_qwen4_recipe_codebook_markers_and_resume(self) -> None:
+        try:
+            import numpy as np
+            import torch
+            from safetensors import safe_open
+            from safetensors.torch import save_file
+            from tools.exl3_quant.convert_qwen4_recipe import (
+                codebook_marker,
+                quantize_layer_experts,
+                shard_matches_codebook,
+            )
+        except ImportError as exc:
+            self.skipTest(f"optional torch/safetensors/numpy dependency missing: {exc}")
+
+        with self.assertRaises(ValueError):
+            codebook_marker("bogus")
+
+        self.assertIsNone(codebook_marker("inst3"))
+        for cb, expected_suffix, expected_u32 in (("mul1", "mul1", 0x83DCD12D), ("mcg", "mcg", 0xCBAC1FED)):
+            res = codebook_marker(cb)
+            self.assertIsNotNone(res)
+            assert res is not None
+            suffix, tensor = res
+            self.assertEqual(suffix, expected_suffix)
+            self.assertEqual(tensor.dtype, torch.int32)
+            self.assertEqual(tensor.shape, ())
+            self.assertEqual(struct.unpack("<I", struct.pack("<i", int(tensor.item())))[0], expected_u32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bf16_dir, hess_dir, out_dir = root / "bf16", root / "hess", root / "out"
+            bf16_dir.mkdir()
+            hess_dir.mkdir()
+            out_dir.mkdir()
+
+            num_experts, inter, hidden = 2, 128, 128
+            pfx = "model.language_model.layers.0.mlp.experts"
+            gu_key, dn_key = f"{pfx}.gate_up_proj", f"{pfx}.down_proj"
+            rng = np.random.default_rng(7)
+            save_file(
+                {
+                    gu_key: torch.from_numpy(rng.normal(0.0, 0.04, (num_experts, 2 * inter, hidden)).astype(np.float32)).to(torch.bfloat16),
+                    dn_key: torch.from_numpy(rng.normal(0.0, 0.04, (num_experts, hidden, inter)).astype(np.float32)).to(torch.bfloat16),
+                },
+                bf16_dir / "model.safetensors",
+            )
+            bf_wm = {gu_key: "model.safetensors", dn_key: "model.safetensors"}
+
+            eye_h = np.eye(hidden, dtype=np.float64)
+            (hess_dir / "layer_00_gate_up.h.bin").write_bytes(
+                struct.pack("<8sIQ", b"TFEXL3H1", hidden, 1) + eye_h.tobytes()
+            )
+            eye_dn = np.broadcast_to(np.eye(inter, dtype=np.float64), (num_experts, inter, inter)).copy()
+            eye_dn.tofile(hess_dir / "layer_00_down.bin")
+
+            with Exl3MetalQuantizer(workspace_mib=256) as q:
+                # 1. Quantize with mul1, verify .mul1 marker, and verify resume hits for mul1.
+                sh, keys, st = quantize_layer_experts(
+                    q, bf16_dir, bf_wm, hess_dir, out_dir, 0, bits=4.0, codebook="mul1", batch_experts=2,
+                )
+                self.assertEqual(sh, "experts-L00.safetensors")
+                self.assertNotIn("resumed", st)
+                self.assertTrue(shard_matches_codebook(keys, "mul1", num_experts * 3))
+                self.assertFalse(shard_matches_codebook(keys, "mcg", num_experts * 3))
+                self.assertFalse(shard_matches_codebook(keys, "inst3", num_experts * 3))
+                _, _, st_resume = quantize_layer_experts(
+                    q, bf16_dir, bf_wm, hess_dir, out_dir, 0, bits=4.0, codebook="mul1", batch_experts=2,
+                )
+                self.assertEqual(st_resume.get("resumed"), 1.0)
+
+                # 2. Switching to mcg must NOT reuse the mul1 shard and must emit .mcg (0xCBAC1FED) markers.
+                _, keys_mcg, st_mcg = quantize_layer_experts(
+                    q, bf16_dir, bf_wm, hess_dir, out_dir, 0, bits=4.0, codebook="mcg", batch_experts=2,
+                )
+                self.assertNotIn("resumed", st_mcg)
+                self.assertTrue(shard_matches_codebook(keys_mcg, "mcg", num_experts * 3))
+                self.assertFalse(any(k.endswith(".mul1") for k in keys_mcg))
+                with safe_open(out_dir / sh, framework="pt") as f:
+                    for e in range(num_experts):
+                        for proj in ("gate_proj", "up_proj", "down_proj"):
+                            m = f.get_tensor(f"{pfx}.{e}.{proj}.mcg")
+                            self.assertEqual(m.dtype, torch.int32)
+                            self.assertEqual(struct.unpack("<I", struct.pack("<i", int(m.item())))[0], 0xCBAC1FED)
+
+                # 3. Switching to inst3 must NOT reuse mcg and must emit 3 tensors/proj with no marker.
+                _, keys_inst3, st_inst3 = quantize_layer_experts(
+                    q, bf16_dir, bf_wm, hess_dir, out_dir, 0, bits=4.0, codebook="inst3", batch_experts=2,
+                )
+                self.assertNotIn("resumed", st_inst3)
+                self.assertTrue(shard_matches_codebook(keys_inst3, "inst3", num_experts * 3))
+                self.assertEqual(len(keys_inst3), num_experts * 3 * 3)
+                self.assertFalse(any(k.endswith((".mul1", ".mcg")) for k in keys_inst3))
+
 
 if __name__ == "__main__":
     unittest.main()

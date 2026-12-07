@@ -18,7 +18,7 @@ import shutil
 import struct
 import sys
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -29,7 +29,33 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from tools.exl3_quant.bridge import Exl3MetalQuantizer
+from tools.exl3_quant.bridge import CODEBOOK_MARKERS, Exl3MetalQuantizer
+
+
+def codebook_marker(codebook: str) -> Optional[Tuple[str, torch.Tensor]]:
+    """Return (suffix, int32 scalar tensor) for an EXL3 codebook, or None for inst3."""
+    cb = codebook.lower()
+    if cb not in CODEBOOK_MARKERS:
+        raise ValueError(f"Unknown EXL3 codebook {codebook!r}; expected one of {tuple(CODEBOOK_MARKERS)}")
+    info = CODEBOOK_MARKERS[cb]
+    if info is None:
+        return None
+    suffix, magic_u32 = info
+    magic_i32 = struct.unpack("<i", struct.pack("<I", magic_u32))[0]
+    return suffix, torch.tensor(magic_i32, dtype=torch.int32)
+
+
+def shard_matches_codebook(keys: List[str], codebook: str, expected_projections: int) -> bool:
+    """Return True when an existing expert shard has the exact tensor count and marker suffix for `codebook`."""
+    marker = codebook_marker(codebook)
+    per_proj = 4 if marker is not None else 3
+    if len(keys) != expected_projections * per_proj:
+        return False
+    if sum(1 for k in keys if k.endswith(".trellis")) != expected_projections:
+        return False
+    if marker is None:
+        return not any(k.endswith((".mul1", ".mcg")) for k in keys)
+    return sum(1 for k in keys if k.endswith(f".{marker[0]}")) == expected_projections
 
 
 def load_gate_up_hessian(hess_dir: Path, layer: int) -> np.ndarray:
@@ -59,6 +85,8 @@ def quantize_layer_experts(
     fast_sram: bool = True,
     seed: int = 0x5446_4558_4C33_0001,
 ) -> Tuple[str, List[str], Dict[str, float]]:
+    cb = codebook.lower()
+    marker = codebook_marker(cb)
     shard_name = f"experts-L{layer:02d}.safetensors"
     shard_path = out_dir / shard_name
     base_prefix = f"model.language_model.layers.{layer}.mlp.experts"
@@ -66,10 +94,12 @@ def quantize_layer_experts(
     dn_key = f"{base_prefix}.down_proj"
 
     if shard_path.is_file():
+        with safe_open(bf16_dir / bf_wm[gu_key], framework="pt") as bf:
+            expected_experts = bf.get_slice(gu_key).get_shape()[0]
         with safe_open(shard_path, framework="pt") as f:
             keys = list(f.keys())
-        if len(keys) == 256 * 3 * 4:
-            print(f"[L{layer:02d}] resuming from existing {shard_name} ({len(keys)} tensors)", flush=True)
+        if shard_matches_codebook(keys, cb, expected_experts * 3):
+            print(f"[L{layer:02d}] resuming from existing {shard_name} ({len(keys)} tensors, {cb})", flush=True)
             return shard_name, keys, {"resumed": 1.0}
 
     t0 = time.monotonic()
@@ -87,8 +117,6 @@ def quantize_layer_experts(
     h_dn_all = load_down_hessians(hess_dir, layer, num_experts, inter)
 
     tensors: Dict[str, torch.Tensor] = {}
-    mul1_val = struct.unpack("<i", struct.pack("<I", 0x83DCD12D))[0]
-    mul1_marker = torch.tensor(mul1_val, dtype=torch.int32)
     gu_snrs: List[float] = []
     gu_proxies: List[float] = []
     dn_snrs: List[float] = []
@@ -105,7 +133,7 @@ def quantize_layer_experts(
             w_batch,
             hessian=h_gu,
             bits=bits,
-            codebook=codebook,
+            codebook=cb,
             transpose_nk=True,
             out_scales=True,
             refit_svh=True,
@@ -129,7 +157,8 @@ def quantize_layer_experts(
                 tensors[f"{pfx}.trellis"] = torch.from_numpy(t_slice)
                 tensors[f"{pfx}.suh"] = suh_t.clone()
                 tensors[f"{pfx}.svh"] = torch.from_numpy(svh_slice)
-                tensors[f"{pfx}.mul1"] = mul1_marker.clone()
+                if marker is not None:
+                    tensors[f"{pfx}.{marker[0]}"] = marker[1].clone()
 
     t_gu = time.monotonic() - t0
 
@@ -141,7 +170,7 @@ def quantize_layer_experts(
             w_dn,
             hessian=h_dn_all[e],
             bits=bits,
-            codebook=codebook,
+            codebook=cb,
             transpose_nk=True,
             out_scales=True,
             refit_svh=True,
@@ -154,7 +183,8 @@ def quantize_layer_experts(
         tensors[f"{pfx}.trellis"] = torch.from_numpy(np.ascontiguousarray(qt.trellis, dtype=np.int16))
         tensors[f"{pfx}.suh"] = torch.from_numpy(np.ascontiguousarray(qt.suh, dtype=np.float16))
         tensors[f"{pfx}.svh"] = torch.from_numpy(np.ascontiguousarray(qt.svh, dtype=np.float16))
-        tensors[f"{pfx}.mul1"] = mul1_marker.clone()
+        if marker is not None:
+            tensors[f"{pfx}.{marker[0]}"] = marker[1].clone()
     t_dn = time.monotonic() - t_dn0
 
     tmp_path = out_dir / (shard_name + ".tmp")
@@ -261,7 +291,7 @@ def main() -> int:
     ap.add_argument("--hessian-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--bits", type=float, default=4.0)
-    ap.add_argument("--codebook", default="mul1")
+    ap.add_argument("--codebook", choices=tuple(CODEBOOK_MARKERS.keys()), default="mul1")
     ap.add_argument("--batch-experts", type=int, default=16)
     ap.add_argument("--workspace-mib", type=int, default=2048)
     ap.add_argument("--start-layer", type=int, default=0)
@@ -316,7 +346,7 @@ def main() -> int:
         "bits": args.bits,
         "head_bits": 16,
         "out_scales": True,
-        "codebook": args.codebook,
+        "codebook": args.codebook.lower(),
         "version": "0.1.0",
     }
     (args.out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
