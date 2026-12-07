@@ -10,7 +10,7 @@ const att_rows = @import("cuda_batch_state.zig").att_rows;
 /// head_local's rows on one GPU: the draft head's lanes (<= 16) times its ids; a split head needs a pass's rows.
 pub const head_rows_one: usize = 32;
 
-/// head_local's rows, the lane's K-slice reduce, expert slots, the widest shared expert, a training pass's rows, EXL3 scratch.
+/// head_local rows, lane K-slice reduce, expert slots, widest shared expert, kept rows, EXL3 scratch.
 pub const Sizes = struct { head_rows: usize = head_rows_one, lane_reduce: bool = true, slots: usize = wt.slots, shared: usize = wt.moe_w, keep_rows: usize = 0, exl3: bool = false };
 
 /// hc_part's rows of (low + 4) floats: hc_sk slices below 64 rows, <= 8 below 256, one beyond; hc_sk of each kept row.

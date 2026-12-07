@@ -121,13 +121,7 @@ fn geometry(text: std.json.ObjectMap) ?[]const u8 {
 pub const Mode = enum { affine, modelopt, tfq3, exl3 };
 
 fn exl3Mismatch(text: std.json.ObjectMap, quant: std.json.ObjectMap) ?[]const u8 {
-    if (!holds(quant.get("quant_method") orelse return "quantization_config.quant_method", .{ .word = "exl3" })) return "quantization_config.quant_method";
-    if (given(quant, "codebook")) |cb| {
-        if (!holds(cb, .{ .word = "mul1" }) and !holds(cb, .{ .word = "mcg" }) and !holds(cb, .{ .word = "3inst" })) {
-            return "quantization_config.codebook";
-        }
-    }
-    return geometry(text);
+    return @import("cuda_exl3.zig").mismatch(quant) orelse geometry(text);
 }
 
 fn tfq3Mismatch(text: std.json.ObjectMap, quant: ?std.json.ObjectMap) ?[]const u8 {

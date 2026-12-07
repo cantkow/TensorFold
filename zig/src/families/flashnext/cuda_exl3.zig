@@ -1,4 +1,4 @@
-//! Flash Next EXL3 routed experts on CUDA: mul1/mcg/3inst trellis routed experts (1..8 bits, half-bits for mul1), rest BF16/MXFP8.
+//! Flash Next EXL3 routed experts on CUDA: mul1/mcg/3inst trellis experts, BF16/MXFP8 backbone.
 const std = @import("std");
 const core = @import("core");
 const cuda = @import("cuda");
@@ -22,6 +22,21 @@ fn quantBlock(root: std.json.Value) ?std.json.ObjectMap {
     if (root != .object) return null;
     if (root.object.get("quantization_config")) |q| if (q == .object) return q.object;
     if (root.object.get("text_config")) |t| if (t == .object) if (t.object.get("quantization_config")) |q| if (q == .object) return q.object;
+    return null;
+}
+
+/// Validates EXL3 `quantization_config` fields, returning the first failing field name or null.
+pub fn mismatch(quant: std.json.ObjectMap) ?[]const u8 {
+    const qm = quant.get("quant_method") orelse return "quantization_config.quant_method";
+    if (qm != .string or !std.mem.eql(u8, qm.string, "exl3")) return "quantization_config.quant_method";
+    if (quant.get("codebook")) |cb| {
+        if (cb != .null) {
+            if (cb != .string) return "quantization_config.codebook";
+            if (!std.mem.eql(u8, cb.string, "mul1") and !std.mem.eql(u8, cb.string, "mcg") and !std.mem.eql(u8, cb.string, "3inst")) {
+                return "quantization_config.codebook";
+            }
+        }
+    }
     return null;
 }
 
@@ -189,8 +204,7 @@ pub fn loadMixedRank(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.St
     const u_gu: u32 = if (ug != 0 and ug == uu) ug else 0;
     const u_all: u32 = if (u_gu != 0 and u_gu == ud) u_gu else 0;
 
-    // Switch to exact allocations for the ~3.8 MiB of pointer/k2/scale tables so we never
-    // leave a mostly-empty trailing slab per layer (~2.35 GiB saved across 40 layers).
+    // Exact allocs for ~3.8 MiB pointer/k2/scale tables avoids a mostly-empty trailing slab per layer.
     uploader.slab = 0;
 
     const ex_layer: cuda.exl3_experts.Layer = .{
@@ -349,4 +363,20 @@ test "tensorBytes partitions EXL3 expert trellises across ranks and ignores code
     try std.testing.expectEqual(@as(u64, 524288), try tensorBytes("model.language_model.layers.0.mlp.experts.0.gate_proj.trellis", tr, 1, 0, false));
     try std.testing.expectEqual(@as(u64, 262144), try tensorBytes("model.language_model.layers.0.mlp.experts.0.gate_proj.trellis", tr, 2, 0, false));
     try std.testing.expectEqual(@as(u64, 0), try tensorBytes("model.language_model.layers.0.mlp.experts.0.gate_proj.mul1", mk, 1, 0, false));
+}
+
+test "mismatch accepts mul1/mcg/3inst EXL3 configs and refuses unknown codebooks" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var q: std.json.ObjectMap = .empty;
+    try std.testing.expectEqualStrings("quantization_config.quant_method", mismatch(q).?);
+    try q.put(a, "quant_method", .{ .string = "exl3" });
+    try std.testing.expect(mismatch(q) == null);
+    for ([_][]const u8{ "mul1", "mcg", "3inst" }) |cb| {
+        try q.put(a, "codebook", .{ .string = cb });
+        try std.testing.expect(mismatch(q) == null);
+    }
+    try q.put(a, "codebook", .{ .string = "bad_cb" });
+    try std.testing.expectEqualStrings("quantization_config.codebook", mismatch(q).?);
 }
