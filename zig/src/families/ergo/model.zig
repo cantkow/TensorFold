@@ -1,5 +1,6 @@
 //! Full 64-layer Amazon-FMR/Ergo Metal model supporting single-Mac and 2-Mac TB5 RDMA (TP=2/EP=2).
 const std = @import("std");
+const platform = @import("sys");
 const mtl = @import("metal");
 const pr = @import("../../core/pair.zig");
 const cfg = @import("config.zig");
@@ -15,6 +16,74 @@ pub const TapHook = struct {
     encode: *const fn (*const anyopaque, mtl.ComputeEncoder, usize, mtl.Buffer, mtl.Buffer, u32) void,
 };
 
+/// On-demand 9ms single-simdgroup zero-DRAM GPU clock-hold thread for 2-Mac RDMA seams (0% GPU when idle).
+const GpuHold = struct {
+    gpa: std.mem.Allocator,
+    q: mtl.Queue,
+    buf: mtl.Buffer,
+    pipe: mtl.Pipeline,
+    until_ticks: std.atomic.Value(u64) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn start(gpa: std.mem.Allocator, device: mtl.Device, pipe: mtl.Pipeline) ?*GpuHold {
+        const q = device.queue() catch return null;
+        const buf = device.buffer(64, mtl.ResourceOptions.shared) catch {
+            q.deinit();
+            return null;
+        };
+        const h = gpa.create(GpuHold) catch {
+            buf.deinit();
+            q.deinit();
+            return null;
+        };
+        h.* = .{ .gpa = gpa, .q = q, .buf = buf, .pipe = pipe };
+        h.thread = std.Thread.spawn(.{}, run, .{h}) catch {
+            buf.deinit();
+            q.deinit();
+            gpa.destroy(h);
+            return null;
+        };
+        return h;
+    }
+
+    fn touch(h: *GpuHold, hold_ms: u64) void {
+        const deadline = platform.c.mach_absolute_time() +% hold_ms * 24_000;
+        h.until_ticks.store(deadline, .release);
+    }
+
+    fn run(h: *GpuHold) void {
+        const iters: u32 = 400_000;
+        const idle_ts: platform.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        while (!h.stop.load(.acquire)) {
+            const until = h.until_ticks.load(.acquire);
+            if (until == 0 or @as(i64, @bitCast(platform.c.mach_absolute_time() -% until)) >= 0) {
+                _ = platform.c.nanosleep(&idle_ts, null);
+                continue;
+            }
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            const cb = h.q.commandBuffer();
+            const enc = cb.compute(.serial);
+            enc.setPipeline(h.pipe);
+            enc.setBuffer(h.buf, 0, 0);
+            enc.setValue(iters, 1);
+            enc.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
+            enc.end();
+            cb.commit();
+            cb.wait();
+        }
+    }
+
+    fn deinit(h: *GpuHold) void {
+        h.stop.store(true, .release);
+        if (h.thread) |t| t.join();
+        h.buf.deinit();
+        h.q.deinit();
+        h.gpa.destroy(h);
+    }
+};
+
 pub const Model = struct {
     gpa: std.mem.Allocator,
     device: mtl.Device,
@@ -26,6 +95,7 @@ pub const Model = struct {
     kv: gpu.KvCache,
     scratch: gpu.Scratch,
     pair: ?*pr.Pair,
+    gpu_hold: ?*GpuHold = null,
     world: u32,
     rank: u32,
     bytes: u64 = 0,
@@ -62,18 +132,27 @@ pub const Model = struct {
             for (layers[0..loaded]) |*l| l.deinit();
             gpa.free(layers);
         }
+        var fast_mask: u32 = 0;
         var total_bytes: u64 = vocab.bytes();
         for (0..c.num_hidden_layers) |li| {
             layers[li] = try wt.loadLayer(gpa, device, &ck, &c, li, world, rank);
             ck.releaseTouched();
             loaded += 1;
             total_bytes += layers[li].bytes();
+            switch (layers[li].routed) {
+                .exl3 => |x| {
+                    if (x.up_fast != .none) fast_mask |= @as(u32, 1) << @intCast(@backingInt(x.up_fast) - 1);
+                    if (x.dn_fast != .none) fast_mask |= @as(u32, 1) << @intCast(@backingInt(x.dn_fast) - 1);
+                },
+                else => {},
+            }
             if ((li + 1) % 16 == 0 or li + 1 == c.num_hidden_layers) {
                 std.log.info("ergo rank {d}/{d}: loaded {d}/{d} layers ({d:.1} GiB)", .{
                     rank, world, li + 1, c.num_hidden_layers, @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0 * 1024.0),
                 });
             }
         }
+        K.prepareExl3Fast(device, fast_mask);
 
         var kv = try gpu.KvCache.init(device, &c, world, rank, slots, context);
         errdefer kv.deinit();
@@ -81,6 +160,8 @@ pub const Model = struct {
 
         var scratch = try gpu.Scratch.init(device, &c, world, rank, gpu.prompt_rows);
         errdefer scratch.deinit();
+
+        const gpu_hold: ?*GpuHold = if (pair != null) GpuHold.start(gpa, device, K.gpu_hold) else null;
 
         return .{
             .gpa = gpa,
@@ -93,6 +174,7 @@ pub const Model = struct {
             .kv = kv,
             .scratch = scratch,
             .pair = pair,
+            .gpu_hold = gpu_hold,
             .world = world,
             .rank = rank,
             .bytes = total_bytes,
@@ -100,6 +182,7 @@ pub const Model = struct {
     }
 
     pub fn deinit(m: *Model) void {
+        if (m.gpu_hold) |h| h.deinit();
         m.scratch.deinit();
         m.kv.deinit();
         for (m.layers) |*l| l.deinit();
@@ -212,6 +295,8 @@ pub const Model = struct {
 
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
+        if (m.gpu_hold) |h| h.touch(200);
+        defer if (m.gpu_hold) |h| h.touch(200);
         const rname: []const u8 = if (is_prefill) "ergo_prefill" else if (rows == 1) "ergo_decode_1" else if (rows <= 8) "ergo_decode_draft" else "ergo_decode_batch";
         m.queue.roundBegin(rname);
         defer m.queue.roundEnd();

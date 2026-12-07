@@ -18,7 +18,11 @@ pub const Exl3FastSet = struct {
         if (s.prefill) |p| p.deinit();
     }
 };
-const fast_names = [_][]const u8{ "mul1_10", "mcg_8", "mul1_8", "mul1_7", "mcg_6", "mul1_6" };
+const fast_names = [_][]const u8{
+    "mul1_4",  "mul1_5",  "mul1_6",  "mul1_7",  "mul1_8",  "mul1_9",  "mul1_10",
+    "mul1_11", "mul1_12", "mul1_13", "mul1_14", "mul1_15", "mul1_16", "mcg_4",
+    "mcg_6",   "mcg_8",   "mcg_10",  "mcg_12",  "mcg_14",  "mcg_16",
+};
 
 pub const EmbedArgs = extern struct { rows: u32, hidden: u32, embed_f32: u32, eps: f32 };
 pub const QkArgs = extern struct {
@@ -123,6 +127,8 @@ pub const Kernels = struct {
     exl3_up_relu2_down_rot: mtl.Pipeline,
     exl3_mul1_grouped: mtl.Pipeline,
     exl3_fast: [fast_names.len]Exl3FastSet,
+    fast_lib: ?mtl.Library = null,
+    gpu_hold: mtl.Pipeline,
     q8_linear_2c: mtl.Pipeline,
     q8_linear_hi: mtl.Pipeline,
     q8_gemm: mtl.Pipeline,
@@ -140,7 +146,7 @@ pub const Kernels = struct {
         const prefill_lib = mtl.Library.fromSource(device, sources.ergo_attn_prefill, mtl.CompileOptions.mlx()) catch null;
         defer if (prefill_lib) |lib| lib.deinit();
         const fast_lib = try mtl.Library.fromSource(device, sources.ergo_fast_quant, mtl.CompileOptions.mlx());
-        defer fast_lib.deinit();
+        errdefer fast_lib.deinit();
 
         const embed_norm = try mtl.Pipeline.init(device, core_lib, "ergo_embed_norm", false);
         errdefer embed_norm.deinit();
@@ -193,6 +199,8 @@ pub const Kernels = struct {
         errdefer exl3_up_relu2_down_rot.deinit();
         const exl3_mul1_grouped = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_mul1_grouped", false);
         errdefer exl3_mul1_grouped.deinit();
+        const gpu_hold = try mtl.Pipeline.init(device, fast_lib, "ergo_gpu_hold", false);
+        errdefer gpu_hold.deinit();
         const q8_linear_2c = try mtl.Pipeline.init(device, fast_lib, "ergo_q8_linear_2c", false);
         errdefer q8_linear_2c.deinit();
         const q8_linear_hi = try mtl.Pipeline.init(device, fast_lib, "ergo_q8_linear_hi", false);
@@ -201,15 +209,7 @@ pub const Kernels = struct {
         errdefer q8_gemm.deinit();
         const q8_gemm_m4 = mtl.Pipeline.init(device, fast_lib, "ergo_q8_gemm_m4", false) catch null;
         errdefer if (q8_gemm_m4) |p| p.deinit();
-        var exl3_fast: [fast_names.len]Exl3FastSet = @splat(.{});
-        errdefer for (&exl3_fast) |*s| s.deinit();
-        inline for (fast_names, 0..) |nm, i| {
-            exl3_fast[i] = .{
-                .m8 = mtl.Pipeline.init(device, fast_lib, "ergo_exl3_" ++ nm ++ "_m8", false) catch null,
-                .m16 = mtl.Pipeline.init(device, fast_lib, "ergo_exl3_" ++ nm ++ "_m16", false) catch null,
-                .prefill = mtl.Pipeline.init(device, fast_lib, "ergo_exl3_" ++ nm ++ "_prefill", false) catch null,
-            };
-        }
+        const exl3_fast: [fast_names.len]Exl3FastSet = @splat(.{});
         const kv_compact = try mtl.Pipeline.init(device, moe_lib, "ergo_kv_compact", false);
         errdefer kv_compact.deinit();
 
@@ -243,6 +243,8 @@ pub const Kernels = struct {
             .exl3_up_relu2_down_rot = exl3_up_relu2_down_rot,
             .exl3_mul1_grouped = exl3_mul1_grouped,
             .exl3_fast = exl3_fast,
+            .fast_lib = fast_lib,
+            .gpu_hold = gpu_hold,
             .q8_linear_2c = q8_linear_2c,
             .q8_linear_hi = q8_linear_hi,
             .q8_gemm = q8_gemm,
@@ -279,12 +281,34 @@ pub const Kernels = struct {
         k.exl3_up_relu2_down_rot.deinit();
         k.exl3_mul1_grouped.deinit();
         for (&k.exl3_fast) |*s| s.deinit();
+        if (k.fast_lib) |lib| lib.deinit();
+        k.gpu_hold.deinit();
         k.q8_linear_2c.deinit();
         k.q8_linear_hi.deinit();
         k.q8_gemm.deinit();
         if (k.q8_gemm_m4) |p| p.deinit();
         k.kv_compact.deinit();
         k.exl3_pipes.deinit();
+    }
+
+    /// Compile only the EXL3 fast bitrate sets present in `mask` (bit i -> Exl3FastKind i+1), then release fast_lib.
+    pub fn prepareExl3Fast(k: *Kernels, device: mtl.Device, mask: u32) void {
+        const lib = k.fast_lib orelse return;
+        defer {
+            lib.deinit();
+            k.fast_lib = null;
+        }
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        inline for (fast_names, 0..) |nm, i| {
+            if ((mask & (@as(u32, 1) << @intCast(i))) != 0 and k.exl3_fast[i].m8 == null) {
+                k.exl3_fast[i] = .{
+                    .m8 = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_m8", false) catch null,
+                    .m16 = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_m16", false) catch null,
+                    .prefill = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_prefill", false) catch null,
+                };
+            }
+        }
     }
 
     pub fn selectExl3Pipe(k: *const Kernels, kind: wt.Exl3FastKind, rows: u32) struct { pipe: mtl.Pipeline, tg: usize, prefill_tiled: bool } {

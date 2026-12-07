@@ -9,37 +9,39 @@ const sr = @import("shard_reader.zig");
 
 pub const Exl3FastKind = enum(u8) {
     none = 0,
-    mul1_10 = 1,
-    mcg_8 = 2,
-    mul1_8 = 3,
-    mul1_7 = 4,
-    mcg_6 = 5,
-    mul1_6 = 6,
+    mul1_4 = 1,
+    mul1_5,
+    mul1_6,
+    mul1_7,
+    mul1_8,
+    mul1_9,
+    mul1_10,
+    mul1_11,
+    mul1_12,
+    mul1_13,
+    mul1_14,
+    mul1_15,
+    mul1_16,
+    mcg_4,
+    mcg_6,
+    mcg_8,
+    mcg_10,
+    mcg_12,
+    mcg_14,
+    mcg_16,
 
     pub fn from(halves: u16, cb: exl3.format.Codebook) Exl3FastKind {
         return switch (cb) {
-            .mul1 => switch (halves) {
-                10 => .mul1_10,
-                8 => .mul1_8,
-                7 => .mul1_7,
-                6 => .mul1_6,
-                else => .none,
-            },
-            .mcg => switch (halves) {
-                8 => .mcg_8,
-                6 => .mcg_6,
-                else => .none,
-            },
+            .mul1 => if (halves >= 4 and halves <= 16) @fromBackingInt(@intCast(1 + (halves - 4))) else .none,
+            .mcg => if (halves >= 4 and halves <= 16 and (halves & 1) == 0) @fromBackingInt(@intCast(14 + ((halves - 4) >> 1))) else .none,
             else => .none,
         };
     }
 };
 
-const align64 = struct {
-    fn of(n: usize) usize {
-        return (n + 63) & ~@as(usize, 63);
-    }
-}.of;
+fn align64(n: usize) usize {
+    return (n + 63) & ~@as(usize, 63);
+}
 
 pub const Exl3Moe = struct {
     up_buf: mtl.Buffer,
