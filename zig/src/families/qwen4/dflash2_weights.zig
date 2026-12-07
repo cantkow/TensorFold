@@ -296,7 +296,7 @@ pub fn Weights(comptime B: type, comptime M: type) type {
             enc.setBuffer(up_mat.sc, 0, 4);
             enc.setBuffer(act, 0, 5);
             enc.setBytes(std.mem.asBytes(&args), 6);
-            enc.dispatchGroups(M.Size.of((@as(usize, n) + 3) / 4, 1, 1), M.Size.of(128, 1, 1));
+            enc.dispatchGroups(M.Size.of((@as(usize, n) + 1) / 2, 1, 1), M.Size.of(64, 1, 1));
             if (barrier) enc.barrier();
         }
 
