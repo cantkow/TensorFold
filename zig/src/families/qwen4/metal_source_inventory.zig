@@ -21,6 +21,7 @@ pub fn generate(a: std.mem.Allocator) ![]const Entry {
         try add(a, &list, try std.fmt.allocPrint(a, "pointwise-{d}", .{@intFromBool(controls)}), try pointwise.source(a, weight, act, @embedFile("../../../kernels/metal/core/hc_pointwise.metal"), controls));
     }
     for (0..3) |i| try add(a, &list, try std.fmt.allocPrint(a, "draw-{d}", .{i}), try @import("metal_draw.zig").source(a, i, @import("../flashnext/replay_glue_source.zig").text));
+    try add(a, &list, "draw-penalty", @import("metal_draw.zig").penalty_source);
     try add(a, &list, "moe", @embedFile("../../../kernels/metal/qwen4/moe.metal"));
     try add(a, &list, "moe_exl3", @embedFile("../../../kernels/metal/qwen4/moe_exl3.metal"));
     try add(a, &list, "dflash2", @embedFile("../../../kernels/metal/qwen4/dflash2.metal"));

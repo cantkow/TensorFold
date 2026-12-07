@@ -118,7 +118,11 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             while (streams > 0) : (streams -= 1) {
                 const rows = @min(@as(usize, 128), streams * 16);
                 const draw = try D.bytes(c.vocab, rows, streams);
-                if (draw > room - cache) {
+                const vis_bytes: u64 = if (comptime has_vision and @hasDecl(P, "visionBytes"))
+                    if (o.vision) |vo| try platform.visionBytes(a, io, o.dir, c.hidden, streams, vo, p) else 0
+                else
+                    0;
+                if (draw +| vis_bytes > room - cache) {
                     if (o.lanes_fixed) {
                         if (@hasDecl(P, "fitHint")) P.fitHint(a, io, o, &c, room, p);
                         return error.Qwen4PathDoesNotFit;
@@ -127,7 +131,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 }
                 const pinned: u64 = if (mode == .host) if (@hasDecl(P, "pinnedRoom")) platform.pinnedRoom(a, io) catch return p.reject("--embedding-residency host: available host memory cannot be measured") else 0 else 0;
                 const shared_pool = if (mode == .host) if (@hasDecl(P, "sharedPool")) try platform.sharedPool() else false else false;
-                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - draw, .config_digest = digest, .embedding_residency = mode, .pinned_budget = pinned, .shared_pool = shared_pool };
+                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - draw - vis_bytes, .config_digest = digest, .embedding_residency = mode, .pinned_budget = pinned, .shared_pool = shared_pool };
                 h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
                     if (err == error.Qwen4PathDoesNotFit) {
                         if (@hasDecl(P, "fitHint")) if (o.lanes_fixed or streams == 1) P.fitHint(a, io, o, &c, room, p);
@@ -187,7 +191,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.core_ready = true;
             var state = e.slots[0].state;
             state.pos = 1;
-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = 16, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .vision = vision_offer, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0 and c.quant.mode == .exl3) "Qwen4 MoE, EXL3 routed weights with bf16 activations" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
+            const draft_src: @FieldType(Api.DraftSources, "drafter") = if (comptime has_dflash) (if (h.dflash != null) .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter.? } else null) else null;
+            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .penalties = @hasDecl(D, "penalize"), .draft_sources = .{ .drafter = draft_src }, .prefill_step = 16, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .vision = vision_offer, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0 and c.quant.mode == .exl3) "Qwen4 MoE, EXL3 routed weights with bf16 activations" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
             h.host.health = .{ .ctx = h, .read = healthy };
             h.host.explain = .{ .ctx = h, .text = explain };
             h.host.cache = if (cache > 0) &h.store else null;

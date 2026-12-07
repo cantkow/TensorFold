@@ -33,6 +33,32 @@ pub const Vision = struct {
     image_share: @FieldType(Api.Vision, "image_share"),
     markers: [3]u32,
 
+    fn readFile(al: std.mem.Allocator, i: std.Io, d: []const u8, name: []const u8) ?[]const u8 {
+        const path = std.fs.path.join(al, &.{ d, name }) catch return null;
+        return std.Io.Dir.cwd().readFileAlloc(i, path, al, .limited(16 << 20)) catch null;
+    }
+
+    fn loadConfig(a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, o: Api.VisionOpen, p: *F.Problem) !struct { c: vl.Config, largest: u32 } {
+        const cfg_json = readFile(a, io, dir, "config.json") orelse return p.reject("--vision: missing config.json");
+        const c = (vl.Config.parse(a, cfg_json, readFile(a, io, dir, "preprocessor_config.json"), readFile(a, io, dir, "processor_config.json")) catch {
+            return p.reject("--vision: unsupported vision_config or processor config");
+        }) orelse return p.reject("--vision: checkpoint has no vision_config");
+        if (c.out_hidden != hidden) return p.reject("--vision: vision out_hidden_size does not match model hidden_size");
+        const largest: u32 = @intCast(@min(@as(u64, o.image_tokens), c.max_pixels / (@as(u64, c.factor()) * c.factor())));
+        if (largest == 0) return p.reject("--vision: image token budget too small");
+        return .{ .c = c, .largest = largest };
+    }
+
+    pub fn planBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, slot_count: usize, o: Api.VisionOpen, p: *F.Problem) !u64 {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const parsed = try loadConfig(a, io, dir, hidden, o, p);
+        const tower_bytes = try tf.qwen_vl_tower.tower.planBytes(a, parsed.c, parsed.largest);
+        const row_bytes = try std.math.mul(usize, try std.math.mul(usize, slot_count, o.image_tokens), hidden * 2);
+        return try std.math.add(usize, tower_bytes, row_bytes);
+    }
+
     pub fn open(
         gpa: std.mem.Allocator,
         io: std.Io,
@@ -46,23 +72,12 @@ pub const Vision = struct {
     ) !*Vision {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const a = arena.allocator();
-        const read = struct {
-            fn f(al: std.mem.Allocator, i: std.Io, d: []const u8, name: []const u8) ?[]const u8 {
-                const path = std.fs.path.join(al, &.{ d, name }) catch return null;
-                return std.Io.Dir.cwd().readFileAlloc(i, path, al, .limited(16 << 20)) catch null;
-            }
-        }.f;
-        const cfg_json = read(a, io, dir, "config.json") orelse return p.reject("--vision: missing config.json");
-        const c = (vl.Config.parse(a, cfg_json, read(a, io, dir, "preprocessor_config.json"), read(a, io, dir, "processor_config.json")) catch {
-            return p.reject("--vision: unsupported vision_config or processor config");
-        }) orelse return p.reject("--vision: checkpoint has no vision_config");
-        if (c.out_hidden != hidden) return p.reject("--vision: vision out_hidden_size does not match model hidden_size");
+        const parsed = try loadConfig(arena.allocator(), io, dir, hidden, o, p);
+        const c = parsed.c;
+        const largest = parsed.largest;
 
         const v = try gpa.create(Vision);
         errdefer gpa.destroy(v);
-        const largest: u32 = @intCast(@min(@as(u64, o.image_tokens), c.max_pixels / (@as(u64, c.factor()) * c.factor())));
-        if (largest == 0) return p.reject("--vision: image token budget too small");
         const prefixes = [_][]const u8{ "model.visual.", tf.qwen_vl_tower.weights.prefix };
         const tower = try Tower.loadWithPrefixes(gpa, io, device, dir, c, largest, device, &prefixes);
         errdefer tower.deinit();

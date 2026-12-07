@@ -45,6 +45,9 @@ const P = struct {
     pub fn drawer(p: *Self, a: std.mem.Allocator, vocab: usize, rows: usize, streams: usize) !Drawer {
         return Drawer.load(a, &p.storage, vocab, rows, streams);
     }
+    pub fn visionBytes(_: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, slots: usize, vo: Api.VisionOpen, prob: *F.Problem) !u64 {
+        return Vision.planBytes(a, io, dir, hidden, slots, vo, prob);
+    }
     pub fn openVision(p: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, slots: usize, vo: Api.VisionOpen, prob: *F.Problem) !*Vision {
         return Vision.open(a, io, p.storage.device, p.storage.queue, dir, hidden, slots, vo, prob);
     }

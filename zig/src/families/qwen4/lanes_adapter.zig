@@ -22,6 +22,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         key: [32]u8,
         mtp_attached: bool = false,
         vision: ?VisionHook = null,
+        pens: L.penalty_rows.Entries = .{},
         pub fn init(a: std.mem.Allocator, e: *E, d: *D) !Self {
             const lanes = try a.alloc(Lane, e.o.streams);
             @memset(lanes, .{});
@@ -31,6 +32,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             return .{ .a = a, .e = e, .d = d, .lanes = lanes, .key = h.finalResult() };
         }
         pub fn deinitDrained(l: *Self) void {
+            l.pens.deinit(l.a);
             l.a.free(l.lanes);
             l.* = undefined;
         }
@@ -38,7 +40,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.rows), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
         }
         pub fn backend(l: *Self) be.Backend {
-            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features } };
+            return .{ .ptr = l, .penalties = @hasDecl(D, "penalize"), .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features } };
         }
         /// The one tap a drafter may read: the final hyper-connection streams, past the last layer.
         pub fn finalTap(l: *const Self) u32 {
@@ -221,11 +223,16 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             var problem: cfg.Problem = .{};
             if (pos != lane.slot.?.state.pos + 1) return error.Qwen4DrawPosition;
             const handle = try l.allocateHandle(lane);
+            if (comptime @hasDecl(D, "penalize")) {
+                l.pens.clear();
+                try l.pens.stageOne(l.a, s, lane.slot.?.state.pos, value, 0);
+            }
             const Draw = struct {
                 l: *Self,
                 lane: *Lane,
                 position: u64,
                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                    if (comptime @hasDecl(D, "penalize")) if (c.l.pens.len() > 0) try c.l.d.penalize(x, &c.l.pens);
                     try c.l.d.draw(x, c.l.outputOffset(c.lane), &.{c.position}, c.lane.stream.?.sampling, &.{});
                 }
             };
@@ -276,10 +283,19 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 segments[i] = .{ .state = &lane.slot.?.state, .tokens = tokens[count..][0..n] };
                 count += n;
             }
+            if (comptime @hasDecl(D, "penalize")) {
+                l.pens.clear();
+                var pen_off: usize = 0;
+                for (windows) |w| {
+                    try l.pens.stageWindow(l.a, w, w.tokens, pen_off);
+                    pen_off += w.rows();
+                }
+            }
             const Draw = struct {
                 l: *Self,
                 windows: []const be.Window,
                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                    if (comptime @hasDecl(D, "penalize")) if (c.l.pens.len() > 0) try c.l.d.penalize(x, &c.l.pens);
                     var off: usize = 0;
                     for (c.windows) |w| {
                         try c.l.d.draw(try x.subRows(off, w.rows()), off * 4, w.positions, w.stream.sampling, w.masks);
