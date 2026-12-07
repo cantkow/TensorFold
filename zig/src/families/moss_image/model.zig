@@ -5,6 +5,7 @@ const cfg = @import("config.zig");
 const host = @import("host.zig");
 const wts = @import("weights.zig");
 const ks = @import("kernels.zig");
+const lora_mod = @import("metal_lora.zig");
 const Ref = @import("../../core/qwen_vl/weights.zig").Ref;
 
 const H = cfg.hidden;
@@ -81,6 +82,8 @@ pub const Model = struct {
     rows: usize,
     columns: usize,
     scratch: mtl.Buffer,
+    /// Bytes `scratch` holds; a smaller picture's views fit inside it.
+    capacity: usize,
     // bf16 rows: the stream, a norm's output, q k v, the heads side by side, a projection's output
     x: Ref,
     xn: Ref,
@@ -105,6 +108,10 @@ pub const Model = struct {
     mods: Ref,
     /// The timestep `mods` holds, if any.
     timestep: ?f32 = null,
+    /// Runtime LoRA overlays (metal_lora.zig), created on first non-empty request; null runs weights alone.
+    lora: ?*lora_mod.Bank = null,
+    targets: std.StringHashMapUnmanaged(lora_mod.Target) = .empty,
+    names: std.heap.ArenaAllocator = undefined,
 
     /// The transformer of folder `dir`, with scratch for prompts of up to `max_text` rows and a width x height image.
     pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const u8, max_text: usize, width: usize, height: usize) !*Model {
@@ -119,7 +126,7 @@ pub const Model = struct {
         }
         const t = try gpa.create(Model);
         errdefer gpa.destroy(t);
-        t.* = .{ .gpa = gpa, .device = device, .queue = undefined, .k = undefined, .w = undefined, .max_text = max_text, .image = image, .rows = g.rows, .columns = g.columns, .scratch = undefined, .x = undefined, .xn = undefined, .qr = undefined, .kr = undefined, .vr = undefined, .att = undefined, .y = undefined, .ug = undefined, .s = undefined, .q = undefined, .k_ = undefined, .v = undefined, .sums = undefined, .lat = undefined, .vel = undefined, .ctx = undefined, .mods = undefined };
+        t.* = .{ .gpa = gpa, .device = device, .queue = undefined, .k = undefined, .w = undefined, .max_text = max_text, .image = image, .rows = g.rows, .columns = g.columns, .scratch = undefined, .capacity = scratch_bytes, .x = undefined, .xn = undefined, .qr = undefined, .kr = undefined, .vr = undefined, .att = undefined, .y = undefined, .ug = undefined, .s = undefined, .q = undefined, .k_ = undefined, .v = undefined, .sums = undefined, .lat = undefined, .vel = undefined, .ctx = undefined, .mods = undefined };
         t.queue = try device.queue();
         errdefer t.queue.deinit();
         t.k = try ks.Kernels.load(gpa, device);
@@ -127,16 +134,109 @@ pub const Model = struct {
         t.w = try wts.load(gpa, io, device, dir);
         errdefer t.w.deinit();
         t.scratch = try device.buffer(scratch_bytes, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        errdefer t.scratch.deinit();
+        t.place(plan);
+        t.names = .init(gpa);
+        errdefer t.names.deinit();
+        try t.mapTargets();
+        return t;
+    }
+
+    fn target(t: *Model, name: []const u8, w: Ref, bias_ref: ?Ref, n: usize, k: usize) !void {
+        const a = t.names.allocator();
+        var buf: [112]u8 = undefined;
+        const stored = try t.w.ck.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}));
+        if (stored.dtype != .bf16 or stored.rank != 2 or stored.shape[0] != n or stored.shape[1] != k) return error.UnexpectedTensor;
+        const dots = try a.dupe(u8, name);
+        const v: lora_mod.Target = .{ .module = dots, .w = w, .bias = bias_ref, .n = n, .k = k, .bytes = stored.host(u8) };
+        try t.targets.put(a, dots, v);
+        const under = try a.dupe(u8, name);
+        std.mem.replaceScalar(u8, under, '.', '_');
+        try t.targets.put(a, under, v);
+    }
+
+    fn mapTargets(t: *Model) !void {
+        var buf: [96]u8 = undefined;
+        for (t.w.blocks, 0..) |b, i| {
+            const ps = .{ .{ "q", b.q, H, H }, .{ "k", b.k, H, H }, .{ "v", b.v, H, H }, .{ "o", b.o, H, H }, .{ "ffn_up_gate", b.up_gate, 2 * F, H }, .{ "ffn_down", b.down, H, F } };
+            inline for (ps) |p| try t.target(try std.fmt.bufPrint(&buf, "layers.{d}.proj.{s}", .{ i, p[0] }), p[1], null, p[2], p[3]);
+        }
+        for (t.w.text, 0..) |b, i| {
+            const ps = .{ .{ "qkv", b.qkv, b.qkv_b, 3 * H, H }, .{ "proj", b.proj, b.proj_b, H, H }, .{ "ffn_up", b.up, b.up_b, F, H }, .{ "ffn_gate", b.gate, b.gate_b, F, H }, .{ "ffn_down", b.down, b.down_b, H, F } };
+            inline for (ps) |p| try t.target(try std.fmt.bufPrint(&buf, "text_embedder.blocks.{d}.{s}", .{ i, p[0] }), p[1], p[2], p[3], p[4]);
+        }
+        try t.target("text_embedder.proj", t.w.text_in, t.w.text_in_b, H, cfg.context);
+        try t.target("video_embedder", t.w.video_in, t.w.video_in_b, H, cfg.channels);
+        try t.target("final_linear_video", t.w.final_out, null, cfg.channels, H);
+    }
+
+    /// The LoRAs (adapter names and scales) every later forward runs; empty runs the base weights alone.
+    pub fn useLoras(t: *Model, io: std.Io, dir: []const u8, picks: []const lora_mod.Pick) !void {
+        if (t.lora == null) {
+            if (picks.len == 0) return;
+            t.lora = try lora_mod.Bank.init(t.gpa, io, t.device, dir, &t.targets);
+        }
+        try t.lora.?.select(picks, &t.targets);
+    }
+
+    fn hasLora(t: *const Model, w: Ref) bool {
+        const b = t.lora orelse return false;
+        return b.uses(w) != null;
+    }
+
+    fn linear(t: *const Model, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, M: usize, N: usize, K: usize) void {
+        if (t.lora) |b| if (b.uses(w)) |list| {
+            const s = b.sumsRef();
+            t.k.linearSums(e, x, w, s, M, N, K);
+            b.add(&t.k, e, list, x, s, M, N, K);
+            t.k.roundBf16(e, s, y, M, N);
+            return;
+        };
+        t.k.linear(e, x, w, y, M, N, K);
+    }
+
+    fn linearBias(t: *const Model, e: mtl.ComputeEncoder, x: Ref, w: Ref, bias_ref: Ref, y: Ref, M: usize, N: usize, K: usize) void {
+        if (t.lora) |b| if (b.uses(w)) |list| {
+            const s = b.sumsRef();
+            t.k.linearSums(e, x, w, s, M, N, K);
+            b.add(&t.k, e, list, x, s, M, N, K);
+            ks.bias(e, t.k.get("mi_bias"), s, bias_ref, y, M, N);
+            return;
+        };
+        t.k.linearBias(e, x, w, bias_ref, t.sums, y, M, N, K);
+    }
+
+    /// Scratch for a width x height image from now on: the buffer kept, zeroed as a new one is, when the image fits.
+    pub fn resize(t: *Model, width: usize, height: usize) !void {
+        const g = try cfg.grid(width, height);
+        const image = try Scratch.mul(g.rows, g.columns);
+        const plan = try Scratch.of(t.max_text, image);
+        const need = try plan.bytes();
+        if (need > t.capacity) {
+            const grown = try t.device.buffer(need, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+            t.scratch.deinit();
+            t.scratch = grown;
+            t.capacity = need;
+        } else @memset(t.scratch.contents()[0..need], 0);
+        t.image = image;
+        t.rows = g.rows;
+        t.columns = g.columns;
+        t.timestep = null;
+        t.place(plan);
+    }
+
+    fn place(t: *Model, plan: Scratch) void {
         var at: usize = 0;
         const views = [_]*Ref{ &t.x, &t.xn, &t.qr, &t.kr, &t.vr, &t.att, &t.y, &t.ug, &t.s, &t.q, &t.k_, &t.v, &t.sums, &t.lat, &t.vel, &t.ctx, &t.mods };
         for (views, plan.parts) |view, n| {
             view.* = .{ .buf = t.scratch, .off = at };
             at += std.mem.alignForward(usize, n, 256);
         }
-        return t;
     }
 
     pub fn deinit(t: *Model) void {
+        if (t.lora) |b| b.deinit();
+        t.names.deinit();
         t.scratch.deinit();
         t.w.deinit();
         t.k.deinit();
@@ -171,11 +271,12 @@ pub const Model = struct {
         @memcpy(halves(t.ctx, embeds.len), embeds);
         @memset(halves(t.vec(.ones), H), host.bf16(1.0));
         const started = mtl.clock.seconds();
+        if (t.lora) |b| try b.ensureScratch(T, @max(3 * H, F));
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = t.queue.commandBuffer();
         const e = cb.compute(.serial);
-        t.k.linearBias(e, t.ctx, t.w.text_in, t.w.text_in_b, t.sums, t.x, T, H, cfg.context);
+        t.linearBias(e, t.ctx, t.w.text_in, t.w.text_in_b, t.x, T, H, cfg.context);
         const rope = t.image * half * 4;
         for (t.w.text) |b| t.textBlock(e, b, T, p.cos().at(rope), p.sin(t.image).at(rope));
         _ = try finish(cb, e, started, 0);
@@ -192,14 +293,29 @@ pub const Model = struct {
         const spent = try t.modulate(timestep);
         t.embed(p, latents);
         const N = R + p.rows;
+        if (t.lora) |b| try b.ensureScratch(N, 2 * F);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = t.queue.commandBuffer();
         const e = cb.compute(.serial);
-        t.k.linearBias(e, t.lat, t.w.video_in, t.w.video_in_b, t.sums, t.x, R, H, cfg.channels);
-        for (t.w.blocks, 0..) |b, i| if (skip != i) t.block(e, b, N, p.cos(), p.sin(R));
-        t.norm(e, R, t.w.final_norm, .{ .scale = .scale_out, .shift = .shift_out });
-        t.k.linear(e, t.xn, t.w.final_out, t.vel, R, cfg.channels, H);
+        t.linearBias(e, t.lat, t.w.video_in, t.w.video_in_b, t.x, R, H, cfg.channels);
+        var started_blocks = false;
+        for (t.w.blocks, 0..) |b, i| {
+            if (skip == i) continue;
+            if (!started_blocks) {
+                t.norm(e, N, b.norm1, .{ .scale = .scale_a, .shift = .shift_a });
+                started_blocks = true;
+            } else {
+                t.gateAddNorm(e, N, .gate_f, b.norm1, .{ .scale = .scale_a, .shift = .shift_a });
+            }
+            t.blockBody(e, b, N, p.cos(), p.sin(R));
+        }
+        if (started_blocks) {
+            t.gateAddNorm(e, R, .gate_f, t.w.final_norm, .{ .scale = .scale_out, .shift = .shift_out });
+        } else {
+            t.norm(e, R, t.w.final_norm, .{ .scale = .scale_out, .shift = .shift_out });
+        }
+        t.linear(e, t.xn, t.w.final_out, t.vel, R, cfg.channels, H);
         const timing = try finish(cb, e, started, spent);
         for (velocity, halves(t.vel, velocity.len)) |*o, v| o.* = host.widen(v);
         return timing;
@@ -283,42 +399,58 @@ pub const Model = struct {
         ks.heads(e, t.k.get("mi_qk"), qr, kr, vr, nq, nk, cos, sin, t.q, t.k_, t.v, rows, cfg.heads, stride, cfg.eps);
     }
 
+    /// x += y gated by shared vector `gate`, then RMSNorm + modulation into xn; bit-exact to gateAdd + norm.
+    fn gateAddNorm(t: *const Model, e: mtl.ComputeEncoder, rows: usize, gate: host.Vector, w: Ref, m: ?Modulated) void {
+        const s = if (m) |v| t.vec(v.scale) else t.vec(.ones);
+        const b = if (m) |v| t.vec(v.shift) else t.vec(.ones);
+        ks.gateAddNorm(e, t.k.get("mi_gate_add_norm"), t.x, t.y, t.vec(gate), w, s, b, t.xn, rows, H, cfg.eps, m != null);
+    }
+
     /// s = situ(hidden, gate) of rows `stride` apart.
     fn situ(t: *const Model, e: mtl.ComputeEncoder, hidden: Ref, gate: Ref, rows: usize, stride: usize) void {
-        ks.situ(e, t.k.get("mi_situ"), hidden, gate, t.s, rows, F, stride);
+        ks.situV4(e, t.k.get("mi_situ_v4"), hidden, gate, t.s, rows, F, stride);
     }
 
     /// One joint block over the image and prompt rows (`rows` in all), under the shared modulation.
     fn block(t: *const Model, e: mtl.ComputeEncoder, b: wts.Block, rows: usize, cos: Ref, sin: Ref) void {
         t.norm(e, rows, b.norm1, .{ .scale = .scale_a, .shift = .shift_a });
-        t.k.linear(e, t.xn, b.q, t.qr, rows, H, H);
-        t.k.linear(e, t.xn, b.k, t.kr, rows, H, H);
-        t.k.linear(e, t.xn, b.v, t.vr, rows, H, H);
-        t.heads(e, t.qr, t.kr, t.vr, H, b.q_norm, b.k_norm, cos, sin, rows);
-        t.k.attention(e, t.q, t.k_, t.v, t.att, rows, cfg.heads);
-        t.k.linear(e, t.att, b.o, t.y, rows, H, H);
-        t.gateAdd(e, rows, .gate_a);
-        t.norm(e, rows, b.norm2, .{ .scale = .scale_f, .shift = .shift_f });
-        t.k.linear(e, t.xn, b.up_gate, t.ug, rows, 2 * F, H);
-        t.situ(e, t.ug, t.ug.at(F * 2), rows, 2 * F);
-        t.k.linear(e, t.s, b.down, t.y, rows, H, F);
+        t.blockBody(e, b, rows, cos, sin);
         t.gateAdd(e, rows, .gate_f);
+    }
+
+    /// Joint block body assuming `xn` already holds norm1(x); leaves FFN output in `y` for fused gate_f + next norm1.
+    fn blockBody(t: *const Model, e: mtl.ComputeEncoder, b: wts.Block, rows: usize, cos: Ref, sin: Ref) void {
+        if (t.hasLora(b.q) or t.hasLora(b.k) or t.hasLora(b.v)) {
+            t.linear(e, t.xn, b.q, t.qr, rows, H, H);
+            t.linear(e, t.xn, b.k, t.kr, rows, H, H);
+            t.linear(e, t.xn, b.v, t.vr, rows, H, H);
+            t.heads(e, t.qr, t.kr, t.vr, H, b.q_norm, b.k_norm, cos, sin, rows);
+        } else {
+            t.k.linear(e, t.xn, b.qkv, t.ug, rows, 3 * H, H);
+            t.heads(e, t.ug, t.ug.at(H * 2), t.ug.at(2 * H * 2), 3 * H, b.q_norm, b.k_norm, cos, sin, rows);
+        }
+        t.k.attention(e, t.q, t.k_, t.v, t.att, rows, cfg.heads);
+        t.linear(e, t.att, b.o, t.y, rows, H, H);
+        t.gateAddNorm(e, rows, .gate_a, b.norm2, .{ .scale = .scale_f, .shift = .shift_f });
+        t.linear(e, t.xn, b.up_gate, t.ug, rows, 2 * F, H);
+        t.situ(e, t.ug, t.ug.at(F * 2), rows, 2 * F);
+        t.linear(e, t.s, b.down, t.y, rows, H, F);
     }
 
     /// One refiner block over the prompt's `rows` rows: plain norms and residuals, biased projections.
     fn textBlock(t: *const Model, e: mtl.ComputeEncoder, b: wts.TextBlock, rows: usize, cos: Ref, sin: Ref) void {
         t.norm(e, rows, b.norm1, null);
-        t.k.linearBias(e, t.xn, b.qkv, b.qkv_b, t.sums, t.ug, rows, 3 * H, H);
+        t.linearBias(e, t.xn, b.qkv, b.qkv_b, t.ug, rows, 3 * H, H);
         t.heads(e, t.ug, t.ug.at(H * 2), t.ug.at(2 * H * 2), 3 * H, b.q_norm, b.k_norm, cos, sin, rows);
         t.k.attention(e, t.q, t.k_, t.v, t.att, rows, cfg.heads);
-        t.k.linearBias(e, t.att, b.proj, b.proj_b, t.sums, t.y, rows, H, H);
+        t.linearBias(e, t.att, b.proj, b.proj_b, t.y, rows, H, H);
         t.gateAdd(e, rows, .ones);
         t.norm(e, rows, b.norm2, null);
         const gate = t.ug.at(rows * F * 2);
-        t.k.linearBias(e, t.xn, b.up, b.up_b, t.sums, t.ug, rows, F, H);
-        t.k.linearBias(e, t.xn, b.gate, b.gate_b, t.sums, gate, rows, F, H);
+        t.linearBias(e, t.xn, b.up, b.up_b, t.ug, rows, F, H);
+        t.linearBias(e, t.xn, b.gate, b.gate_b, gate, rows, F, H);
         t.situ(e, t.ug, gate, rows, F);
-        t.k.linearBias(e, t.s, b.down, b.down_b, t.sums, t.y, rows, H, F);
+        t.linearBias(e, t.s, b.down, b.down_b, t.y, rows, H, F);
         t.gateAdd(e, rows, .ones);
     }
 };

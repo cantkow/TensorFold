@@ -7,14 +7,15 @@ const cfg = @import("config.zig");
 const host = @import("host.zig");
 const Ref = @import("../../core/qwen_vl/weights.zig").Ref;
 
-/// A joint block: attention projections, the MLP's (hidden | gate) and its down projection, then the norms.
-pub const Block = struct { q: Ref, k: Ref, v: Ref, o: Ref, up_gate: Ref, down: Ref, norm1: Ref, norm2: Ref, q_norm: Ref, k_norm: Ref };
+/// A joint block: attention projections, fused qkv, the MLP's (hidden | gate) and its down projection, then the norms.
+pub const Block = struct { q: Ref, k: Ref, v: Ref, qkv: Ref, o: Ref, up_gate: Ref, down: Ref, norm1: Ref, norm2: Ref, q_norm: Ref, k_norm: Ref };
 
 /// A prompt refiner block: q, k, v packed in one projection, every projection with a bias, no modulation.
 pub const TextBlock = struct { norm1: Ref, norm2: Ref, q_norm: Ref, k_norm: Ref, qkv: Ref, qkv_b: Ref, proj: Ref, proj_b: Ref, gate: Ref, gate_b: Ref, up: Ref, up_b: Ref, down: Ref, down_b: Ref };
 
 pub const Weights = struct {
     ck: ck.Checkpoint,
+    qkv_buf: mtl.Buffer,
     blocks: [cfg.layers]Block,
     text: [cfg.text_layers]TextBlock,
     text_in: Ref,
@@ -28,6 +29,7 @@ pub const Weights = struct {
     modulation: host.Weights,
 
     pub fn deinit(w: *Weights) void {
+        w.qkv_buf.deinit();
         w.ck.deinit();
     }
 };
@@ -113,6 +115,18 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, dir: []const
     if (w.ck.tensors.count() != read) {
         std.log.err("moss image: the checkpoint has {d} transformer tensors; this family reads {d}", .{ w.ck.tensors.count(), read });
         return error.UnexpectedTensors;
+    }
+    // Pack each joint block's q, k, v into one [3*H, H] bf16 slab so non-LoRA blocks run one fused QKV GEMM.
+    const mat_bytes = h * h * 2;
+    const block_bytes = 3 * mat_bytes;
+    w.qkv_buf = try device.buffer(cfg.layers * block_bytes, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+    const dst = w.qkv_buf.contents();
+    for (&w.blocks, 0..) |*b, i| {
+        const base = i * block_bytes;
+        @memcpy(dst[base..][0..mat_bytes], b.q.addr()[0..mat_bytes]);
+        @memcpy(dst[base + mat_bytes ..][0..mat_bytes], b.k.addr()[0..mat_bytes]);
+        @memcpy(dst[base + 2 * mat_bytes ..][0..mat_bytes], b.v.addr()[0..mat_bytes]);
+        b.qkv = .{ .buf = w.qkv_buf, .off = base };
     }
     return w;
 }
