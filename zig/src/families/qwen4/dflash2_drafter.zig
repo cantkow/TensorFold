@@ -13,10 +13,10 @@ const absorb_rows: usize = 16;
 const head_chunks: u32 = 240;
 
 const kernel_names = [_][:0]const u8{
-    "qwen4_df_tap",  "qwen4_df_norm", "qwen4_df_conv_norm", "qwen4_df_norm16", "qwen4_df_prep",
-    "qwen4_df_conv", "qwen4_df_attn", "qwen4_df_topk_p2",   "qwen4_df_walk",
+    "qwen4_df_tap",  "qwen4_df_norm", "qwen4_df_conv_norm", "qwen4_df_norm16",  "qwen4_df_prep",
+    "qwen4_df_conv", "qwen4_df_attn", "qwen4_df_attn_2h2r", "qwen4_df_topk_p2", "qwen4_df_walk",
 };
-const Kernel = enum { tap, norm, conv_norm, norm16, prep, conv, attn, topk_p2, walk };
+const Kernel = enum { tap, norm, conv_norm, norm16, prep, conv, attn, attn_2h2r, topk_p2, walk };
 
 const fields = [_][]const u8{
     "tap_in", "fcx",  "hctx", "kv",  "resid", "x",  "xc", "dyn", "qkv",
@@ -388,7 +388,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             dispatch(enc, d.pipe(.norm), &.{ d.buf("resid"), d.buf("y"), d.w.layers[0].in_norm, null, d.buf("x") }, 3, NormArgs{ .rows = c.block, .width = h, .eps = c.eps, .add = 0 }, .{ c.block, 1, 1 }, .{ 256, 1, 1 }, true);
             for (0..c.layers) |i| {
                 const Lyr = &d.w.layers[i];
-                d.project(enc, Lyr.attn_conv.proj, c.dynWidth(), h, d.buf("x"), 0, d.buf("dyn"), 0, n, c.dynWidth(), 0, true);
+                d.w.projectQ8(enc, Lyr.attn_conv.proj, c.dynWidth(), h, d.buf("x"), 0, d.buf("dyn"), 0, n, c.dynWidth(), 0, true);
                 const ca: ConvArgs = .{ .rows = c.block, .width = h, .block = c.block, .groups = h / c.group, .side = 0, .taps = c.conv };
                 dispatch(enc, d.pipe(.conv), &.{ d.buf("x"), d.buf("dyn"), Lyr.attn_conv.base, null, d.buf("xc") }, 3, ca, .{ (h + 255) / 256, n, 1 }, .{ 256, 1, 1 }, true);
                 d.w.projectQ8(enc, Lyr.q, qw, h, d.buf("xc"), 0, d.buf("qkv"), 0, n, stride, 0, false);
@@ -410,11 +410,15 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                     .causal = 0,
                     .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dc.head_dim))),
                 };
-                dispatch(enc, d.pipe(.attn), &.{ d.buf("q"), lane.k[i], lane.v[i], null, d.buf("attn") }, 3, aa, .{ c.heads, n, 1 }, .{ 32, 4, 1 }, true);
+                if ((c.block & 1) == 0 and (c.heads & 1) == 0 and c.heads >= 2 * c.kv_heads) {
+                    dispatch(enc, d.pipe(.attn_2h2r), &.{ d.buf("q"), lane.k[i], lane.v[i], null, d.buf("attn") }, 3, aa, .{ c.heads / 2, n / 2, 1 }, .{ 32, 8, 1 }, true);
+                } else {
+                    dispatch(enc, d.pipe(.attn), &.{ d.buf("q"), lane.k[i], lane.v[i], null, d.buf("attn") }, 3, aa, .{ c.heads, n, 1 }, .{ 32, 4, 1 }, true);
+                }
 
                 d.w.projectQ8(enc, Lyr.o, h, qw, d.buf("attn"), 0, d.buf("y"), 0, n, h, 0, true);
                 d.encodeConvNorm(enc, Lyr.attn_conv, Lyr.post_norm);
-                d.project(enc, Lyr.mlp_conv.proj, c.dynWidth(), h, d.buf("x"), 0, d.buf("dyn"), 0, n, c.dynWidth(), 0, true);
+                d.w.projectQ8(enc, Lyr.mlp_conv.proj, c.dynWidth(), h, d.buf("x"), 0, d.buf("dyn"), 0, n, c.dynWidth(), 0, true);
                 dispatch(enc, d.pipe(.conv), &.{ d.buf("x"), d.buf("dyn"), Lyr.mlp_conv.base, null, d.buf("xc") }, 3, ca, .{ (h + 255) / 256, n, 1 }, .{ 256, 1, 1 }, true);
                 d.w.guSiluQ8(enc, Lyr.gate, Lyr.up, c.intermediate, h, d.buf("xc"), d.buf("act"), n, true);
                 d.w.projectQ8(enc, Lyr.down, h, c.intermediate, d.buf("act"), 0, d.buf("y"), 0, n, h, 0, true);
@@ -499,7 +503,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             lane.from = 0;
             lane.end = 0;
             var ms: f64 = std.math.inf(f64);
-            for (0..5) |run| {
+            for (0..12) |run| {
                 const t0 = msNow();
                 try d.prepareBlockInputs(0);
                 try d.e.gpu.begin();
@@ -508,7 +512,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 try d.e.gpu.submit();
                 try d.e.backend.drain();
                 const dt = msNow() - t0;
-                if (run >= 2 and dt < ms) ms = dt;
+                if (run >= 6 and dt < ms) ms = dt;
             }
             lane.from = 0;
             lane.end = 0;

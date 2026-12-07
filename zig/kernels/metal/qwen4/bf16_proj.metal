@@ -52,30 +52,39 @@ inline bfloat q4_bf16_post(float x, uint act_mode, uint streams) {
 
 template <uint ROWS, bool FULL>
 inline void q4_bf16_gemv_chunk(
-    const device bfloat* X, const device bfloat* w0p, const device bfloat* w1p, bool has1,
-    constant Qwen4Bf16Args& a, device bfloat* Y, uint j0, uint lane, uint base, uint active
+    const device bfloat* X, const device bfloat* w, constant Qwen4Bf16Args& a, device bfloat* Y,
+    uint j, uint lane, uint base, uint active
 ) {
-    float a0[ROWS], a1[ROWS];
+    float acc[ROWS];
     #pragma unroll
-    for (uint r = 0u; r < ROWS; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; }
-    for (uint i = 8u * lane; i < a.k; i += 256u) {
-        const float4 w0a = float4(*(const device bfloat4*)(w0p + i)), w0b = float4(*(const device bfloat4*)(w0p + i + 4u));
-        const float4 w1a = float4(*(const device bfloat4*)(w1p + i)), w1b = float4(*(const device bfloat4*)(w1p + i + 4u));
+    for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0f;
+    uint i = 8u * lane;
+    for (; i + 256u < a.k; i += 512u) {
+        const float4 wa0 = float4(*(const device bfloat4*)(w + i)), wb0 = float4(*(const device bfloat4*)(w + i + 4u));
+        const float4 wa1 = float4(*(const device bfloat4*)(w + i + 256u)), wb1 = float4(*(const device bfloat4*)(w + i + 260u));
         #pragma unroll
         for (uint r = 0u; r < ROWS; ++r) {
             const device bfloat* xr = X + ulong(base + (FULL ? r : min(r, active - 1u))) * a.k + i;
-            const float4 x0 = float4(*(const device bfloat4*)xr), x1 = float4(*(const device bfloat4*)(xr + 4u));
-            a0[r] += dot(w0a, x0) + dot(w0b, x1);
-            if (has1) a1[r] += dot(w1a, x0) + dot(w1b, x1);
+            acc[r] += dot(wa0, float4(*(const device bfloat4*)xr)) + dot(wb0, float4(*(const device bfloat4*)(xr + 4u)));
+        }
+        #pragma unroll
+        for (uint r = 0u; r < ROWS; ++r) {
+            const device bfloat* xr = X + ulong(base + (FULL ? r : min(r, active - 1u))) * a.k + i + 256u;
+            acc[r] += dot(wa1, float4(*(const device bfloat4*)xr)) + dot(wb1, float4(*(const device bfloat4*)(xr + 4u)));
+        }
+    }
+    for (; i < a.k; i += 256u) {
+        const float4 wa = float4(*(const device bfloat4*)(w + i)), wb = float4(*(const device bfloat4*)(w + i + 4u));
+        #pragma unroll
+        for (uint r = 0u; r < ROWS; ++r) {
+            const device bfloat* xr = X + ulong(base + (FULL ? r : min(r, active - 1u))) * a.k + i;
+            acc[r] += dot(wa, float4(*(const device bfloat4*)xr)) + dot(wb, float4(*(const device bfloat4*)(xr + 4u)));
         }
     }
     #pragma unroll
     for (uint r = 0u; r < ROWS; ++r) {
-        const float s0 = simd_sum(a0[r]), s1 = simd_sum(a1[r]);
-        if (lane == 0u && r < active) {
-            Y[ulong(base + r) * a.ldy + a.col_off + j0] = q4_bf16_post(s0, a.act_mode, a.streams);
-            if (has1) Y[ulong(base + r) * a.ldy + a.col_off + j0 + 1u] = q4_bf16_post(s1, a.act_mode, a.streams);
-        }
+        const float s = simd_sum(acc[r]);
+        if (lane == 0u && r < active) Y[ulong(base + r) * a.ldy + a.col_off + j] = q4_bf16_post(s, a.act_mode, a.streams);
     }
 }
 
@@ -84,20 +93,18 @@ inline void q4_bf16_gemv_multi(
     const device bfloat* X, const device bfloat* W, device bfloat* Y, constant Qwen4Bf16Args& a,
     uint tg, uint sgs, uint sg, uint lane
 ) {
-    const uint j0 = (tg * sgs + sg) * 2u;
-    if (a.rows == 0u || j0 >= a.n) return;
-    const bool has1 = (j0 + 1u) < a.n;
-    const device bfloat* w0 = W + ulong(j0) * a.k;
-    const device bfloat* w1 = has1 ? (W + ulong(j0 + 1u) * a.k) : w0;
+    const uint j = tg * sgs + sg;
+    if (a.rows == 0u || j >= a.n) return;
+    const device bfloat* w = W + ulong(j) * a.k;
     for (uint base = 0u; base < a.rows; base += ROWS) {
         const uint active = min(ROWS, a.rows - base);
-        if (active == ROWS) q4_bf16_gemv_chunk<ROWS, true>(X, w0, w1, has1, a, Y, j0, lane, base, ROWS);
-        else q4_bf16_gemv_chunk<ROWS, false>(X, w0, w1, has1, a, Y, j0, lane, base, active);
+        if (active == ROWS) q4_bf16_gemv_chunk<ROWS, true>(X, w, a, Y, j, lane, base, ROWS);
+        else q4_bf16_gemv_chunk<ROWS, false>(X, w, a, Y, j, lane, base, active);
     }
 }
 
 #define Q4_BF16_GEMV_KERNEL(NAME, ROWS) \
-[[kernel, max_total_threads_per_threadgroup(256)]] void NAME( \
+[[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
     const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]], device bfloat* Y [[buffer(2)]], \
     constant Qwen4Bf16Args& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], \
     uint sgs [[simdgroups_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], \
@@ -251,7 +258,7 @@ inline void q4_hc_up_mix_chunk(
     }
 }
 
-inline float4 q4_hc_up_row(const bfloat4 (&wa)[4], const bfloat4 (&wb)[4], const device bfloat* xr) {
+inline float4 q4_hc_up_row(const thread bfloat4 (&wa)[4], const thread bfloat4 (&wb)[4], const device bfloat* xr) {
     const float4 x0 = float4(*(const device bfloat4*)xr), x1 = float4(*(const device bfloat4*)(xr + 4u));
     return float4(simd_sum(dot(float4(wa[0]), x0) + dot(float4(wb[0]), x1)), simd_sum(dot(float4(wa[1]), x0) + dot(float4(wb[1]), x1)),
                   simd_sum(dot(float4(wa[2]), x0) + dot(float4(wb[2]), x1)), simd_sum(dot(float4(wa[3]), x0) + dot(float4(wb[3]), x1)));

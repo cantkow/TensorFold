@@ -42,7 +42,7 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_hc_writeback_norm",
             "qwen4_qsa_merge_gated",
         };
-        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 128, 64, 64, 1024, 32, 256, 256, 256, 256, 256 };
+        const min_threads = [_]usize{ 128, 64, 64, 128, 128, 128, 256, 128, 64, 64, 1024, 32, 256, 256, 256, 256, 256 };
         pipes: [names.len]M.Pipeline = undefined,
         count: usize = 0,
 
@@ -117,9 +117,8 @@ pub fn Kernels(comptime M: type) type {
             const use_ksplit = n <= 640 and kdim >= 1024;
             const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else 2;
             const pipe_idx: usize = (if (use_ksplit) @as(usize, 3) else 0) + row_idx;
-            const small_multi = !use_ksplit and rows > 1 and n <= 4096;
-            const tg_threads: usize = if (use_ksplit or rows == 1 or small_multi) 128 else 256;
-            const grid_x: usize = if (use_ksplit) @as(usize, n) else if (rows == 1 or small_multi) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 15) / 16;
+            const tg_threads: usize = if (use_ksplit or rows == 1) 128 else 64;
+            const grid_x: usize = if (use_ksplit) @as(usize, n) else if (rows == 1) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 1) / 2;
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(x_buf, x_off, 0);
             enc.setBuffer(w_buf, 0, 1);

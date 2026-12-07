@@ -26,7 +26,7 @@ pub fn Weights(comptime B: type, comptime M: type) type {
     return struct {
         const Self = @This();
         pub const QMat = struct { wq: Buf, sc: Buf };
-        pub const Conv = struct { base: Buf, proj: Buf };
+        pub const Conv = struct { base: Buf, proj: QMat };
         pub const Layer = struct {
             in_norm: Buf,
             post_norm: Buf,
@@ -106,7 +106,7 @@ pub fn Weights(comptime B: type, comptime M: type) type {
             }
 
             const fc_bf16 = try up(a, b, &staging, model_ck, "fc.weight", &.{ h, c.tapWidth() }, why);
-            const LayerStage = struct { q: Buf, k: Buf, v: Buf, o: Buf, gate: Buf, up: Buf, down: Buf };
+            const LayerStage = struct { q: Buf, k: Buf, v: Buf, o: Buf, gate: Buf, up: Buf, down: Buf, ac_p: Buf, mc_p: Buf };
             var l_stage: [dc.max_layers]LayerStage = undefined;
             var nb: [96]u8 = undefined;
             for (0..c.layers) |i| {
@@ -124,11 +124,11 @@ pub fn Weights(comptime B: type, comptime M: type) type {
                     .down = undefined,
                     .attn_conv = .{
                         .base = try upL(a, b, &w.allocs, model_ck, &nb, i, "attention_conv.base_kernel", &.{ 2, c.conv, h }, why),
-                        .proj = try upL(a, b, &w.allocs, model_ck, &nb, i, "attention_conv.kernel_projection.weight", &.{ dyn, h }, why),
+                        .proj = undefined,
                     },
                     .mlp_conv = .{
                         .base = try upL(a, b, &w.allocs, model_ck, &nb, i, "mlp_conv.base_kernel", &.{ 2, c.conv, h }, why),
-                        .proj = try upL(a, b, &w.allocs, model_ck, &nb, i, "mlp_conv.kernel_projection.weight", &.{ dyn, h }, why),
+                        .proj = undefined,
                     },
                 };
                 l_stage[i] = .{
@@ -139,10 +139,12 @@ pub fn Weights(comptime B: type, comptime M: type) type {
                     .gate = try upL(a, b, &staging, model_ck, &nb, i, "mlp.gate_proj.weight", &.{ ffn, h }, why),
                     .up = try upL(a, b, &staging, model_ck, &nb, i, "mlp.up_proj.weight", &.{ ffn, h }, why),
                     .down = try upL(a, b, &staging, model_ck, &nb, i, "mlp.down_proj.weight", &.{ h, ffn }, why),
+                    .ac_p = try upL(a, b, &staging, model_ck, &nb, i, "attention_conv.kernel_projection.weight", &.{ dyn, h }, why),
+                    .mc_p = try upL(a, b, &staging, model_ck, &nb, i, "mlp_conv.kernel_projection.weight", &.{ dyn, h }, why),
                 };
             }
 
-            // Batch GPU Q8 quantization of drafter layers, fc, and draft-only lm_head in one command buffer.
+            // Batch GPU Q8 quantization of drafter layers, conv projections, fc, and draft-only lm_head.
             try gpu.begin();
             errdefer gpu.discard();
             const enc = try b.commands.?.encoder();
@@ -158,6 +160,8 @@ pub fn Weights(comptime B: type, comptime M: type) type {
                 w.layers[i].gate = try quantizeQ8(a, b, enc, qp8, &w.allocs, s.gate, c.intermediate, c.hidden, why);
                 w.layers[i].up = try quantizeQ8(a, b, enc, qp8, &w.allocs, s.up, c.intermediate, c.hidden, why);
                 w.layers[i].down = try quantizeQ8(a, b, enc, qp8, &w.allocs, s.down, c.hidden, c.intermediate, why);
+                w.layers[i].attn_conv.proj = try quantizeQ8(a, b, enc, qp8, &w.allocs, s.ac_p, c.dynWidth(), c.hidden, why);
+                w.layers[i].mlp_conv.proj = try quantizeQ8(a, b, enc, qp8, &w.allocs, s.mc_p, c.dynWidth(), c.hidden, why);
             }
             enc.barrier();
             try gpu.submit();
@@ -204,11 +208,10 @@ pub fn Weights(comptime B: type, comptime M: type) type {
             enc.setBytes(std.mem.asBytes(&args), 4);
             if (use_ks) {
                 enc.dispatchGroups(M.Size.of(n, 1, 1), M.Size.of(128, 1, 1));
+            } else if (rows == 1) {
+                enc.dispatchGroups(M.Size.of((@as(usize, n) + 7) / 8, 1, 1), M.Size.of(128, 1, 1));
             } else {
-                const small = rows == 1 or n <= 4096;
-                const tg: usize = if (small) 128 else 256;
-                const gx: usize = if (small) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 15) / 16;
-                enc.dispatchGroups(M.Size.of(gx, 1, 1), M.Size.of(tg, 1, 1));
+                enc.dispatchGroups(M.Size.of((@as(usize, n) + 1) / 2, 1, 1), M.Size.of(64, 1, 1));
             }
             if (barrier) enc.barrier();
         }
@@ -236,7 +239,7 @@ pub fn Weights(comptime B: type, comptime M: type) type {
             enc.setBuffer(up_mat.sc, 0, 4);
             enc.setBuffer(act, 0, 5);
             enc.setBytes(std.mem.asBytes(&args), 6);
-            enc.dispatchGroups(M.Size.of((@as(usize, n) + 7) / 8, 1, 1), M.Size.of(256, 1, 1));
+            enc.dispatchGroups(M.Size.of((@as(usize, n) + 3) / 4, 1, 1), M.Size.of(128, 1, 1));
             if (barrier) enc.barrier();
         }
 
