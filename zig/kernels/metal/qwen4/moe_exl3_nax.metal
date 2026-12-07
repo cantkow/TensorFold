@@ -38,74 +38,38 @@ struct Qwen4Exl3Bucket {
     uint pad;
 };
 
-inline bool q4_nax_route_better(float v, int id, float best_v, int best_id) {
-    if (best_id < 0) return id >= 0;
-    if (id < 0) return false;
-    if (isnan(v)) return !isnan(best_v) || id < best_id;
-    if (isnan(best_v)) return false;
-    return v > best_v || (v == best_v && id < best_id);
-}
-
-// Groups active (row, slot) pairs by expert id into <=8-row NAX buckets (use_buckets==2 routes directly from logits).
+// Groups active (row, slot) pairs by expert id into <=8-row NAX buckets so shared experts decode once per batch.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_moe_exl3_bucket(
     const device int* picks [[buffer(0)]],
     device Qwen4Exl3Bucket* buckets [[buffer(1)]],
     device uint* bucket_pairs [[buffer(2)]],
     device uint* bucket_count [[buffer(3)]],
     constant Qwen4Exl3NaxArgs& a [[buffer(4)]],
-    const device bfloat* logits [[buffer(5)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+    uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup atomic_uint counts[512];
     threadgroup atomic_uint cursors[512];
-    threadgroup int tg_picks[128];
     const uint ne = min(a.num_experts, 512u);
     const uint pairs = a.rows * a.top_k;
-    const bool from_logits = (a.use_buckets == 2u) && (a.rows <= 8u) && (a.num_experts <= 256u) && (pairs <= 128u);
-    for (uint e = tid; e < ne; e += 256u) atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
-    if (from_logits && sg < a.rows) {
-        const device bfloat* rl = logits + ulong(sg) * a.num_experts;
-        float lv[8];
-        bool alive[8];
-        #pragma unroll
-        for (uint j = 0u; j < 8u; ++j) {
-            const uint idx = lane + j * 32u;
-            alive[j] = idx < a.num_experts;
-            lv[j] = alive[j] ? float(rl[idx]) : -INFINITY;
-        }
-        for (uint k = 0u; k < a.top_k; ++k) {
-            float bv = -INFINITY;
-            int bi = -1;
-            #pragma unroll
-            for (uint j = 0u; j < 8u; ++j) {
-                if (!alive[j]) continue;
-                const int id = int(lane + j * 32u);
-                if (q4_nax_route_better(lv[j], id, bv, bi)) { bv = lv[j]; bi = id; }
-            }
-            #pragma unroll
-            for (ushort off = 16u; off > 0u; off >>= 1) {
-                const float ov = simd_shuffle_xor(bv, off);
-                const int oid = simd_shuffle_xor(bi, off);
-                if (q4_nax_route_better(ov, oid, bv, bi)) { bv = ov; bi = oid; }
-            }
-            if (lane == 0u) tg_picks[sg * a.top_k + k] = bi;
-            if (bi >= 0 && (uint(bi) & 31u) == lane) alive[uint(bi) >> 5] = false;
-        }
+    for (uint e = tid; e < ne; e += 256u) {
+        atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint p = tid; p < pairs; p += 256u) {
-        const int e = from_logits ? tg_picks[p] : picks[p];
-        if (e >= 0 && uint(e) < ne) atomic_fetch_add_explicit(&counts[uint(e)], 1u, memory_order_relaxed);
+        const int e = picks[p];
+        if (e >= 0 && uint(e) < ne) {
+            atomic_fetch_add_explicit(&counts[uint(e)], 1u, memory_order_relaxed);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
-        uint off = 0u, nb = 0u;
+        uint off = 0u;
+        uint nb = 0u;
         for (uint e = 0u; e < ne; ++e) {
             const uint c = atomic_load_explicit(&counts[e], memory_order_relaxed);
             atomic_store_explicit(&cursors[e], off, memory_order_relaxed);
-            uint rem = c, cur = off;
+            uint rem = c;
+            uint cur = off;
             while (rem > 0u) {
                 const uint take = min(rem, 8u);
                 buckets[nb++] = { e, cur, take, 0u };
@@ -118,7 +82,7 @@ inline bool q4_nax_route_better(float v, int id, float best_v, int best_id) {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint p = tid; p < pairs; p += 256u) {
-        const int e = from_logits ? tg_picks[p] : picks[p];
+        const int e = picks[p];
         if (e >= 0 && uint(e) < ne) {
             const uint slot = atomic_fetch_add_explicit(&cursors[uint(e)], 1u, memory_order_relaxed);
             bucket_pairs[slot] = p;

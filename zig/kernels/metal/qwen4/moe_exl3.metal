@@ -350,7 +350,7 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     }
 }
 
-// 1b. Fused rows<=8 top-k router + gate/up input rotation: eliminates serial route dispatch and 1 barrier per layer.
+// 1b. Fused rows=1 top-k router + gate/up input rotation: eliminates the 1-TG route dispatch and 1 barrier per layer.
 [[kernel, max_total_threads_per_threadgroup(64)]] void qwen4_moe_exl3_route_rot_gu_r1(
     const device bfloat* logits [[buffer(0)]],
     const device ushort* x [[buffer(1)]],
@@ -365,21 +365,19 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     uint lane [[thread_index_in_simdgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
-    const uint pair = tg.y;
-    if (pair >= a.rows * a.top_k || a.top_k == 0u || a.top_k > 16u || a.num_experts > 256u || a.num_experts < a.top_k) return;
-    const uint row = pair / a.top_k, slot = pair % a.top_k;
+    const uint slot = tg.y;
+    if (slot >= a.top_k || a.top_k == 0u || a.top_k > 16u || a.num_experts > 256u || a.num_experts < a.top_k) return;
     threadgroup int picked;
     threadgroup int tg_ids[16];
     threadgroup float tg_vals[16];
     if (sg == 0u) {
-        const device bfloat* row_logits = logits + ulong(row) * a.num_experts;
         float lv[8];
         bool alive[8];
         #pragma unroll
         for (uint j = 0u; j < 8u; ++j) {
             const uint idx = lane + j * 32u;
             alive[j] = idx < a.num_experts;
-            lv[j] = alive[j] ? float(row_logits[idx]) : -INFINITY;
+            lv[j] = alive[j] ? float(logits[idx]) : -INFINITY;
         }
         const bool write_route = (tg.x == 0u && slot == 0u);
         const uint rounds = write_route ? a.top_k : (slot + 1u);
@@ -409,8 +407,7 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
                 const float hi = tg_vals[0];
                 float sum = 0.0f;
                 for (uint k = 0u; k < a.top_k; ++k) { tg_vals[k] = precise::exp(tg_vals[k] - hi); sum += tg_vals[k]; }
-                const ulong pb = ulong(row) * a.top_k;
-                for (uint k = 0u; k < a.top_k; ++k) { picks[pb + k] = tg_ids[k]; weights[pb + k] = bfloat(tg_vals[k] / sum); }
+                for (uint k = 0u; k < a.top_k; ++k) { picks[k] = tg_ids[k]; weights[k] = bfloat(tg_vals[k] / sum); }
             }
         }
     }
@@ -419,12 +416,11 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     if (expert_i < 0 || uint(expert_i) >= a.num_experts) return;
     const uint base = tg.x * 128u;
     const device Qwen4Exl3Expert* d = (sg == 0u ? desc_g : desc_u) + uint(expert_i);
-    const device ushort* xr = x + ulong(row) * a.hidden;
-    device half* dst = (sg == 0u ? x_rot_g : x_rot_u) + ulong(pair) * a.hidden;
+    device half* dst = (sg == 0u ? x_rot_g : x_rot_u) + ulong(slot) * a.hidden;
     float v[4];
     for (uint j = 0u; j < 4u; ++j) {
         const uint k = base + lane + 32u * j;
-        v[j] = as_type<float>(uint(xr[k]) << 16) * q4_exl3_scale(d->su, k, d->su_signs);
+        v[j] = as_type<float>(uint(x[k]) << 16) * q4_exl3_scale(d->su, k, d->su_signs);
     }
     q4_exl3_hadamard(v, lane);
     for (uint j = 0u; j < 4u; ++j) dst[base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);

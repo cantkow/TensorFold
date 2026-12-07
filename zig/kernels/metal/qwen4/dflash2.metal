@@ -277,14 +277,21 @@ struct Qwen4DfWalkArgs { uint slots, rank, top, stride, vocab; };
     if (t == 0u) {
       float best = -INFINITY;
       uint bi = 0u;
+      float sc[32];
       for (uint c = 0u; c < a.top; ++c) {
         float pair = 0.0f;
         for (uint k = 0u; k < a.rank / 32u; ++k) pair += part[k][c];
         const float s = float(bfloat(UV[row_off + c] + float(bfloat(pair))));
+        sc[c] = s;
         if (UI[row_off + c] < a.vocab && s > best) { best = s; bi = c; }
+      }
+      float denom = 0.0f;
+      for (uint c = 0u; c < a.top; ++c) {
+        if (UI[row_off + c] < a.vocab) denom += exp(sc[c] - best);
       }
       prev = UI[row_off + bi];
       seq[1u + e] = prev;
+      seq[16u + e] = as_type<uint>(denom > 0.0f ? (1.0f / denom) : 0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }

@@ -43,6 +43,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
         from: u64 = 0,
         end: u64 = 0,
         held: [dc.max_block]u32 = @splat(0),
+        probs: [dc.max_block]f32 = @splat(0),
         held_len: u32 = 0,
     };
     return struct {
@@ -85,16 +86,17 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             if (try estimateBytes(&c, e.slots.len) > budget) return error.Qwen4PathDoesNotFit;
 
             const d = try a.create(Self);
-            errdefer a.destroy(d);
             d.* = .{
                 .a = a,
                 .e = e,
                 .adapter = adapter,
                 .c = c,
-                .mask_embed = try a.alloc(u16, c.hidden),
-                .tmp_embed = try a.alloc(u16, c.hidden),
+                .mask_embed = &.{},
+                .tmp_embed = &.{},
             };
             errdefer d.deinitDrained();
+            d.mask_embed = try a.alloc(u16, c.hidden);
+            d.tmp_embed = try a.alloc(u16, c.hidden);
 
             try e.model.weights.lookup(e.model.embedding, c.mask, d.mask_embed, why);
             d.w = try Weights.load(a, e.backend, &e.gpu, &model_ck, e.model.head.weight, &c, why);
@@ -155,8 +157,8 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             for (d.s[0..d.s_made]) |b| d.e.backend.release(b);
             for (d.pipes[0..d.pipes_made]) |p| p.deinit();
             if (d.w_ready) d.w.deinit(d.a, d.e.backend);
-            d.a.free(d.mask_embed);
-            d.a.free(d.tmp_embed);
+            if (d.mask_embed.len > 0) d.a.free(d.mask_embed);
+            if (d.tmp_embed.len > 0) d.a.free(d.tmp_embed);
             d.a.destroy(d);
         }
 
@@ -173,7 +175,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 r * qw * 2,                                       r * qw * 2,           r * h * 2,
                 r * c.intermediate * 2,                           slots * c.rank * 2,   slots * head_chunks * c.topk * 4,
                 slots * head_chunks * c.topk * 4,                 slots * c.topk * 4,   slots * c.topk * 4,
-                dc.max_block * 4,
+                dc.max_block * 8,
             };
         }
 
@@ -214,6 +216,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             .hold = holdFn,
             .draft_round = draftRoundFn,
             .held = heldFn,
+            .chances = chancesFn,
             .release = releaseFn,
         };
 
@@ -230,7 +233,10 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 .step_ms = d.step_ms,
                 .prior = default_prior[0..d.c.depth()],
                 .fixed_block = true,
-                .plain_guard = true,
+                .plain_guard = false,
+                .chances = true,
+                .slack = d.c.depth(),
+                .copy_first = true,
                 .prefill_warm_last_row = true,
                 .window_costs = d.window_costs[0..d.window_costs_len],
                 .stream_bytes = laneBytes(&d.c),
@@ -256,6 +262,17 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 if (o.len > x.lane.held_len) return error.Qwen4FewerDrafts;
                 @memcpy(o, x.lane.held[0..o.len]);
             }
+        }
+        fn chancesFn(ptr: *anyopaque, s: *L.Stream, out: []f64) !bool {
+            const d = cast(ptr);
+            const x = try d.laneOf(s);
+            if (x.lane.held_len == 0 or out.len > x.lane.held_len) return false;
+            var reach: f64 = 1.0;
+            for (out, x.lane.probs[0..out.len]) |*o, p| {
+                reach *= @as(f64, p);
+                o.* = reach;
+            }
+            return true;
         }
 
         fn dispatch(enc: M.ComputeEncoder, p: M.Pipeline, bufs: []const ?M.Buffer, args_idx: usize, args: anytype, grid: [3]usize, tg: [3]usize, barrier: bool) void {
@@ -418,10 +435,11 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
         }
 
         fn readHeld(d: *const Self, lane: *Lane, depth: u32) !void {
-            const seq = std.mem.bytesAsSlice(u32, d.buf("seq").contents()[0 .. dc.max_block * 4]);
-            for (seq[1..][0..depth], lane.held[0..depth]) |tok, *dst| {
+            const seq = std.mem.bytesAsSlice(u32, d.buf("seq").contents()[0 .. dc.max_block * 8]);
+            for (seq[1..][0..depth], seq[dc.max_block..][0..depth], lane.held[0..depth], lane.probs[0..depth]) |tok, pb, *dst, *pdst| {
                 if (tok >= d.c.vocab) return error.Qwen4DraftNonfinite;
                 dst.* = tok;
+                pdst.* = @bitCast(pb);
             }
             lane.held_len = depth;
         }
@@ -497,7 +515,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
             lane.held_len = 0;
             d.step_ms = ms / @as(f64, @floatFromInt(d.c.depth()));
 
-            // Time warm target forwards (min of 3 runs after warming 1/4/limit) so window_costs is spike-free.
+            // Time warm target forwards back-to-back with distinct tokens so GPU clocks stay at decode P-state.
             const slot = &d.e.slots[0];
             slot.leased = true;
             defer {
@@ -508,24 +526,25 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                 slot.rows_end = 0;
                 slot.taps_end = 0;
             }
-            var toks: [dc.max_block]u32 = @splat(0);
+            var toks: [dc.max_block]u32 = undefined;
+            for (&toks, 0..) |*tk, idx| tk.* = @intCast((idx * 1021 + 17) % d.c.vocab);
             const limit: usize = @min(d.c.block, d.e.plan.rows);
-            for ([_]usize{ 1, @min(4, limit), limit }) |wrows| {
-                try slot.state.reset();
-                try d.e.backend.drain();
+            try slot.state.reset();
+            try d.e.backend.drain();
+            for ([_]usize{ limit, 1, @min(4, limit), limit }) |wrows| {
                 try d.e.forward(&.{.{ .state = &slot.state, .tokens = toks[0..wrows] }}, E.NoDraw{}, &d.problem);
+                try d.e.keep(slot, wrows);
                 try d.e.backend.drain();
             }
             for (1..limit + 1) |rows| {
                 var best: f64 = std.math.inf(f64);
                 for (0..3) |_| {
-                    try slot.state.reset();
-                    try d.e.backend.drain();
                     const t0 = msNow();
                     try d.e.forward(&.{.{ .state = &slot.state, .tokens = toks[0..rows] }}, E.NoDraw{}, &d.problem);
                     try d.e.backend.drain();
                     const dt = msNow() - t0;
                     if (dt < best) best = dt;
+                    try d.e.keep(slot, rows);
                 }
                 d.window_costs[rows - 1] = .{ .width = @intCast(rows), .ms = best };
             }
