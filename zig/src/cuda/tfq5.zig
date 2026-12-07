@@ -106,7 +106,7 @@ pub const PrefillKind = enum { fp16, fp8 };
 
 /// Picks a Split-K factor in `1..8` that saturates SMs for small output-block counts while bounding partials.
 pub fn pickSplitK(n: u32, k: u32, rows: usize) u32 {
-    if (rows > 4 or n < 128 or k < 256) return 1;
+    if (rows == 0 or rows > 4 or n < 128 or k < 256) return 1;
     const nbr: u32 = n >> 7;
     const nbc: u32 = k >> 7;
     const target_blocks: u32 = 128;
@@ -497,6 +497,15 @@ pub fn uploadTables(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, dir: [
 /// Collection of `TFP5` v5 dense shards uploaded to device memory (uniform and `FLAG_PER_ROWBLK_RATE` mixed).
 pub const Tfp5Store = @import("tfq5_store.zig").Tfp5Store;
 
+test "CUDA TFQ5: expert row chunks use actual staging capacity" {
+    var scratch: moe_rt.ActScratch = .{ .ptr = 0, .elements = 4095, .fp32 = false };
+    try std.testing.expectError(error.Tfq5ScratchNotReserved, scratch.rowCapacity(8, 512));
+    scratch.elements = 8191;
+    try std.testing.expectEqual(@as(usize, 1), try scratch.rowCapacity(8, 512));
+    scratch.elements = 8192;
+    try std.testing.expectEqual(@as(usize, 2), try scratch.rowCapacity(8, 512));
+}
+
 test "CUDA TFQ5: DenseWeight.sliceRows Col-TP offsets (uniform and mixed) and Split-K heuristic" {
     const w: DenseWeight = .{
         .words = 0x100000,
@@ -540,4 +549,6 @@ test "CUDA TFQ5: DenseWeight.sliceRows Col-TP offsets (uniform and mixed) and Sp
     try std.testing.expectEqual(@as(u64, 0x601000 + 2 * 8), sm.rowblk_word_offs);
     try std.testing.expectEqual(@as(u32, 4), pickSplitK(4096, 14336, 1));
     try std.testing.expectEqual(@as(u32, 1), pickSplitK(14336, 4096, 8));
+    // tfq6's contract: no rows means no work, not a divide by zero
+    try std.testing.expectEqual(@as(u32, 1), pickSplitK(4096, 14336, 0));
 }

@@ -101,15 +101,8 @@ pub fn hexSha(text: []const u8) bool {
     return true;
 }
 
-/// A branch, tag or sha as one URL path segment: letters, digits, '-', '_' and '.', never "..".
-pub fn revisionOk(text: []const u8) bool {
-    if (text.len == 0 or std.mem.indexOf(u8, text, "..") != null) return false;
-    for (text) |ch| {
-        const ok = std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.';
-        if (!ok) return false;
-    }
-    return true;
-}
+/// The shared branch, tag and SHA component validation used by info and serve.
+pub const revisionOk = @import("checkpoint_config").index.revisionOk;
 
 /// The cached snapshot serving `repo`: refs/main's revision, else the newest snapshot with a config.json.
 pub fn cachedSnapshot(a: Allocator, io: std.Io, hub: []const u8, repo: []const u8) !?[]const u8 {
@@ -123,6 +116,10 @@ pub fn cachedSnapshotRev(a: Allocator, io: std.Io, hub: []const u8, repo: []cons
     const snapshots = try std.fs.path.join(a, &.{ root, "snapshots" });
     if (revision) |requested| {
         if (!revisionOk(requested)) return null;
+        if (hexSha(requested)) {
+            const snapshot = try std.fs.path.join(a, &.{ snapshots, requested });
+            return if (isDir(io, snapshot)) snapshot else null;
+        }
         if (readSmall(a, io, try std.fs.path.join(a, &.{ root, "refs", requested }))) |ref| {
             const rev = std.mem.trim(u8, ref, " \r\n");
             if (hexSha(rev)) {
@@ -149,7 +146,7 @@ pub fn cachedSnapshotRev(a: Allocator, io: std.Io, hub: []const u8, repo: []cons
     while (try it.next(io)) |e| {
         if (e.kind != .directory) continue;
         const snapshot = try std.fs.path.join(a, &.{ snapshots, e.name });
-        if (@import("checkpoint_config").optional(a, io, snapshot) == null) continue;
+        if (!snapshotHasIndex(a, io, snapshot)) continue;
         const st = std.Io.Dir.cwd().statFile(io, snapshot, .{}) catch continue;
         if (newest_mtime == null or st.mtime.nanoseconds > newest_mtime.?.nanoseconds) {
             newest_mtime = st.mtime;
@@ -157,6 +154,17 @@ pub fn cachedSnapshotRev(a: Allocator, io: std.Io, hub: []const u8, repo: []cons
         }
     }
     return newest;
+}
+
+/// A cached snapshot that carries either a token model's config.json or a Diffusers model_index.json.
+fn snapshotHasIndex(a: Allocator, io: std.Io, snapshot: []const u8) bool {
+    for ([_][]const u8{ "config.json", "model_index.json" }) |name| {
+        const path = std.fs.path.join(a, &.{ snapshot, name }) catch continue;
+        defer a.free(path);
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
+        if (stat.kind == .file or stat.kind == .sym_link) return true;
+    }
+    return false;
 }
 
 /// ``owner/name`` shape, without consulting the filesystem.
@@ -297,6 +305,43 @@ pub fn isDir(io: std.Io, path: []const u8) bool {
     return true;
 }
 
+fn trimTrailingSeps(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 0 and std.fs.path.isSep(path[end - 1])) : (end -= 1) {}
+    if (end == 0 and path.len > 0) return path[0..1];
+    if (end == 2 and path.len > 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') return path[0..3];
+    return path[0..end];
+}
+
+/// Ensures `path` and its parents exist, following symlinks to existing directories instead of failing with NotDir.
+pub fn ensureDirPath(io: std.Io, path: []const u8) !void {
+    const trimmed = trimTrailingSeps(path);
+    if (trimmed.len == 0) return error.BadPathName;
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.openDir(io, trimmed, .{})) |opened| {
+        var dir = opened;
+        dir.close(io);
+        return;
+    } else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    }
+    if (std.fs.path.dirname(trimmed)) |parent| {
+        if (parent.len > 0 and !std.mem.eql(u8, parent, trimmed)) try ensureDirPath(io, parent);
+    }
+    cwd.createDir(io, trimmed, .default_dir) catch |e| switch (e) {
+        error.PathAlreadyExists => {
+            var dir = cwd.openDir(io, trimmed, .{}) catch |open_err| switch (open_err) {
+                // Dangling symlinks raise FileNotFound on openDir even after EEXIST from createDir.
+                error.FileNotFound => return error.NotDir,
+                else => return open_err,
+            };
+            dir.close(io);
+        },
+        else => return e,
+    };
+}
+
 fn readSmall(a: Allocator, io: std.Io, path: []const u8) ?[]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)) catch null;
 }
@@ -393,4 +438,87 @@ test "a checkpoint's size counts shards in a folder inside it" {
     var buf: [64]u8 = undefined;
     const dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     try std.testing.expectEqual(@as(u64, 9), try sizeOf(gpa, io, dir));
+}
+
+test "hub revisions: cache lookup rejects invalid revisions and accepts named refs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try tmp.dir.createDirPath(io, "models--Org--Repo/snapshots/" ++ sha);
+    try tmp.dir.createDirPath(io, "models--Org--Repo/refs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models--Org--Repo/refs/release-1.2_3", .data = sha ++ "\n" });
+    for ([_][]const u8{ "", ".", "..", "../x", "a/b", "a\\b", ".hidden", "a..b", "a@b" }) |revision|
+        try std.testing.expect(try cachedSnapshotRev(a, io, root, "Org/Repo", revision) == null);
+    const named = (try cachedSnapshotRev(a, io, root, "Org/Repo", "release-1.2_3")).?;
+    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ root, "models--Org--Repo", "snapshots", sha }), named);
+}
+
+fn checkPinnedSnapshot(present: bool) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    if (present) try tmp.dir.createDirPath(io, "models--Org--Repo/snapshots/" ++ sha_a);
+    try tmp.dir.createDirPath(io, "models--Org--Repo/snapshots/" ++ sha_b);
+    try tmp.dir.writeFile(io, .{ .sub_path = "models--Org--Repo/snapshots/" ++ sha_b ++ "/config.json", .data = "{}" });
+    try tmp.dir.createDirPath(io, "models--Org--Repo/refs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models--Org--Repo/refs/" ++ sha_a, .data = sha_b ++ "\n" });
+    const pinned = try cachedSnapshotRev(a, io, root, "Org/Repo", sha_a);
+    if (present) {
+        try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ root, "models--Org--Repo", "snapshots", sha_a }), pinned.?);
+    } else try std.testing.expect(pinned == null);
+}
+
+test "hub revisions: a full SHA ignores a conflicting cached ref" {
+    try checkPinnedSnapshot(true);
+}
+
+test "hub revisions: a missing full SHA never falls back to another snapshot" {
+    try checkPinnedSnapshot(false);
+}
+
+test "security: ensureDirPath follows symlinked cache and parent directories and rejects non-directories" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const cwd = std.Io.Dir.cwd();
+
+    const blocked_file = try std.fs.path.join(a, &.{ base, "regular_file" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "regular_file", .data = "x" });
+    try std.testing.expectError(error.NotDir, ensureDirPath(io, blocked_file));
+    try std.testing.expectError(error.NotDir, ensureDirPath(io, try std.fs.path.join(a, &.{ blocked_file, "sub" })));
+    try std.testing.expectError(error.BadPathName, ensureDirPath(io, ""));
+
+    if (comptime @import("builtin").os.tag == .windows) return;
+
+    try tmp.dir.createDirPath(io, "real_hub");
+    try tmp.dir.symLink(io, "real_hub", "link_hub", .{ .is_directory = true });
+    try ensureDirPath(io, try std.fs.path.join(a, &.{ base, "link_hub" }));
+    try ensureDirPath(io, try std.fmt.allocPrint(a, "{s}/link_hub/", .{base}));
+
+    try tmp.dir.createDirPath(io, "real_parent");
+    try tmp.dir.symLink(io, "real_parent", "link_parent", .{ .is_directory = true });
+    try ensureDirPath(io, try std.fs.path.join(a, &.{ base, "link_parent/huggingface/hub" }));
+    try cwd.access(io, try std.fs.path.join(a, &.{ base, "real_parent/huggingface/hub" }), .{});
+
+    try tmp.dir.symLink(io, "regular_file", "link_to_file", .{});
+    try std.testing.expectError(error.NotDir, ensureDirPath(io, try std.fs.path.join(a, &.{ base, "link_to_file" })));
+
+    try tmp.dir.symLink(io, "missing_target", "dangling_link", .{ .is_directory = true });
+    try std.testing.expectError(error.NotDir, ensureDirPath(io, try std.fs.path.join(a, &.{ base, "dangling_link" })));
+    try std.testing.expectError(error.NotDir, ensureDirPath(io, try std.fs.path.join(a, &.{ base, "dangling_link/sub" })));
 }

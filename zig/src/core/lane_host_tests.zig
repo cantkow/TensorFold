@@ -35,6 +35,7 @@ test {
 test {
     _ = @import("lane_activity_test.zig");
     _ = @import("lane_host_flush_test.zig");
+    _ = @import("lane_host_shared_test.zig");
     _ = @import("rows_flush_retain_test.zig");
 }
 
@@ -48,4 +49,8 @@ test {
 test {
     _ = @import("lane_host_scope_test.zig");
     _ = @import("lane_host_scope_read_test.zig");
+}
+
+test {
+    _ = @import("lane_host_backend_why_test.zig");
 }

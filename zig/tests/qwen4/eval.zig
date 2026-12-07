@@ -5,7 +5,6 @@ const tf = @import("tensorfold");
 const F = @import("qwen4").family;
 const calib = @import("calib.zig");
 const parity = @import("parity.zig");
-const mtp_bench = @import("mtp_bench.zig");
 const G = F.metal_gpu.Gpu(M);
 const B = G.Storage;
 const E = F.engine.Engine(G);
@@ -15,7 +14,6 @@ const usage =
     \\usage:
     \\  tf-qwen4-eval logits    <model_dir> <tokens.json> <out_logits.bin>
     \\  tf-qwen4-eval bench     <model_dir> <tokens.json> <decode_steps>
-    \\  tf-qwen4-eval bench-mtp <model_dir> <tokens.json> <decode_steps> [depth] [min_prob]
     \\  tf-qwen4-eval calib     <model_dir> <tokens.json> <out_hessians_dir> [streams]
     \\  tf-qwen4-eval selftest
     \\
@@ -23,12 +21,35 @@ const usage =
 
 const Loader = struct {
     pub fn load(_: @This(), a: std.mem.Allocator, b: *B, c: *const F.Config, p: *F.Problem) !G {
-        return G.load(a, b, c, p, .hf);
+        var g = try G.load(a, b, c, p, .hf);
+        if (std.c.getenv("TF_QWEN4_PROFILE")) |raw| {
+            if (std.fmt.parseInt(u64, std.mem.span(raw), 10)) |n| {
+                if (F.profile.every(n)) |every| g.profile = .{ .every = every };
+            } else |_| {}
+        }
+        return g;
     }
 };
 
-const nowNs = mtp_bench.nowNs;
-const bf16Argmax = mtp_bench.bf16Argmax;
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn bf16Argmax(bytes: []const u8, vocab: usize) u32 {
+    var best_i: usize = 0;
+    var best_v: f32 = -std.math.inf(f32);
+    for (0..vocab) |i| {
+        const w = std.mem.readInt(u16, bytes[2 * i ..][0..2], .little);
+        const v: f32 = @bitCast(@as(u32, w) << 16);
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    return @intCast(best_i);
+}
 
 fn readTokens(a: std.mem.Allocator, io: std.Io, path: []const u8) ![]u32 {
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
@@ -143,7 +164,7 @@ fn runBench(a: std.mem.Allocator, io: std.Io, dir: []const u8, tok_path: []const
     const c = &s.engine.c;
     const gib = @as(f64, @floatFromInt(s.engine.plan.weights)) / @as(f64, 1 << 30);
     std.debug.print("model: moe={} layers={d} hidden={d} experts={d} topk={d} quant={s} weights={d:.2} GiB\n", .{
-        c.is_moe, c.layers, c.hidden, c.num_experts, c.num_experts_per_tok, @tagName(c.quant.mode), gib,
+        c.experts > 0, c.layers, c.hidden, c.experts, c.top_k, @tagName(c.quant.mode), gib,
     });
     const slot = try s.engine.lease();
     defer s.engine.release(slot) catch {};
@@ -185,6 +206,7 @@ fn runBench(a: std.mem.Allocator, io: std.Io, dir: []const u8, tok_path: []const
         try s.engine.keep(slot, 1);
     }
     const dec_ms = @as(f64, @floatFromInt(nowNs() - t_dec0)) / 1e6;
+    if (s.engine.gpu.profile) |*q| q.report();
     std.debug.print("prefill: {d} tokens in {d:.2} ms ({d:.2} tok/s)\n", .{
         tokens.len, pre_ms, @as(f64, @floatFromInt(tokens.len)) * 1e3 / @max(pre_ms, 1e-6),
     });
@@ -282,8 +304,8 @@ fn buildSyntheticCheckpoint(a: std.mem.Allocator, io: std.Io, dir: []const u8, e
         \\  "linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,
         \\  "mamba_ssm_dtype":"float32","hc_count":2,"hc_lowrank":64,"indexer_n_heads":1,"indexer_kv_heads":1,
         \\  "indexer_head_dim":128,"indexer_budget":16,"indexer_compress_ratio":4,"output_gate_type":"sigmoid",
-        \\  "layer_types":["linear_attention","full_attention"],"num_experts":4,"num_experts_per_tok":2,
-        \\  "moe_intermediate_size":128,"shared_expert_intermediate_size":128,"router_aux_loss_coef":0.001,
+        \\  "layer_types":["linear_attention","full_attention"],"num_experts":256,"num_experts_per_tok":8,
+        \\  "moe_intermediate_size":512,"shared_expert_intermediate_size":512,"norm_topk_prob":true,"router_aux_loss_coef":0.001,
         \\  "output_router_logits":false,"eos_token_id":0,"tie_word_embeddings":false
         \\}}}}
     , .{qblock});
@@ -294,6 +316,8 @@ fn buildSyntheticCheckpoint(a: std.mem.Allocator, io: std.Io, dir: []const u8, e
     const pre = "model.language_model.";
     const h: usize = 256;
     const w: usize = 512;
+    const ne: usize = 256;
+    const inter: usize = 512;
     try ts.append(a, .{ .name = pre ++ "embed_tokens.weight", .dtype = "BF16", .shape = &.{ 128, h }, .bytes = try syntheticBf16(a, 128 * h, 1, 0.2) });
     try ts.append(a, .{ .name = "lm_head.weight", .dtype = "BF16", .shape = &.{ 128, h }, .bytes = try syntheticBf16(a, 128 * h, 2, 0.2) });
     try ts.append(a, .{ .name = pre ++ "hyper_connection_mixer.hc_norm.weight", .dtype = "BF16", .shape = &.{w}, .bytes = try syntheticBf16(a, w, 3, 0.05) });
@@ -311,39 +335,39 @@ fn buildSyntheticCheckpoint(a: std.mem.Allocator, io: std.Io, dir: []const u8, e
             try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.block_inject_weight", .{hp}), 2, w, seed + hi * 10 + 3);
         }
         if (li == 0) {
-            try addLinear(a, &ts, exl3, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_qkv", .{ls}), 768, h, seed + 30);
-            try addLinear(a, &ts, exl3, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{ls}), 256, h, seed + 31);
+            try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_qkv", .{ls}), 768, h, seed + 30);
+            try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{ls}), 256, h, seed + 31);
             try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_b", .{ls}), 2, h, seed + 32);
             try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_a", .{ls}), 2, h, seed + 33);
-            try addLinear(a, &ts, exl3, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{ls}), h, 256, seed + 34);
+            try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{ls}), h, 256, seed + 34);
             try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.conv1d.weight", .{ls}), .dtype = "BF16", .shape = &.{ 768, 1, 4 }, .bytes = try syntheticBf16(a, 768 * 4, seed + 35, 0.05) });
             try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.A_log", .{ls}), .dtype = "BF16", .shape = &.{2}, .bytes = try syntheticBf16(a, 2, seed + 36, 0.1) });
             try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.dt_bias", .{ls}), .dtype = "BF16", .shape = &.{2}, .bytes = try syntheticBf16(a, 2, seed + 37, 0.1) });
             try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.norm.weight", .{ls}), .dtype = "BF16", .shape = &.{128}, .bytes = try syntheticBf16(a, 128, seed + 38, 0.1) });
         } else {
-            try addLinear(a, &ts, exl3, try std.fmt.allocPrint(a, "{s}.self_attn.q_proj", .{ls}), 1024, h, seed + 40);
-            try addLinear(a, &ts, exl3, try std.fmt.allocPrint(a, "{s}.self_attn.k_proj", .{ls}), 256, h, seed + 41);
-            try addLinear(a, &ts, exl3, try std.fmt.allocPrint(a, "{s}.self_attn.v_proj", .{ls}), 256, h, seed + 42);
-            try addLinear(a, &ts, exl3, try std.fmt.allocPrint(a, "{s}.self_attn.o_proj", .{ls}), h, 512, seed + 43);
+            try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.self_attn.q_proj", .{ls}), 1024, h, seed + 40);
+            try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.self_attn.k_proj", .{ls}), 256, h, seed + 41);
+            try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.self_attn.v_proj", .{ls}), 256, h, seed + 42);
+            try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.self_attn.o_proj", .{ls}), h, 512, seed + 43);
             try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.self_attn.indexer.index_qk_proj", .{ls}), 256, h, seed + 44);
             try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.q_norm.weight", .{ls}), .dtype = "BF16", .shape = &.{256}, .bytes = try syntheticBf16(a, 256, seed + 45, 0.05) });
             try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.k_norm.weight", .{ls}), .dtype = "BF16", .shape = &.{256}, .bytes = try syntheticBf16(a, 256, seed + 46, 0.05) });
             try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.indexer.q_layernorm.weight", .{ls}), .dtype = "BF16", .shape = &.{128}, .bytes = try syntheticBf16(a, 128, seed + 47, 0.05) });
             try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.indexer.k_layernorm.weight", .{ls}), .dtype = "BF16", .shape = &.{128}, .bytes = try syntheticBf16(a, 128, seed + 48, 0.05) });
         }
-        try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.mlp.gate", .{ls}), 4, h, seed + 50);
+        try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.mlp.gate", .{ls}), ne, h, seed + 50);
         try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert_gate", .{ls}), 1, h, seed + 51);
-        try addLinear(a, &ts, exl3, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.gate_proj", .{ls}), 128, h, seed + 52);
-        try addLinear(a, &ts, exl3, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.up_proj", .{ls}), 128, h, seed + 53);
-        try addLinear(a, &ts, exl3, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.down_proj", .{ls}), h, 128, seed + 54);
+        try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.gate_proj", .{ls}), inter, h, seed + 52);
+        try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.up_proj", .{ls}), inter, h, seed + 53);
+        try addLinear(a, &ts, false, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.down_proj", .{ls}), h, inter, seed + 54);
         if (!exl3) {
-            try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.gate_up_proj", .{ls}), .dtype = "BF16", .shape = &.{ 4, 256, h }, .bytes = try syntheticBf16(a, 4 * 256 * h, seed + 60, 0.05) });
-            try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.down_proj", .{ls}), .dtype = "BF16", .shape = &.{ 4, h, 128 }, .bytes = try syntheticBf16(a, 4 * h * 128, seed + 61, 0.05) });
+            try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.gate_up_proj", .{ls}), .dtype = "BF16", .shape = &.{ ne, 2 * inter, h }, .bytes = try syntheticBf16(a, ne * 2 * inter * h, seed + 60, 0.05) });
+            try ts.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.down_proj", .{ls}), .dtype = "BF16", .shape = &.{ ne, h, inter }, .bytes = try syntheticBf16(a, ne * h * inter, seed + 61, 0.05) });
         } else {
-            for (0..4) |ei| {
-                try addExl3Linear(a, &ts, try std.fmt.allocPrint(a, "{s}.mlp.experts.{d}.gate_proj", .{ ls, ei }), 128, h, seed + 70 + ei * 3);
-                try addExl3Linear(a, &ts, try std.fmt.allocPrint(a, "{s}.mlp.experts.{d}.up_proj", .{ ls, ei }), 128, h, seed + 71 + ei * 3);
-                try addExl3Linear(a, &ts, try std.fmt.allocPrint(a, "{s}.mlp.experts.{d}.down_proj", .{ ls, ei }), h, 128, seed + 72 + ei * 3);
+            for (0..ne) |ei| {
+                try addExl3Linear(a, &ts, try std.fmt.allocPrint(a, "{s}.mlp.experts.{d}.gate_proj", .{ ls, ei }), inter, h, seed + 70 + ei * 3);
+                try addExl3Linear(a, &ts, try std.fmt.allocPrint(a, "{s}.mlp.experts.{d}.up_proj", .{ ls, ei }), inter, h, seed + 71 + ei * 3);
+                try addExl3Linear(a, &ts, try std.fmt.allocPrint(a, "{s}.mlp.experts.{d}.down_proj", .{ ls, ei }), h, inter, seed + 72 + ei * 3);
             }
         }
     }
@@ -542,12 +566,10 @@ fn verifySyntheticModel(a: std.mem.Allocator, io: std.Io, exl3: bool) !void {
     std.debug.print("selftest[qwen4_moe-{s}]: vocab={d} max_mag={d:.4} chunk_vs_step_diff={d:.6}\n", .{ label, vocab, max_mag, max_diff });
     if (max_mag == 0.0 or max_diff > 0.05) return error.SyntheticModelParityFailed;
 }
-
 fn failUsage(err: anyerror) anyerror {
     std.debug.print("{s}", .{usage});
     return err;
 }
-
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) return failUsage(error.InvalidArgs);
@@ -565,22 +587,11 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, args[1], "bench")) {
         if (args.len != 5) return failUsage(error.InvalidArgs);
-        const steps = try std.fmt.parseInt(usize, args[4], 10);
-        return runBench(init.gpa, init.io, args[2], args[3], steps);
-    }
-    if (std.mem.eql(u8, args[1], "bench-mtp")) {
-        if (args.len < 5 or args.len > 7) return failUsage(error.InvalidArgs);
-        const steps = try std.fmt.parseInt(usize, args[4], 10);
-        const depth = if (args.len >= 6) try std.fmt.parseInt(usize, args[5], 10) else 4;
-        const min_p = if (args.len == 7) try std.fmt.parseFloat(f32, args[6]) else 0.30;
-        const tokens = try readTokens(init.gpa, init.io, args[3]);
-        defer init.gpa.free(tokens);
-        return mtp_bench.run(init.gpa, init.io, args[2], tokens, steps, depth, min_p, Session);
+        return runBench(init.gpa, init.io, args[2], args[3], try std.fmt.parseInt(usize, args[4], 10));
     }
     if (std.mem.eql(u8, args[1], "calib")) {
         if (args.len < 5 or args.len > 6) return failUsage(error.InvalidArgs);
-        const streams = if (args.len == 6) try std.fmt.parseInt(usize, args[5], 10) else 8;
-        return calib.run(init.gpa, init.io, args[2], args[3], args[4], streams, Session);
+        return calib.run(init.gpa, init.io, args[2], args[3], args[4], if (args.len == 6) try std.fmt.parseInt(usize, args[5], 10) else 8, Session);
     }
     return failUsage(error.UnknownMode);
 }

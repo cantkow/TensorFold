@@ -2,6 +2,7 @@
 test {
     _ = @import("hub.zig");
     _ = @import("models.zig");
+    _ = @import("resident.zig");
     _ = @import("catalog.zig");
     _ = @import("info.zig");
     _ = @import("info_hexagon.zig");
@@ -25,5 +26,6 @@ test {
     _ = @import("tfq3_boundary_test.zig");
     _ = @import("pull_conversion_test.zig");
     _ = @import("exl3_quant.zig");
+    _ = @import("setup_agents.zig");
     _ = @import("cli.zig");
 }

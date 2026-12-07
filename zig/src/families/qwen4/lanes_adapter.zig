@@ -4,32 +4,18 @@ const cfg = @import("config.zig");
 pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
     const be = L.backend;
     const B = E.Storage;
-    const has_mtp = E.Gpu.kind == .metal and @hasDecl(B, "Metal");
-    const MtpHead = if (has_mtp) @import("mtp_metal.zig").Head(B.Metal) else struct {
-        pub const LaneBuf = struct {};
-    };
     return struct {
         const Self = @This();
         pub const Stream = L.Stream;
         pub const Snap = @import("snapshot.zig").Snapshot(B);
-        pub const Lane = struct {
-            stream: ?*L.Stream = null,
-            slot: ?*E.Slot = null,
-            filled: usize = 0,
-            handle: u64 = 0,
-            value: ?u32 = null,
-            mtp: ?MtpHead.LaneBuf = null,
-        };
+        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null };
         a: std.mem.Allocator,
         e: *E,
         d: *D,
         lanes: []Lane,
         next_handle: u64 = 1,
         key: [32]u8,
-        mtp: ?MtpHead = null,
-        mtp_depth: u32 = 0,
-        mtp_conf: f32 = 0.25,
-        mtp_catch: ?B.Buffer = null,
+        mtp_attached: bool = false,
         pub fn init(a: std.mem.Allocator, e: *E, d: *D) !Self {
             const lanes = try a.alloc(Lane, e.o.streams);
             @memset(lanes, .{});
@@ -38,79 +24,34 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             h.update(e.config_text);
             return .{ .a = a, .e = e, .d = d, .lanes = lanes, .key = h.finalResult() };
         }
-        pub fn enableMtp(l: *Self, depth: u32, conf: f32) !bool {
-            if (comptime !has_mtp) return false;
-            if (depth == 0 or l.e.c.mtp_layers == 0) return false;
-            var head = (try MtpHead.tryLoad(l.a, l.e.backend, &l.e.reader, &l.e.c, l.e.o.capacity, l.e.plan.rows)) orelse return false;
-            errdefer head.deinitDrained();
-            const catch_buf = try l.e.backend.allocate(l.e.o.window * l.e.c.wide() * 2);
-            errdefer l.e.backend.release(catch_buf);
-            var allocated: usize = 0;
-            errdefer for (l.lanes[0..allocated]) |*lane| if (lane.mtp) |*lb| {
-                head.freeLane(lb);
-                lane.mtp = null;
-            };
-            for (l.lanes) |*lane| {
-                lane.mtp = try head.allocLane();
-                allocated += 1;
-            }
-            l.mtp = head;
-            l.mtp_depth = @min(depth, @as(u32, @intCast(l.e.o.window - 1)));
-            l.mtp_conf = conf;
-            l.mtp_catch = catch_buf;
-            l.e.hidden_capture = head.mtp_in;
-            return true;
-        }
         pub fn deinitDrained(l: *Self) void {
-            if (comptime has_mtp) {
-                l.e.hidden_capture = null;
-                if (l.mtp) |*head| {
-                    for (l.lanes) |*lane| if (lane.mtp) |*lb| {
-                        head.freeLane(lb);
-                        lane.mtp = null;
-                    };
-                    if (l.mtp_catch) |cb| l.e.backend.release(cb);
-                    l.mtp_catch = null;
-                    head.deinitDrained();
-                    l.mtp = null;
-                }
-            }
             l.a.free(l.lanes);
             l.* = undefined;
         }
         pub fn facts(l: *const Self) L.Model {
-            const has = l.mtp != null and l.mtp_depth > 0;
-            return .{
-                .exact_width = @intCast(l.e.o.window),
-                .mtp = has,
-                .speculate = has,
-                .speculate_early = false,
-                .drafts = if (has) l.mtp_depth else 0,
-                .draft_probabilities = has,
-                .hidden_rows = true,
-                .batch_rows = @intCast(l.e.plan.rows),
-                .max_streams = @intCast(l.lanes.len),
-                .streams_exact = true,
-                .copy_drafts = true,
-            };
+            return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.rows), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
         }
         pub fn backend(l: *Self) be.Backend {
-            return .{ .ptr = l, .vtable = &.{
-                .prefill = prefill,
-                .prefill_step = step,
-                .cancel_prefill = cancelPrefill,
-                .first = first,
-                .first_masked = firstMasked,
-                .queue = queue,
-                .read = read,
-                .verify = verify,
-                .keep = keep,
-                .draft = draft,
-                .held = if (has_mtp) held else null,
-                .probabilities = if (has_mtp) probabilities else null,
-                .release = release,
-                .reports_fill = true,
-            } };
+            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features } };
+        }
+        /// The one tap a drafter may read: the final hyper-connection streams, past the last layer.
+        pub fn finalTap(l: *const Self) u32 {
+            return @intCast(l.e.c.layers);
+        }
+        fn prepareFeatures(p: *anyopaque, taps: []const u32) !void {
+            const l = self(p);
+            if (taps.len != 1 or taps[0] != l.finalTap()) return error.Qwen4FeatureTaps;
+            try l.e.keepFeatures();
+        }
+        /// Rows [start, start + count) must still be in the slot's ring; Qwen4's drafter reads them from the slot.
+        fn features(p: *anyopaque, s: *L.Stream, taps: []const u32, start: u64, count: u32) !be.Features {
+            const l = self(p);
+            if (taps.len != 1 or taps[0] != l.finalTap()) return error.Qwen4FeatureTaps;
+            if (count == 0) return error.Qwen4FeatureRows;
+            const slot = (try l.find(s)).slot.?;
+            _ = try l.e.featureRow(slot, @intCast(start));
+            _ = try l.e.featureRow(slot, @intCast(start + count - 1));
+            return .{ .buffer = 0, .rows = count, .row_bytes = @intCast(l.e.c.wide() * 2), .space = .device, .dtype = .bf16 };
         }
         fn self(p: *anyopaque) *Self {
             return @ptrCast(@alignCast(p));
@@ -130,11 +71,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             for (s.prompt()) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
             for (l.lanes) |*lane| if (lane.stream == null) {
                 const slot = try l.e.lease();
-                const saved_mtp = lane.mtp;
-                lane.* = .{ .stream = s, .slot = slot, .mtp = saved_mtp };
-                if (comptime has_mtp) {
-                    if (l.mtp) |*head| if (lane.mtp) |*lb| try head.resetLane(lb);
-                }
+                lane.* = .{ .stream = s, .slot = slot };
                 if (s.reuse.saved) |ptr| {
                     const snap: *Snap = @ptrCast(@alignCast(ptr));
                     l.restore(lane, snap) catch |err| {
@@ -147,6 +84,11 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 }
                 lane.filled = slot.state.pos;
                 s.cached = @intCast(lane.filled);
+                // Target snapshots carry no MTP rows; this reply uses the same target's plain decoder.
+                if (l.mtp_attached and s.drafts and s.cached > 0) {
+                    s.drafts = false;
+                    std.log.info("Qwen4: MTP state is not cached; decoding this resumed reply without drafts (cached={d})", .{s.cached});
+                }
                 s.fill_at.store(@intCast(lane.filled), .release);
                 return lane;
             };
@@ -166,12 +108,6 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             try snap.restoreWithLogits(&slot.state, l.key, l.last(lane));
             try l.e.gpu.submit();
             slot.has_logits = true;
-            if (comptime has_mtp) {
-                if (lane.mtp) |*lb| {
-                    lb.valid = false;
-                    lb.held_n = 0;
-                }
-            }
         }
         fn prefill(p: *anyopaque, s: *L.Stream) !void {
             while (!try step(p, s, 0)) {}
@@ -195,31 +131,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 break;
             };
             var problem: cfg.Problem = .{};
-            const n = end - lane.filled;
             try l.e.forward(&.{.{ .state = &lane.slot.?.state, .tokens = s.prompt()[lane.filled..end] }}, E.NoDraw{}, &problem);
-            try l.e.keep(lane.slot.?, n);
-            if (comptime has_mtp) {
-                if (l.mtp) |*head| if (lane.mtp) |*lb| {
-                    const wide_bytes = l.e.c.wide() * 2;
-                    if (lane.filled == 0) {
-                        if (n > 1) {
-                            try head.stepWithKv(lb.kv, &l.e.gpu, &l.e.model, &l.e.scratch, l.a, &problem, head.mtp_in, 0, s.prompt()[1..end], 0, false, false);
-                        }
-                        try l.e.backend.copy(lb.prev_h, 0, head.mtp_in, (n - 1) * wide_bytes, wide_bytes);
-                        lb.valid = true;
-                        lb.mtp_pos = end - 1;
-                    } else if (lb.valid) {
-                        const cb = l.mtp_catch.?;
-                        try l.e.backend.copy(cb, 0, lb.prev_h, 0, wide_bytes);
-                        if (n > 1) {
-                            try l.e.backend.copy(cb, wide_bytes, head.mtp_in, 0, (n - 1) * wide_bytes);
-                        }
-                        try head.stepWithKv(lb.kv, &l.e.gpu, &l.e.model, &l.e.scratch, l.a, &problem, cb, 0, s.prompt()[lane.filled..end], lane.filled - 1, false, false);
-                        try l.e.backend.copy(lb.prev_h, 0, head.mtp_in, (n - 1) * wide_bytes, wide_bytes);
-                        lb.mtp_pos = end - 1;
-                    }
-                };
-            }
+            try l.e.keep(lane.slot.?, end - lane.filled);
             l.e.backend.drain() catch |err| {
                 l.e.fail();
                 return err;
@@ -324,13 +237,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 if (n > state.layout.capacity - state.pos) return error.Qwen4StateCapacity;
                 if (w.pending >= l.e.c.vocab) return error.TokenOutOfRange;
                 for (w.tokens) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
-                if (w.early) return error.Qwen4NoDraftHead;
-                if (w.held > 0) {
-                    if (comptime !has_mtp) return error.Qwen4NoDraftHead;
-                    if (l.mtp == null or lane.mtp == null or w.held > lane.mtp.?.held_n or w.tokens.len != 0) return error.Qwen4NoDraftHead;
-                }
-                const draft_len = @as(usize, w.held) + w.tokens.len;
-                if (n > l.e.o.window or n > tokens.len - count or w.positions.len != n or result.sampled.len != n or result.drafts.len != draft_len or result.rows.len != 0) return error.Qwen4VerifyShape;
+                if (w.held != 0 or w.early) return error.Qwen4NoDraftHead;
+                if (n > l.e.o.window or n > tokens.len - count or w.positions.len != n or result.sampled.len != n or result.drafts.len != w.tokens.len or result.rows.len != 0) return error.Qwen4VerifyShape;
                 if (w.parents) |parents| {
                     if (parents.len != n) return error.Qwen4VerifyShape;
                     for (parents, 0..) |parent, r| if (parent != @as(i32, @intCast(r)) - 1) return error.Qwen4TreeUnsupported;
@@ -338,10 +246,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 for (w.positions, 0..) |pos, r| if (pos != lane.slot.?.state.pos + r + 1) return error.Qwen4DrawPosition;
                 try @import("draw_inputs.zig").check(l.e.c.vocab, w.positions, w.stream.sampling, w.masks);
                 tokens[count] = w.pending;
-                if (comptime has_mtp) {
-                    if (w.held > 0) @memcpy(tokens[count + 1 ..][0..w.held], lane.mtp.?.held[0..w.held]);
-                }
-                if (w.tokens.len > 0) @memcpy(tokens[count + 1 + w.held ..][0..w.tokens.len], w.tokens);
+                @memcpy(tokens[count + 1 ..][0..w.tokens.len], w.tokens);
                 segments[i] = .{ .state = &lane.slot.?.state, .tokens = tokens[count..][0..n] };
                 count += n;
             }
@@ -360,19 +265,6 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             for (segments[0..windows.len]) |seg| if (seg.state.phase == .verified) try l.e.keep((try l.e.slotOf(seg.state)), seg.state.rows);
             var problem: cfg.Problem = .{};
             try l.e.forward(segments[0..windows.len], Draw{ .l = l, .windows = windows }, &problem);
-            if (comptime has_mtp) {
-                if (l.mtp) |*head| {
-                    const wide_bytes = l.e.c.wide() * 2;
-                    var hoff: usize = 0;
-                    for (windows) |w| {
-                        const lane = try l.find(w.stream);
-                        if (lane.mtp) |*lb| {
-                            try l.e.backend.copy(lb.verify_h, 0, head.mtp_in, hoff * wide_bytes, w.rows() * wide_bytes);
-                        }
-                        hoff += w.rows();
-                    }
-                }
-            }
             var sampled: [128]u32 = undefined;
             l.d.read(0, sampled[0..count]) catch |err| {
                 l.e.fail();
@@ -381,7 +273,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             var off: usize = 0;
             for (windows, out) |w, result| {
                 @memcpy(result.sampled, sampled[off..][0..w.rows()]);
-                @memcpy(result.drafts, tokens[off + 1 ..][0..result.drafts.len]);
+                @memcpy(result.drafts, w.tokens);
                 off += w.rows();
             }
         }
@@ -395,82 +287,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             }
             for (windows, paths) |w, path| try l.e.keep((try l.find(w.stream)).slot.?, path.len);
         }
-        fn draft(p: *anyopaque, requests: []const be.DraftRequest) !void {
-            const l = self(p);
-            if (comptime !has_mtp) {
-                for (requests) |r| if (r.depth != 0 or r.lanes != null or r.early) return error.Qwen4NoDraftHead;
-                return;
-            }
-            const head = &(l.mtp orelse {
-                for (requests) |r| if (r.depth != 0 or r.lanes != null or r.early) return error.Qwen4NoDraftHead;
-                return;
-            });
-            const wide_bytes = l.e.c.wide() * 2;
-            var problem: cfg.Problem = .{};
-            for (requests) |r| {
-                if (r.lanes != null or r.early) return error.Qwen4NoDraftHead;
-                const lane = try l.find(r.stream);
-                const lb = &(lane.mtp orelse return error.Qwen4NoDraftHead);
-                lb.held_n = 0;
-                if (!lb.valid) continue;
-                var seed_tok: u32 = 0;
-                if (r.rows) |rows| {
-                    if (rows.len == 0 or r.follow.len < rows.len) return error.Qwen4VerifyShape;
-                    const acc_drafts = rows.len - 1;
-                    if (acc_drafts > 0) {
-                        try head.stepWithKv(lb.kv, &l.e.gpu, &l.e.model, &l.e.scratch, l.a, &problem, lb.verify_h, 0, r.follow[0..acc_drafts], lb.mtp_pos + 1, false, false);
-                    }
-                    try l.e.backend.copy(lb.prev_h, 0, lb.verify_h, acc_drafts * wide_bytes, wide_bytes);
-                    lb.mtp_pos += rows.len;
-                    seed_tok = r.follow[acc_drafts];
-                } else {
-                    if (r.follow.len > 0) {
-                        seed_tok = r.follow[r.follow.len - 1];
-                    } else if (r.first) |feed| {
-                        seed_tok = switch (feed) {
-                            .value => |v| v,
-                            .handle => |h| try read(p, h),
-                        };
-                    } else return error.Qwen4VerifyShape;
-                }
-                const lim = @min(r.depth, l.mtp_depth);
-                if (lim == 0) continue;
-                const stop_p: f32 = if (r.rows != null) l.mtp_conf else 0.0;
-                var d: u32 = 0;
-                while (d < lim) : (d += 1) {
-                    const tok_arr = [_]u32{if (d == 0) seed_tok else lb.held[d - 1]};
-                    const in_buf = if (d == 0) lb.prev_h else head.mtp_out;
-                    try head.stepWithKv(lb.kv, &l.e.gpu, &l.e.model, &l.e.scratch, l.a, &problem, in_buf, 0, &tok_arr, lb.mtp_pos + d, true, true);
-                    try l.e.backend.drain();
-                    const prop = head.readProposal();
-                    if (prop.prob < stop_p and d > 0) break;
-                    lb.held[d] = prop.token;
-                    lb.held_probs[d] = @floatCast(prop.prob);
-                    lb.held_n = d + 1;
-                    if (prop.prob < stop_p) break;
-                }
-            }
-        }
-        fn held(p: *anyopaque, s: *L.Stream, out: []u32) !void {
-            const l = self(p);
-            const lane = try l.find(s);
-            const lb = lane.mtp orelse return error.Qwen4NoDraftHead;
-            if (out.len > lb.held_n) return error.Qwen4VerifyShape;
-            @memcpy(out, lb.held[0..out.len]);
-        }
-        fn probabilities(p: *anyopaque, s: *L.Stream, out: []f64) !bool {
-            const l = self(p);
-            if (l.mtp == null) return false;
-            const lane = try l.find(s);
-            const lb = lane.mtp orelse return false;
-            if (!lb.valid or lb.held_n == 0) return false;
-            const n = @min(out.len, @as(usize, lb.held_n));
-            @memcpy(out[0..n], lb.held_probs[0..n]);
-            if (n < out.len) {
-                @memset(out[n..], 0.0);
-                s.draft_chances_cut = n;
-            }
-            return true;
+        fn draft(_: *anyopaque, requests: []const be.DraftRequest) !void {
+            for (requests) |r| if (r.depth != 0 or r.lanes != null or r.early) return error.Qwen4NoDraftHead;
         }
         fn release(p: *anyopaque, s: *L.Stream) void {
             const l = self(p);
@@ -478,8 +296,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             l.e.release(lane.slot.?) catch {
                 l.e.fail();
             };
-            const saved_mtp = lane.mtp;
-            lane.* = .{ .mtp = saved_mtp };
+            lane.* = .{};
         }
     };
 }

@@ -23,8 +23,10 @@ pub fn verifyMoeExl3Parity(a: std.mem.Allocator) !void {
 
     var pipes = try Exl3.Pipelines.load(device);
     defer pipes.deinit();
-    var moe = try Moe.Kernels(M).load(device);
-    defer moe.deinit();
+    const route_lib = try M.Library.fromSource(device, F.limits_sources.moe_source, M.CompileOptions.mlx());
+    defer route_lib.deinit();
+    var mix_pipe = try M.Pipeline.init(device, route_lib, "q4_mix", false);
+    defer mix_pipe.deinit();
     var me = try MoeExl3.Kernels(M).load(device);
     defer me.deinit();
     var hc = try Hc.load(a, device, .{ .hidden = 2048, .streams = 4 });
@@ -140,13 +142,13 @@ pub fn verifyMoeExl3Parity(a: std.mem.Allocator) !void {
     const sh_b = try Mk.randBf16(a, rows * h, 88, 0.5);
     defer a.free(sh_b);
     var picks_h: [pairs]u32 = undefined;
-    var weights_h: [pairs]f32 = undefined;
-    var sscales_h: [rows]f32 = undefined;
+    var weights_h: [pairs]u16 = undefined;
+    var sgate_h: [rows]u16 = undefined;
     for (0..rows) |r| {
-        sscales_h[r] = 0.2 + 0.04 * @as(f32, @floatFromInt(r));
+        sgate_h[r] = tf.quant.convert.bf16(-1.0 + 0.15 * @as(f32, @floatFromInt(r)));
         for (0..topk) |s| {
             picks_h[r * topk + s] = @intCast((r * 3 + s * 2) % ne);
-            weights_h[r * topk + s] = 1.0 / @as(f32, @floatFromInt(topk));
+            weights_h[r * topk + s] = tf.quant.convert.bf16(1.0 / @as(f32, @floatFromInt(topk)));
         }
     }
     const x_buf = try storage.upload(x_b);
@@ -157,7 +159,7 @@ pub fn verifyMoeExl3Parity(a: std.mem.Allocator) !void {
     defer storage.release(pk_buf);
     const wt_buf = try storage.upload(std.mem.sliceAsBytes(&weights_h));
     defer storage.release(wt_buf);
-    const ss_buf = try storage.upload(std.mem.sliceAsBytes(&sscales_h));
+    const ss_buf = try storage.upload(std.mem.sliceAsBytes(&sgate_h));
     defer storage.release(ss_buf);
 
     const ref_out = try storage.allocate(rows * h * 2);
@@ -190,8 +192,16 @@ pub fn verifyMoeExl3Parity(a: std.mem.Allocator) !void {
     defer storage.release(sd_buf);
 
     const args: Moe.Args = .{ .rows = rows, .hidden = h, .num_experts = ne, .top_k = topk, .moe_inter = inter, .has_shared = 1 };
+    const mix_args: F.metal_experts.Mix = .{
+        .width = h,
+        .rows = rows,
+        .experts = pairs * h,
+        .weights = pairs,
+        .shared = rows * h,
+        .gate = rows,
+        .out = rows * h,
+    };
     const MeV = MoeExl3.Kernels(M).View;
-    const MV = Moe.Kernels(M).View;
     try commands.begin();
     const enc = try commands.encoder();
     enc.useResource(slab, M.ResourceUsage.read);
@@ -199,7 +209,15 @@ pub fn verifyMoeExl3Parity(a: std.mem.Allocator) !void {
     try Exl3.encodeIndexedRoute32(&pipes, enc, .{ .descriptors = .{ .buffer = du_buf }, .count = ne, .k = h, .n = inter }, .{ .buffer = x_buf }, .{ .buffer = up_o }, .{ .buffer = sc_buf }, .{ .count = pairs, .x_stride = h, .y_stride = inter, .output = .bf16, .routes = .{ .ids = .{ .buffer = pk_buf }, .repeat = topk } });
     try hc.encode(enc, .act, .{ .rows = rows, .width = topk * inter }, &.{ .{ .buffer = gate_o, .len = gate_o.length() }, .{ .buffer = up_o, .len = up_o.length() }, .{ .buffer = act_o, .len = act_o.length() } });
     try Exl3.encodeIndexedRoute32(&pipes, enc, .{ .descriptors = .{ .buffer = dd_buf }, .count = ne, .k = inter, .n = h }, .{ .buffer = act_o }, .{ .buffer = dn_o }, .{ .buffer = sc_buf }, .{ .count = pairs, .x_stride = inter, .y_stride = h, .output = .bf16, .routes = .{ .ids = .{ .buffer = pk_buf }, .repeat = 1 } });
-    moe.encodeCombine(enc, args, MV{ .buffer = dn_o, .len = dn_o.length() }, MV{ .buffer = wt_buf, .len = wt_buf.length() }, MV{ .buffer = sh_buf, .len = sh_buf.length() }, MV{ .buffer = ss_buf, .len = ss_buf.length() }, MV{ .buffer = ref_out, .len = ref_out.length() });
+    enc.setPipeline(mix_pipe);
+    enc.setBuffer(dn_o, 0, 0);
+    enc.setBuffer(wt_buf, 0, 1);
+    enc.setBuffer(sh_buf, 0, 2);
+    enc.setBuffer(ss_buf, 0, 3);
+    enc.setBuffer(ref_out, 0, 4);
+    enc.setBytes(std.mem.asBytes(&mix_args), 5);
+    enc.dispatchThreads(.{ .width = h, .height = rows }, .{ .width = 128 });
+    enc.barrier();
 
     me.encodeRotGuIn(enc, args, MeV{ .buffer = x_buf }, MeV{ .buffer = dg_buf }, MeV{ .buffer = du_buf }, MeV{ .buffer = pk_buf }, MeV{ .buffer = x_rg }, MeV{ .buffer = x_ru });
     me.encodeGuMatmul(enc, args, MeV{ .buffer = x_rg }, MeV{ .buffer = x_ru }, MeV{ .buffer = dg_buf }, MeV{ .buffer = du_buf }, MeV{ .buffer = pk_buf }, MeV{ .buffer = sg_buf }, MeV{ .buffer = su_buf });

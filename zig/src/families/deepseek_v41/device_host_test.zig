@@ -1,5 +1,6 @@
 const std = @import("std");
 test {
+    _ = @import("layer_hash_test.zig");
     _ = @import("staging_owner_test.zig");
     _ = @import("cuda_model.zig");
     _ = @import("serve_cli.zig");
@@ -61,4 +62,5 @@ test "slide admission: DeepSeek refuses before assets or checkpoint access" {
 
 test {
     _ = @import("env_startup_test.zig");
+    _ = @import("carveout_kv_test.zig");
 }

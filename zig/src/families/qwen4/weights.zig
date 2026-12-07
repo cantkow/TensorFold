@@ -17,32 +17,23 @@ pub const Namespace = enum {
     }
 };
 pub const Shape = struct { rank: u8, dims: [3]usize = @splat(1) };
-pub const Role = enum { matrix, norm, conv, scalar_vector, embedding, integer_vector, routed_experts };
-pub const PleSharding = enum { single, shards_dot, shard_under };
+pub const Role = enum { matrix, norm, conv, scalar_vector, embedding, integer_vector, fp8_table, bf16_table, table_scale, expert_stack };
+pub const PackedPle = enum { scaled_fp8, bf16 };
+pub const SharedExpert = enum { safetensors, tfp6 };
 pub const Want = struct { role: Role, shape: Shape, recipe: quant.Recipe = .{} };
-pub const Stats = struct { tensors: usize = 0, matrices: usize = 0 };
-pub const Exl3Header = struct {
-    halves: u16,
-    codebook: u8, // 0=inst3, 1=mcg, 2=mul1
-    suh_packed: bool,
-    has_bias: bool,
-};
-
-pub fn pleSharding(map: st.Header) PleSharding {
-    for (map.keys()) |name| {
-        if (std.mem.endsWith(u8, name, ".ngram_embedding.shards.0.weight")) return .shards_dot;
-        if (std.mem.endsWith(u8, name, ".ngram_embedding.shard_0.weight")) return .shard_under;
-    }
-    return .single;
-}
+pub const Stats = struct { tensors: usize = 0, matrices: usize = 0, packed_ple: PackedPle = .scaled_fp8, shared_expert: SharedExpert = .safetensors };
 
 /// `sink.take(name, want)` receives every required tensor stem. The sink must finish before names are reused.
 pub fn walk(c: *const cfg.Config, ns: Namespace, sink: anytype, p: *cfg.Problem) !void {
-    return walkWith(c, ns, .single, sink, p);
+    return walkPacked(c, ns, .scaled_fp8, sink, p);
+}
+pub fn walkPacked(c: *const cfg.Config, ns: Namespace, packed_ple: PackedPle, sink: anytype, p: *cfg.Problem) !void {
+    return walkLayout(c, ns, packed_ple, .safetensors, sink, p);
 }
 
-pub fn walkWith(c: *const cfg.Config, ns: Namespace, sharding: PleSharding, sink: anytype, p: *cfg.Problem) !void {
-    var w = Walker(@TypeOf(sink)){ .c = c, .sharding = sharding, .sink = sink, .p = p };
+pub fn walkLayout(c: *const cfg.Config, ns: Namespace, packed_ple: PackedPle, shared_expert: SharedExpert, sink: anytype, p: *cfg.Problem) !void {
+    if (shared_expert == .tfp6 and c.experts == 0) return p.reject("TFP6 shared expert requires routed layers");
+    var w = Walker(@TypeOf(sink)){ .c = c, .sink = sink, .p = p, .packed_ple = packed_ple };
     const pre = ns.prefix();
     var b: [256]u8 = undefined;
     try w.matrix(try std.fmt.bufPrint(&b, "{s}embed_tokens", .{pre}), c.vocab, c.hidden, .embedding);
@@ -54,15 +45,10 @@ pub fn walkWith(c: *const cfg.Config, ns: Namespace, sharding: PleSharding, sink
         const layer = try std.fmt.bufPrint(&lb, "{s}layers.{d}", .{ pre, i });
         for ([_][]const u8{ "attn_hyper_connection", "mlp_hyper_connection" }) |part|
             try w.hc(try std.fmt.bufPrint(&b, "{s}.{s}", .{ layer, part }), true);
-        if (c.is_moe) {
-            try w.proj(layer, "mlp.gate", c.num_experts, c.hidden);
-            if (c.shared_intermediate > 0) {
-                try w.proj(layer, "mlp.shared_expert_gate", 1, c.hidden);
-                try w.proj(layer, "mlp.shared_expert.gate_proj", c.shared_intermediate, c.hidden);
-                try w.proj(layer, "mlp.shared_expert.up_proj", c.shared_intermediate, c.hidden);
-                try w.proj(layer, "mlp.shared_expert.down_proj", c.hidden, c.shared_intermediate);
-            }
-            try w.raw(layer, "mlp.experts", .routed_experts, &.{ c.num_experts, c.moe_intermediate, c.hidden });
+        if (c.experts > 0) {
+            try w.proj(layer, "mlp.gate", c.experts, c.hidden);
+            try w.proj(layer, "mlp.shared_expert_gate", 1, c.hidden);
+            if (shared_expert == .safetensors) try w.shared(layer);
         } else {
             try w.proj(layer, "mlp.gate_proj", c.intermediate, c.hidden);
             try w.proj(layer, "mlp.up_proj", c.intermediate, c.hidden);
@@ -80,17 +66,7 @@ pub fn walkWith(c: *const cfg.Config, ns: Namespace, sharding: PleSharding, sink
                 try w.raw(layer, "linear_attn.dt_bias", .scalar_vector, &.{c.value_heads});
                 try w.raw(layer, "linear_attn.norm.weight", .norm, &.{c.value_dim});
             },
-            .indexed_attention => {
-                try w.proj(layer, "self_attn.q_proj", 2 * c.heads * c.head_dim, c.hidden);
-                try w.proj(layer, "self_attn.k_proj", c.kv_heads * c.head_dim, c.hidden);
-                try w.proj(layer, "self_attn.v_proj", c.kv_heads * c.head_dim, c.hidden);
-                try w.proj(layer, "self_attn.o_proj", c.hidden, c.heads * c.head_dim);
-                try w.proj(layer, "self_attn.indexer.index_qk_proj", (c.index_heads + 1) * c.index_dim, c.hidden);
-                for ([_][]const u8{ "self_attn.q_norm.weight", "self_attn.k_norm.weight" }) |name|
-                    try w.raw(layer, name, .norm, &.{c.head_dim});
-                for ([_][]const u8{ "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }) |name|
-                    try w.raw(layer, name, .norm, &.{c.index_dim});
-            },
+            .indexed_attention => try w.indexed(layer),
         }
         if (c.ple[i]) {
             try w.ple(layer);
@@ -98,13 +74,40 @@ pub fn walkWith(c: *const cfg.Config, ns: Namespace, sharding: PleSharding, sink
         }
     }
 }
+/// The MTP head's bare `mtp.` tensors, walked only by the drafter's loader; plain decoding never reads them.
+pub fn walkMtp(c: *const cfg.Config, sink: anytype, p: *cfg.Problem) !void {
+    if (c.experts == 0) return p.reject("mtp");
+    var w = Walker(@TypeOf(sink)){ .c = c, .sink = sink, .p = p, .packed_ple = .scaled_fp8 };
+    try w.proj("mtp", "fc_embedding", c.hidden, c.hidden);
+    try w.proj("mtp", "fc_hidden", c.hidden, c.hidden);
+    try w.raw("mtp", "pre_fc_norm_embedding.weight", .norm, &.{c.hidden});
+    try w.raw("mtp", "pre_fc_norm_hidden.weight", .norm, &.{c.wide()});
+    try w.hc("mtp.hyper_connection_mixer", false);
+    const layer = "mtp.layers.0";
+    try w.hc(layer ++ ".attn_hyper_connection", true);
+    try w.hc(layer ++ ".mlp_hyper_connection", true);
+    try w.indexed(layer);
+    try w.proj(layer, "mlp.gate", c.experts, c.hidden);
+    try w.proj(layer, "mlp.shared_expert_gate", 1, c.hidden);
+    try w.shared(layer);
+    // Fused per-expert stacks: rows [0, I) of gate_up are an expert's gate, [I, 2I) its up projection.
+    try w.raw(layer, "mlp.experts.gate_up_proj", .expert_stack, &.{ c.experts, 2 * c.intermediate, c.hidden });
+    try w.raw(layer, "mlp.experts.down_proj", .expert_stack, &.{ c.experts, c.hidden, c.intermediate });
+}
+/// The MTP head's headers in their stored formats; the first missing or different tensor names itself.
+pub fn admitMtp(a: std.mem.Allocator, c: *const cfg.Config, map: st.Header, p: *cfg.Problem) !void {
+    var sink = HeaderSink{ .a = a, .map = map, .p = p };
+    defer sink.used.deinit(a);
+    defer sink.projections.deinit(a);
+    try walkMtp(c, &sink, p);
+}
 fn Walker(comptime Sink: type) type {
     return struct {
         const W = @This();
         c: *const cfg.Config,
-        sharding: PleSharding,
         sink: Sink,
         p: *cfg.Problem,
+        packed_ple: PackedPle,
         ple_ordinal: usize = 0,
         fn matrix(w: *W, name: []const u8, n: usize, k: usize, role: Role) !void {
             const recipe = try w.c.quant.of(name, w.p);
@@ -119,6 +122,24 @@ fn Walker(comptime Sink: type) type {
             var shape: Shape = .{ .rank = @intCast(dims.len) };
             @memcpy(shape.dims[0..dims.len], dims);
             try w.sink.take(try std.fmt.bufPrint(&b, "{s}.{s}", .{ stem, tail }), Want{ .role = role, .shape = shape });
+        }
+        fn indexed(w: *W, layer: []const u8) !void {
+            const c = w.c;
+            try w.proj(layer, "self_attn.q_proj", 2 * c.heads * c.head_dim, c.hidden);
+            try w.proj(layer, "self_attn.k_proj", c.kv_heads * c.head_dim, c.hidden);
+            try w.proj(layer, "self_attn.v_proj", c.kv_heads * c.head_dim, c.hidden);
+            try w.proj(layer, "self_attn.o_proj", c.hidden, c.heads * c.head_dim);
+            try w.proj(layer, "self_attn.indexer.index_qk_proj", (c.index_heads + 1) * c.index_dim, c.hidden);
+            for ([_][]const u8{ "self_attn.q_norm.weight", "self_attn.k_norm.weight" }) |name|
+                try w.raw(layer, name, .norm, &.{c.head_dim});
+            for ([_][]const u8{ "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }) |name|
+                try w.raw(layer, name, .norm, &.{c.index_dim});
+        }
+        fn shared(w: *W, layer: []const u8) !void {
+            const c = w.c;
+            try w.proj(layer, "mlp.shared_expert.gate_proj", c.intermediate, c.hidden);
+            try w.proj(layer, "mlp.shared_expert.up_proj", c.intermediate, c.hidden);
+            try w.proj(layer, "mlp.shared_expert.down_proj", c.hidden, c.intermediate);
         }
         fn hc(w: *W, stem: []const u8, inject: bool) !void {
             const c = w.c;
@@ -141,21 +162,33 @@ fn Walker(comptime Sink: type) type {
             try w.raw(pre, "ple_embedding.ngram_heads_vocab_sizes", .integer_vector, &.{heads});
             try w.raw(pre, "ple_embedding.ngram_heads_offsets", .integer_vector, &.{heads});
             const rows = try ngram.tableRows(c.ngram_vocab, heads, w.ple_ordinal, c.ngram_divisor);
-            if (w.sharding == .single) {
-                try w.matrix(try std.fmt.bufPrint(&b, "{s}.ple.ple_embedding.ngram_embedding", .{stem}), rows, c.ple_dim / heads, .embedding);
-            } else {
-                const parts = c.ngram_parts;
-                if (parts == 0) return w.p.reject("split_ngram_parts");
-                const base = rows / parts;
-                const extra = rows % parts;
-                const sep: []const u8 = if (w.sharding == .shards_dot) "shards." else "shard_";
-                for (0..parts) |s| {
-                    const srows = base + @intFromBool(s < extra);
-                    try w.matrix(try std.fmt.bufPrint(&b, "{s}.ple.ple_embedding.ngram_embedding.{s}{d}", .{ stem, sep, s }), srows, c.ple_dim / heads, .embedding);
+            if (c.experts > 0) {
+                const shard_rows = try packedShardRows(rows, c.ngram_parts, w.p);
+                const storage: Role = if (w.packed_ple == .bf16) .bf16_table else .fp8_table;
+                for (0..c.ngram_parts) |i| {
+                    var tail: [96]u8 = undefined;
+                    try w.raw(pre, try std.fmt.bufPrint(&tail, "ple_embedding.ngram_embedding.shard_{d}.weight", .{i}), storage, &.{ shard_rows, c.ple_dim / heads });
                 }
+                if (w.packed_ple == .scaled_fp8) try w.raw(pre, "ple_embedding.ngram_embedding.weight_scale", .table_scale, &.{1});
+                return;
             }
+            try w.matrix(try std.fmt.bufPrint(&b, "{s}.ple.ple_embedding.ngram_embedding", .{stem}), rows, c.ple_dim / heads, .embedding);
         }
     };
+}
+
+fn packedShardRows(rows: usize, parts: usize, p: *cfg.Problem) !usize {
+    if (parts == 0 or rows < parts or rows % parts != 0) return p.reject("split_ngram_parts");
+    return rows / parts;
+}
+
+test "packed PLE shard division rejects zero, oversized and uneven partitions" {
+    var p: cfg.Problem = .{};
+    for ([_]usize{ 0, 3, 9 }) |parts| {
+        try std.testing.expectError(error.UnsupportedQwen4, packedShardRows(8, parts, &p));
+        try std.testing.expectEqualStrings("split_ngram_parts", p.name());
+    }
+    try std.testing.expectEqual(@as(usize, 4), try packedShardRows(8, 2, &p));
 }
 
 fn same(e: st.Entry, dtype: st.DType, dims: []const usize) bool {
@@ -167,109 +200,23 @@ fn same(e: st.Entry, dtype: st.DType, dims: []const usize) bool {
     }
     return e.end >= e.begin and e.end - e.begin == bytes;
 }
-/// Validates an EXL3 matrix group (`trellis`, `suh`/`svh` or `su`/`sv`, optional marker and `bias`).
-pub fn exl3Info(name: []const u8, n: usize, k: usize, map: st.Header, p: *cfg.Problem) !Exl3Header {
-    if (k == 0 or n == 0 or k % 128 != 0 or n % 128 != 0) return p.reject(name);
-    var b: [320]u8 = undefined;
-    const t_name = try std.fmt.bufPrint(&b, "{s}.trellis", .{name});
-    const te = map.get(t_name) orelse return p.reject(t_name);
-    if (te.dtype != .i16 or te.rank != 3 or te.shape[0] != k / 16 or te.shape[1] != n / 16 or te.shape[2] % 8 != 0)
-        return p.reject(t_name);
-    const halves_u = te.shape[2] / 8;
-    if (halves_u < 2 or halves_u > 16) return p.reject(t_name);
-    if (!same(te, .i16, &.{ k / 16, n / 16, te.shape[2] })) return p.reject(t_name);
-    const has_mul1 = map.contains(try std.fmt.bufPrint(&b, "{s}.mul1", .{name}));
-    const has_mcg = map.contains(try std.fmt.bufPrint(&b, "{s}.mcg", .{name}));
-    if (has_mul1 and has_mcg) return p.reject(name);
-    const cb: u8 = if (has_mul1) 2 else if (has_mcg) 1 else 0;
-    if ((halves_u & 1) == 1 and (cb != 2 or halves_u > 7)) return p.reject(t_name);
-    if (has_mul1) {
-        const me = map.get(try std.fmt.bufPrint(&b, "{s}.mul1", .{name})).?;
-        if (me.dtype != .i32 or me.end - me.begin != 4) return p.reject(name);
-    } else if (has_mcg) {
-        const me = map.get(try std.fmt.bufPrint(&b, "{s}.mcg", .{name})).?;
-        if (me.dtype != .i32 or me.end - me.begin != 4) return p.reject(name);
-    }
-    const suh_packed = blk: {
-        if (map.get(try std.fmt.bufPrint(&b, "{s}.suh", .{name}))) |suh| {
-            const svh = map.get(try std.fmt.bufPrint(&b, "{s}.svh", .{name})) orelse return p.reject(name);
-            if (!same(suh, .f16, &.{k}) or !same(svh, .f16, &.{n})) return p.reject(name);
-            break :blk false;
-        }
-        const su = map.get(try std.fmt.bufPrint(&b, "{s}.su", .{name})) orelse return p.reject(name);
-        const sv = map.get(try std.fmt.bufPrint(&b, "{s}.sv", .{name})) orelse return p.reject(name);
-        if (!same(su, .i16, &.{k / 16}) or !same(sv, .i16, &.{n / 16})) return p.reject(name);
-        break :blk true;
-    };
-    const has_bias = if (map.get(try std.fmt.bufPrint(&b, "{s}.bias", .{name}))) |be| blk: {
-        if (!same(be, .f16, &.{n})) return p.reject(name);
-        break :blk true;
-    } else false;
-    return .{ .halves = @intCast(halves_u), .codebook = cb, .suh_packed = suh_packed, .has_bias = has_bias };
-}
-
-pub const ExpertLayout = enum { stacked_bf16, stacked_bf16_weight, per_expert_exl3, per_expert_bf16 };
-
-pub fn expertLayout(name: []const u8, map: st.Header) ?ExpertLayout {
-    var b: [320]u8 = undefined;
-    if (map.contains(std.fmt.bufPrint(&b, "{s}.gate_up_proj", .{name}) catch return null)) return .stacked_bf16;
-    if (map.contains(std.fmt.bufPrint(&b, "{s}.gate_up_proj.weight", .{name}) catch return null)) return .stacked_bf16_weight;
-    if (map.contains(std.fmt.bufPrint(&b, "{s}.0.gate_proj.trellis", .{name}) catch return null)) return .per_expert_exl3;
-    if (map.contains(std.fmt.bufPrint(&b, "{s}.0.gate_proj.weight", .{name}) catch return null)) return .per_expert_bf16;
-    return null;
-}
-
-fn sharedPleScale(name: []const u8, buf: *[320]u8) ?[]const u8 {
-    const marker = ".ngram_embedding.";
-    const pos = std.mem.indexOf(u8, name, marker) orelse return null;
-    const prefix = name[0 .. pos + marker.len - 1];
-    return std.fmt.bufPrint(buf, "{s}.weight_scale", .{prefix}) catch null;
-}
-
 /// Validates stored headers only; does not dequantize, reinterpret, transpose or change the checkpoint.
 pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void {
     var b: [320]u8 = undefined;
-    if (w.role == .routed_experts) {
-        const ne = w.shape.dims[0];
-        const inter = w.shape.dims[1];
-        const hidden = w.shape.dims[2];
-        const layout = expertLayout(name, map) orelse return p.reject(name);
-        switch (layout) {
-            .stacked_bf16, .stacked_bf16_weight => {
-                const sfx: []const u8 = if (layout == .stacked_bf16) "" else ".weight";
-                const gu_name = try std.fmt.bufPrint(&b, "{s}.gate_up_proj{s}", .{ name, sfx });
-                const gu = map.get(gu_name) orelse return p.reject(gu_name);
-                if (!same(gu, .bf16, &.{ ne, 2 * inter, hidden })) return p.reject(gu_name);
-                const dn_name = try std.fmt.bufPrint(&b, "{s}.down_proj{s}", .{ name, sfx });
-                const dn = map.get(dn_name) orelse return p.reject(dn_name);
-                if (!same(dn, .bf16, &.{ ne, hidden, inter })) return p.reject(dn_name);
-            },
-            .per_expert_exl3 => {
-                for (0..ne) |ei| {
-                    _ = try exl3Info(try std.fmt.bufPrint(&b, "{s}.{d}.gate_proj", .{ name, ei }), inter, hidden, map, p);
-                    _ = try exl3Info(try std.fmt.bufPrint(&b, "{s}.{d}.up_proj", .{ name, ei }), inter, hidden, map, p);
-                    _ = try exl3Info(try std.fmt.bufPrint(&b, "{s}.{d}.down_proj", .{ name, ei }), hidden, inter, map, p);
-                }
-            },
-            .per_expert_bf16 => {
-                for (0..ne) |ei| {
-                    for ([_]struct { []const u8, usize, usize }{
-                        .{ "gate_proj", inter, hidden },
-                        .{ "up_proj", inter, hidden },
-                        .{ "down_proj", hidden, inter },
-                    }) |part| {
-                        const kname = try std.fmt.bufPrint(&b, "{s}.{d}.{s}.weight", .{ name, ei, part[0] });
-                        const e = map.get(kname) orelse return p.reject(kname);
-                        if (!same(e, .bf16, &.{ part[1], part[2] })) return p.reject(kname);
-                    }
-                }
-            },
-        }
-        return;
-    }
     if (w.role != .matrix and w.role != .embedding) {
         const e = map.get(name) orelse return p.reject(name);
-        if (w.role == .integer_vector) {
+        // The drafter runs each expert's slices in the stored BF16; other expert encodings are refused, not converted.
+        if (w.role == .expert_stack) return if (same(e, .bf16, w.shape.dims[0..w.shape.rank])) {} else p.reject(name);
+        if (w.role == .fp8_table or w.role == .bf16_table or w.role == .table_scale) {
+            const ok = if (w.role == .table_scale)
+                (same(e, .bf16, w.shape.dims[0..w.shape.rank]) or same(e, .f32, w.shape.dims[0..w.shape.rank]) or same(e, .f32, &.{}))
+            else
+                same(e, if (w.role == .fp8_table) .f8_e4m3 else .bf16, w.shape.dims[0..w.shape.rank]);
+            if (!ok) {
+                if (w.role != .table_scale) return @import("moe_quant.zig").fileError(p, name, error.Qwen4MoeTableShardShape);
+                return p.reject(name);
+            }
+        } else if (w.role == .integer_vector) {
             if (!same(e, .i64, w.shape.dims[0..w.shape.rank])) return p.reject(name);
         } else if (!same(e, .bf16, w.shape.dims[0..w.shape.rank]) and
             !same(e, .f32, w.shape.dims[0..w.shape.rank])) return p.reject(name);
@@ -277,32 +224,10 @@ pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void
     }
     const n = w.shape.dims[0];
     const k = w.shape.dims[1];
-    if (w.recipe.format == .exl3) {
-        if (map.contains(try std.fmt.bufPrint(&b, "{s}.trellis", .{name}))) {
-            _ = try exl3Info(name, n, k, map, p);
-            return;
-        }
-        const weight = try std.fmt.bufPrint(&b, "{s}.weight", .{name});
-        const e = map.get(weight) orelse return p.reject(weight);
-        if (w.role == .embedding and e.dtype == .f8_e4m3) {
-            if (!same(e, .f8_e4m3, &.{ n, k })) return p.reject(weight);
-            var sb: [320]u8 = undefined;
-            const local_scale = try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{name});
-            if (map.contains(local_scale)) {
-                try scalar(map, local_scale, p);
-            } else if (sharedPleScale(name, &sb)) |sh_scale| {
-                try scalar(map, sh_scale, p);
-            } else return p.reject(local_scale);
-            return;
-        }
-        if (!same(e, .bf16, &.{ n, k })) return p.reject(weight);
-        return;
-    }
     const weight = try std.fmt.bufPrint(&b, "{s}.weight", .{name});
     const e = map.get(weight) orelse return p.reject(weight);
     switch (w.recipe.format) {
-        .bf16 => if (!same(e, .bf16, &.{ n, k })) return p.reject(weight),
-        .exl3 => unreachable,
+        .bf16, .exl3 => if (!same(e, .bf16, &.{ n, k })) return p.reject(weight),
         .mlx4, .mlx8 => {
             const bits: usize = if (w.recipe.format == .mlx4) 4 else 8;
             const g = w.recipe.group;
@@ -332,17 +257,41 @@ fn scalar(map: st.Header, name: []const u8, p: *cfg.Problem) !void {
 
 /// Every header must have a role. A partial load cannot silently omit another projection or head.
 pub fn admit(a: std.mem.Allocator, c: *const cfg.Config, ns: Namespace, map: st.Header, p: *cfg.Problem) !Stats {
-    var sink = HeaderSink{ .a = a, .map = map, .p = p };
+    return admitLayout(a, c, ns, map, .safetensors, p);
+}
+
+pub fn admitLayout(a: std.mem.Allocator, c: *const cfg.Config, ns: Namespace, map: st.Header, shared_expert: SharedExpert, p: *cfg.Problem) !Stats {
+    const packed_ple = try packedPleOf(c, ns, map, p);
+    var sink = HeaderSink{ .a = a, .map = map, .p = p, .stats = .{ .packed_ple = packed_ple, .shared_expert = shared_expert } };
     defer sink.used.deinit(a);
     defer sink.projections.deinit(a);
-    try walkWith(c, ns, pleSharding(map), &sink, p);
+    try walkLayout(c, ns, packed_ple, shared_expert, &sink, p);
     try c.quant.validateUsed(sink.projections, p);
     for (map.keys()) |name| if (!sink.used.contains(name) and !unread(c, ns, name)) return p.reject(name);
     return sink.stats;
 }
-/// What the reference text model never reads: the vision tower beside it and the MTP draft layers.
+fn packedPleOf(c: *const cfg.Config, ns: Namespace, map: st.Header, p: *cfg.Problem) !PackedPle {
+    if (c.experts == 0) return .scaled_fp8;
+    var found: ?PackedPle = null;
+    for (c.ple[0..c.layers], 0..) |enabled, layer| {
+        if (!enabled) continue;
+        var buf: [256]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{s}layers.{d}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{ ns.prefix(), layer });
+        const e = map.get(name) orelse return p.reject(name);
+        const packed_ple: PackedPle = switch (e.dtype) {
+            .bf16 => .bf16,
+            .f8_e4m3 => .scaled_fp8,
+            else => return p.reject(name),
+        };
+        if (found) |previous| if (packed_ple != previous) return p.reject(name);
+        found = packed_ple;
+    }
+    return found orelse .scaled_fp8;
+}
+/// What the reference text model never reads: the vision tower, MTP draft layers, and safetensors routed experts.
 fn unread(c: *const cfg.Config, ns: Namespace, name: []const u8) bool {
     if (c.vision and ns == .conditional and std.mem.startsWith(u8, name, "model.visual.")) return true;
+    if (c.experts > 0 and std.mem.startsWith(u8, name, ns.prefix()) and std.mem.indexOf(u8, name, ".mlp.experts.") != null) return true;
     return c.mtp_layers > 0 and std.mem.startsWith(u8, name, "mtp.");
 }
 const HeaderSink = struct {
@@ -359,60 +308,11 @@ const HeaderSink = struct {
         if ((try s.used.getOrPut(s.a, key)).found_existing) return s.p.reject(name);
         s.stats.tensors += 1;
     }
-    fn markExl3(s: *@This(), name: []const u8) !void {
-        var b: [320]u8 = undefined;
-        try s.mark(try std.fmt.bufPrint(&b, "{s}.trellis", .{name}));
-        if (s.map.contains(try std.fmt.bufPrint(&b, "{s}.suh", .{name}))) {
-            try s.mark(try std.fmt.bufPrint(&b, "{s}.suh", .{name}));
-            try s.mark(try std.fmt.bufPrint(&b, "{s}.svh", .{name}));
-        } else {
-            try s.mark(try std.fmt.bufPrint(&b, "{s}.su", .{name}));
-            try s.mark(try std.fmt.bufPrint(&b, "{s}.sv", .{name}));
-        }
-        for ([_][]const u8{ "mul1", "mcg", "bias" }) |opt| {
-            const k = try std.fmt.bufPrint(&b, "{s}.{s}", .{ name, opt });
-            if (s.map.contains(k)) try s.mark(k);
-        }
-    }
     pub fn take(s: *@This(), name: []const u8, w: Want) !void {
         try headers(name, w, s.map, s.p);
-        if (w.role == .routed_experts) {
-            var b: [320]u8 = undefined;
-            const ne = w.shape.dims[0];
-            const layout = expertLayout(name, s.map) orelse return s.p.reject(name);
-            switch (layout) {
-                .stacked_bf16, .stacked_bf16_weight => {
-                    const sfx: []const u8 = if (layout == .stacked_bf16) "" else ".weight";
-                    try s.mark(try std.fmt.bufPrint(&b, "{s}.gate_up_proj{s}", .{ name, sfx }));
-                    try s.mark(try std.fmt.bufPrint(&b, "{s}.down_proj{s}", .{ name, sfx }));
-                    s.stats.matrices += 2;
-                },
-                .per_expert_exl3 => {
-                    for (0..ne) |ei| {
-                        for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |sub| {
-                            var sub_buf: [320]u8 = undefined;
-                            try s.markExl3(try std.fmt.bufPrint(&sub_buf, "{s}.{d}.{s}", .{ name, ei, sub }));
-                            s.stats.matrices += 1;
-                        }
-                    }
-                },
-                .per_expert_bf16 => {
-                    for (0..ne) |ei| {
-                        for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |sub| {
-                            try s.mark(try std.fmt.bufPrint(&b, "{s}.{d}.{s}.weight", .{ name, ei, sub }));
-                            s.stats.matrices += 1;
-                        }
-                    }
-                },
-            }
-            return;
-        }
         if (w.role != .matrix and w.role != .embedding) return s.mark(name);
         s.stats.matrices += 1;
         var keybuf: [320]u8 = undefined;
-        if (w.recipe.format == .exl3 and s.map.contains(try std.fmt.bufPrint(&keybuf, "{s}.trellis", .{name}))) {
-            return s.markExl3(name);
-        }
         const index = s.map.getIndex(try std.fmt.bufPrint(&keybuf, "{s}.weight", .{name})).?;
         const stored = s.map.keys()[index];
         try s.projections.put(s.a, stored[0 .. stored.len - 7], {});
@@ -424,18 +324,6 @@ const HeaderSink = struct {
             .nvfp4 => &.{ "weight", "weight_scale", "weight_scale_2" },
         };
         for (tails) |tail| try s.mark(try std.fmt.bufPrint(&b, "{s}.{s}", .{ name, tail }));
-        if (w.recipe.format == .exl3 and w.role == .embedding) {
-            const we = s.map.get(stored).?;
-            if (we.dtype == .f8_e4m3) {
-                var sb: [320]u8 = undefined;
-                const local_scale = try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{name});
-                if (s.map.contains(local_scale)) {
-                    try s.mark(local_scale);
-                } else if (sharedPleScale(name, &sb)) |sh_scale| {
-                    if (!s.used.contains(sh_scale)) try s.mark(sh_scale);
-                }
-            }
-        }
         // ModelOpt calibration can accompany A16 weights; it never enables activation quantization.
         if (w.recipe.format == .fp8 or w.recipe.format == .nvfp4) for ([_][]const u8{ "input_scale", "input_scale_2" }) |tail| {
             const calibration = try std.fmt.bufPrint(&b, "{s}.{s}", .{ name, tail });

@@ -27,6 +27,8 @@ pub const Request = struct {
     /// Tokens that end the reply as ``stop`` (the token is delivered); empty when the request ignores EOS.
     eos: []const u32 = &.{},
     stop: ?Stop = null,
+    /// Optional text codec for shadow suffix copies (null: raw token suffix lookup only).
+    copy_codec: ?lanes.proposer.TextCodec = null,
     /// false: one token a round and no drafts, the serial reference drafted replies must equal.
     drafts: bool = true,
     /// Background work yields to foreground arrivals.
@@ -108,5 +110,10 @@ pub const Request = struct {
     /// The prompt length its kept states count as: its own, or for a warm pass the request whose reply it prefills.
     pub fn bornLen(r: *const Request) u32 {
         return if (r.born > 0) r.born else @intCast(r.prompt.len);
+    }
+
+    /// True for a post-reply background warm pass whose kept states belong to the preceding reply's turn.
+    pub fn isWarmContinuation(r: *const Request) bool {
+        return r.background and r.max_tokens == 0 and r.born > 0 and r.born < r.prompt.len;
     }
 };

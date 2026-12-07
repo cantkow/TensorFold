@@ -28,12 +28,14 @@ const P = struct {
     pub fn room(p: *Self, _: std.mem.Allocator, _: std.Io) !u64 {
         // Stay within the GPU recommendation, with the same fixed driver/staging reserve as other native engines.
         const ceiling = p.storage.device.maxWorkingSet();
-        if (ceiling == 0) return error.Qwen4MemoryBudget;
-        return ceiling -| p.storage.device.allocated() -| @import("sys").memory_policy.margin;
+        return F.metal_plan.room(ceiling, p.storage.device.allocated(), @import("sys").memory_policy.margin);
     }
+    pub const fitHint = F.metal_plan.fitHint;
     const Loader = struct {
         pub fn load(_: @This(), a: std.mem.Allocator, b: *B, c: *const F.Config, problem: *F.Problem) !G {
-            return G.load(a, b, c, problem, .hf);
+            var g = try G.load(a, b, c, problem, .hf);
+            if (profileEvery()) |every| g.profile = .{ .every = every };
+            return g;
         }
     };
     pub fn loader(_: *Self) Loader {
@@ -54,7 +56,6 @@ const P = struct {
     }
 };
 pub const Native = F.native_host.Host(P, Api, L);
-
 /// Returns true when `dir` is a Qwen4 MoE (`qwen4_moe`/`qwen4_moe_text`) checkpoint in BF16 or EXL3 format.
 pub fn ownsQwen4Moe(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
@@ -64,9 +65,13 @@ pub fn ownsQwen4Moe(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     var p: F.Problem = .{};
     var c = F.config.parse(a, bytes, &p) catch return false;
     defer c.deinit();
-    return c.is_moe and (c.quant.mode == .bf16 or c.quant.mode == .exl3);
+    return c.experts > 0 and (c.quant.mode == .bf16 or c.quant.mode == .exl3);
 }
 
+/// TF_QWEN4_PROFILE's decode tokens between log reports, or null (off); the Metal startup check refuses bad text.
+fn profileEvery() ?u64 {
+    return F.profile.every(@import("sys").environment.read(u64, "TF_QWEN4_PROFILE", 0) catch return null);
+}
 pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Open, problem: *[]const u8) !?Api.Opened {
     if (try o.slideRefusal(a, "Macs")) |why| {
         problem.* = why;
@@ -78,7 +83,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Ope
     }
     var p: F.Problem = .{};
     return Native.open(gpa, io, o, &p) catch |err| {
-        problem.* = try std.fmt.allocPrint(a, "Qwen4 Metal refused {s}: {s}", .{ if (p.name().len > 0) p.name() else "native load", @errorName(err) });
+        problem.* = try std.fmt.allocPrint(a, "Qwen4 Metal refused {s}: {s}{s}", .{ if (p.name().len > 0) p.name() else "native load", @errorName(err), p.fit_hint[0..p.fit_hint_len] });
         return null;
     };
 }

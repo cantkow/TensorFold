@@ -92,6 +92,10 @@ last two hold the families with only a Metal, HIP or scoring backend.
 | 40. Mapped host embeddings | yes | ? | ? | ? | ? |
 | 41. Optional sampler probability output | ? | ? | yes C [#3711] | ? | ? |
 
+Flash Next Metal's SSD expert forecast, rolling reads and reply-level draft-depth selection are under review
+([#5879], Refs [#3667]); the matched one-stream M6 comparison is in [the draft receipt](receipts/flashnext-ssd-3667/README.md).
+This is inference-time SSD read-ahead, separate from row 21's checkpoint load read-ahead.
+
 | Optimization | kol1 | spk25 | dory | mm3 | dsv41 |
 | --- | --- | --- | --- | --- | --- |
 | 1. Prompt tail | yes | yes | yes | yes | yes |
@@ -282,6 +286,9 @@ qwen3 `qwen3` (H: embeddings and rerankers, prompt only), snloop `sensenova_loop
 Not in the table: `h3` (MiniMax H3 denoising blocks), `drama3` (speech), `moss_image`, `qwen_image`, `radio`, and
 the HIP OCR families `dots_mocr` and `glm_ocr`. They are not autoregressive text servers on the lane host, so few rows
 apply.
+
+Inkling 2 Mini also has no column. Ordered Metal forward piece commits are prepared with eight visits per piece;
+`TF_INKLING2_COMMIT_VISITS=0` retains one commit. Encoder order is unchanged; device speed is still unmeasured.
 
 ## Rough gain
 
@@ -857,3 +864,5 @@ below; these are estimates for planning a port, not results.
 [#3811]: https://github.com/ashhart/TensorFold/issues/3811
 [#4673]: https://github.com/ashhart/TensorFold/pull/4673
 [#4932]: https://github.com/ashhart/TensorFold/pull/4932
+[#3667]: https://github.com/ashhart/TensorFold/issues/3667
+[#5879]: https://github.com/ashhart/TensorFold/pull/5879

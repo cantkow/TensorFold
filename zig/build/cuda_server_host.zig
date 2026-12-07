@@ -46,6 +46,16 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
         },
     });
     b.step("test-confidential-admission-host", "Confidential CLI options through real backend and family refusals").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = confidential_admission, .filters = &.{ "confidential admission:", "CUDA prompt cache admission:" } })).step);
+    const reclaim = b.createModule(.{ .root_source_file = b.path("zig/learn_reclaim_host.zig"), .target = host, .optimize = .debug, .link_libc = true });
+    reclaim.addImport("cli", confidential_cli);
+    reclaim.addImport("engine_api", native_modules.api);
+    const paired = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm/learned_pair.zig"), .target = host, .link_libc = true });
+    paired.addImport("lanes", mods.lanes);
+    reclaim.addImport("glm_pair", paired);
+    const reclaim_step = b.step("test-learn-reclaim-host", "CLI and environment policy through Rows, Imprint and GLM paired disk accounting");
+    reclaim_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = reclaim, .filters = &.{"learn reclaim:"} })).step);
+    reclaim_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "stable profile:", "parse and capabilities share the table", "learned disk floor parses once", "an engine is asked for what the flags say", "--spill-gib asks the engine", "prompt cache disk:", "prompt precision: parsing" } })).step);
+    reclaim_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native_modules.api, .filters = &.{"prompt_imprint_test."} })).step);
     b.step("test-responses-owner-host", "Stored and running Responses stay with their creating API key").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "Responses owner:", "a whole response keeps", "the cancel route's path", "a held name", "with API keys only", "auth scopes:" } })).step);
     const owner_socket = b.addTest(.{ .root_module = server_tests, .filters = &.{"Responses owner socket:"} });
     b.step("check-responses-owner-socket-host", "Compile authenticated Responses transport tests without listening").dependOn(&owner_socket.step);
@@ -55,6 +65,7 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     startup_receipt.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = startup_spans, .filters = &.{"startup receipt:"} })).step);
     startup_receipt.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"startup receipt:"} })).step);
     @import("q27_profile_host.zig").steps(b, server_tests);
+    b.step("test-myelin-server-host", "Myelin's flags off by default, Day-0 on its own flag and install for admin keys only").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"myelin server:"} })).step);
     b.step("test-wait-reasons-server-host", "The ledger's wait, refusal and failure labels in /metrics and /v1/load").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"wait reason ledger:"} })).step);
     b.step("test-inkling2-thinking-budget-host", "Inkling 2 CLI and request thinking budgets close thinking; no-budget tokens stay unchanged").dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = server_tests,
@@ -130,7 +141,7 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     salts.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native_modules.api, .filters = &.{ "one salt keeps", "the disk store keeps salted", "a salted request neither" } })).step);
     b.step("test-ocr-host", "OCR route readers, shared page steps and dialects without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"ocr "} })).step);
     const server_bin = b.addTest(.{ .root_module = server_tests });
-    var server_runs: [4]*std.Build.Step.Run = undefined;
+    var server_runs: [8]*std.Build.Step.Run = undefined;
     inline for (0..server_runs.len) |shard_i| {
         const run = b.addRunArtifact(server_bin);
         run.addArg(std.fmt.comptimePrint("--tf-shard={d}/{d}", .{ shard_i, server_runs.len }));

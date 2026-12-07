@@ -6,9 +6,10 @@ const Reader = @import("reader.zig").Reader;
 const wo = @import("core").weight_only;
 const st = @import("core").safetensors;
 const quant = @import("core").quant;
+const embed = @import("input_embedding.zig");
 
 pub fn centeredNorm(name: []const u8) bool {
-    for ([_][]const u8{ ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight" }) |tail|
+    for ([_][]const u8{ ".pre_fc_norm_embedding.weight", ".pre_fc_norm_hidden.weight", ".hc_norm.weight", ".q_norm.weight", ".k_norm.weight", ".q_layernorm.weight", ".k_layernorm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight" }) |tail|
         if (std.mem.endsWith(u8, name, tail)) return true;
     return false;
 }
@@ -17,34 +18,11 @@ pub fn centeredNorm(name: []const u8) bool {
 pub fn Placed(comptime B: type) type {
     return struct {
         const Self = @This();
-        pub const Exl3Meta = struct {
-            k: usize,
-            n: usize,
-            halves: u16,
-            codebook: u8,
-            suh_packed: bool = false,
-            has_bias: bool = false,
-            trellis_off: usize = 0,
-            suh_off: usize = 0,
-            svh_off: usize = 0,
-            bias_off: usize = 0,
-        };
         pub const Matrix = struct {
             weight: B.Buffer,
             scales: B.Buffer,
             biases: B.Buffer,
-            extra: ?B.Buffer = null,
             params: wo.Params,
-            exl3: ?Exl3Meta = null,
-        };
-        pub const Experts = union(enum) {
-            bf16_stacked: struct { gate_up: B.Buffer, down: B.Buffer },
-            exl3_slab: struct {
-                slab: B.Buffer,
-                gate: []const Exl3Meta,
-                up: []const Exl3Meta,
-                down: []const Exl3Meta,
-            },
         };
         a: std.mem.Allocator,
         storage: std.heap.ArenaAllocator,
@@ -53,32 +31,95 @@ pub fn Placed(comptime B: type) type {
         c: *const cfg.Config,
         matrices: std.StringHashMapUnmanaged(Matrix) = .empty,
         vectors: std.StringHashMapUnmanaged(B.Buffer) = .empty,
-        experts: std.StringHashMapUnmanaged(Experts) = .empty,
         allocations: std.ArrayList(B.Buffer) = .empty,
         dummy: B.Buffer = undefined,
         bytes: u64 = 0,
         dry: bool = true,
+        input: embed.Held(B) = .{},
+        embedding_bytes: embed.Bytes = .{},
+        /// The text model, or the MTP draft head (whose tensors plain decoding never places).
+        pub const Part = enum { model, mtp };
+        fn walk(self: *Self, part: Part, problem: *cfg.Problem) !void {
+            const r = self.reader;
+            return switch (part) {
+                .model => schema.walkLayout(self.c, r.namespace, r.stats.packed_ple, r.stats.shared_expert, self, problem),
+                .mtp => schema.walkMtp(self.c, self, problem),
+            };
+        }
         pub fn measure(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, problem: *cfg.Problem) !u64 {
+            return measurePart(a, reader, c, .model, problem);
+        }
+        pub fn measurePart(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, part: Part, problem: *cfg.Problem) !u64 {
             var out: Self = .{ .a = a, .storage = .init(a), .backend = undefined, .reader = reader, .c = c };
             defer out.storage.deinit();
             try out.addBytes(4);
-            try schema.walkWith(c, reader.namespace, reader.ple_sharding, &out, problem);
+            try out.walk(part, problem);
             return out.bytes;
         }
         pub fn open(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, budget: u64, problem: *cfg.Problem) !Self {
+            return openFor(a, backend, reader, c, budget, .auto, problem);
+        }
+        pub fn measureFor(a: std.mem.Allocator, reader: *Reader, c: *const cfg.Config, mode: embed.Residency, problem: *cfg.Problem) !embed.Summary {
+            if (comptime !@hasDecl(B, "Mapped")) if (mode == .host) return problem.reject("--embedding-residency host: backend has no mapped-host storage");
+            const embedding = try embed.measure(B, reader, c, mode, problem);
+            const extra = if (mode == .device and !c.tie_embeddings) embedding.device else 0;
+            return .{ .device = try std.math.add(u64, try measure(a, reader, c, problem), extra), .embedding = embedding };
+        }
+        pub fn openFor(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, budget: u64, mode: embed.Residency, problem: *cfg.Problem) !Self {
+            return openPartFor(a, backend, reader, c, .model, budget, mode, problem);
+        }
+        pub fn openPart(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, part: Part, budget: u64, problem: *cfg.Problem) !Self {
+            return openPartFor(a, backend, reader, c, part, budget, .auto, problem);
+        }
+        fn openPartFor(a: std.mem.Allocator, backend: *B, reader: *Reader, c: *const cfg.Config, part: Part, budget: u64, mode: embed.Residency, problem: *cfg.Problem) !Self {
             var out: Self = .{ .a = a, .storage = .init(a), .backend = backend, .reader = reader, .c = c };
             errdefer out.drop();
+            if (part == .model) {
+                out.embedding_bytes = try embed.measure(B, reader, c, mode, problem);
+                if (comptime !@hasDecl(B, "Mapped")) if (mode == .host) return problem.reject("--embedding-residency host: backend has no mapped-host storage");
+            }
             // The whole path is counted before the first device allocation, including widened scalar vectors.
             try out.addBytes(4);
-            try schema.walkWith(c, reader.namespace, reader.ple_sharding, &out, problem);
+            try out.walk(part, problem);
+            const added = part == .model and mode == .device and !c.tie_embeddings;
+            if (added) try out.addBytes((try embed.weight(reader)).bytes.len);
             if (out.bytes > budget) return error.Qwen4WeightsDoNotFit;
             const expected = out.bytes;
             out.bytes = 0;
             out.dry = false;
             out.dummy = try out.put(&.{ 0, 0, 0, 0 });
-            try schema.walkWith(c, reader.namespace, reader.ple_sharding, &out, problem);
+            try out.walk(part, problem);
+            if (part == .model) {
+                var key: [256]u8 = undefined;
+                const tied: ?B.Buffer = if (c.tie_embeddings) out.matrices.get(try std.fmt.bufPrint(&key, "{s}embed_tokens", .{reader.namespace.prefix()})).?.weight else null;
+                out.input = try embed.Held(B).open(backend, reader, mode, tied, problem);
+                if (added) try out.addBytes((try embed.weight(reader)).bytes.len);
+            }
             if (out.bytes != expected) return error.Qwen4PlacementChanged;
             return out;
+        }
+        fn stack(self: *Self, name: []const u8, want: schema.Want) !void {
+            const t = try self.reader.get(name);
+            const experts = want.shape.dims[0];
+            const rows = want.shape.dims[1];
+            const k = want.shape.dims[2];
+            const fused = rows == 2 * self.c.intermediate and k == self.c.hidden;
+            const parts: usize = if (fused) 2 else 1;
+            const n = rows / parts;
+            const bytes = n * k * 2;
+            if (t.bytes.len != experts * parts * bytes) return error.Qwen4ExpertStackShape;
+            const mem = self.storage.allocator();
+            for (0..experts) |e| for (0..parts) |j| {
+                const slice = t.bytes[(e * parts + j) * bytes ..][0..bytes];
+                if (self.dry) {
+                    try self.addBytes(bytes);
+                    continue;
+                }
+                const key = if (fused) try std.fmt.allocPrint(mem, "{s}.{d}.{s}", .{ name, e, if (j == 0) "gate" else "up" }) else try std.fmt.allocPrint(mem, "{s}.{d}", .{ name, e });
+                const p: wo.Params = .{ .rows = 1, .n = @intCast(n), .k = @intCast(k), .format = .bf16, .group = 64, .scale_kind = .bf16, .global_scale = 1 };
+                _ = try wo.validate(p);
+                try self.matrices.put(mem, key, .{ .weight = try self.put(slice), .scales = self.dummy, .biases = self.dummy, .params = p });
+            };
         }
         fn addBytes(self: *Self, len: usize) !void {
             self.bytes = try std.math.add(u64, self.bytes, try B.allocationBytes(len));
@@ -102,109 +143,9 @@ pub fn Placed(comptime B: type) type {
             }
             return self.put(t.bytes);
         }
-        fn align16(v: usize) !usize {
-            return (try std.math.add(usize, v, 15)) & ~@as(usize, 15);
-        }
-        fn packExl3Slice(self: *Self, dst: ?[]u8, off: *usize, name: []const u8, tail: []const u8) !usize {
-            const t = try self.tensor(name, tail);
-            const at = try align16(off.*);
-            const end = try std.math.add(usize, at, t.bytes.len);
-            if (dst) |buf| @memcpy(buf[at..end], t.bytes);
-            off.* = end;
-            return at;
-        }
-        fn packExl3Entry(self: *Self, dst: ?[]u8, off: *usize, prefix: []const u8, n: usize, k: usize) !Exl3Meta {
-            var prob: cfg.Problem = .{};
-            const info = try schema.exl3Info(prefix, n, k, self.reader.header, &prob);
-            const t_off = try self.packExl3Slice(dst, off, prefix, "trellis");
-            const su_off = try self.packExl3Slice(dst, off, prefix, if (info.suh_packed) "su" else "suh");
-            const sv_off = try self.packExl3Slice(dst, off, prefix, if (info.suh_packed) "sv" else "svh");
-            const b_off = if (info.has_bias) try self.packExl3Slice(dst, off, prefix, "bias") else 0;
-            return .{
-                .k = k,
-                .n = n,
-                .halves = info.halves,
-                .codebook = info.codebook,
-                .suh_packed = info.suh_packed,
-                .has_bias = info.has_bias,
-                .trellis_off = t_off,
-                .suh_off = su_off,
-                .svh_off = sv_off,
-                .bias_off = b_off,
-            };
-        }
-        fn takeExperts(self: *Self, name: []const u8, ne: usize, inter: usize, hidden: usize) !void {
-            const mem = self.storage.allocator();
-            const layout = schema.expertLayout(name, self.reader.header) orelse return error.Qwen4MissingExperts;
-            var b: [320]u8 = undefined;
-            switch (layout) {
-                .stacked_bf16, .stacked_bf16_weight => {
-                    const sfx: []const u8 = if (layout == .stacked_bf16) "" else ".weight";
-                    const gu_t = try self.reader.get(try std.fmt.bufPrint(&b, "{s}.gate_up_proj{s}", .{ name, sfx }));
-                    const dn_t = try self.reader.get(try std.fmt.bufPrint(&b, "{s}.down_proj{s}", .{ name, sfx }));
-                    if (self.dry) {
-                        try self.addBytes(gu_t.bytes.len);
-                        try self.addBytes(dn_t.bytes.len);
-                        return;
-                    }
-                    const gu_buf = try self.put(gu_t.bytes);
-                    const dn_buf = try self.put(dn_t.bytes);
-                    try self.experts.put(mem, try mem.dupe(u8, name), .{ .bf16_stacked = .{ .gate_up = gu_buf, .down = dn_buf } });
-                },
-                .per_expert_exl3 => {
-                    var total: usize = 0;
-                    for (0..ne) |ei| {
-                        _ = try self.packExl3Entry(null, &total, try std.fmt.bufPrint(&b, "{s}.{d}.gate_proj", .{ name, ei }), inter, hidden);
-                        _ = try self.packExl3Entry(null, &total, try std.fmt.bufPrint(&b, "{s}.{d}.up_proj", .{ name, ei }), inter, hidden);
-                        _ = try self.packExl3Entry(null, &total, try std.fmt.bufPrint(&b, "{s}.{d}.down_proj", .{ name, ei }), hidden, inter);
-                    }
-                    if (self.dry) return self.addBytes(total);
-                    const host_slab = try self.a.alloc(u8, total);
-                    defer self.a.free(host_slab);
-                    @memset(host_slab, 0);
-                    const gate_m = try mem.alloc(Exl3Meta, ne);
-                    const up_m = try mem.alloc(Exl3Meta, ne);
-                    const down_m = try mem.alloc(Exl3Meta, ne);
-                    var off: usize = 0;
-                    for (0..ne) |ei| {
-                        gate_m[ei] = try self.packExl3Entry(host_slab, &off, try std.fmt.bufPrint(&b, "{s}.{d}.gate_proj", .{ name, ei }), inter, hidden);
-                        up_m[ei] = try self.packExl3Entry(host_slab, &off, try std.fmt.bufPrint(&b, "{s}.{d}.up_proj", .{ name, ei }), inter, hidden);
-                        down_m[ei] = try self.packExl3Entry(host_slab, &off, try std.fmt.bufPrint(&b, "{s}.{d}.down_proj", .{ name, ei }), hidden, inter);
-                    }
-                    const slab = try self.put(host_slab);
-                    try self.experts.put(mem, try mem.dupe(u8, name), .{ .exl3_slab = .{ .slab = slab, .gate = gate_m, .up = up_m, .down = down_m } });
-                },
-                .per_expert_bf16 => {
-                    const gu_row = try std.math.mul(usize, try std.math.mul(usize, inter, hidden), 2);
-                    const gu_bytes = try std.math.mul(usize, ne, try std.math.mul(usize, 2, gu_row));
-                    const dn_row = try std.math.mul(usize, try std.math.mul(usize, hidden, inter), 2);
-                    const dn_bytes = try std.math.mul(usize, ne, dn_row);
-                    if (self.dry) {
-                        try self.addBytes(gu_bytes);
-                        try self.addBytes(dn_bytes);
-                        return;
-                    }
-                    const gu_host = try self.a.alloc(u8, gu_bytes);
-                    defer self.a.free(gu_host);
-                    const dn_host = try self.a.alloc(u8, dn_bytes);
-                    defer self.a.free(dn_host);
-                    for (0..ne) |ei| {
-                        const gt = try self.reader.get(try std.fmt.bufPrint(&b, "{s}.{d}.gate_proj.weight", .{ name, ei }));
-                        const ut = try self.reader.get(try std.fmt.bufPrint(&b, "{s}.{d}.up_proj.weight", .{ name, ei }));
-                        const dt = try self.reader.get(try std.fmt.bufPrint(&b, "{s}.{d}.down_proj.weight", .{ name, ei }));
-                        @memcpy(gu_host[ei * 2 * gu_row ..][0..gu_row], gt.bytes);
-                        @memcpy(gu_host[ei * 2 * gu_row + gu_row ..][0..gu_row], ut.bytes);
-                        @memcpy(dn_host[ei * dn_row ..][0..dn_row], dt.bytes);
-                    }
-                    const gu_buf = try self.put(gu_host);
-                    const dn_buf = try self.put(dn_host);
-                    try self.experts.put(mem, try mem.dupe(u8, name), .{ .bf16_stacked = .{ .gate_up = gu_buf, .down = dn_buf } });
-                },
-            }
-        }
         pub fn take(self: *Self, name: []const u8, want: schema.Want) !void {
-            if (want.role == .integer_vector) return;
-            if (want.role == .routed_experts) return self.takeExperts(name, want.shape.dims[0], want.shape.dims[1], want.shape.dims[2]);
+            if (want.role == .integer_vector or want.role == .fp8_table or want.role == .bf16_table or want.role == .table_scale) return;
+            if (want.role == .expert_stack) return self.stack(name, want);
             if (want.role == .embedding and !(self.c.tie_embeddings and std.mem.endsWith(u8, name, "embed_tokens"))) return;
             const mem = self.storage.allocator();
             if (want.role != .matrix and want.role != .embedding) {
@@ -227,42 +168,6 @@ pub fn Placed(comptime B: type) type {
                 return;
             }
             const recipe = want.recipe;
-            if (recipe.format == .exl3) {
-                var kb: [320]u8 = undefined;
-                if (self.reader.header.contains(try std.fmt.bufPrint(&kb, "{s}.trellis", .{name}))) {
-                    var prob: cfg.Problem = .{};
-                    const info = try schema.exl3Info(name, want.shape.dims[0], want.shape.dims[1], self.reader.header, &prob);
-                    const trellis = try self.raw(name, "trellis");
-                    const su = try self.raw(name, if (info.suh_packed) "su" else "suh");
-                    const sv = try self.raw(name, if (info.suh_packed) "sv" else "svh");
-                    const bias: ?B.Buffer = if (info.has_bias) try self.raw(name, "bias") else null;
-                    if (self.dry) return;
-                    const p: wo.Params = .{
-                        .rows = 1,
-                        .n = @intCast(want.shape.dims[0]),
-                        .k = @intCast(want.shape.dims[1]),
-                        .format = .bf16,
-                        .group = 64,
-                        .scale_kind = .bf16,
-                    };
-                    try self.matrices.put(mem, try mem.dupe(u8, name), .{
-                        .weight = trellis,
-                        .scales = su,
-                        .biases = sv,
-                        .extra = bias,
-                        .params = p,
-                        .exl3 = .{
-                            .k = want.shape.dims[1],
-                            .n = want.shape.dims[0],
-                            .halves = info.halves,
-                            .codebook = info.codebook,
-                            .suh_packed = info.suh_packed,
-                            .has_bias = info.has_bias,
-                        },
-                    });
-                    return;
-                }
-            }
             const eff_format = if (recipe.format == .exl3) @import("quant.zig").Format.bf16 else recipe.format;
             const scale = switch (eff_format) {
                 .bf16, .exl3 => self.dummy,
@@ -283,18 +188,11 @@ pub fn Placed(comptime B: type) type {
                 const t = try self.tensor(name, if (eff_format == .fp8) "weight_scale" else "weight_scale_2");
                 break :blk @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
             } else 1;
-            const wo_format: wo.Format = switch (eff_format) {
-                .bf16, .exl3 => .bf16,
-                .mlx4 => .mlx4,
-                .mlx8 => .mlx8,
-                .fp8 => .fp8,
-                .nvfp4 => .nvfp4,
-            };
             const p: wo.Params = .{
                 .rows = 1,
                 .n = @intCast(want.shape.dims[0]),
                 .k = @intCast(want.shape.dims[1]),
-                .format = wo_format,
+                .format = @fromBackingInt(@intCast(@backingInt(eff_format))),
                 .group = if (eff_format == .mlx4 or eff_format == .mlx8) @intCast(recipe.group) else 64,
                 .scale_kind = kind,
                 .global_scale = global,
@@ -304,14 +202,35 @@ pub fn Placed(comptime B: type) type {
         }
         /// The checkpoint's row is a lookup, not a projection: only the selected row is decoded and staged.
         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
+            if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
+                const first = try self.tensor(name, "shard_0.weight");
+                if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
+                const shard_id = id / first.shape[0];
+                if (shard_id >= self.c.ngram_parts) return error.Qwen4LookupShape;
+                var buf: [96]u8 = undefined;
+                const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{shard_id}));
+                if (part.rank != 2 or part.shape[0] != first.shape[0] or part.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
+                const width = try std.math.mul(usize, out.len, part.dtype.size());
+                const start = try std.math.mul(usize, id % first.shape[0], width);
+                if (start > part.bytes.len or width > part.bytes.len - start) return error.Qwen4MoeTableShardShape;
+                const row = part.bytes[start..][0..width];
+                if (self.reader.stats.packed_ple == .bf16) {
+                    if (part.dtype != .bf16) return error.Qwen4MoeTableShardShape;
+                    for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, row[i * 2 ..][0..2], .little);
+                    return;
+                }
+                if (part.dtype != .f8_e4m3) return error.Qwen4MoeTableShardShape;
+                const scale = scalar(try self.tensor(name, "weight_scale"), 0);
+                if (!std.math.isFinite(scale) or scale <= 0) return error.Qwen4ScaleStorage;
+                for (out, row) |*v, code|
+                    v.* = quant.convert.bf16(@as(f32, @floatCast(quant.fp8.e4m3(code))) * scale);
+                return;
+            }
             const w = try self.tensor(name, "weight");
             if (w.rank != 2) return error.Qwen4LookupShape;
             if (id >= w.shape[0]) return error.TokenOutOfRange;
             const raw_recipe = try self.c.quant.of(name, problem);
-            const recipe: @import("quant.zig").Recipe = if (raw_recipe.format == .exl3)
-                (if (w.dtype == .f8_e4m3) .{ .format = .fp8 } else .{})
-            else
-                raw_recipe;
+            const recipe: @import("quant.zig").Recipe = if (raw_recipe.format == .exl3) .{} else raw_recipe;
             const width = out.len;
             const stored_width = switch (recipe.format) {
                 .bf16, .fp8, .exl3 => w.shape[1],
@@ -326,19 +245,10 @@ pub fn Placed(comptime B: type) type {
                 return;
             }
             const bits: usize = if (recipe.format == .mlx4) 4 else 8;
-            const scale_tensor: st.Tensor = if (recipe.format == .mlx4 or recipe.format == .mlx8)
-                try self.tensor(name, "scales")
-            else blk: {
-                const marker = ".ngram_embedding.";
-                if (std.mem.indexOf(u8, name, marker)) |pos| {
-                    if (self.tensor(name[0 .. pos + marker.len - 1], "weight_scale")) |t| break :blk t else |_| {}
-                }
-                break :blk try self.tensor(name, "weight_scale");
-            };
-            const s = scale_tensor;
+            const s = if (recipe.format == .mlx4 or recipe.format == .mlx8) try self.tensor(name, "scales") else try self.tensor(name, "weight_scale");
             const b: ?st.Tensor = if (recipe.format == .mlx4 or recipe.format == .mlx8) try self.tensor(name, "biases") else null;
             const global: f32 = if (recipe.format == .fp8 or recipe.format == .nvfp4) blk: {
-                const t = if (recipe.format == .fp8) scale_tensor else try self.tensor(name, "weight_scale_2");
+                const t = try self.tensor(name, if (recipe.format == .fp8) "weight_scale" else "weight_scale_2");
                 break :blk @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
             } else 1;
             for (out, 0..) |*value, i| {
@@ -369,6 +279,7 @@ pub fn Placed(comptime B: type) type {
             self.drop();
         }
         fn drop(self: *Self) void {
+            self.input.drop(self.backend);
             for (self.allocations.items) |buffer| self.backend.release(buffer);
             self.allocations.deinit(self.a);
             self.storage.deinit();

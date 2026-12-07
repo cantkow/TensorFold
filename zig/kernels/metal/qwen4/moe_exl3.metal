@@ -325,14 +325,14 @@ inline void q4_exl3_matmul_ksplit(
     q4_exl3_matmul_ksplit<2u>(act_rot, desc_d, picks, sums_d, a.moe_inter, a.hidden, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
 }
 
-// 5. Fused down rotate_out + weighted top-k combine + gated shared expert add into final BF16 y.
+// 5. Fused down rotate_out + weighted top-k combine + gated shared expert add into final BF16 y (matches q4_mix).
 [[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_moe_exl3_rot_out_combine(
     const device float* sums_d [[buffer(0)]],
     const device Qwen4Exl3Expert* desc_d [[buffer(1)]],
     const device uint* picks [[buffer(2)]],
-    const device float* weights [[buffer(3)]],
+    const device bfloat* weights [[buffer(3)]],
     const device bfloat* shared_out [[buffer(4)]],
-    const device float* shared_scales [[buffer(5)]],
+    const device bfloat* shared_gate [[buffer(5)]],
     device bfloat* out [[buffer(6)]],
     constant Qwen4Exl3Args& a [[buffer(7)]],
     uint lane [[thread_index_in_simdgroup]],
@@ -352,23 +352,22 @@ inline void q4_exl3_matmul_ksplit(
         float v[4];
         for (uint j = 0u; j < 4u; ++j) v[j] = sr[base + lane + 32u * j];
         q4_exl3_hadamard(v, lane);
-        const float w = weights[pair];
+        const float w = float(weights[pair]);
         for (uint j = 0u; j < 4u; ++j) {
             const uint col = base + lane + 32u * j;
             float val = (v[j] * 0.08838834764831845f) * q4_exl3_scale(dd->sv, col, dd->sv_signs);
             if (dd->has_bias) val += float(dd->bias[col]);
-            acc[j] += w * float(bfloat(val));
+            acc[j] += float(bfloat(float(bfloat(val)) * w));
         }
     }
-    if (a.has_shared != 0u) {
-        const float ss = shared_scales[row];
-        const device bfloat* sh = shared_out + ulong(row) * a.hidden;
-        for (uint j = 0u; j < 4u; ++j) {
-            acc[j] += ss * float(sh[base + lane + 32u * j]);
-        }
-    }
+    const float g = (a.has_shared != 0u) ? float(bfloat(1.0f / (1.0f + precise::exp(-float(shared_gate[row]))))) : 0.0f;
+    const device bfloat* sh = shared_out + ulong(row) * a.hidden;
     device bfloat* yr = out + ulong(row) * a.hidden;
     for (uint j = 0u; j < 4u; ++j) {
-        yr[base + lane + 32u * j] = bfloat(acc[j]);
+        float val = float(bfloat(acc[j]));
+        if (a.has_shared != 0u) {
+            val += float(bfloat(float(sh[base + lane + 32u * j]) * g));
+        }
+        yr[base + lane + 32u * j] = bfloat(val);
     }
 }

@@ -339,6 +339,15 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const run_cli_tests = b.addRunArtifact(cli_tests);
     test_step.dependOn(&run_cli_tests.step);
     b.step("test-cli", "The checkpoint CLI's host tests").dependOn(&run_cli_tests.step);
+    const plan_tests = b.createModule(.{ .root_source_file = b.path("zig/src/cli/metal_plan_host.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true });
+    for (cli_tests.root_module.import_table.keys(), cli_tests.root_module.import_table.values()) |name, module| plan_tests.addImport(name, module);
+    const plan_step = b.step("test-metal-plan-host", "Metal plan and serve admission agreement without shaders");
+    plan_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plan_tests, .filters = &.{"plan:"} })).step);
+    const plan_reports = b.createModule(.{ .root_source_file = b.path("zig/src/native/metal_plan_test.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true });
+    for (engines.import_table.keys(), engines.import_table.values()) |name, module| plan_reports.addImport(name, module);
+    @import("qwen4.zig").metalNative(b, target, plan_reports);
+    plan_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plan_reports, .filters = &.{"plan:"} })).step);
+    plan_step.dependOn(&b.top_level_steps.get("test-qwen4-metal-plan-host").?.step);
 
     // The core lane, shared-context and Qwen3.8-27B programs and host tests.
     qwen27_build.targets(b, target, optimize, metal, sources, engine, lanes, mods.qwen27, test_step);
@@ -470,6 +479,9 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
         .link_libc = true,
         .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "kernel_sources", .module = sources }, .{ .name = "nemotron_draft_ids", .module = draft_ids }, .{ .name = "lanes", .module = lanes }, .{ .name = "fabric", .module = fabric }, .{ .name = "living", .module = living } },
     });
+    // the DeepSeek V4.1 Metal files shared with its package reach the EXL3 kernels as `@import("core").exl3_projection`
+    engine.addImport("core", engine);
+    engine.addImport("exl3_proj", engine);
     const api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
     engine.addImport("engine_api", api);
     engine.addImport("inkling2_metal", inkling2_metal);
@@ -506,19 +518,4 @@ pub fn distMetalServer(b: *std.Build, target: std.Build.ResolvedTarget, draft_id
     return metal_server.nativeServer(b, target, .fast, m.metal, m.engine, m.living, api, engines, build_options, null, null);
 }
 
-pub fn kimiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, metal: *std.Build.Module, engine: *std.Build.Module, lanes: *std.Build.Module) *std.Build.Module {
-    const kimi = b.createModule(.{
-        .root_source_file = b.path("zig/src/families/kimi_k3/kimi_k3.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "safetensors", .module = b.createModule(.{
-            .root_source_file = b.path("zig/src/families/kimi_k3/core_safetensors.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = engine }},
-        }) } },
-    });
-    kimi.addImport("lanes", lanes);
-    return kimi;
-}
+pub const kimiModule = @import("metal_kimi.zig").module;

@@ -8,9 +8,9 @@ pub fn refusal(o: anytype) ?[]const u8 {
     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
     if (o.precision) |p| if (p != .full) return "Qwen4: --precision checkpoint is unsupported; use full for bf16 activations";
-    if (o.drafter != null) return "Qwen4: --drafter is unsupported";
-    if (o.mtp_drafts) |n| if (n > 15) return "Qwen4: --mtp-drafts must be 0 through 15";
-    if (o.mtp_confidence) |c| if (!std.math.isFinite(c) or c < 0 or c > 1) return "Qwen4: --mtp-confidence must be between 0 and 1";
+    if (o.drafter != null) return "Qwen4: --drafter needs a published draft-model schema; a pack's own MTP head drafts by default";
+    if (o.mtp_confidence != null) return "Qwen4: --mtp-confidence is unsupported; the MTP head drafts at a fixed depth";
+    if (o.mtp_drafts) |n| if (n > 15) return "Qwen4: --mtp-drafts must be 0 (off) through 15";
     if (o.slide) return "Qwen4: --slide is unsupported";
     if (o.learn != null or o.learn_conversations) return "Qwen4: --learn and --learn-conversations are unsupported";
     if (o.recall or o.record != null) return "Qwen4: --recall and --record are unsupported";
@@ -21,10 +21,13 @@ pub fn refusal(o: anytype) ?[]const u8 {
     if (o.prompt_cache_gib) |g| if (!std.math.isFinite(g) or g < 0 or g >= 0x1p34) return "Qwen4: --prompt-cache-gib must be a finite nonnegative budget";
     return null;
 }
+/// The MTP head's draft cap per round when --mtp-drafts is not given.
+pub const default_mtp_depth: u32 = 4;
 pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
     const E = P.Engine;
     const D = P.Drawer;
     const A = @import("lanes_adapter.zig").Adapter(E, D, L);
+    const Mtp = @import("mtp_drafter.zig").Drafter(E, A, L);
     const Hooks = @import("lane_snapshots.zig").Hooks(A, Api.prompt_cache);
     return struct {
         const Self = @This();
@@ -39,6 +42,9 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
         clock: L.backend.WallClock = undefined,
         core: L.Engine = undefined,
         host: Api.LaneHost = undefined,
+        mtp: ?*Mtp = null,
+        wrap: L.drafted.Drafted = undefined,
+        wrap_ready: bool = false,
         drawer_ready: bool = false,
         adapter_ready: bool = false,
         store_ready: bool = false,
@@ -86,13 +92,22 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             defer a.free(text);
             var c = try cfg.parse(a, text, p);
             defer c.deinit();
-            const cap = if (o.context) |n| (if (n < 0) return p.reject("--context") else if (n == 0) c.context else std.math.cast(usize, n) orelse return p.reject("--context")) else c.context;
+            const default_context = if (@hasDecl(P, "defaultContext") and o.context == null)
+                P.defaultContext(a, io, o.dir, &c)
+            else
+                c.context;
+            const cap = try @import("serve_context.zig").choose(o.context, c.context, default_context, p);
+            const mode: @import("input_embedding.zig").Residency = if (o.embedding_residency) |v| std.meta.stringToEnum(@import("input_embedding.zig").Residency, @tagName(v)).? else .auto;
+            if (mode != .auto and E.Gpu.kind != .cuda) return p.reject("--embedding-residency: explicit Qwen4 placement requires CUDA");
             _ = try @import("native_admission.zig").check(&c, E.Gpu.kind, p);
             h.p = try P.open(a, io, o);
             const platform = h.p.?;
             const room = try platform.room(a, io);
             const cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * 0x1p30) else @min(@as(u64, 8) << 30, room / 10);
-            if (cache > room) return error.Qwen4PathDoesNotFit;
+            if (cache > room) {
+                if (@hasDecl(P, "fitHint")) P.fitHint(a, io, o, &c, room, p);
+                return error.Qwen4PathDoesNotFit;
+            }
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
             var streams: usize = o.lanes;
@@ -100,12 +115,20 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 const rows = @min(@as(usize, 128), streams * 16);
                 const draw = try D.bytes(c.vocab, rows, streams);
                 if (draw > room - cache) {
-                    if (o.lanes_fixed) return error.Qwen4PathDoesNotFit;
+                    if (o.lanes_fixed) {
+                        if (@hasDecl(P, "fitHint")) P.fitHint(a, io, o, &c, room, p);
+                        return error.Qwen4PathDoesNotFit;
+                    }
                     continue;
                 }
-                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - draw, .config_digest = digest };
+                const pinned: u64 = if (mode == .host) if (@hasDecl(P, "pinnedRoom")) platform.pinnedRoom(a, io) catch return p.reject("--embedding-residency host: available host memory cannot be measured") else 0 else 0;
+                const shared_pool = if (mode == .host) if (@hasDecl(P, "sharedPool")) try platform.sharedPool() else false else false;
+                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .streams = streams, .budget = room - cache - draw, .config_digest = digest, .embedding_residency = mode, .pinned_budget = pinned, .shared_pool = shared_pool };
                 h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
-                    if (err == error.Qwen4PathDoesNotFit and !o.lanes_fixed) continue;
+                    if (err == error.Qwen4PathDoesNotFit) {
+                        if (@hasDecl(P, "fitHint")) if (o.lanes_fixed or streams == 1) P.fitHint(a, io, o, &c, room, p);
+                        if (!o.lanes_fixed) continue;
+                    }
                     return err;
                 };
                 break;
@@ -115,25 +138,37 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             h.drawer_ready = true;
             h.adapter = try A.init(a, e, &h.d);
             h.adapter_ready = true;
-            if (o.drafts and e.c.mtp_layers > 0) {
-                const depth = o.mtp_drafts orelse 4;
-                const conf: f32 = @floatCast(o.mtp_confidence orelse 0.25);
-                if (depth > 0) _ = h.adapter.enableMtp(depth, conf) catch false;
-            }
             h.hooks = .{ .adapter = &h.adapter };
             h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
             h.store_ready = true;
             if (o.keep) |n| h.store.most = @intCast(n);
             var facts = h.adapter.facts();
             facts.copy_drafts = o.drafts;
+            var backend = h.adapter.backend();
+            // A pack's own MTP head drafts by default; without one (or refused by name) copied drafts remain.
+            if (o.drafts and c.mtp_layers > 0 and (o.mtp_drafts orelse default_mtp_depth) > 0) mtp: {
+                var why: cfg.Problem = .{};
+                const room_now = platform.room(a, io) catch 0;
+                // the default reads the prompt in long head passes; an explicit depth keeps a pass a prompt step
+                const absorb_rows: usize = if (o.mtp_drafts == null) Mtp.prompt_rows else e.o.window;
+                h.mtp = Mtp.load(a, e, &h.adapter, o.mtp_drafts orelse default_mtp_depth, absorb_rows, room_now -| cache, &why) catch |err| {
+                    std.log.warn("Qwen4: MTP drafting is off ({s}); copied drafts remain", .{if (why.name().len > 0) why.name() else @errorName(err)});
+                    break :mtp;
+                };
+                h.mtp.?.lone_only = o.mtp_drafts == null; // the default drafts where it pays: rounds of one live stream
+                h.wrap = try L.drafted.Drafted.init(a, backend, h.mtp.?.drafter());
+                h.wrap_ready = true;
+                facts = h.wrap.facts(facts);
+                backend = h.wrap.backend();
+            }
             h.config = try L.Config.init(a, facts, @intCast(e.o.window), @intCast(e.o.window - 1));
             h.config_ready = true;
             h.clock = .{ .io = io };
-            h.core = L.Engine.init(a, &h.config, h.adapter.backend(), h.clock.clock());
+            h.core = L.Engine.init(a, &h.config, backend, h.clock.clock());
             h.core_ready = true;
             var state = e.slots[0].state;
             state.pos = 1;
-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = if (e.c.is_moe) "qwen4_moe" else "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = 16, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.c.is_moe) "Qwen4 MoE, stored weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
+            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(cap), .structures = true, .prefill_step = 16, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
             h.host.health = .{ .ctx = h, .read = healthy };
             h.host.explain = .{ .ctx = h, .text = explain };
             h.host.cache = if (cache > 0) &h.store else null;
@@ -178,11 +213,19 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 h.config.deinit(h.a);
                 h.config_ready = false;
             }
+            if (h.wrap_ready) {
+                h.wrap.deinit();
+                h.wrap_ready = false;
+            }
             if (h.store_ready) {
                 h.store.deinit();
                 h.store_ready = false;
             }
             if (h.p) |p| try p.storage.drain();
+            if (h.mtp) |m| {
+                m.deinitDrained();
+                h.mtp = null;
+            }
             if (h.adapter_ready) {
                 h.hooks.reclaimDrained();
                 h.adapter.deinitDrained();

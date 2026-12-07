@@ -37,6 +37,7 @@ pub const audio = @import("core/audio.zig");
 pub const ids_json = @import("core/ids_json.zig");
 pub const lanes = @import("lanes");
 pub const explain = @import("core/explain.zig");
+pub const pipeline_registry = @import("core/pipeline_registry.zig");
 pub const inkling2_native = @import("inkling2_native.zig");
 pub const inkling2_small_native = @import("inkling2_small_native.zig");
 pub const inkling2_metal_host = @import("families/inkling2/metal/metal.zig");
@@ -56,6 +57,8 @@ pub const exl3_format = @import("core/exl3_format.zig");
 pub const exl3_load = @import("core/exl3_load.zig");
 pub const exl3_projection = @import("core/exl3_projection.zig");
 pub const exl3_quant = @import("exl3_quant");
+pub const exl3_projection_row_ref = exl3_projection.row_ref;
+pub const exl3_projection_decode = exl3_projection.decoder;
 pub const exlr8 = @import("core/exlr8.zig");
 pub const exlr8_projection = @import("core/exlr8_projection.zig");
 pub const exlr8_dense_gpu = @import("core/exlr8_dense_gpu.zig");
@@ -73,6 +76,10 @@ pub const flashnext_scale_index_fixture = @import("families/flashnext/scale_inde
 pub const flashnext_grouped_fixture = @import("families/flashnext/grouped_fixture.zig");
 pub const flashnext_prompt_index_fixture = @import("families/flashnext/prompt_index_fixture.zig");
 pub const flashnext_replay = @import("families/flashnext/replay.zig");
+pub const flashnext_shape = @import("flashnext_memory").shape;
+pub const flashnext_shape_sources = @import("families/flashnext/shape_sources.zig");
+pub const flashnext_shape_roles = @import("families/flashnext/shape_roles.zig");
+pub const flashnext_roles = @import("families/flashnext/roles_gen.zig");
 pub const flashnext_rows = @import("families/flashnext/rows_load.zig");
 pub const flashnext_sample = @import("families/flashnext/host_sample.zig");
 pub const flashnext_batch_sample = @import("families/flashnext/batch_sample.zig");
@@ -157,12 +164,14 @@ test {
 }
 
 pub const lane_projection = @import("core/lane_projection.zig");
+pub const myelin = @import("core/myelin/root.zig");
 
 pub const recurrent_forks = @import("core/recurrent_forks.zig");
 
 pub const shared_kv = @import("core/shared_kv.zig");
 
 pub const kv_pool = @import("core/kv_pool.zig");
+pub const kv_prompts = @import("core/kv_prompts.zig");
 
 pub const rope_freq = @import("core/rope_freq.zig");
 
@@ -210,3 +219,9 @@ pub const hc_pointwise_contract = @import("core/contract/hc_pointwise.zig");
 pub const attention_ref = @import("core/attention_ref.zig");
 
 pub const metal_penalties = @import("families/flashnext/penalties.zig");
+
+pub const tfq5_metal = @import("core/tfq5_metal.zig");
+pub const tfq5_metal_store = @import("core/tfq5_metal_store.zig");
+
+pub const tfq6_format = @import("tfq3_format").tfq6;
+pub const tfq6_moe_layout = @import("tfq3_format").tfq6_moe_layout;

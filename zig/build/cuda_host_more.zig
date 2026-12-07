@@ -83,6 +83,10 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     cli.addImport("server_start", @import("server.zig").startModule(b, host, .debug, checkpoint_cli, native_modules.api, mods.core, @import("server.zig").json(b, host, .debug)));
     const memory_cli = checkpointCli(b, host, .debug, false, native_modules.engines, mods.core);
     memory_cli.root_source_file = b.path("zig/src/cli/tests.zig");
+    const hub_revisions = b.step("test-hub-revisions-host", "CLI info and server cache revisions without devices or downloads");
+    hub_revisions.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = memory_cli, .filters = &.{ "hub.test.", "info.test." } })).step);
+    hub_revisions.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"hub.test."} })).step);
+    step.dependOn(hub_revisions);
     b.step("test-cli-memory-host", "Actual checkpoint info memory tests without device or shader producers").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = memory_cli, .filters = &.{ "info prints family", "issue 934:", "plan" } })).step);
     const tfq3_run = b.addRunArtifact(b.addTest(.{ .root_module = memory_cli, .filters = &.{ "tfq3", "KR135" } }));
     const conversion_run = b.addRunArtifact(b.addTest(.{ .root_module = memory_cli, .filters = &.{"conversion pull:"} }));
@@ -101,7 +105,23 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     for ([_]*std.Build.Module{ memory_cli, cuda, caps, b.createModule(.{ .root_source_file = b.path("zig/src/core/tfq3_format.zig"), .target = host }) }) |m| signs.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"TFQ3 row signs:"} })).step);
     b.step("test-info-config", "Info shares the checkpoint config reader and diagnostics").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = memory_cli, .filters = &.{"issue 934:"} })).step);
     const cli_run = b.addRunArtifact(b.addTest(.{ .root_module = cli }));
-    b.step("test-cli-host", "Checkpoint CLI parsing and CUDA start dispatch without devices").dependOn(&cli_run.step);
+    const models_cli = checkpointCli(b, host, .debug, false, native_modules.engines, mods.core);
+    models_cli.root_source_file = b.path("zig/src/cli/models.zig");
+    const models_run = b.addRunArtifact(b.addTest(.{ .root_module = models_cli }));
+    b.step("test-models-host", "Model catalog, human table and JSON without devices").dependOn(&models_run.step);
+    const cli_step = b.step("test-cli-host", "Checkpoint CLI parsing and CUDA start dispatch without devices");
+    const admission_cli = checkpointCli(b, host, .debug, false, native_modules.engines, mods.core);
+    admission_cli.root_source_file = b.path("zig/src/cli/pipeline_admission_test.zig");
+    admission_cli.addImport("flashnext_memory", b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/load_memory.zig"), .target = host }));
+    const admission_run = b.addRunArtifact(b.addTest(.{ .root_module = admission_cli }));
+    const admission_step = b.step("test-cli-admission-host", "Diffusers admission through pull, info and models on synthetic trees");
+    admission_step.dependOn(&admission_run.step);
+    cli_step.dependOn(&admission_run.step);
+    step.dependOn(&admission_run.step);
+    // the registry gate also runs the CLI admission tests, so Linux and Windows CI always execute them
+    if (b.top_level_steps.get("test-pipeline-registry-host")) |reg| reg.step.dependOn(&admission_run.step);
+    cli_step.dependOn(&cli_run.step);
+    cli_step.dependOn(&models_run.step);
     step.dependOn(&cli_run.step);
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = memory_cli, .filters = &.{"plan"} })).step); // plan's verdict tests in the plain `zig build test` gate
 }

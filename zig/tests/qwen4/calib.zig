@@ -71,9 +71,9 @@ const Collector = struct {
         errdefer a.destroy(self);
         const layers = c.layers;
         const hidden = c.hidden;
-        const ne = c.num_experts;
-        const top_k = c.num_experts_per_tok;
-        const inter = c.moe_intermediate;
+        const ne = c.experts;
+        const top_k = c.top_k;
+        const inter = c.intermediate;
         const caps = try a.alloc(LayerCap, layers);
         errdefer a.free(caps);
         var built: usize = 0;
@@ -370,7 +370,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, dir: []const u8, tok_path: []const 
     const max_rows = window * streams;
     const s = try Session.initStreams(a, io, dir, @max(max_seq + 16, 64), window, streams);
     defer s.deinit(a);
-    if (!s.engine.c.is_moe) return error.ExpectedMoeModel;
+    if (s.engine.c.experts == 0) return error.ExpectedMoeModel;
 
     const col = try Collector.init(a, &s.storage, &s.engine.c, max_rows);
     defer col.deinit(&s.storage);

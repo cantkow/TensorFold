@@ -417,6 +417,8 @@ pub fn main(init: std.process.Init) !u8 {
     var flashnext_attn: @import("metal_flashnext_attn.zig").Suite = .{ .a = a, .device = device, .queue = queue, .kernels = &kernels };
     defer flashnext_attn.deinit();
     try flashnext_attn.collect(o.only);
+    var flashnext_35b = try @import("metal_flashnext_35b.zig").Suite.create(a, device, queue, &kernels, o.only);
+    defer flashnext_35b.destroy();
     var spark25_attention: @import("metal_spark25_attention.zig").Suite = .{ .a = a, .device = device, .queue = queue, .kernels = &kernels };
     defer spark25_attention.deinit();
     try spark25_attention.collect(o.only);
@@ -527,6 +529,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer idol_dino.destroy();
     const idol_birefnet = try @import("metal_idol_birefnet.zig").Suite.create(a, device, queue, &kernels, o.only);
     defer idol_birefnet.destroy();
+    const exlr8_v4 = try @import("metal_exlr8_v4.zig").Suite.create(a, device, queue, &kernels, o.only);
+    defer exlr8_v4.destroy();
     try @import("metal_selection.zig").validate(o.only, kernels.items);
     var t: g.Tally = .{};
     const t0 = std.Io.Clock.awake.now(init.io);

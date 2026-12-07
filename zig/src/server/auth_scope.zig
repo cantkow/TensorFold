@@ -62,7 +62,7 @@ fn validLabel(label: []const u8) bool {
 }
 
 const listing = [_][]const u8{ "/models", "/v1/models", "/v1/voices", "/api/tags", "/api/ps", "/api/version" };
-const reading = [_][]const u8{ "/memory", "/v1/memory", "/metrics", "/v1/metrics", "/v1/load", "/stats", "/dashboard", "/v1/benchmark/manifest", "/api/show", "/v1/execution/witness" };
+const reading = [_][]const u8{ "/memory", "/v1/memory", "/metrics", "/v1/metrics", "/v1/load", "/stats", "/dashboard", "/myelin", "/v1/myelin/status", "/v1/myelin/events", "/v1/myelin/source", "/v1/myelin/receipts", "/v1/myelin/graph", "/v1/myelin/export-pckg", "/v1/benchmark/manifest", "/api/show", "/v1/execution/witness" };
 const inferring = [_][]const u8{
     "/chat/completions",      "/v1/chat/completions", "/completions",           "/v1/completions",
     "/messages",              "/v1/messages",         "/messages/count_tokens", "/v1/messages/count_tokens",
@@ -71,8 +71,8 @@ const inferring = [_][]const u8{
     "/v1/images/generations", "/decisions",           "/v1/decisions",          "/systemone",
     "/v1/systemone",          "/rerank",              "/v1/rerank",             "/ocr",
     "/v1/ocr",                "/v2/rerank",           "/score",                 "/v1/score",
-    "/api/chat",              "/api/generate",        "/api/embed",             "/api/show",
-    "/apply-template",        "/v1/apply-template",
+    "/api/chat",              "/api/generate",        "/api/embed",             "/api/embeddings",
+    "/api/show",              "/apply-template",      "/v1/apply-template",
 };
 
 /// A gated request a key may make: the route as the dispatcher reads it, matched exactly, never by suffix.
@@ -81,10 +81,12 @@ pub fn allows(scopes: Scopes, method: []const u8, raw_path: []const u8) bool {
     const route = routePath(raw_path);
     if (std.mem.eql(u8, method, "GET")) {
         if ((scopes.inference or scopes.read) and (oneOf(route, &listing) or modelId(route) != null)) return true;
+        if (scopes.inference and @import("video_route.zig").allowed(method, raw_path)) return true;
         return scopes.read and oneOf(route, &reading);
     }
-    const put = std.mem.eql(u8, method, "PUT") and putRoute(route);
-    return scopes.inference and (std.mem.eql(u8, method, "POST") or put) and oneOf(route, &inferring);
+    if (std.mem.eql(u8, method, "DELETE")) return scopes.inference and @import("video_route.zig").allowed(method, raw_path);
+    if (std.mem.eql(u8, method, "POST")) return scopes.inference and (oneOf(route, &inferring) or @import("video_route.zig").allowed(method, raw_path));
+    return scopes.inference and std.mem.eql(u8, method, "PUT") and putRoute(route);
 }
 
 /// The id in GET /v1/models/{id} or /models/{id}, still escaped; a path ending in /models stays the listing's alias.

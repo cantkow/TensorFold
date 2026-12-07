@@ -602,6 +602,7 @@ delete runs gets 503, an id that is not a number 400, and an id the graph does n
 | `max_tokens`, `max_completion_tokens` | Explicit reply limit; rejected if prompt plus reply exceeds the window | Both |
 | `temperature`, `top_p`, `top_k`, `min_p` | Sampling overrides; zero temperature is greedy | Both |
 | `presence_penalty`, `frequency_penalty` | OpenAI's, from -2 to 2: before each draw, greedy or sampled, a token the reply already holds loses `presence_penalty` from its logit and `frequency_penalty` once for each time it holds it; the prompt's tokens do not count. Drafted replies equal undrafted ones with them. Applied by Qwen3.8-27B and Qwen3.5-MoE on CUDA, and Qwen3.8-27B and Qwen3.8-Flash-Next on Metal; other engines refuse nonzero values with 400; zero, null and omitted values keep working | Native |
+| `logit_bias` | A non-empty object of token-id to bias values is refused with 400; `{}`, null and omitted values keep working | Both |
 | `seed` | Explicit sampling key; native fallback uses configured defaults, then a fresh key (see below) | Both |
 | `stream` | Server-sent events; the last event carries usage | Both |
 | `stream_options.include_usage` | Usage in its own final event with `"choices": []`, not on the finish event | Both |
@@ -1768,6 +1769,23 @@ others refuse them at startup. Without either flag nothing changes, and the rout
 same bytes. That comparison writer retains blocking I/O; the bounded disk wait uses the threaded writer.
 `TF_IMPRINT_VERIFY=1` reads threaded writes back against their owned staging before publication.
 
+Opt-in write cadence (`TF_IMPRINT_MIN_TOKENS`, `TF_IMPRINT_MIN_NEW_TOKENS`, `TF_IMPRINT_MIN_TURNS`, each a strict `u32`
+defaulting to `0`) reduces intermediate SSD writes across multi-turn conversations. When all three are unset or `0`,
+cadence is bypassed completely and queue behavior, counters, spills, and on-disk `.st`/`.blk` files remain
+byte-identical. With `TF_IMPRINT_MIN_TOKENS` set, kept states whose position `at` is below the floor stay RAM-only (no
+disk write, no `skipped` count, and not flushed on drain or spill). With `TF_IMPRINT_MIN_NEW_TOKENS` or
+`TF_IMPRINT_MIN_TURNS` set, a conversation with no persisted, queued, or in-flight prefix (including any persisted
+shared system-prompt cut) queues a seed write immediately once `at >= TF_IMPRINT_MIN_TOKENS` (written behind under
+`--learn-conversations`, or at eviction or shutdown under `--spill-gib` alone); subsequent turns stay deferred in
+RAM until either threshold is reached (multiple marks from one request pass and its post-reply warm pass count as one
+turn, tracked independently across up to 4,096 active or forking chains; evicting an older inactive fork resets its turn count on the next keep). Without `--spill-gib`, deferred entries evicted from RAM are dropped unwritten;
+with `--spill-gib`, uncovered deferred entries above the floor spill on eviction. On a clean shutdown (`drain`),
+eligible maximal deferred tips over the prefix partial order (preserving equal-length sibling forks) are flushed
+through the existing admission, budget, staging, and stop-deadline paths; on transient-row families (`GLM-5.3-Flash`),
+deferred entries whose rows were overwritten before drain are skipped without suppressing valid shorter tips. Enabling
+cadence trades intermediate durability for lower write amplification: a crash, failed write, failed drain, or stop
+deadline may resume an older persisted prefix after restart, while every state that does restore remains bit-identical.
+
 On CUDA, Nemotron, the Qwen3.5 hybrids, Flash Next, Gemma 4, Dory and Spark2.5 take `--spill-gib` and
 `--checkpoint-slots` with the same store and cap as a Mac. At an eviction the engine thread stages a copy of the state
 into host memory, waiting for the GPU work that produced it, then releases its RAM entry and goes on; the I/O thread
@@ -1883,7 +1901,7 @@ Otherwise the body is `{"schema": 1, "state": "unknown", "reason", "instance", "
 `reason` is `pending` (still hashing), `unsupported_path` (the engine attests no supported path: every engine but the
 ones below), `feature_excluded` (with `feature` naming the flag: `--slide`, `--learn`, `--learn-conversations`,
 `--spill-gib`, `--compact-at`, `--compact-memory`, `--cortheon`, `--recall`, `--drafter`, `--mtp-drafts`, `--record`,
-`--glp`, `--vision`, `--tp` above 1, `--speed-up`, `--kv-cache` other than bf16, `--prompt-precision` other than bf16,
+`--glp`, `--vision`, `--speed-up`, `--kv-cache` other than bf16, `--prompt-precision` other than bf16,
 `--embedding-residency` when set or `--rope-yarn`), `parked` or `reloading` (an idle-unloaded engine), `files_changed` (a
 text file or the executable, or a checkpoint file the engine stamped, changed after it was opened or stamped) or
 `hash_failed` (a file could not be read; when the binary cannot be opened or the text files cannot be stamped at
@@ -1891,7 +1909,9 @@ startup, a startup line says why). The engine's facts and the epoch are read und
 snapshot never mixes two engines. The snapshot alone does not qualify a response cache.
 
 The supported paths so far are `qwen3_5-2b/cuda/tp1/mlx-q4g64/text`, `qwen3_5-2b/metal/tp1/mlx-q4g64/text`,
-`qwen3_5-9b/metal/tp1/mlx-q4g64/text` and `qwen3_5-27b/metal/tp1/mlx-q4g64/text`. The first is native Qwen3.5-2B
+`qwen3_5-9b/metal/tp1/mlx-q4g64/text`, `qwen3_5-27b/metal/tp1/mlx-q4g64/text` and
+`glm5_3-flash/cuda/tp{2,4,8}/exl3-4bpw/text`. An engine at more than one rank reads `unsupported_path` unless its path
+names its world. The first is native Qwen3.5-2B
 on a CUDA build at one rank,
 every module MLX affine 4-bit, text only, with none of the excluded flags. Any other checkpoint, format, backend or
 rank reads `unsupported_path`. Before the weights load, the engine stamps `config.json`, the index, every shard the
@@ -1926,6 +1946,19 @@ built later on demand is made from source text in the binary (`components.binary
 chip, whether it has tensor units and the resolved profile values, then the context window, the stream count, a
 pass's prompt rows, the verify window, whether K/V is paged, the K/V growth step, whether lane copies are on and
 whether the lone path serves a single request.
+
+The GLM path is native GLM-5.3-Flash on a CUDA build at 2, 4 or 8 ranks, every rank a process on rank 0's host
+reading rank 0's checkpoint folder, the routed experts EXL3 at 4 whole bits (codebook `mcg`, no `avg_bits`) and the
+rest as stored, the whole backbone, text only, under `--no-drafts`. The engine itself is checked after the load: one
+that holds its MTP head or a drafter (GLM loads its MTP head unless `--no-drafts` is given) reads `feature_excluded` and
+never reads the weights. The format reads no files beside `config.json`, the index and its shards, so those stamps are
+all it has.
+Before the weights load, rank 0 stamps the same files as the 2B; at load every rank sends rank 0 its host's boot id,
+the real path of its checkpoint folder and of a captured cubin set, and its GPU's name, compute capability, driver
+version and SM count. A rank on another host, in another folder or with another captured set takes the engine off the
+path. Rank 0 reads every shard byte once the server is ready, as the 2B does, and `components.engine` binds what the
+2B's binds with the family's facts being the ranks' gathered facts in rank order, the world and the expert width.
+The ranks already refuse to start when their executable, `config.json`, checkpoint or GLM settings differ.
 
 ### Reply binding
 

@@ -38,6 +38,7 @@ pub const Slot = struct {
 };
 
 pub const Forward = struct {
+    logprobs: @import("logprob_gpu.zig").State = .{},
     gpa: std.mem.Allocator,
     cfg: *const Config,
     widths: *const block.Widths,
@@ -76,6 +77,9 @@ pub const Forward = struct {
     drafter: ?Drafter = null,
     /// each block's traced streams (block.Options.trace) as SHA-256 hex by layer, for the last window
     trace: ?*std.AutoArrayHashMapUnmanaged(u32, [64]u8) = null,
+    layer_hash: ?*@import("layer_hash.zig").Writer = null,
+    hash_slot: u32 = 0,
+    hash_phase: @import("layer_hash.zig").Phase = .decode,
     /// the largest row bucket plan() sized the buffers for (a graphed window never has more rows)
     planned_rows: u32 = 0,
     graphed: ?*Graphed = null, // decode windows through CUDA graphs (TF_DSV41_GRAPHS=1); null until the knob is read
@@ -157,6 +161,7 @@ pub const Forward = struct {
         f.deinitAfterDrain();
     }
     pub fn deinitAfterDrain(f: *Forward) void {
+        if (f.layer_hash) |w| w.close();
         @import("construction.zig").deinit(f);
         f.ids_stage.close() catch unreachable;
         f.uploads.close() catch unreachable;
@@ -171,6 +176,7 @@ pub const Forward = struct {
         if (f.gathered) |*b| b.free();
         if (f.prefill_state != null) hooks.set.prefill.?.deinit(f);
         f.calib_marks.deinit(f.gpa);
+        f.logprobs.deinit(f.gpa);
         if (f.gate) |x| hooks.set.gate.?.close(x);
         if (f.engram_rows) |x| x.close();
         if (f.branches != null) hooks.set.branches.?.close(f);
@@ -252,6 +258,9 @@ pub const Forward = struct {
         }
         f.quiet = true;
         defer f.quiet = false;
+        const prev_phase = f.hash_phase;
+        f.hash_phase = .prefill;
+        defer f.hash_phase = prev_phase;
         return (try hooks.prefill()).prompt(f, ids);
     }
 

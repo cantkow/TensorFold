@@ -215,9 +215,11 @@ reports the setting's own value, does not count as logging.
 | `TENSORFOLD_GEMMA4_KV_PAGES` | release, tool, test | other |
 | `TENSORFOLD_HIP` | tool, test | loads |
 | `TENSORFOLD_HIP_MEMORY_LIMIT_GB` | tool, test | other |
+| `TENSORFOLD_KOLIBRI_COUNTERS` | release, tool, test | other |
 | `TENSORFOLD_KOLIBRI_GRAPHS` | release, tool, test | other |
 | `TENSORFOLD_KOLIBRI_KV_PAGES` | release, tool, test | other |
 | `TENSORFOLD_LAUNCH_URL` | release, tool, test | other |
+| `TENSORFOLD_LEARN_RECLAIM_OTHERS` | release, tool, test | learns |
 | `TENSORFOLD_LFM2_KV_PAGES` | release, tool, test | other |
 | `TENSORFOLD_LFM3_KV_PAGES` | release, tool, test | other |
 | `TENSORFOLD_LIBPDFIUM` | release, tool, test | loads |
@@ -230,7 +232,7 @@ reports the setting's own value, does not count as logging.
 | `TENSORFOLD_NO_LIVE` | release, tool, test | other |
 | `TENSORFOLD_P2P_DIAGNOSTICS` | release, tool, test | logs |
 | `TENSORFOLD_P2P_PROBE` | release, tool, test | logs |
-| `TENSORFOLD_PARALLEL` | release, tool | other |
+| `TENSORFOLD_PARALLEL` | release, tool, test | other |
 | `TENSORFOLD_PHASE_METRICS` | release, tool, test | other |
 | `TENSORFOLD_PREFILL_BUDGET` | release, tool, test | other |
 | `TENSORFOLD_PREFILL_ORDER` | release, tool, test | other |
@@ -285,6 +287,7 @@ reports the setting's own value, does not count as logging.
 | `TF_CUDA_SEGMENTS` | release, tool, test | other |
 | `TF_CUDA_TEST_ATTN_MT2` | release, tool, test | other |
 | `TF_CUDA_TEST_MLP128` | release, tool, test | other |
+| `TF_DENSE_PROMPT_BF16` | release, tool, test | other |
 | `TF_DFLASH_GRAPH` | release, tool, test | other |
 | `TF_DFLASH_QL_SPAN` | release, tool, test | other |
 | `TF_DORY_COPIES` | release, tool, test | other |
@@ -412,6 +415,7 @@ reports the setting's own value, does not count as logging.
 | `TF_DSV41_L2PF_ROWS` | tool, test | other |
 | `TF_DSV41_L2PF_SITES` | tool, test | other |
 | `TF_DSV41_LAYERS` | tool, test | other |
+| `TF_DSV41_LAYER_HASH` | tool, test | writes-content |
 | `TF_DSV41_LIN2` | tool, test | other |
 | `TF_DSV41_LIN2_CLUSTER` | tool, test | other |
 | `TF_DSV41_LIN2_PF` | tool, test | other |
@@ -584,6 +588,7 @@ reports the setting's own value, does not count as logging.
 | `TF_FLASHNEXT_WINDOW_ROWS` | release, tool, test | other |
 | `TF_FN_GX_GATEUP_MB2` | release, tool, test | other |
 | `TF_FN_GX_SHARED` | release, tool, test | other |
+| `TF_FN_SSD_FORECAST` | release, tool, test | other |
 | `TF_GEMMA4_ARGMAX_GRAPH` | release, tool, test | other |
 | `TF_GEMMA4_CHUNK_SOLO` | release, tool, test | other |
 | `TF_GEMMA4_COPIES` | release, tool, test | other |
@@ -651,6 +656,7 @@ reports the setting's own value, does not count as logging.
 | `TF_HEAT_HIGH` | release, tool, test | other |
 | `TF_HEAT_LOW` | release, tool, test | other |
 | `TF_HEAT_ROOT` | release, tool, test | loads |
+| `TF_HIP_GFX12_WMMA` | tool, test | other |
 | `TF_HY4_COPIES` | release, tool, test | other |
 | `TF_HY4_DFLY` | release, tool, test | other |
 | `TF_HY4_DFLY_FP8_HEAD` | release, tool, test | other |
@@ -666,14 +672,18 @@ reports the setting's own value, does not count as logging.
 | `TF_HY4_PROF` | release, tool, test | logs |
 | `TF_HY4_SHARD_REP` | release, tool, test | other |
 | `TF_HY4_SWA_GRAPH` | release, tool, test | other |
+| `TF_IMPRINT_MIN_NEW_TOKENS` | release, tool, test | other |
+| `TF_IMPRINT_MIN_TOKENS` | release, tool, test | other |
+| `TF_IMPRINT_MIN_TURNS` | release, tool, test | other |
 | `TF_IMPRINT_VERIFY` | release, tool, test | other |
 | `TF_INK2_GPU_TOKENS` | release, tool, test | other |
 | `TF_INK2_PROF` | release, tool, test | logs |
 | `TF_INK2_ROUND_TRACE` | release, tool, test | logs-content |
 | `TF_INKLING2_BATCH_RESET` | release, tool, test | other |
-| `TF_INKLING2_PREFILL_CHUNKS` | release, tool, test | other |
+| `TF_INKLING2_COMMIT_VISITS` | release, tool, test | other |
 | `TF_INKLING2_DRAFT_HEAD_Q4` | release, tool, test | other |
 | `TF_INKLING2_EXL3_DIR` | release, tool, test | loads |
+| `TF_INKLING2_PREFILL_CHUNKS` | release, tool, test | other |
 | `TF_INKLING2_RELBIAS` | release, tool, test | other |
 | `TF_INK_AUTO_DRAFTER` | release, tool, test | other |
 | `TF_INK_DF2_CHANCES` | release, tool, test | other |
@@ -767,6 +777,7 @@ reports the setting's own value, does not count as logging.
 | `TF_QWEN35_CHUNK_SOLO` | release, tool, test | other |
 | `TF_QWEN35_METAL_KV_PAGES` | release, tool, test | other |
 | `TF_QWEN35_METAL_SERIAL` | release, tool, test | other |
+| `TF_QWEN4_PROFILE` | release, tool | logs |
 | `TF_QWEN_BYTEHINGE_EMBED` | release, tool, test | other |
 | `TF_QWEN_DECODE_W2` | release, tool, test | other |
 | `TF_QWEN_DRAFT_FULL_HEAD` | release, tool, test | other |

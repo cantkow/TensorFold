@@ -17,3 +17,8 @@ pub const attention_ref = owner.attention_ref;
 pub const rope_freq = owner.rope_freq;
 pub const exl3_format = owner.exl3_format;
 pub const exl3_projection = owner.exl3_projection;
+pub const tfq5_metal = owner.tfq5_metal;
+pub const tfq5_store = owner.tfq5_metal_store;
+
+pub const tfq6_format = owner.tfq6_format;
+pub const tfq6_moe_layout = owner.tfq6_moe_layout;
