@@ -30,13 +30,19 @@ pub fn forward(o: anytype, g: Geometry, state: anytype, tokens: []const u32) !@T
             .linear_attention => try o.delta(i, state, attention.mixed),
             .indexed_attention => try o.indexed(i, state, attention.mixed),
         };
-        h = try o.writeback(h, branch, attention.injection.?);
+        h = if (@hasDecl(@TypeOf(o.*), "writebackNext"))
+            try o.writebackNext(h, branch, attention.injection.?, i, .mlp)
+        else
+            try o.writeback(h, branch, attention.injection.?);
         const mlp = try hyper(o, g, i, .mlp, h, true);
         const y = switch (layer.feed_forward) {
             .dense => try dense(o, g, i, mlp.mixed),
             .routed => try o.routed(i, mlp.mixed),
         };
-        h = try o.writeback(h, y, mlp.injection.?);
+        h = if (@hasDecl(@TypeOf(o.*), "writebackNext") and (i + 1 == g.layers.len or !g.layers[i + 1].ple))
+            try o.writebackNext(h, y, mlp.injection.?, if (i + 1 < g.layers.len) i + 1 else 0, if (i + 1 < g.layers.len) .attention else .readout)
+        else
+            try o.writeback(h, y, mlp.injection.?);
         if (@hasDecl(@TypeOf(o.*), "finishLayer")) try o.finishLayer(h);
     }
     const readout = try hyper(o, g, 0, .readout, h, false);

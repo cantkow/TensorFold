@@ -37,6 +37,7 @@ pub fn Gpu(comptime M: type) type {
         projection: ?Projection.Kernels = null,
         bf16: ?Bf16 = null,
         argmax_out: ?M.Buffer = null,
+        pre_normed: ?M.Buffer = null,
         activation: ?Activation.Kernels = null,
         pointwise: ?Pointwise.Kernels = null,
         hc: ?Hc = null,
@@ -58,6 +59,7 @@ pub fn Gpu(comptime M: type) type {
             out.projection = try Projection.Kernels.load(b.device, projection_text, false);
             out.bf16 = try Bf16.load(b.device);
             out.argmax_out = try b.allocate(4);
+            out.pre_normed = try b.allocate(16 * c.wide() * 2);
             const activation_text = try Activation.source(a, body, hc_body, @embedFile("../../../kernels/metal/core/hc_activation.metal"), false);
             defer a.free(activation_text);
             out.activation = try Activation.Kernels.load(b.device, activation_text, false);
@@ -173,6 +175,7 @@ pub fn Gpu(comptime M: type) type {
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
             inline for (.{ "lexical", "attention", "gdn", "hc", "pointwise", "activation", "bf16", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
             if (g.rope) |b| g.backend.release(b);
+            if (g.pre_normed) |b| g.backend.release(b);
             if (g.argmax_out) |b| g.backend.release(b);
             g.* = undefined;
         }
@@ -278,6 +281,53 @@ pub fn Gpu(comptime M: type) type {
             fast.hcUpMix(enc, h.rows, g.c.hidden, low.width, g.c.streams, low.buffer, low.offset, hc.up.weight, normed.buffer, normed.offset, mixed.buffer, mixed.offset);
             return true;
         }
+        pub fn hcWritebackNorm(g: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_norm: Model.Norm, eps: f32) !bool {
+            const fast = if (g.bf16) |*f| f else return false;
+            const pn = g.pre_normed orelse return false;
+            if (!next_norm.prepared or h.rows == 0 or h.rows > 16) return false;
+            if ((h.offset & 7) != 0 or (branch.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
+            fast.hcWritebackNorm(
+                try g.encoder(),
+                h.rows,
+                g.c.hidden,
+                g.c.streams,
+                @intFromBool(g.rounding == .hf),
+                eps,
+                h.buffer,
+                h.offset,
+                branch.buffer,
+                branch.offset,
+                injection.buffer,
+                injection.offset,
+                next_norm.buffer,
+                pn,
+            );
+            return true;
+        }
+        pub fn hcFusedPreNormed(g: *Self, hc: Model.Hc, rows: usize, low: Tensor, mixed: Tensor, inject_out: ?Tensor) !bool {
+            const fast = if (g.bf16) |*f| f else return false;
+            const pn = g.pre_normed orelse return false;
+            if (rows == 0 or rows > 16 or rows > projection_rows or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
+            var down_p = hc.down.params;
+            down_p.rows = @intCast(rows);
+            var up_p = hc.up.params;
+            up_p.rows = @intCast(rows);
+            if (!Bf16.canHandle(down_p, 0) or !Bf16.canHandle(up_p, low.offset)) return false;
+            var inj_p: core.weight_only.Params = undefined;
+            if (inject_out != null) {
+                const iw = hc.inject orelse return error.Qwen4InjectionMissing;
+                inj_p = iw.params;
+                inj_p.rows = @intCast(rows);
+                if (!Bf16.canHandle(inj_p, 0)) return false;
+            }
+            const enc = try g.encoder();
+            fast.encodeAct(enc, down_p, pn, 0, hc.down.weight, low.buffer, low.offset, low.width, 0, 1, @intCast(g.c.streams), inject_out == null);
+            if (inject_out) |inj| {
+                fast.encodeAct(enc, inj_p, pn, 0, hc.inject.?.weight, inj.buffer, inj.offset, inj.width, 0, 2, @intCast(g.c.streams), true);
+            }
+            fast.hcUpMix(enc, rows, g.c.hidden, low.width, g.c.streams, low.buffer, low.offset, hc.up.weight, pn, 0, mixed.buffer, mixed.offset);
+            return true;
+        }
         pub fn argmax(g: *Self, logits: Tensor) !u32 {
             const fast = if (g.bf16) |*f| f else return error.Qwen4ProjectionShape;
             const out_buf = g.argmax_out orelse return error.Qwen4ProjectionShape;
@@ -339,6 +389,10 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
             if (!n.prepared) return error.Qwen4NormNotPrepared;
+            if (g.trace == null) if (g.bf16) |*fast| if ((x.offset & 7) == 0 and (y.offset & 7) == 0 and (g.c.hidden & 3) == 0) {
+                fast.hcNormFused(try g.encoder(), x.rows, g.c.hidden, g.c.streams, eps, x.buffer, x.offset, n.buffer, y.buffer, y.offset);
+                return;
+            };
             const p: @import("hc_layout.zig").Call = .{ .rows = x.rows, .eps = eps };
             try g.hc.?.encode(try g.encoder(), .sum, p, &.{ try view(Hc.View, x), try view(Hc.View, sums) });
             try g.hc.?.encode(try g.encoder(), .norm, p, &.{ try view(Hc.View, x), try view(Hc.View, sums), raw(Hc.View, n.buffer), try view(Hc.View, y) });

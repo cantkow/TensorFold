@@ -4,6 +4,7 @@ using namespace metal;
 
 struct Qwen4Bf16Args { uint rows, n, k, ldy, col_off, act_mode, streams, pad0; };
 struct Qwen4HcNormArgs { uint rows, hidden, streams; float eps; };
+struct Qwen4HcWbNormArgs { uint rows, hidden, streams, round_mid; float eps; uint pad0; };
 struct Qwen4HcUpMixArgs { uint rows, hidden, k, streams; };
 struct Qwen4MtpExpert { const device bfloat* gate; const device bfloat* up; const device bfloat* down; };
 struct Qwen4MtpMoeArgs { uint hidden, inter, num_experts, top_k; };
@@ -529,5 +530,58 @@ inline bool q4_mtp_route_better(float v, int id, float best_v, int best_id) {
         const ulong src = ulong(r) * a.proj_w + a.ik_off;
         const ulong dst = ulong(a.start + r) * a.index_dim;
         for (uint d = tid; d < a.index_dim; d += 256u) Ic[dst + d] = GP[src + d];
+    }
+}
+
+inline bfloat4 q4_hc_branch4(bfloat4 h, bfloat4 br, float g, uint round_mid) {
+    const float4 hf = float4(h), bf = float4(br);
+    return (round_mid != 0u) ? bfloat4(hf + float4(bfloat4(bf * g))) : bfloat4(fma(bf, float4(g), hf));
+}
+
+// Fused residual branch writeback + next boundary HC RMS norm: eliminates 1 barrier and 1 read of H per boundary.
+[[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_hc_writeback_norm(
+    device bfloat* H [[buffer(0)]], const device bfloat* BR [[buffer(1)]], const device bfloat* INJ [[buffer(2)]],
+    const device float* NW [[buffer(3)]], device bfloat* NORMED [[buffer(4)]], constant Qwen4HcWbNormArgs& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint s = tg.x, r = tg.y;
+    if (s >= a.streams || r >= a.rows) return;
+    const ulong base = ulong(r * a.streams + s) * a.hidden;
+    const ulong br_base = ulong(r) * a.hidden;
+    const ulong wbase = ulong(s) * a.hidden;
+    const float g = float(INJ[ulong(r) * a.streams + s]);
+    threadgroup float tg_sum[8];
+    if (a.hidden == 2048u) {
+        const uint i0 = tid * 4u, i1 = i0 + 1024u;
+        const bfloat4 h0 = q4_hc_branch4(*(const device bfloat4*)(H + base + i0), *(const device bfloat4*)(BR + br_base + i0), g, a.round_mid);
+        const bfloat4 h1 = q4_hc_branch4(*(const device bfloat4*)(H + base + i1), *(const device bfloat4*)(BR + br_base + i1), g, a.round_mid);
+        *(device bfloat4*)(H + base + i0) = h0;
+        *(device bfloat4*)(H + base + i1) = h1;
+        const float4 f0 = float4(h0), f1 = float4(h1);
+        const float ssum = simd_sum(dot(f0, f0) + dot(f1, f1));
+        if (lane == 0u) tg_sum[sg] = ssum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float total = tg_sum[0] + tg_sum[1] + tg_sum[2] + tg_sum[3] + tg_sum[4] + tg_sum[5] + tg_sum[6] + tg_sum[7];
+        const float rv = metal::rsqrt(total * (1.0f / 2048.0f) + a.eps);
+        *(device bfloat4*)(NORMED + base + i0) = bfloat4((f0 * rv) * *(const device float4*)(NW + wbase + i0));
+        *(device bfloat4*)(NORMED + base + i1) = bfloat4((f1 * rv) * *(const device float4*)(NW + wbase + i1));
+        return;
+    }
+    float acc = 0.0f;
+    for (uint i = tid * 4u; i < a.hidden; i += 1024u) {
+        const bfloat4 h4 = q4_hc_branch4(*(const device bfloat4*)(H + base + i), *(const device bfloat4*)(BR + br_base + i), g, a.round_mid);
+        *(device bfloat4*)(H + base + i) = h4;
+        const float4 f4 = float4(h4);
+        acc += dot(f4, f4);
+    }
+    const float ssum = simd_sum(acc);
+    if (lane == 0u) tg_sum[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = tg_sum[0] + tg_sum[1] + tg_sum[2] + tg_sum[3] + tg_sum[4] + tg_sum[5] + tg_sum[6] + tg_sum[7];
+    const float rv = metal::rsqrt(total / float(a.hidden) + a.eps);
+    for (uint i = tid * 4u; i < a.hidden; i += 1024u) {
+        const float4 f4 = float4(*(const device bfloat4*)(H + base + i));
+        *(device bfloat4*)(NORMED + base + i) = bfloat4((f4 * rv) * *(const device float4*)(NW + wbase + i));
     }
 }

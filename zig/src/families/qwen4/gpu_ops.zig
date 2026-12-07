@@ -24,6 +24,7 @@ pub fn Ops(comptime G: type) type {
         trace_scope: []const u8 = "",
         profile: ?*Profile = null,
         part: Group = .hc_attention,
+        pre_norm: ?struct { layer: usize, boundary: graph.Boundary, rows: usize } = null,
         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
             const sink = o.trace orelse return;
             var buffer: [192]u8 = undefined;
@@ -112,6 +113,19 @@ pub fn Ops(comptime G: type) type {
             try o.at(o.part);
             const c = o.model.c;
             const mark = o.scratch.used;
+            const pn_match = if (o.pre_norm) |pn| pn.layer == layer and pn.boundary == b and pn.rows == h.rows else false;
+            o.pre_norm = null;
+            if (comptime @hasDecl(G, "hcFusedPreNormed")) {
+                if (pn_match) {
+                    const low = try o.take(h.rows, c.lowrank);
+                    const mixed = try o.take(h.rows, c.hidden);
+                    const inj_t: ?Tensor = if (inject) try o.take(h.rows, c.streams) else null;
+                    if (try o.gpu.hcFusedPreNormed(o.hc(layer, b), h.rows, low, mixed, inj_t)) {
+                        return .{ .mixed = mixed, .injection = inj_t };
+                    }
+                    try o.scratch.rewind(mark);
+                }
+            }
             const normed = try o.take(h.rows, c.wide());
             const low = try o.take(h.rows, c.lowrank);
             const mixed = try o.take(h.rows, c.hidden);
@@ -173,10 +187,23 @@ pub fn Ops(comptime G: type) type {
         }
         pub fn writeback(o: *Self, h: Tensor, branch: Tensor, injection: Tensor) !Tensor {
             // The residual is the only live input after its boundary, so this is the declared exact in-place view.
+            o.pre_norm = null;
             try o.at(o.part);
             try o.gpu.writeback(h, branch, injection, h);
             try o.note(o.trace_layer, o.trace_scope, "residual", h);
             return h;
+        }
+        pub fn writebackNext(o: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_layer: usize, next_b: graph.Boundary) !Tensor {
+            if (comptime @hasDecl(G, "hcWritebackNorm")) {
+                if (o.trace == null) {
+                    try o.at(o.part);
+                    if (try o.gpu.hcWritebackNorm(h, branch, injection, o.hc(next_layer, next_b).norm, o.model.c.eps)) {
+                        o.pre_norm = .{ .layer = next_layer, .boundary = next_b, .rows = h.rows };
+                        return h;
+                    }
+                }
+            }
+            return o.writeback(h, branch, injection);
         }
         pub fn denseProject(o: *Self, layer: usize, p: graph.Projection, x: Tensor) !Tensor {
             const d = o.model.layers[layer].dense orelse return error.Qwen4ProjectionRole;

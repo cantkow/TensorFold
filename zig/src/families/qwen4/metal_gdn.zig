@@ -6,12 +6,27 @@ pub const Control = @import("gdn_control_source.zig").Control;
 pub fn source(a: std.mem.Allocator, keys: usize, values: usize, gate: gdn.Gate) ![]u8 {
     return @import("../flashnext/hybrid_sources.zig").Gdn.metal(a, @embedFile("../../../kernels/metal/decode/fn_gdn.metal"), @embedFile("../../../kernels/metal/flashnext/q4_gdn_step_af87f500308a9afb.metal"), keys, values, gate == .sigmoid);
 }
+pub const fast_source: []const u8 = @embedFile("../../../kernels/metal/qwen4/gdn_fast.metal");
+const FastArgs = extern struct {
+    nk: u32,
+    nv: u32,
+    rows: u32,
+    is_sigmoid: u32,
+    norm_round: u32,
+    conv_round: u32,
+    eps: f32,
+    pad0: u32 = 0,
+    state_stride: u64,
+};
 pub fn Kernels(comptime metal: type) type {
     return struct {
         const Self = @This();
         pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
         device: metal.Device,
         pipe: metal.Pipeline,
+        fast_r1: ?metal.Pipeline = null,
+        fast_step: ?metal.Pipeline = null,
+        fast_norm: ?metal.Pipeline = null,
         keys: usize,
         values: usize,
         gate: gdn.Gate,
@@ -29,10 +44,40 @@ pub fn Kernels(comptime metal: type) type {
             const pipe = try metal.Pipeline.init(device, lib, "qwen4_gdn_chain", false);
             errdefer pipe.deinit();
             if (pipe.maxThreads() < 1024 or pipe.simdWidth() != 32) return error.Qwen4GdnThreads;
-            return .{ .device = device, .pipe = pipe, .keys = keys, .values = values, .gate = gate, .control = control };
+            var fast_r1: ?metal.Pipeline = null;
+            var fast_step: ?metal.Pipeline = null;
+            var fast_norm: ?metal.Pipeline = null;
+            errdefer {
+                if (fast_norm) |p| p.deinit();
+                if (fast_step) |p| p.deinit();
+                if (fast_r1) |p| p.deinit();
+            }
+            if (control == .production) {
+                const flib = try metal.Library.fromSource(device, fast_source, metal.CompileOptions.mlx());
+                defer flib.deinit();
+                const fr1 = try metal.Pipeline.init(device, flib, "qwen4_gdn_step_r1", false);
+                errdefer fr1.deinit();
+                const fs = try metal.Pipeline.init(device, flib, "qwen4_gdn_step_split", false);
+                errdefer fs.deinit();
+                const fn_p = try metal.Pipeline.init(device, flib, "qwen4_gdn_norm_gate", false);
+                errdefer fn_p.deinit();
+                if (fr1.maxThreads() >= 1024 and fs.maxThreads() >= 128 and fn_p.maxThreads() >= 32) {
+                    fast_r1 = fr1;
+                    fast_step = fs;
+                    fast_norm = fn_p;
+                } else {
+                    fn_p.deinit();
+                    fs.deinit();
+                    fr1.deinit();
+                }
+            }
+            return .{ .device = device, .pipe = pipe, .fast_r1 = fast_r1, .fast_step = fast_step, .fast_norm = fast_norm, .keys = keys, .values = values, .gate = gate, .control = control };
         }
         /// The owner drains its queue before releasing a recurrence used by queued work.
         pub fn deinit(self: *Self) void {
+            if (self.fast_norm) |p| p.deinit();
+            if (self.fast_step) |p| p.deinit();
+            if (self.fast_r1) |p| p.deinit();
             self.pipe.deinit();
             self.* = undefined;
         }
@@ -68,6 +113,51 @@ pub fn Kernels(comptime metal: type) type {
                 }
                 const overlap = if (x.address <= y.address) y.address - x.address < x.len else x.address - y.address < y.len;
                 if (overlap) return error.Qwen4GdnAlias;
+            };
+            if (self.control == .production and p.rows == 1) if (self.fast_r1) |fr1| {
+                const args: FastArgs = .{
+                    .nk = @intCast(self.keys),
+                    .nv = @intCast(self.values),
+                    .rows = 1,
+                    .is_sigmoid = @intFromBool(self.gate == .sigmoid),
+                    .norm_round = if (p.weight_flags & 4 == 0) 1 else 0,
+                    .conv_round = @intFromBool(p.weight_flags & 8 != 0),
+                    .eps = p.eps,
+                    .state_stride = @intCast(p.row_stride),
+                };
+                encoder.setPipeline(fr1);
+                for (views, 0..) |v, bi| encoder.setBuffer(v.buffer, v.offset, bi);
+                encoder.setBytes(std.mem.asBytes(&args), 10);
+                encoder.dispatchGroups(metal.Size.of(p.values, 1, 1), metal.Size.of(1024, 1, 1));
+                encoder.barrier();
+                return;
+            };
+            if (self.control == .production and p.rows > 1 and p.rows <= 8) if (self.fast_step) |fs| if (self.fast_norm) |fn_p| {
+                const args: FastArgs = .{
+                    .nk = @intCast(self.keys),
+                    .nv = @intCast(self.values),
+                    .rows = @intCast(p.rows),
+                    .is_sigmoid = @intFromBool(self.gate == .sigmoid),
+                    .norm_round = if (p.weight_flags & 4 == 0) 1 else 0,
+                    .conv_round = @intFromBool(p.weight_flags & 8 != 0),
+                    .eps = p.eps,
+                    .state_stride = @intCast(p.row_stride),
+                };
+                encoder.setPipeline(fs);
+                for ([_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9 }, 0..) |vi, bi| {
+                    encoder.setBuffer(views[vi].buffer, views[vi].offset, bi);
+                }
+                encoder.setBytes(std.mem.asBytes(&args), 9);
+                encoder.dispatchGroups(metal.Size.of(p.values, 8, 1), metal.Size.of(128, 1, 1));
+                encoder.barrier();
+                encoder.setPipeline(fn_p);
+                encoder.setBuffer(views[0].buffer, views[0].offset, 0);
+                encoder.setBuffer(views[6].buffer, views[6].offset, 1);
+                encoder.setBuffer(views[7].buffer, views[7].offset, 2);
+                encoder.setBytes(std.mem.asBytes(&args), 3);
+                encoder.dispatchGroups(metal.Size.of(p.values, p.rows, 1), metal.Size.of(32, 1, 1));
+                encoder.barrier();
+                return;
             };
             encoder.setPipeline(self.pipe);
             if (self.control == .repeat) @import("metal_control.zig").bind(encoder, repeat);

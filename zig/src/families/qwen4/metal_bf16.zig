@@ -15,6 +15,7 @@ const Args = extern struct {
     pad0: u32 = 0,
 };
 const HcNormArgs = extern struct { rows: u32, hidden: u32, streams: u32, eps: f32 };
+const HcWbNormArgs = extern struct { rows: u32, hidden: u32, streams: u32, round_mid: u32, eps: f32, pad0: u32 = 0 };
 const HcUpMixArgs = extern struct { rows: u32, hidden: u32, k: u32, streams: u32 };
 pub const MtpExpertDesc = extern struct { gate: u64, up: u64, down: u64 };
 const MtpMoeArgs = extern struct { hidden: u32, inter: u32, num_experts: u32, top_k: u32 };
@@ -38,8 +39,9 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_mtp_moe_gu_swiglu",
             "qwen4_mtp_moe_down_combine",
             "qwen4_qsa_cache_write",
+            "qwen4_hc_writeback_norm",
         };
-        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 128, 256, 256, 1024, 32, 256, 256, 256 };
+        const min_threads = [_]usize{ 128, 256, 256, 128, 128, 128, 256, 128, 256, 256, 1024, 32, 256, 256, 256, 256 };
         pipes: [names.len]M.Pipeline = undefined,
         count: usize = 0,
 
@@ -162,6 +164,41 @@ pub fn Kernels(comptime M: type) type {
 
         pub fn qsaCachePipe(k: *const Self) M.Pipeline {
             return k.pipes[14];
+        }
+
+        pub fn hcWritebackNorm(
+            k: *const Self,
+            enc: M.ComputeEncoder,
+            rows: usize,
+            hidden: usize,
+            streams: usize,
+            round_mid: u32,
+            eps: f32,
+            h_buf: M.Buffer,
+            h_off: usize,
+            br_buf: M.Buffer,
+            br_off: usize,
+            inj_buf: M.Buffer,
+            inj_off: usize,
+            nw_buf: M.Buffer,
+            normed_buf: M.Buffer,
+        ) void {
+            const args: HcWbNormArgs = .{
+                .rows = @intCast(rows),
+                .hidden = @intCast(hidden),
+                .streams = @intCast(streams),
+                .round_mid = round_mid,
+                .eps = eps,
+            };
+            enc.setPipeline(k.pipes[15]);
+            enc.setBuffer(h_buf, h_off, 0);
+            enc.setBuffer(br_buf, br_off, 1);
+            enc.setBuffer(inj_buf, inj_off, 2);
+            enc.setBuffer(nw_buf, 0, 3);
+            enc.setBuffer(normed_buf, 0, 4);
+            enc.setBytes(std.mem.asBytes(&args), 5);
+            enc.dispatchGroups(M.Size.of(streams, rows, 1), M.Size.of(256, 1, 1));
+            enc.barrier();
         }
 
         pub fn mtpMoe(
