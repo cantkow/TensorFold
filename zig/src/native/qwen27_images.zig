@@ -73,7 +73,7 @@ pub fn open(gpa: Allocator, io: std.Io, model: *const q.model.Model, dir: []cons
     // one image a pass: the tower's scratch holds the largest image the processor makes under the request's budget
     const largest: u32 = @intCast(@min(@as(u64, o.image_tokens), c.max_pixels / (@as(u64, c.factor()) * c.factor())));
     const visual_prefixes = [_][]const u8{ tf.qwen_vl_tower.weights.prefix, "model.visual." };
-    v.tower = if (mc.looped)
+    v.tower = if (mc.looped or mc.exl3)
         try Tower.loadWithPrefixes(gpa, io, model.device, dir, c, largest, model.device, &visual_prefixes)
     else
         try Tower.load(gpa, io, model.device, dir, c, largest);

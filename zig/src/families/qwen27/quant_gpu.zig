@@ -56,6 +56,7 @@ pub const Kernels = struct {
     sn: ?(if (@hasDecl(@import("core"), "sensenova_loop")) @import("core").sensenova_loop.linear_gpu.LinearGpu else void) = null,
     sn_xs128_mode: bool = false,
     sn_xs128: ?(if (@hasDecl(@import("core"), "sensenova_loop")) struct { x: Ref, sums: @import("core").sensenova_loop.linear_gpu.Sums } else void) = null,
+    exl3: ?(if (@hasDecl(@import("core"), "exl3_projection")) @import("exl3.zig").Gpu else void) = null,
     /// qk's pipelines, made at the first plain matrix's quant.
     qks: ?qk.Pipelines = null,
     /// Optional --myelin hot-swap dispatch hook; null leaves static baseline execution byte-for-byte unchanged.
@@ -95,9 +96,8 @@ pub const Kernels = struct {
         var it = k.cache.valueIterator();
         while (it.next()) |p| p.deinit();
         k.cache.deinit(k.allocator);
-        if (comptime @hasDecl(@import("core"), "sensenova_loop")) {
-            if (k.sn) |*s| s.deinit();
-        }
+        if (comptime @hasDecl(@import("core"), "sensenova_loop")) if (k.sn) |*s| s.deinit();
+        if (comptime @hasDecl(@import("core"), "exl3_projection")) if (k.exl3) |*ex| ex.deinit();
     }
 
     fn get(k: *Kernels, key: Key) !mtl.Pipeline {
@@ -131,6 +131,7 @@ pub const Kernels = struct {
 
     fn xsGroup(k: *const Kernels, width: u32) u16 {
         if (!k.device.tensorUnits()) return 0;
+        if (comptime @hasDecl(@import("core"), "exl3_projection")) if (k.exl3 != null) return 0;
         if (k.sn_xs128_mode) return if (width % 128 == 0) 128 else 0;
         return 64;
     }
@@ -151,13 +152,15 @@ pub const Kernels = struct {
     }
 
     fn quantImpl(k: *Kernels, input_encoder: mtl.ComputeEncoder, p: projection.Linear, x: Ref, xs: ?Sums, dims: Ref, y: Ref, rows: u32, skip: u32, cut: [2]u32) !void {
-        if (comptime @hasDecl(@import("core"), "sensenova_loop")) {
-            if (p.sn) |s| {
-                if (skip > 0 or cut[1] > 0) return error.BadCoreProjectionRows;
-                const sn_xs = if (k.sn_xs128) |xs128| if (std.meta.eql(xs128.x.buffer, x.buffer) and xs128.x.offset == x.offset) xs128.sums else null else null;
-                return @import("loop.zig").encodeSn(&k.sn.?, k.profiler, input_encoder, s, x, sn_xs, y, rows, k.prompt);
-            }
-        }
+        if (comptime @hasDecl(@import("core"), "sensenova_loop")) if (p.sn) |s| {
+            if (skip > 0 or cut[1] > 0) return error.BadCoreProjectionRows;
+            const sn_xs = if (k.sn_xs128) |xs128| if (std.meta.eql(xs128.x.buffer, x.buffer) and xs128.x.offset == x.offset) xs128.sums else null else null;
+            return @import("loop.zig").encodeSn(&k.sn.?, k.profiler, input_encoder, s, x, sn_xs, y, rows, k.prompt);
+        };
+        if (comptime @hasDecl(@import("core"), "exl3_projection")) if (p.exl3) |ex| {
+            if (skip > 0 or cut[1] > 0) return error.BadCoreProjectionRows;
+            return k.exl3.?.encode(k.profiler, input_encoder, ex, x, y, rows);
+        };
         if (p.runs.len > 0) return k.quantRuns(input_encoder, p, x, xs, dims, y, rows, skip, cut);
         return k.quantOne(input_encoder, p, x, xs, dims, y, rows, skip, cut);
     }
@@ -221,7 +224,7 @@ pub const Kernels = struct {
 
     /// Compiles at load the decode-row pipeline a later `quant` of `p` takes (for shapes no target layer uses).
     pub fn prepareDecode(k: *Kernels, p: projection.Linear) !void {
-        if (p.runs.len > 0 or p.raw != null or p.tile != 32 or k.prompt) return;
+        if (p.sn != null or p.exl3 != null or p.runs.len > 0 or p.raw != null or p.tile != 32 or k.prompt) return;
         // decoded rows never take the long key (longKey needs prompt rows)
         if (p.plain and qk_rows) {
             if (k.qks == null) k.qks = qk.Pipelines.init(k.allocator, k.device);

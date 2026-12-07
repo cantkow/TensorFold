@@ -8,6 +8,7 @@ const lane = @import("core").lane_projection;
 pub const Ref = struct { buffer: mtl.Buffer, offset: usize = 0 };
 /// A device matrix; `runs` non-empty means fused members of different widths. `gn`: the checkpoint's rows (0 = `n`).
 const SnLinear = if (@hasDecl(@import("core"), "sensenova_loop")) @import("loop.zig").SnLinear else void;
+const Exl3Linear = if (@hasDecl(@import("core"), "exl3_projection")) @import("exl3.zig").Exl3Linear else void;
 
 pub const Linear = struct {
     words: Ref,
@@ -22,6 +23,7 @@ pub const Linear = struct {
     runs: []const Run = &.{},
     gn: usize = 0,
     sn: ?SnLinear = null,
+    exl3: ?Exl3Linear = null,
     plain: bool = false, // 4-bit g64 words left in lane_projection.weight_layout for qk, not reordered for tf_lane_reg
     reg_copy: ?Ref = null, // the same words in reg_layout beside them, which only the A/B tools make
 };

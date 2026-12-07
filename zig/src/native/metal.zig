@@ -46,6 +46,8 @@ const affine_widths = blk: {
 };
 /// Flash Next's: MLX affine widths, TFQ3, plus BF16/EXL3 `qwen4_moe` routed to the native Qwen4 host.
 const flashnext_formats = affine_widths.* ++ [_][]const u8{ @import("flashnext_memory").tfq3_files.format, "bf16", "exl3" };
+/// Qwen3.5 dense: MLX affine widths plus EXL3 checkpoints.
+const qwen35_formats = affine_widths.* ++ [_][]const u8{"exl3"};
 /// Gemma 4's: MLX affine 2-6 or 8 bits in groups of 64, uniform or per module (oQ packs).
 const gemma4_widths: []const []const u8 = &.{ "mlx-q2g64", "mlx-q3g64", "mlx-q4g64", "mlx-q5g64", "mlx-q6g64", "mlx-q8g64" };
 pub const families: []const api.Family = &.{
@@ -58,7 +60,7 @@ pub const families: []const api.Family = &.{
     .{ .model_type = "nemotron_h_puzzle", .formats = affine_widths },
     .{ .model_type = "qwen4_exp", .formats = &flashnext_formats },
     .{ .model_type = "glm5_next", .formats = &.{ "mlx-q4g64", tf.glm.tfq3.format } },
-    .{ .model_type = "qwen3_5", .formats = affine_widths },
+    .{ .model_type = "qwen3_5", .formats = &qwen35_formats },
     .{ .model_type = "qwen3_5_moe", .formats = affine_widths },
     .{ .model_type = "sensenova_loop", .formats = &.{ "bf16", "awq", "mlx-q4g64", "mlx-q5g64", "mlx-q6g64", "mlx-q8g64" } },
     .{ .model_type = "lfm3", .formats = &.{ "mlx-q4g32", "mlx-q4g64", "mlx-q6g64", "mlx-q8g64" } },
