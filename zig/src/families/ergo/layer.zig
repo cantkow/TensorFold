@@ -72,15 +72,7 @@ pub fn encode(
     enc.dispatchGroups(.{ .width = qh + kvh, .height = rows }, .{ .width = 32 });
     enc.barrier();
 
-    const use_prefill_attn = is_prefill and K.flash_attn_prefill_m4 != null;
-    enc.setPipeline(if (use_prefill_attn) K.flash_attn_prefill_m4.? else K.flash_attn);
-    enc.setBuffer(s.q_bf16, 0, 0);
-    enc.setBuffer(k_buf, kv_off, 1);
-    enc.setBuffer(v_buf, kv_off, 2);
-    enc.setBuffer(s.seq_lens, 0, 3);
-    enc.setBuffer(s.slots, 0, 4);
-    enc.setBuffer(s.attn_out_bf16, 0, 5);
-    enc.setValue(kn.AttnArgs{
+    const attn_args: kn.AttnArgs = .{
         .rows = rows,
         .num_heads = qh,
         .num_kv_heads = kvh,
@@ -88,9 +80,38 @@ pub fn encode(
         .sliding_window = if (l.is_local) c.local_attention_window else 0,
         .kv_slot_stride = kv_slot_stride,
         .scale = attn_scale,
-    }, 6);
-    if (!use_prefill_attn) enc.setBuffer(s.tree_info, 0, 7);
-    enc.dispatchGroups(.{ .width = qh, .height = if (use_prefill_attn) (rows + 31) / 32 else rows }, .{ .width = 128 });
+    };
+    const use_prefill_attn = is_prefill and K.flash_attn_prefill_m4 != null;
+    const use_split_attn = !use_prefill_attn and !l.is_local and rows <= gpu.max_rows and (qh / kvh) <= 8 and K.flash_attn_split != null and K.flash_attn_reduce != null;
+    if (use_split_attn) {
+        enc.setPipeline(K.flash_attn_split.?);
+        enc.setBuffer(s.q_bf16, 0, 0);
+        enc.setBuffer(k_buf, kv_off, 1);
+        enc.setBuffer(v_buf, kv_off, 2);
+        enc.setBuffer(s.seq_lens, 0, 3);
+        enc.setBuffer(s.slots, 0, 4);
+        enc.setBuffer(s.attn_split_f32, 0, 5);
+        enc.setValue(attn_args, 6);
+        enc.setBuffer(s.tree_info, 0, 7);
+        enc.dispatchGroups(.{ .width = kvh, .height = (rows + 3) / 4, .depth = gpu.attn_splits }, .{ .width = 256 });
+        enc.barrier();
+        enc.setPipeline(K.flash_attn_reduce.?);
+        enc.setBuffer(s.attn_split_f32, 0, 0);
+        enc.setBuffer(s.attn_out_bf16, 0, 1);
+        enc.setValue(attn_args, 2);
+        enc.dispatchGroups(.{ .width = qh, .height = rows }, .{ .width = 32 });
+    } else {
+        enc.setPipeline(if (use_prefill_attn) K.flash_attn_prefill_m4.? else K.flash_attn);
+        enc.setBuffer(s.q_bf16, 0, 0);
+        enc.setBuffer(k_buf, kv_off, 1);
+        enc.setBuffer(v_buf, kv_off, 2);
+        enc.setBuffer(s.seq_lens, 0, 3);
+        enc.setBuffer(s.slots, 0, 4);
+        enc.setBuffer(s.attn_out_bf16, 0, 5);
+        enc.setValue(attn_args, 6);
+        if (!use_prefill_attn) enc.setBuffer(s.tree_info, 0, 7);
+        enc.dispatchGroups(.{ .width = qh, .height = if (use_prefill_attn) (rows + 31) / 32 else rows }, .{ .width = 128 });
+    }
     enc.barrier();
 
     // 2. Output projection wo -> s.delta_f32 (+ INT16 pack on 2-Mac) + Spherical Residual Boundary 1 -> ffn_norm

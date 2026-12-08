@@ -10,6 +10,7 @@ const mdl = @import("model.zig");
 const q4 = @import("q4.zig");
 
 const markov_parts: u32 = 512;
+const ds_attn_splits: u32 = 32;
 pub const max_batch: usize = 4;
 
 pub const ProposeReq = struct {
@@ -48,6 +49,8 @@ pub const Drafter = struct {
     add_rmsnorm: mtl.Pipeline,
     qk_rope: mtl.Pipeline,
     attn: mtl.Pipeline,
+    attn_split: mtl.Pipeline,
+    attn_reduce: mtl.Pipeline,
     swiglu: mtl.Pipeline,
     conf_hid: mtl.Pipeline,
     markov_part: mtl.Pipeline,
@@ -68,6 +71,7 @@ pub const Drafter = struct {
     qkv_bf16: mtl.Buffer,
     q_rot_bf16: mtl.Buffer,
     attn_bf16: mtl.Buffer,
+    attn_split_f32: mtl.Buffer,
     gate_up_bf16: mtl.Buffer,
     mlp_act_bf16: mtl.Buffer,
     delta_f32: mtl.Buffer,
@@ -98,6 +102,8 @@ pub const Drafter = struct {
             .{ "add_rmsnorm", "ergo_dspark_add_rmsnorm" },
             .{ "qk_rope", "ergo_dspark_qk_rope" },
             .{ "attn", "ergo_dspark_attn" },
+            .{ "attn_split", "ergo_dspark_attn_split" },
+            .{ "attn_reduce", "ergo_dspark_attn_reduce" },
             .{ "swiglu", "ergo_dspark_swiglu" },
             .{ "conf_hid", "ergo_dspark_conf_hid" },
             .{ "markov_part", "ergo_dspark_markov_part" },
@@ -133,7 +139,7 @@ pub const Drafter = struct {
             total += 2 * ring_bytes;
         }
 
-        const pr_rows: usize = gpu.prompt_rows;
+        const pr_rows: usize = @min(@as(usize, gpu.prompt_rows), ring_size);
         const blk: usize = c.block_size;
         const batch_cap: u32 = @intCast(@min(@max(slots, 1), max_batch));
         const bblk: usize = @as(usize, batch_cap) * blk;
@@ -153,6 +159,8 @@ pub const Drafter = struct {
             .add_rmsnorm = undefined,
             .qk_rope = undefined,
             .attn = undefined,
+            .attn_split = undefined,
+            .attn_reduce = undefined,
             .swiglu = undefined,
             .conf_hid = undefined,
             .markov_part = undefined,
@@ -171,6 +179,7 @@ pub const Drafter = struct {
             .qkv_bf16 = try device.buffer(@max(bblk * (qh + 2 * kvh), pr_rows * 2 * kvh) * c.head_dim * 2, opts),
             .q_rot_bf16 = try device.buffer(bblk * qh * c.head_dim * 2, opts),
             .attn_bf16 = try device.buffer(bblk * qh * c.head_dim * 2, opts),
+            .attn_split_f32 = try device.buffer(bblk * qh * ds_attn_splits * gpu.attn_split_stride * 4, opts),
             .gate_up_bf16 = try device.buffer(bblk * 2 * mp * 2, opts),
             .mlp_act_bf16 = try device.buffer(bblk * mp * 2, opts),
             .delta_f32 = try device.buffer(bblk * H * 4, opts),
@@ -193,16 +202,16 @@ pub const Drafter = struct {
 
     pub fn deinit(d: *Drafter) void {
         for ([_]mtl.Pipeline{
-            d.tap_pack,    d.rmsnorm,            d.add_rmsnorm, d.qk_rope,      d.attn,
-            d.swiglu,      d.conf_hid,           d.markov_part, d.markov_part3, d.markov_reduce,
-            d.markov_top3, d.markov_reduce_top3,
+            d.tap_pack,     d.rmsnorm,       d.add_rmsnorm, d.qk_rope,            d.attn,
+            d.attn_split,   d.attn_reduce,   d.swiglu,      d.conf_hid,           d.markov_part,
+            d.markov_part3, d.markov_reduce, d.markov_top3, d.markov_reduce_top3,
         }) |p| p.deinit();
         for ([_]mtl.Buffer{
-            d.fc_bf16,      d.hctx_bf16, d.ids_u32,    d.seq_u32,   d.res_f32,
-            d.x_bf16,       d.qkv_bf16,  d.q_rot_bf16, d.attn_bf16, d.gate_up_bf16,
-            d.mlp_act_bf16, d.delta_f32, d.logits_f32, d.part_val,  d.part_id,
-            d.part_lse,     d.sib_seq,   d.sib_out,    d.sib_conf,  d.conf_hid_f32,
-            d.conf_out_f32,
+            d.fc_bf16,      d.hctx_bf16,    d.ids_u32,    d.seq_u32,    d.res_f32,
+            d.x_bf16,       d.qkv_bf16,     d.q_rot_bf16, d.attn_bf16,  d.attn_split_f32,
+            d.gate_up_bf16, d.mlp_act_bf16, d.delta_f32,  d.logits_f32, d.part_val,
+            d.part_id,      d.part_lse,     d.sib_seq,    d.sib_out,    d.sib_conf,
+            d.conf_hid_f32, d.conf_out_f32,
         }) |b| b.deinit();
         for (0..d.c.num_layers) |i| {
             d.k_rings[i].deinit();
@@ -255,7 +264,11 @@ pub const Drafter = struct {
     /// Asynchronously absorb `rows` target residual taps at `[start_pos .. start_pos + rows)` into all 5 KV rings.
     pub fn absorb(d: *Drafter, m: *const mdl.Model, slot: u32, start_pos: u32, taps_off: usize, rows: u32) !void {
         if (rows == 0) return;
-        if (start_pos > d.slot_end[slot]) d.slot_from[slot] = start_pos;
+        const keep: u32 = @min(rows, d.ring_size);
+        const skip: u32 = rows - keep;
+        const eff_start: u32 = start_pos + skip;
+        const eff_taps_off: usize = taps_off + @as(usize, skip) * dw.max_taps * d.c.hidden_size * 2;
+        if (eff_start > d.slot_end[slot]) d.slot_from[slot] = eff_start;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = m.queue.commandBuffer();
@@ -263,21 +276,21 @@ pub const Drafter = struct {
         const H = d.c.hidden_size;
         const kvh = d.c.num_kv_heads;
 
-        q4Linear(m, enc, m.scratch.taps_bf16, taps_off, &d.w.fc, d.fc_bf16, 0, rows, false);
+        q4Linear(m, enc, m.scratch.taps_bf16, eff_taps_off, &d.w.fc, d.fc_bf16, 0, keep, false);
         enc.barrier();
         enc.setPipeline(d.rmsnorm);
         enc.setBuffer(d.fc_bf16, 0, 0);
         enc.setBuffer(d.w.hidden_norm, 0, 1);
         enc.setBuffer(d.hctx_bf16, 0, 2);
-        enc.setValue(NormArgs{ .rows = rows, .hidden = H, .eps = d.c.rms_norm_eps }, 3);
-        enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+        enc.setValue(NormArgs{ .rows = keep, .hidden = H, .eps = d.c.rms_norm_eps }, 3);
+        enc.dispatchGroups(.{ .width = 1, .height = keep }, .{ .width = 256 });
         enc.barrier();
 
         const qw = d.c.num_heads * d.c.head_dim;
         const kvw = kvh * d.c.head_dim;
         for (d.w.layers, 0..) |*l, li| {
             const kv_mat = l.qkv_proj.rowSlice(qw, 2 * kvw);
-            q4Linear(m, enc, d.hctx_bf16, 0, &kv_mat, d.qkv_bf16, 0, rows, false);
+            q4Linear(m, enc, d.hctx_bf16, 0, &kv_mat, d.qkv_bf16, 0, keep, false);
             enc.barrier();
             enc.setPipeline(d.qk_rope);
             enc.setBuffer(d.qkv_bf16, 0, 0);
@@ -287,24 +300,24 @@ pub const Drafter = struct {
             enc.setBuffer(d.k_rings[li], 0, 4);
             enc.setBuffer(d.v_rings[li], 0, 5);
             enc.setValue(QkArgs{
-                .rows = rows,
+                .rows = keep,
                 .num_heads = 0,
                 .num_kv_heads = kvh,
                 .ring_size = d.ring_size,
                 .kv_only = 1,
-                .blk_size = rows,
+                .blk_size = keep,
                 .n_streams = 1,
                 .eps = d.c.rms_norm_eps,
                 .theta = d.c.rope_theta,
                 .slots = .{ slot, 0, 0, 0 },
-                .pos0 = .{ start_pos, 0, 0, 0 },
+                .pos0 = .{ eff_start, 0, 0, 0 },
             }, 6);
-            enc.dispatchGroups(.{ .width = kvh, .height = rows }, .{ .width = 32 });
+            enc.dispatchGroups(.{ .width = kvh, .height = keep }, .{ .width = 32 });
             enc.barrier();
         }
         enc.end();
         cb.commit();
-        d.slot_end[slot] = start_pos + rows;
+        d.slot_end[slot] = eff_start + keep;
     }
 
     /// Propose drafts for one stream (delegates to batched zero-RDMA Rank-0 proposer).
@@ -329,6 +342,7 @@ pub const Drafter = struct {
         const ids = d.ids_u32.slice(u32, total_rows);
         const seq_stride: usize = blk + 2;
         const seqs = d.seq_u32.slice(u32, @as(usize, n_st) * seq_stride);
+        var max_ctx: u32 = 0;
         for (items, 0..) |it, si| {
             const nd = @min(it.depth, blk - 1);
             depths[si] = nd;
@@ -337,6 +351,7 @@ pub const Drafter = struct {
             pos0_a[si] = it.anchor_pos;
             lo_a[si] = @max(it.anchor_pos -| d.c.sliding_window, d.slot_from[it.slot]);
             hi_a[si] = it.anchor_pos + blk;
+            max_ctx = @max(max_ctx, hi_a[si] -| lo_a[si]);
             @memset(ids[si * blk ..][0..blk], d.c.mask_token_id);
             ids[si * blk] = it.pending;
             seqs[si * seq_stride] = it.pending;
@@ -382,13 +397,30 @@ pub const Drafter = struct {
             enc.dispatchGroups(.{ .width = qh + kvh, .height = total_rows }, .{ .width = 32 });
             enc.barrier();
 
-            enc.setPipeline(d.attn);
-            enc.setBuffer(d.q_rot_bf16, 0, 0);
-            enc.setBuffer(d.k_rings[li], 0, 1);
-            enc.setBuffer(d.v_rings[li], 0, 2);
-            enc.setBuffer(d.attn_bf16, 0, 3);
-            enc.setValue(AttnArgs{ .rows = total_rows, .num_heads = qh, .num_kv_heads = kvh, .ring_size = d.ring_size, .blk_size = blk, .n_streams = n_st, .scale = attn_scale, .slots = slots_a, .lo_pos = lo_a, .hi_pos = hi_a }, 4);
-            enc.dispatchGroups(.{ .width = qh, .height = total_rows }, .{ .width = 128 });
+            const ds_attn_args: AttnArgs = .{ .rows = total_rows, .num_heads = qh, .num_kv_heads = kvh, .ring_size = d.ring_size, .blk_size = blk, .n_streams = n_st, .scale = attn_scale, .slots = slots_a, .lo_pos = lo_a, .hi_pos = hi_a };
+            if (max_ctx > 512 and (qh / kvh) <= 8 and (blk % 4) == 0) {
+                enc.setPipeline(d.attn_split);
+                enc.setBuffer(d.q_rot_bf16, 0, 0);
+                enc.setBuffer(d.k_rings[li], 0, 1);
+                enc.setBuffer(d.v_rings[li], 0, 2);
+                enc.setBuffer(d.attn_split_f32, 0, 3);
+                enc.setValue(ds_attn_args, 4);
+                enc.dispatchGroups(.{ .width = kvh, .height = total_rows / 4, .depth = ds_attn_splits }, .{ .width = 256 });
+                enc.barrier();
+                enc.setPipeline(d.attn_reduce);
+                enc.setBuffer(d.attn_split_f32, 0, 0);
+                enc.setBuffer(d.attn_bf16, 0, 1);
+                enc.setValue(ds_attn_args, 2);
+                enc.dispatchGroups(.{ .width = qh, .height = total_rows }, .{ .width = 32 });
+            } else {
+                enc.setPipeline(d.attn);
+                enc.setBuffer(d.q_rot_bf16, 0, 0);
+                enc.setBuffer(d.k_rings[li], 0, 1);
+                enc.setBuffer(d.v_rings[li], 0, 2);
+                enc.setBuffer(d.attn_bf16, 0, 3);
+                enc.setValue(ds_attn_args, 4);
+                enc.dispatchGroups(.{ .width = qh, .height = total_rows }, .{ .width = 128 });
+            }
             enc.barrier();
 
             q4Linear(m, enc, d.attn_bf16, 0, &l.o_proj, d.delta_f32, 0, total_rows, true);

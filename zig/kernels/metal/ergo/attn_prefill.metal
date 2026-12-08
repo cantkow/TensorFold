@@ -1,7 +1,8 @@
-// Metal 4 NA tiled FlashAttention-2 prefill (Br=32, Bc=32, D=128) for contiguous single-slot causal/sliding chunks.
+// Metal 4 NA tiled FlashAttention-2 prefill + 0-ULP GQA-8 FlashDecoding split-K for global decode.
 #include <metal_stdlib>
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 struct ErgoPrefillAttnArgs {
@@ -9,6 +10,7 @@ struct ErgoPrefillAttnArgs {
   uint sliding_window, kv_slot_stride;
   float scale, pad;
 };
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 
 // 32x32 NA matmul2d prefill attention; keeps O in cooperative tensor registers (20 KB TG -> high occupancy).
 [[kernel, max_total_threads_per_threadgroup(128)]]
@@ -333,3 +335,134 @@ void ergo_bf16_linear_1c_tg(const device bfloat* x [[buffer(0)]], const device b
   }
 }
 #endif
+
+// 0-ULP GQA-8 FlashDecoding split-K (SPLITS=64, 64-tok contiguous blocks, up to 4 rows/TG, 1 SG per Q head).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void ergo_flash_attn_split(const device bfloat* q_in [[buffer(0)]], const device bfloat* k_cache [[buffer(1)]],
+                           const device bfloat* v_cache [[buffer(2)]], const device uint* seq_lens [[buffer(3)]],
+                           const device uint* slots [[buffer(4)]], device float* partials [[buffer(5)]],
+                           constant ErgoPrefillAttnArgs& a [[buffer(6)]], const device uint4* tree_info [[buffer(7)]],
+                           uint3 gid [[threadgroup_position_in_grid]],
+                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint D = 128u, SPLITS = 64u, STRIDE = 132u, BLK = 64u;
+  const uint kvh = gid.x, r0 = gid.y * 4u, sp = gid.z, gqa = a.num_heads / a.num_kv_heads;
+  if (kvh >= a.num_kv_heads || r0 >= a.rows || sp >= SPLITS || uint(sg) >= gqa) return;
+  const uint head = kvh * gqa + uint(sg), nr = min(4u, a.rows - r0);
+  const ulong kv_stride = ulong(a.num_kv_heads) * D, kh_off = ulong(kvh) * D;
+  float4 qv[4], av[4];
+  float mv[4], lv[4];
+  uint p_end[4], sw_start[4], slot_id[4];
+  uint4 ti[4];
+  bool same_slot = true;
+  uint max_pend = 0u, min_sw = 0xFFFFFFFFu;
+  for (uint j = 0u; j < 4u; ++j) {
+    mv[j] = -INFINITY; lv[j] = 0.0f; av[j] = float4(0.0f);
+    if (j < nr) {
+      const uint row = r0 + j;
+      qv[j] = float4(((const device bfloat4*)(q_in + (ulong(row) * a.num_heads + head) * D))[lane]) * a.scale;
+      slot_id[j] = slots[row];
+      if (j > 0u && slot_id[j] != slot_id[0]) same_slot = false;
+      const uint total_seq = seq_lens[row];
+      ti[j] = tree_info[row];
+      const uint log_seq = (ti[j].z != 0u) ? ti[j].x : total_seq;
+      sw_start[j] = (a.sliding_window != 0u && log_seq > a.sliding_window) ? (log_seq - a.sliding_window) : 0u;
+      p_end[j] = (ti[j].z != 0u) ? ti[j].y : total_seq;
+      max_pend = max(max_pend, p_end[j]);
+      min_sw = min(min_sw, sw_start[j]);
+    } else {
+      qv[j] = float4(0.0f); slot_id[j] = slot_id[0]; ti[j] = uint4(0u); sw_start[j] = 0u; p_end[j] = 0u;
+    }
+  }
+  auto upd = [&](uint j, float4 kv, float4 vv) {
+    const float s = simd_sum(fma(qv[j].x, kv.x, fma(qv[j].y, kv.y, fma(qv[j].z, kv.z, qv[j].w * kv.w))));
+    const float nm = max(mv[j], s);
+    const float al = (mv[j] == -INFINITY) ? 0.0f : exp(mv[j] - nm);
+    const float pr = exp(s - nm);
+    lv[j] = fma(lv[j], al, pr);
+    mv[j] = nm;
+    av[j] = fma(av[j], float4(al), float4(pr) * vv);
+  };
+  if (same_slot) {
+    const ulong slot_base = ulong(slot_id[0]) * a.kv_slot_stride;
+    uint blk0 = min_sw / BLK, rem = blk0 & (SPLITS - 1u);
+    blk0 += (sp >= rem) ? (sp - rem) : (SPLITS - rem + sp);
+    for (uint t0 = blk0 * BLK; t0 < max_pend; t0 += SPLITS * BLK) {
+      const uint t_lim = min(t0 + BLK, max_pend);
+      for (uint t = t0; t < t_lim; ++t) {
+        const uint pos = (a.ring_size != 0u) ? (t % a.ring_size) : t;
+        const ulong kv_i = (slot_base + pos) * kv_stride + kh_off;
+        const float4 kv = float4(((const device bfloat4*)(k_cache + kv_i))[lane]);
+        const float4 vv = float4(((const device bfloat4*)(v_cache + kv_i))[lane]);
+        if (t >= sw_start[0] && t < p_end[0]) upd(0u, kv, vv);
+        if (nr > 1u && t >= sw_start[1] && t < p_end[1]) upd(1u, kv, vv);
+        if (nr > 2u && t >= sw_start[2] && t < p_end[2]) upd(2u, kv, vv);
+        if (nr > 3u && t >= sw_start[3] && t < p_end[3]) upd(3u, kv, vv);
+      }
+    }
+    for (uint j = 0u; j < nr; ++j) {
+      for (uint m = ti[j].z, lp = ti[j].y; m != 0u; m &= m - 1u, ++lp) {
+        if (lp >= sw_start[j] && (((lp >> 6u) & (SPLITS - 1u)) == sp)) {
+          const uint phys_t = ti[j].y + ctz(m), pos = (a.ring_size != 0u) ? (phys_t % a.ring_size) : phys_t;
+          const ulong kv_i = (slot_base + pos) * kv_stride + kh_off;
+          upd(j, float4(((const device bfloat4*)(k_cache + kv_i))[lane]),
+                 float4(((const device bfloat4*)(v_cache + kv_i))[lane]));
+        }
+      }
+    }
+  } else {
+    for (uint j = 0u; j < nr; ++j) {
+      const ulong slot_base = ulong(slot_id[j]) * a.kv_slot_stride;
+      uint blk0 = sw_start[j] / BLK, rem = blk0 & (SPLITS - 1u);
+      blk0 += (sp >= rem) ? (sp - rem) : (SPLITS - rem + sp);
+      for (uint t0 = blk0 * BLK; t0 < p_end[j]; t0 += SPLITS * BLK) {
+        const uint t_lim = min(t0 + BLK, p_end[j]);
+        for (uint t = t0; t < t_lim; ++t) {
+          if (t < sw_start[j]) continue;
+          const uint pos = (a.ring_size != 0u) ? (t % a.ring_size) : t;
+          const ulong kv_i = (slot_base + pos) * kv_stride + kh_off;
+          upd(j, float4(((const device bfloat4*)(k_cache + kv_i))[lane]),
+                 float4(((const device bfloat4*)(v_cache + kv_i))[lane]));
+        }
+      }
+      for (uint m = ti[j].z, lp = ti[j].y; m != 0u; m &= m - 1u, ++lp) {
+        if (lp >= sw_start[j] && (((lp >> 6u) & (SPLITS - 1u)) == sp)) {
+          const uint phys_t = ti[j].y + ctz(m), pos = (a.ring_size != 0u) ? (phys_t % a.ring_size) : phys_t;
+          const ulong kv_i = (slot_base + pos) * kv_stride + kh_off;
+          upd(j, float4(((const device bfloat4*)(k_cache + kv_i))[lane]),
+                 float4(((const device bfloat4*)(v_cache + kv_i))[lane]));
+        }
+      }
+    }
+  }
+  for (uint j = 0u; j < nr; ++j) {
+    device float* dst = partials + (ulong((r0 + j) * a.num_heads + head) * SPLITS + sp) * STRIDE;
+    if (lane == 0u) { dst[0] = mv[j]; dst[1] = lv[j]; }
+    ((device float4*)(dst + 4u))[lane] = av[j];
+  }
+}
+
+// 0-ULP FlashDecoding split-K reduction across 64 splits (1 simdgroup per (head, row)).
+[[kernel, max_total_threads_per_threadgroup(32)]]
+void ergo_flash_attn_reduce(const device float* partials [[buffer(0)]], device bfloat* out [[buffer(1)]],
+                            constant ErgoPrefillAttnArgs& a [[buffer(2)]],
+                            uint2 gid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint D = 128u, SPLITS = 64u, STRIDE = 132u;
+  const uint head = gid.x, row = gid.y;
+  if (head >= a.num_heads || row >= a.rows) return;
+  const device float* base = partials + ulong(row * a.num_heads + head) * SPLITS * STRIDE;
+  float gm = -INFINITY;
+  for (uint sp = 0u; sp < SPLITS; ++sp) gm = max(gm, base[sp * STRIDE]);
+  float gl = 0.0f;
+  float4 ov = float4(0.0f);
+  for (uint sp = 0u; sp < SPLITS; ++sp) {
+    const device float* p = base + sp * STRIDE;
+    const float ls = p[1];
+    if (ls > 0.0f) {
+      const float w = exp(p[0] - gm);
+      gl += ls * w;
+      ov = fma(((const device float4*)(p + 4u))[lane], float4(w), ov);
+    }
+  }
+  const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+  ((device bfloat4*)(out + (ulong(row) * a.num_heads + head) * D))[lane] = bfloat4(ov * inv_l);
+}

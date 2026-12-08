@@ -5,7 +5,9 @@ const exl3 = @import("../../core/exl3_projection.zig");
 const cfg = @import("config.zig");
 
 pub const max_rows: u32 = 16;
-pub const prompt_rows: u32 = 1024;
+pub const prompt_rows: u32 = 4096;
+pub const attn_splits: u32 = 64;
+pub const attn_split_stride: u32 = 132;
 pub const dspark_taps = [5]usize{ 1, 16, 31, 46, 61 };
 
 pub const KvCache = struct {
@@ -82,6 +84,7 @@ pub const Scratch = struct {
     qkv_bf16: mtl.Buffer,
     q_bf16: mtl.Buffer,
     attn_out_bf16: mtl.Buffer,
+    attn_split_f32: mtl.Buffer,
     dense_act_bf16: mtl.Buffer,
     delta_f32: mtl.Buffer,
     shared_f32: mtl.Buffer,
@@ -132,6 +135,8 @@ pub const Scratch = struct {
         errdefer q_bf16.deinit();
         const attn_out_bf16 = try device.buffer(@as(usize, max_r) * qh * hd * 2, opts);
         errdefer attn_out_bf16.deinit();
+        const attn_split_f32 = try device.buffer(@as(usize, max_rows) * qh * attn_splits * attn_split_stride * 4, opts);
+        errdefer attn_split_f32.deinit();
         const dense_act_bf16 = try device.buffer(@as(usize, max_r) * dense_w * 2, opts);
         errdefer dense_act_bf16.deinit();
         const delta_f32 = try device.buffer(@as(usize, max_r) * H * 4, opts);
@@ -146,13 +151,14 @@ pub const Scratch = struct {
         errdefer router_local_ids.deinit();
         const router_w = try device.buffer(pairs * 4, opts);
         errdefer router_w.deinit();
-        const moe_act_bf16 = try device.buffer(pairs * c.moe_intermediate_size * 2, opts);
+        const need_mxfp4 = c.quant != .exl3 or c.moe_intermediate_size > c.hidden_size;
+        const moe_act_bf16 = try device.buffer(if (need_mxfp4) pairs * c.moe_intermediate_size * 2 else 64, opts);
         errdefer moe_act_bf16.deinit();
-        const moe_out_f32 = try device.buffer(pairs * H * 4, opts);
+        const moe_out_f32 = try device.buffer(if (need_mxfp4) pairs * H * 4 else 64, opts);
         errdefer moe_out_f32.deinit();
         const exl3_scratch = try device.buffer(@max(exl3_up, exl3_dn), opts);
         errdefer exl3_scratch.deinit();
-        const moe_group = try device.buffer(@max(@as(usize, 16384), ((1808 + pairs) * 4 + 63) & ~@as(usize, 63)), opts);
+        const moe_group = try device.buffer(@max(@as(usize, 16384), ((2832 + pairs) * 4 + 63) & ~@as(usize, 63)), opts);
         errdefer moe_group.deinit();
         const logits_f32 = try device.buffer(@as(usize, @max(max_rows, 16)) * vocab_part * 4, opts);
         errdefer logits_f32.deinit();
@@ -174,6 +180,7 @@ pub const Scratch = struct {
             .qkv_bf16 = qkv_bf16,
             .q_bf16 = q_bf16,
             .attn_out_bf16 = attn_out_bf16,
+            .attn_split_f32 = attn_split_f32,
             .dense_act_bf16 = dense_act_bf16,
             .delta_f32 = delta_f32,
             .shared_f32 = shared_f32,
@@ -203,6 +210,7 @@ pub const Scratch = struct {
         s.qkv_bf16.deinit();
         s.q_bf16.deinit();
         s.attn_out_bf16.deinit();
+        s.attn_split_f32.deinit();
         s.dense_act_bf16.deinit();
         s.delta_f32.deinit();
         s.shared_f32.deinit();

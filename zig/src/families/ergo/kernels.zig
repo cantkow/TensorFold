@@ -105,6 +105,8 @@ pub const Kernels = struct {
     embed_norm: mtl.Pipeline,
     qk_norm_rope: mtl.Pipeline,
     flash_attn: mtl.Pipeline,
+    flash_attn_split: ?mtl.Pipeline,
+    flash_attn_reduce: ?mtl.Pipeline,
     flash_attn_prefill_m4: ?mtl.Pipeline,
     bf16_linear: mtl.Pipeline,
     bf16_linear_1c_tg: ?mtl.Pipeline,
@@ -162,6 +164,10 @@ pub const Kernels = struct {
         errdefer qk_norm_rope.deinit();
         const flash_attn = try mtl.Pipeline.init(device, core_lib, "ergo_flash_attn", false);
         errdefer flash_attn.deinit();
+        const flash_attn_split = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_split", false) catch null else null;
+        errdefer if (flash_attn_split) |p| p.deinit();
+        const flash_attn_reduce = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_reduce", false) catch null else null;
+        errdefer if (flash_attn_reduce) |p| p.deinit();
         const flash_attn_prefill_m4 = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_prefill_m4", false) catch null else null;
         errdefer if (flash_attn_prefill_m4) |p| p.deinit();
         const bf16_linear = try mtl.Pipeline.init(device, core_lib, "ergo_bf16_linear", false);
@@ -238,6 +244,8 @@ pub const Kernels = struct {
             .embed_norm = embed_norm,
             .qk_norm_rope = qk_norm_rope,
             .flash_attn = flash_attn,
+            .flash_attn_split = flash_attn_split,
+            .flash_attn_reduce = flash_attn_reduce,
             .flash_attn_prefill_m4 = flash_attn_prefill_m4,
             .bf16_linear = bf16_linear,
             .bf16_linear_1c_tg = bf16_linear_1c_tg,
@@ -281,6 +289,8 @@ pub const Kernels = struct {
         k.embed_norm.deinit();
         k.qk_norm_rope.deinit();
         k.flash_attn.deinit();
+        if (k.flash_attn_split) |p| p.deinit();
+        if (k.flash_attn_reduce) |p| p.deinit();
         if (k.flash_attn_prefill_m4) |p| p.deinit();
         k.bf16_linear.deinit();
         if (k.bf16_linear_1c_tg) |p| p.deinit();

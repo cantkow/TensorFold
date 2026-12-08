@@ -324,7 +324,7 @@ inline void ergo_exl3_fast_small(const device half* X, const device ErgoFastDesc
   constexpr uint SK = 8u, W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1, TILE_B = 32u * HALVES, U4P = 4u * HALVES;
   const uint le = gbuf[16u + tg.y], count = gbuf[272u + le], off = gbuf[528u + le], w0 = 32u * tg.x, K = a.k;
   const uint steps = K / (16u * SK), k_sg = uint(sg) * steps;
-  const device uint* members = gbuf + 1808u;
+  const device uint* members = gbuf + 2832u;
   const short2 home = ergo_fq_frag_home(lane);
   const uint hx = uint(home.x), hy = uint(home.y);
   const uint p0 = (4u * hy + ((hx & 4u) >> 1)) * 8u + 2u * (hx >> 3);
@@ -400,7 +400,7 @@ inline void ergo_exl3_fast_prefill_impl(const device half* X, const device ErgoF
   const uint packed = gbuf[784u + tg.x], le = packed & 0xFFFFu, m0 = packed >> 16;
   const uint count = gbuf[272u + le], off = gbuf[528u + le], n_idx = tg.y, w0 = 32u * n_idx, K = a.k;
   const uint chunk = min(32u, count - m0), steps = K / (16u * SK), k_sg = uint(sg) * steps;
-  const device uint* members = gbuf + 1808u;
+  const device uint* members = gbuf + 2832u;
   const short2 home = ergo_fq_frag_home(lane);
   const uint hx = uint(home.x), hy = uint(home.y);
   const uint p0 = (4u * hy + ((hx & 4u) >> 1)) * 8u + 2u * (hx >> 3);

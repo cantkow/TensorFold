@@ -197,7 +197,7 @@ kernel void ergo_exl3_group(const device uint* local_ids [[buffer(0)]], device u
                             constant ErgoExl3GroupArgs& a [[buffer(2)]], ushort tid [[thread_index_in_threadgroup]]) {
   device uint *ind_up = gbuf, *ind_dn = gbuf + 4u, *ind_pf_up = gbuf + 8u, *ind_pf_dn = gbuf + 12u;
   device uint *active = gbuf + 16u, *counts = gbuf + 272u, *offsets = gbuf + 528u;
-  device uint *tiles = gbuf + 784u, *members = gbuf + 1808u;
+  device uint *tiles = gbuf + 784u, *members = gbuf + 2832u;
   threadgroup atomic_uint tg_cnt[256];
   if (tid < a.local_count) atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -408,7 +408,7 @@ void ergo_exl3_mul1_grouped(const device half* X [[buffer(0)]], const device Erg
                             ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   constexpr uint SK = 4u;
   const uint le = gbuf[16u + tg.y], count = gbuf[272u + le], off = gbuf[528u + le];
-  const device uint* members = gbuf + 1808u;
+  const device uint* members = gbuf + 2832u;
   const uint w0 = 32u * tg.x, K = a.k, steps = K / (16u * SK), k_sg = uint(sg) * steps;
   const device ErgoExl3Desc* d = descs + le;
   const ulong ks = d->tile_k_stride, ns = d->tile_n_stride;
@@ -480,7 +480,7 @@ void ergo_exl3_mul1_grouped(const device half* x [[buffer(0)]], const device Erg
                             constant ErgoExl3MatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                             ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   const uint nb = tg.x * 32u, le = gbuf[16u + tg.y], count = gbuf[272u + le], off = gbuf[528u + le];
-  const device uint* members = gbuf + 1808u;
+  const device uint* members = gbuf + 2832u;
   const device uchar* data = descs[le].trellis;
   const ulong ks = descs[le].tile_k_stride, ns = descs[le].tile_n_stride, col = ulong((nb >> 4) + (lane >> 4)) * ns;
   const uint halves = descs[le].halves, cb = descs[le].codebook, cc = lane & 15u, ring = 128u * halves;

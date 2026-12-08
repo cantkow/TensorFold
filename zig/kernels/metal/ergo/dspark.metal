@@ -195,6 +195,79 @@ kernel void ergo_dspark_attn(const device bfloat* q_in [[buffer(0)]], const devi
   ((device bfloat4*)(out + (ulong(row) * a.num_heads + head) * D))[lane] = bfloat4(ov * inv_l);
 }
 
+// GQA-8 FlashDecoding split-K for DSpark long context (SPLITS=32, 64-tok blocks, 4 rows/TG, 1 SG per Q head).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void ergo_dspark_attn_split(const device bfloat* q_in [[buffer(0)]], const device bfloat* k_ring [[buffer(1)]],
+                            const device bfloat* v_ring [[buffer(2)]], device float* partials [[buffer(3)]],
+                            constant DsAttnArgs& a [[buffer(4)]], uint3 gid [[threadgroup_position_in_grid]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint D = 128u, SPLITS = 32u, STRIDE = 132u, BLK = 64u;
+  const uint kvh = gid.x, r0 = gid.y * 4u, sp = gid.z, gqa = a.num_heads / a.num_kv_heads;
+  if (kvh >= a.num_kv_heads || r0 >= a.rows || sp >= SPLITS || uint(sg) >= gqa) return;
+  const uint head = kvh * gqa + uint(sg), st = (a.n_streams > 1u) ? (r0 / a.blk_size) : 0u;
+  const uint nr = min(4u, a.rows - r0);
+  const ulong slot_base = ulong(a.slots[st]) * a.ring_size, kv_stride = ulong(a.num_kv_heads) * D, kh_off = ulong(kvh) * D;
+  const uint lo = a.lo_pos[st], hi = a.hi_pos[st];
+  float4 qv[4], av[4];
+  float mv[4], lv[4];
+  for (uint j = 0u; j < 4u; ++j) {
+    mv[j] = -INFINITY; lv[j] = 0.0f; av[j] = float4(0.0f);
+    qv[j] = (j < nr) ? (float4(((const device bfloat4*)(q_in + (ulong(r0 + j) * a.num_heads + head) * D))[lane]) * a.scale) : float4(0.0f);
+  }
+  uint blk0 = lo / BLK, rem = blk0 & (SPLITS - 1u);
+  blk0 += (sp >= rem) ? (sp - rem) : (SPLITS - rem + sp);
+  for (uint t0 = blk0 * BLK; t0 < hi; t0 += SPLITS * BLK) {
+    const uint t_start = max(t0, lo), t_lim = min(t0 + BLK, hi);
+    uint rpos = t_start % a.ring_size;
+    for (uint t = t_start; t < t_lim; ++t) {
+      const ulong kv_i = (slot_base + rpos) * kv_stride + kh_off;
+      if (++rpos == a.ring_size) rpos = 0u;
+      const float4 kv = float4(((const device bfloat4*)(k_ring + kv_i))[lane]);
+      const float4 vv = float4(((const device bfloat4*)(v_ring + kv_i))[lane]);
+      #pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j) {
+        const float s = simd_sum(ds_fma4(qv[j], kv, 0.0f));
+        const float nm = max(mv[j], s);
+        const float al = (mv[j] == -INFINITY) ? 0.0f : exp(mv[j] - nm);
+        const float pr = exp(s - nm);
+        lv[j] = fma(lv[j], al, pr); mv[j] = nm;
+        av[j] = fma(av[j], float4(al), float4(pr) * vv);
+      }
+    }
+  }
+  for (uint j = 0u; j < nr; ++j) {
+    device float* dst = partials + (ulong((r0 + j) * a.num_heads + head) * SPLITS + sp) * STRIDE;
+    if (lane == 0u) { dst[0] = mv[j]; dst[1] = lv[j]; }
+    ((device float4*)(dst + 4u))[lane] = av[j];
+  }
+}
+
+// Split-K reduction across 32 splits for DSpark bidirectional block attention.
+[[kernel, max_total_threads_per_threadgroup(32)]]
+void ergo_dspark_attn_reduce(const device float* partials [[buffer(0)]], device bfloat* out [[buffer(1)]],
+                             constant DsAttnArgs& a [[buffer(2)]], uint2 gid [[threadgroup_position_in_grid]],
+                             ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint D = 128u, SPLITS = 32u, STRIDE = 132u;
+  const uint head = gid.x, row = gid.y;
+  if (head >= a.num_heads || row >= a.rows) return;
+  const device float* base = partials + ulong(row * a.num_heads + head) * SPLITS * STRIDE;
+  float gm = -INFINITY;
+  for (uint sp = 0u; sp < SPLITS; ++sp) gm = max(gm, base[sp * STRIDE]);
+  float gl = 0.0f;
+  float4 ov = float4(0.0f);
+  for (uint sp = 0u; sp < SPLITS; ++sp) {
+    const device float* p = base + sp * STRIDE;
+    const float ls = p[1];
+    if (ls > 0.0f) {
+      const float w = exp(p[0] - gm);
+      gl += ls * w;
+      ov = fma(((const device float4*)(p + 4u))[lane], float4(w), ov);
+    }
+  }
+  const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+  ((device bfloat4*)(out + (ulong(row) * a.num_heads + head) * D))[lane] = bfloat4(ov * inv_l);
+}
+
 // Vectorized bfloat4 SwiGLU over packed gate_up [rows, 2*mp] -> out [rows, mp] (mp % 4 == 0).
 kernel void ergo_dspark_swiglu(const device bfloat4* gate_up [[buffer(0)]], device bfloat4* out [[buffer(1)]],
                                constant uint2& rm [[buffer(2)]], uint tid [[thread_position_in_grid]]) {

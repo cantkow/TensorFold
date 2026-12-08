@@ -5,6 +5,7 @@ const pr = @import("../../core/pair.zig");
 const dsp = @import("dspark.zig");
 const dw = @import("dspark_weights.zig");
 const gpu = @import("gpu.zig");
+const kn = @import("kernels.zig");
 const mdl = @import("model.zig");
 const res = @import("residency.zig");
 const snap = @import("snap.zig");
@@ -73,9 +74,9 @@ pub const Engine = struct {
         const device = try mtl.Device.init();
         errdefer device.deinit();
 
-        // Paired mode exchanges [2, prompt_rows, 8192] FP32 partials or [max_rows, vlen] FP32 logits via events.
+        // Paired mode exchanges [2, prompt_rows] Block-128 INT16 partials or [max_rows, vlen] FP32 logits via events.
         const pair: ?*pr.Pair = if (speed_up) |sp| blk: {
-            const p = try pr.Pair.init(gpa, io, device, sp, 2 * @as(usize, gpu.prompt_rows) * 8192 * 4);
+            const p = try pr.Pair.init(gpa, io, device, sp, 2 * @as(usize, gpu.prompt_rows) * kn.packedRowBytes(8192));
             errdefer {
                 p.deinit();
                 gpa.destroy(p);
