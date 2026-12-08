@@ -539,7 +539,14 @@ kernel void ergo_argmax_single(const device float* logits [[buffer(0)]], constan
   if (r >= rv.x) return;
   const device float* row = logits + ulong(r) * rv.y;
   float best = -INFINITY; uint best_i = 0u;
-  for (uint i = tid; i < rv.y; i += 1024u) { float v = row[i]; if (v > best) { best = v; best_i = i; } }
+  const uint v4 = rv.y >> 2;
+  const device float4* row4 = reinterpret_cast<const device float4*>(row);
+  for (uint i = tid; i < v4; i += 1024u) {
+    const float4 v = row4[i]; const uint b = i << 2;
+    if (v.x > best) { best = v.x; best_i = b; } if (v.y > best) { best = v.y; best_i = b + 1u; }
+    if (v.z > best) { best = v.z; best_i = b + 2u; } if (v.w > best) { best = v.w; best_i = b + 3u; }
+  }
+  for (uint i = (v4 << 2) + tid; i < rv.y; i += 1024u) { float v = row[i]; if (v > best) { best = v; best_i = i; } }
   for (ushort o = 16; o > 0; o >>= 1) {
     float ob = simd_shuffle_xor(best, o); uint oi = simd_shuffle_xor(best_i, o);
     if (ob > best || (ob == best && oi < best_i)) { best = ob; best_i = oi; }
@@ -562,26 +569,19 @@ kernel void ergo_pair_argmax(const device float* logits [[buffer(0)]], constant 
                              ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                              ushort lane [[thread_index_in_simdgroup]]) {
   const device float* row = logits + ulong(r) * dims.x;
-  float best = -INFINITY;
-  uint at = 0xFFFFFFFFu;
-  for (uint i = tid; i < dims.z; i += 1024u) {
-    float v = row[i];
-    if (v > best) { best = v; at = dims.y + i; }
-  }
+  float best = -INFINITY; uint at = 0xFFFFFFFFu;
+  for (uint i = tid; i < dims.z; i += 1024u) { float v = row[i]; if (v > best) { best = v; at = dims.y + i; } }
   for (ushort o = 16; o > 0; o >>= 1) {
-    float ob = simd_shuffle_xor(best, o);
-    uint oa = simd_shuffle_xor(at, o);
+    float ob = simd_shuffle_xor(best, o); uint oa = simd_shuffle_xor(at, o);
     if (ob > best || (ob == best && oa < at)) { best = ob; at = oa; }
   }
-  threadgroup float vb[32];
-  threadgroup uint va[32];
+  threadgroup float vb[32]; threadgroup uint va[32];
   if (lane == 0) { vb[sg] = best; va[sg] = at; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg != 0) return;
   best = vb[lane]; at = va[lane];
   for (ushort o = 16; o > 0; o >>= 1) {
-    float ob = simd_shuffle_xor(best, o);
-    uint oa = simd_shuffle_xor(at, o);
+    float ob = simd_shuffle_xor(best, o); uint oa = simd_shuffle_xor(at, o);
     if (ob > best || (ob == best && oa < at)) { best = ob; at = oa; }
   }
   if (lane == 0) { out[2 * r] = as_type<uint>(best); out[2 * r + 1] = at; }

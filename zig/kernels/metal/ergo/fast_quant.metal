@@ -54,23 +54,18 @@ void ergo_q8_linear_2c(const device bfloat* x [[buffer(0)]], const device uint4*
     for (uint c = lane; c < k16; c += 32u) { Q8_STEP_LOAD Q8_DOT(a0, c0, 0ul); }
   } else if (rows == 2u) {
     for (uint c = lane; c < k16; c += 32u) { Q8_STEP_LOAD Q8_DOT(a0, c0, 0ul); Q8_DOT(a1, c1, s1); }
-  } else if (rows <= 4u) {
-    for (uint c = lane; c < k16; c += 32u) {
-      Q8_STEP_LOAD
-      Q8_DOT(a0, c0, 0ul); Q8_DOT(a1, c1, s1); Q8_DOT(a2, c2, s2); Q8_DOT(a3, c3, s3);
-    }
-  } else if (rows <= 6u) {
-    for (uint c = lane; c < k16; c += 32u) {
-      Q8_STEP_LOAD
-      Q8_DOT(a0, c0, 0ul); Q8_DOT(a1, c1, s1); Q8_DOT(a2, c2, s2);
-      Q8_DOT(a3, c3, s3); Q8_DOT(a4, c4, s4); Q8_DOT(a5, c5, s5);
-    }
+  } else if (rows == 3u) {
+    for (uint c = lane; c < k16; c += 32u) { Q8_STEP_LOAD Q8_DOT(a0, c0, 0ul); Q8_DOT(a1, c1, s1); Q8_DOT(a2, c2, s2); }
+  } else if (rows == 4u) {
+    for (uint c = lane; c < k16; c += 32u) { Q8_STEP_LOAD Q8_DOT(a0, c0, 0ul); Q8_DOT(a1, c1, s1); Q8_DOT(a2, c2, s2); Q8_DOT(a3, c3, s3); }
+  } else if (rows == 5u) {
+    for (uint c = lane; c < k16; c += 32u) { Q8_STEP_LOAD Q8_DOT(a0, c0, 0ul); Q8_DOT(a1, c1, s1); Q8_DOT(a2, c2, s2); Q8_DOT(a3, c3, s3); Q8_DOT(a4, c4, s4); }
+  } else if (rows == 6u) {
+    for (uint c = lane; c < k16; c += 32u) { Q8_STEP_LOAD Q8_DOT(a0, c0, 0ul); Q8_DOT(a1, c1, s1); Q8_DOT(a2, c2, s2); Q8_DOT(a3, c3, s3); Q8_DOT(a4, c4, s4); Q8_DOT(a5, c5, s5); }
+  } else if (rows == 7u) {
+    for (uint c = lane; c < k16; c += 32u) { Q8_STEP_LOAD Q8_DOT(a0, c0, 0ul); Q8_DOT(a1, c1, s1); Q8_DOT(a2, c2, s2); Q8_DOT(a3, c3, s3); Q8_DOT(a4, c4, s4); Q8_DOT(a5, c5, s5); Q8_DOT(a6, c6, s6); }
   } else {
-    for (uint c = lane; c < k16; c += 32u) {
-      Q8_STEP_LOAD
-      Q8_DOT(a0, c0, 0ul); Q8_DOT(a1, c1, s1); Q8_DOT(a2, c2, s2); Q8_DOT(a3, c3, s3);
-      Q8_DOT(a4, c4, s4); Q8_DOT(a5, c5, s5); Q8_DOT(a6, c6, s6); Q8_DOT(a7, c7, s7);
-    }
+    for (uint c = lane; c < k16; c += 32u) { Q8_STEP_LOAD Q8_DOT(a0, c0, 0ul); Q8_DOT(a1, c1, s1); Q8_DOT(a2, c2, s2); Q8_DOT(a3, c3, s3); Q8_DOT(a4, c4, s4); Q8_DOT(a5, c5, s5); Q8_DOT(a6, c6, s6); Q8_DOT(a7, c7, s7); }
   }
   #undef Q8_STEP_LOAD
   #undef Q8_DOT
@@ -304,10 +299,13 @@ template <uint HALVES, bool IS_MCG, bool RAW = false, typename R>
 inline void ergo_fq_decode_words(uint a0, uint a1, uint a2, uint a3, uint a4,
                                  uint b0, uint b1, uint b2, uint b3, uint b4,
                                  uint sl, uint sr, uint cmask, thread R& right) {
-  const uint w0a = (a0 << sl) | ((a1 >> sr) & cmask), w1a = (a1 << sl) | ((a2 >> sr) & cmask);
-  const uint w2a = (HALVES >= 7u) ? ((a2 << sl) | ((a3 >> sr) & cmask)) : 0u;
-  const uint w0b = (b0 << sl) | ((b1 >> sr) & cmask), w1b = (b1 << sl) | ((b2 >> sr) & cmask);
-  const uint w2b = (HALVES >= 7u) ? ((b2 << sl) | ((b3 >> sr) & cmask)) : 0u;
+  constexpr bool ODD_E0 = ((HALVES & 2u) != 0u);
+  const uint w0a = ODD_E0 ? ((a0 << sl) | (a1 >> sr)) : ((a0 << sl) | ((a1 >> sr) & cmask));
+  const uint w1a = ODD_E0 ? ((a1 << sl) | (a2 >> sr)) : ((a1 << sl) | ((a2 >> sr) & cmask));
+  const uint w2a = (HALVES >= 7u) ? (ODD_E0 ? ((a2 << sl) | (a3 >> sr)) : ((a2 << sl) | ((a3 >> sr) & cmask))) : 0u;
+  const uint w0b = ODD_E0 ? ((b0 << sl) | (b1 >> sr)) : ((b0 << sl) | ((b1 >> sr) & cmask));
+  const uint w1b = ODD_E0 ? ((b1 << sl) | (b2 >> sr)) : ((b1 << sl) | ((b2 >> sr) & cmask));
+  const uint w2b = (HALVES >= 7u) ? (ODD_E0 ? ((b2 << sl) | (b3 >> sr)) : ((b2 << sl) | ((b3 >> sr) & cmask))) : 0u;
   const uint w3a = (HALVES >= 13u) ? ((a3 << sl) | ((a4 >> sr) & cmask)) : 0u;
   const uint w3b = (HALVES >= 13u) ? ((b3 << sl) | ((b4 >> sr) & cmask)) : 0u;
   constexpr uint H = HALVES, O1 = (H + 1u) >> 1;

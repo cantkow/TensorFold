@@ -58,7 +58,9 @@ void ergo_q4_linear_2c(const device bfloat* x [[buffer(0)]], const device uint2*
     for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); }
   } else if (rows == 2u) {
     for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); }
-  } else if (rows <= 4u) {
+  } else if (rows == 3u) {
+    for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); }
+  } else if (rows == 4u) {
     for (uint c = lane; c < k16; c += 32u) {
       Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); Q4_DOT(a3, c3, s3);
     }
@@ -241,6 +243,94 @@ void ergo_q4_gemm_m4(device bfloat* x [[buffer(0)]], const device uint4* w [[buf
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+}
+
+// Direct register-NAX 16x32x16 small-M affine linear (Q4: SK=4, Q8: SK=8): 0 TG-SRAM and 0 barriers in K-loop.
+template <uint SK, bool IS_Q8>
+inline void ergo_affine_small_m4(const device bfloat* x, const device uchar* wraw, const device bfloat* sc,
+                                 const device bfloat* bi, device uchar* y, constant ErgoQ4Args& a,
+                                 uint2 gid, ushort sg, ushort lane, threadgroup float* part) {
+  const uint w0 = 32u * gid.x, K = a.k, N = a.n, M = a.rows, gpr = K >> 6, k4 = K >> 2;
+  if (w0 >= N || M == 0u) return;
+  const uint steps = K / (16u * SK), k_sg = uint(sg) * steps;
+  const uint hx = uint((lane & 8) + ((lane & 1) << 2)), hy = uint(((lane & 16) >> 2) | ((lane >> 1) & 3)), hx4 = hx >> 2;
+  const uint c0 = w0 + hy, c1 = c0 + 8u, c2 = c0 + 16u, c3 = c0 + 24u;
+  const bool v0 = c0 < N, v1 = c1 < N, v2 = c2 < N, v3 = c3 < N;
+  const ulong u0 = ulong(v0 ? c0 : 0u), u1 = ulong(v1 ? c1 : 0u), u2 = ulong(v2 ? c2 : 0u), u3 = ulong(v3 ? c3 : 0u);
+  const device uint *q8_0 = (const device uint*)wraw + u0 * k4 + (k_sg << 2) + hx4;
+  const device uint *q8_1 = (const device uint*)wraw + u1 * k4 + (k_sg << 2) + hx4;
+  const device uint *q8_2 = (const device uint*)wraw + u2 * k4 + (k_sg << 2) + hx4;
+  const device uint *q8_3 = (const device uint*)wraw + u3 * k4 + (k_sg << 2) + hx4;
+  const device ushort *q4_0 = (const device ushort*)wraw + u0 * k4 + (k_sg << 2) + hx4;
+  const device ushort *q4_1 = (const device ushort*)wraw + u1 * k4 + (k_sg << 2) + hx4;
+  const device ushort *q4_2 = (const device ushort*)wraw + u2 * k4 + (k_sg << 2) + hx4;
+  const device ushort *q4_3 = (const device ushort*)wraw + u3 * k4 + (k_sg << 2) + hx4;
+  const device bfloat *s0 = sc + u0 * gpr, *b0 = bi + u0 * gpr, *s1 = sc + u1 * gpr, *b1 = bi + u1 * gpr;
+  const device bfloat *s2 = sc + u2 * gpr, *b2 = bi + u2 * gpr, *s3 = sc + u3 * gpr, *b3 = bi + u3 * gpr;
+  const bool live0 = hy < M, live1 = (hy + 8u) < M;
+  const device bfloat4* x0 = reinterpret_cast<const device bfloat4*>(x + ulong(live0 ? hy : 0u) * K + 16u * k_sg + hx);
+  const device bfloat4* x1 = reinterpret_cast<const device bfloat4*>(x + ulong(live1 ? (hy + 8u) : 0u) * K + 16u * k_sg + hx);
+  using namespace mpp::tensor_ops;
+  constexpr auto sh = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<sh, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+  for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
+  const uint g_lo = k_sg >> 2, g_hi = (k_sg + steps) >> 2;
+  for (uint g = g_lo; g < g_hi; ++g) {
+    const float4 sv0 = v0 ? float4(float(s0[g])) : float4(0), bv0 = v0 ? float4(float(b0[g])) : float4(0);
+    const float4 sv1 = v1 ? float4(float(s1[g])) : float4(0), bv1 = v1 ? float4(float(b1[g])) : float4(0);
+    const float4 sv2 = v2 ? float4(float(s2[g])) : float4(0), bv2 = v2 ? float4(float(b2[g])) : float4(0);
+    const float4 sv3 = v3 ? float4(float(s3[g])) : float4(0), bv3 = v3 ? float4(float(b3[g])) : float4(0);
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 4u; ++s) {
+      const bfloat4 lx0 = live0 ? x0[0] : bfloat4(0), lx1 = live1 ? x1[0] : bfloat4(0); x0 += 4u; x1 += 4u;
+      bfloat4 r0, r1, r2, r3;
+      if constexpr (IS_Q8) {
+        r0 = bfloat4(fma(sv0, float4(as_type<uchar4>(q8_0[0])), bv0)); r1 = bfloat4(fma(sv1, float4(as_type<uchar4>(q8_1[0])), bv1));
+        r2 = bfloat4(fma(sv2, float4(as_type<uchar4>(q8_2[0])), bv2)); r3 = bfloat4(fma(sv3, float4(as_type<uchar4>(q8_3[0])), bv3));
+        q8_0 += 4u; q8_1 += 4u; q8_2 += 4u; q8_3 += 4u;
+      } else {
+        r0 = bfloat4(ergo_q4_lo(uint(q4_0[0]), sv0, bv0)); r1 = bfloat4(ergo_q4_lo(uint(q4_1[0]), sv1, bv1));
+        r2 = bfloat4(ergo_q4_lo(uint(q4_2[0]), sv2, bv2)); r3 = bfloat4(ergo_q4_lo(uint(q4_3[0]), sv3, bv3));
+        q4_0 += 4u; q4_1 += 4u; q4_2 += 4u; q4_3 += 4u;
+      }
+      for (short e = 0; e < 4; ++e) { left[e] = lx0[e]; left[4 + e] = lx1[e]; right[e] = r0[e]; right[4 + e] = r1[e]; right[8 + e] = r2[e]; right[12 + e] = r3[e]; }
+      op.run(left, right, acc);
+    }
+  }
+  auto flush8 = [&](bool live, uint row_off, uint n_rows, short base_e) {
+    if (live) { const uint b = (uint(sg) * 8u + hy) * 32u + hx; for (short e = 0; e < 4; ++e) { part[b + e] = acc[base_e + e]; part[b + 16u + e] = acc[base_e + 8 + e]; } }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (w0 + lane < N) for (uint r = uint(sg); r < n_rows; r += SK) {
+      float v = part[r * 32u + lane]; for (uint o = 1u; o < SK; ++o) v += part[(o * 8u + r) * 32u + lane];
+      const ulong oi = ulong(row_off + r) * N + w0 + lane;
+      if (a.out_f32 != 0u) ((device float*)y)[oi] = v; else ((device bfloat*)y)[oi] = bfloat(v);
+    }
+  };
+  flush8(live0, 0u, min(8u, M), 0);
+  if (M > 8u) { threadgroup_barrier(mem_flags::mem_threadgroup); flush8(live1, 8u, M - 8u, 4); }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void ergo_q4_small_m4(const device bfloat* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+                      const device bfloat* sc [[buffer(2)]], const device bfloat* bi [[buffer(3)]],
+                      device uchar* y [[buffer(4)]], constant ErgoQ4Args& a [[buffer(5)]],
+                      uint2 gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[4u * 8u * 32u];
+  ergo_affine_small_m4<4u, false>(x, w, sc, bi, y, a, gid, sg, lane, part);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void ergo_q8_small_m4(const device bfloat* x [[buffer(0)]], const device uchar* w [[buffer(1)]],
+                      const device bfloat* sc [[buffer(2)]], const device bfloat* bi [[buffer(3)]],
+                      device uchar* y [[buffer(4)]], constant ErgoQ4Args& a [[buffer(5)]],
+                      uint2 gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[8u * 8u * 32u];
+  ergo_affine_small_m4<8u, true>(x, w, sc, bi, y, a, gid, sg, lane, part);
 }
 #endif
 

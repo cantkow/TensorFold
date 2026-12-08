@@ -30,11 +30,12 @@ pub fn encode(
     row_off: u32,
     rows: u32,
     is_prefill: bool,
+    split_global: bool,
 ) !bool {
     var enc = enc_ptr.*;
     defer enc_ptr.* = enc;
     var wo_sums_off: ?usize = null;
-    const attn_bytes = encodeAttnEx(enc, K, c, l, kv, s, pair, world, rank, row_off, rows, is_prefill, wqkv_pre_rot, if (pair == null) &wo_sums_off else null);
+    const attn_bytes = encodeAttnEx(enc, K, c, l, kv, s, pair, world, rank, row_off, rows, is_prefill, split_global, wqkv_pre_rot, if (pair == null) &wo_sums_off else null);
     if (pair) |p| {
         enc.end();
         const ex = p.asyncExchange(queue, cb_ptr, attn_bytes);
@@ -146,7 +147,7 @@ pub fn encode(
 
 /// Encode attention (wqkv -> QK-norm/RoPE -> Flash GQA -> wo -> RDMA pack) for `[row_off .. row_off+rows)`.
 pub fn encodeAttn(enc: mtl.ComputeEncoder, K: *const kn.Kernels, c: *const cfg.Config, l: *const wt.LayerWeights, kv: *const gpu.KvCache, s: *const gpu.Scratch, pair: ?*pr.Pair, world: u32, rank: u32, row_off: u32, rows: u32, is_prefill: bool) usize {
-    return encodeAttnEx(enc, K, c, l, kv, s, pair, world, rank, row_off, rows, is_prefill, false, null);
+    return encodeAttnEx(enc, K, c, l, kv, s, pair, world, rank, row_off, rows, is_prefill, true, false, null);
 }
 
 fn encodeAttnEx(
@@ -162,6 +163,7 @@ fn encodeAttnEx(
     row_off: u32,
     rows: u32,
     is_prefill: bool,
+    split_global: bool,
     wqkv_pre_rot: bool,
     wo_sums_out: ?*?usize,
 ) usize {
@@ -239,7 +241,7 @@ fn encodeAttnEx(
         .scale = attn_scale,
     };
     const use_prefill_attn = is_prefill and K.flash_attn_prefill_m4 != null;
-    const use_split_attn = !use_prefill_attn and !l.is_local and rows <= gpu.max_rows and (qh / kvh) <= 8 and K.flash_attn_split != null and K.flash_attn_reduce != null;
+    const use_split_attn = !use_prefill_attn and split_global and !l.is_local and rows <= gpu.max_rows and (qh / kvh) <= 8 and K.flash_attn_split != null and K.flash_attn_reduce != null;
     const can_wo_rot = !use_prefill_attn and !use_global_i8 and l.wo == .exl3 and l.wo.exl3.fast_kind != .none and
         l.wo.exl3.matrix.bias == null and K.exl3_dense_fast.select(l.wo.exl3.fast_kind, rows) != null;
     var wo_pre_rot = false;

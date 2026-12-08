@@ -98,10 +98,12 @@ pub const Kernels = struct {
     q8_linear_2c: mtl.Pipeline,
     q8_linear_hi: mtl.Pipeline,
     q8_gemm: mtl.Pipeline,
+    q8_small_m4: ?mtl.Pipeline,
     q8_gemm_m4: ?mtl.Pipeline,
     q4_linear_2c: mtl.Pipeline,
     q4_linear_hi: mtl.Pipeline,
     q4_gemm: mtl.Pipeline,
+    q4_small_m4: ?mtl.Pipeline,
     q4_gemm_m4: ?mtl.Pipeline,
     gpu_hold: mtl.Pipeline,
     kv_compact: mtl.Pipeline,
@@ -194,12 +196,16 @@ pub const Kernels = struct {
         errdefer q8_gemm.deinit();
         const q8_gemm_m4 = mtl.Pipeline.init(device, fast_lib, "ergo_q8_gemm_m4", false) catch null;
         errdefer if (q8_gemm_m4) |p| p.deinit();
+        const q8_small_m4 = mtl.Pipeline.init(device, q4_lib, "ergo_q8_small_m4", false) catch null;
+        errdefer if (q8_small_m4) |p| p.deinit();
         const q4_linear_2c = try mtl.Pipeline.init(device, q4_lib, "ergo_q4_linear_2c", false);
         errdefer q4_linear_2c.deinit();
         const q4_linear_hi = try mtl.Pipeline.init(device, q4_lib, "ergo_q4_linear_hi", false);
         errdefer q4_linear_hi.deinit();
         const q4_gemm = try mtl.Pipeline.init(device, q4_lib, "ergo_q4_gemm", false);
         errdefer q4_gemm.deinit();
+        const q4_small_m4 = mtl.Pipeline.init(device, q4_lib, "ergo_q4_small_m4", false) catch null;
+        errdefer if (q4_small_m4) |p| p.deinit();
         const q4_gemm_m4 = mtl.Pipeline.init(device, q4_lib, "ergo_q4_gemm_m4", false) catch null;
         errdefer if (q4_gemm_m4) |p| p.deinit();
         const pack_i8 = try mtl.Pipeline.init(device, q4_lib, "ergo_pack_i8", false);
@@ -259,10 +265,12 @@ pub const Kernels = struct {
             .q8_linear_2c = q8_linear_2c,
             .q8_linear_hi = q8_linear_hi,
             .q8_gemm = q8_gemm,
+            .q8_small_m4 = q8_small_m4,
             .q8_gemm_m4 = q8_gemm_m4,
             .q4_linear_2c = q4_linear_2c,
             .q4_linear_hi = q4_linear_hi,
             .q4_gemm = q4_gemm,
+            .q4_small_m4 = q4_small_m4,
             .q4_gemm_m4 = q4_gemm_m4,
             .gpu_hold = gpu_hold,
             .kv_compact = kv_compact,
@@ -286,7 +294,8 @@ pub const Kernels = struct {
         for ([_]?mtl.Pipeline{
             k.flash_attn_wo_rot,     k.flash_attn_split,  k.flash_attn_reduce, k.flash_attn_reduce_wo_rot,
             k.flash_attn_prefill_m4, k.bf16_linear_1c_tg, k.bf16_linear_2c,    k.bf16_linear_hi,
-            k.bf16_small_m4,         k.bf16_gemm_m4,      k.q8_gemm_m4,        k.q4_gemm_m4,
+            k.bf16_small_m4,         k.bf16_gemm_m4,      k.q8_small_m4,       k.q8_gemm_m4,
+            k.q4_small_m4,           k.q4_gemm_m4,
         }) |opt| if (opt) |p| p.deinit();
         for (&k.exl3_fast) |*s| s.deinit();
         k.exl3_dense_fast.deinit();
@@ -352,6 +361,7 @@ pub const Kernels = struct {
     fn affineLinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, wbuf: mtl.Buffer, w_off: usize, s_off: usize, b_off: usize, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool, is_q4: bool) void {
         const args: LinearArgs = .{ .rows = rows, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
         const p_m4 = if (is_q4) k.q4_gemm_m4 else k.q8_gemm_m4;
+        const p_sm4 = if (is_q4) k.q4_small_m4 else k.q8_small_m4;
         const p_gm = if (is_q4) k.q4_gemm else k.q8_gemm;
         const p_hi = if (is_q4) k.q4_linear_hi else k.q8_linear_hi;
         const p_2c = if (is_q4) k.q4_linear_2c else k.q8_linear_2c;
@@ -361,6 +371,17 @@ pub const Kernels = struct {
         e.setBuffer(wbuf, b_off, 3);
         e.setBuffer(y, y_off, 4);
         e.setValue(args, 5);
+        const use_sm4 = if (is_q4)
+            (rows >= 5 and rows <= 16 and in_k >= 256 and (in_k & 255) == 0)
+        else
+            (rows <= 16 and in_k >= 512 and (in_k & 511) == 0 and (rows >= 9 or (rows >= 6 and out_n <= 65536)));
+        if (!force_gemm and use_sm4) {
+            if (p_sm4) |p| {
+                e.setPipeline(p);
+                e.dispatchGroups(.{ .width = (out_n + 31) / 32, .height = 1 }, .{ .width = if (is_q4) 128 else 256 });
+                return;
+            }
+        }
         if (force_gemm or rows > 12) {
             if (p_m4) |p| if (@as(u64, rows) * @as(u64, in_k) <= std.math.maxInt(i32)) {
                 e.setPipeline(p);
