@@ -8,6 +8,7 @@ using namespace metal;
 
 struct Qwen4Bf16NaxArgs { uint rows, n, k, ldy, col_off, act_mode, streams, pad0; };
 struct Qwen4HcUpMixNaxArgs { uint rows, hidden, k, streams; };
+struct Qwen4HcDownInjectNaxArgs { uint rows, n_down, n_inj, k, ldy_down, ldy_inj, streams, pad0; };
 
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 
@@ -25,6 +26,27 @@ inline bfloat q4_bnax_post(float x, uint act_mode, uint streams) {
     }
     const float silu = (divided < 0.0f ? divided * e : divided) / (1.0f + e);
     return bfloat(silu);
+}
+
+inline void q4_bnax_store4(device bfloat* dst, float v0, float v1, float v2, float v3, uint col, uint n, bool vec_ok, uint act_mode, uint streams) {
+    if (vec_ok && (col + 4u <= n)) {
+        if (act_mode == 0u) {
+            *(device bfloat4*)(dst + col) = bfloat4(bfloat(v0), bfloat(v1), bfloat(v2), bfloat(v3));
+        } else {
+            *(device bfloat4*)(dst + col) = bfloat4(
+                q4_bnax_post(v0, act_mode, streams),
+                q4_bnax_post(v1, act_mode, streams),
+                q4_bnax_post(v2, act_mode, streams),
+                q4_bnax_post(v3, act_mode, streams)
+            );
+        }
+        return;
+    }
+    const float vals[4] = { v0, v1, v2, v3 };
+    #pragma unroll
+    for (uint e = 0u; e < 4u; ++e) {
+        if (col + e < n) dst[col + e] = q4_bnax_post(vals[e], act_mode, streams);
+    }
 }
 
 template <typename CT>
@@ -137,6 +159,7 @@ inline void q4_bnax_load8(threadgroup bfloat* dst, const device bfloat* src, boo
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const bool vec_ok = ((a.ldy & 3u) == 0u) && ((a.col_off & 3u) == 0u);
     auto store_tile = [&](const decltype(c00)& cc, uint rm, uint cn) {
         const uint r0 = m0 + sg_m + rm + uint(h.y);
         const uint r1 = r0 + 8u;
@@ -144,19 +167,13 @@ inline void q4_bnax_load8(threadgroup bfloat* dst, const device bfloat* src, boo
         const uint c_hi = c_lo + 16u;
         if (r0 < a.rows) {
             device bfloat* y0 = Y + ulong(r0) * a.ldy + a.col_off;
-            #pragma unroll
-            for (short e = 0; e < 4; ++e) {
-                if (c_lo + uint(e) < a.n) y0[c_lo + uint(e)] = q4_bnax_post(cc[e], a.act_mode, a.streams);
-                if (c_hi + uint(e) < a.n) y0[c_hi + uint(e)] = q4_bnax_post(cc[8 + e], a.act_mode, a.streams);
-            }
+            q4_bnax_store4(y0, cc[0], cc[1], cc[2], cc[3], c_lo, a.n, vec_ok, a.act_mode, a.streams);
+            q4_bnax_store4(y0, cc[8], cc[9], cc[10], cc[11], c_hi, a.n, vec_ok, a.act_mode, a.streams);
         }
         if (r1 < a.rows) {
             device bfloat* y1 = Y + ulong(r1) * a.ldy + a.col_off;
-            #pragma unroll
-            for (short e = 0; e < 4; ++e) {
-                if (c_lo + uint(e) < a.n) y1[c_lo + uint(e)] = q4_bnax_post(cc[4 + e], a.act_mode, a.streams);
-                if (c_hi + uint(e) < a.n) y1[c_hi + uint(e)] = q4_bnax_post(cc[12 + e], a.act_mode, a.streams);
-            }
+            q4_bnax_store4(y1, cc[4], cc[5], cc[6], cc[7], c_lo, a.n, vec_ok, a.act_mode, a.streams);
+            q4_bnax_store4(y1, cc[12], cc[13], cc[14], cc[15], c_hi, a.n, vec_ok, a.act_mode, a.streams);
         }
     };
     store_tile(c00, 0u, 0u);
@@ -225,24 +242,128 @@ inline void q4_bnax_load8(threadgroup bfloat* dst, const device bfloat* src, boo
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const bool vec_ok = ((a.ldy & 3u) == 0u) && ((a.col_off & 3u) == 0u);
     const uint r0 = m0 + sg_m + uint(h.y);
     const uint r1 = r0 + 8u;
     const uint c_lo = n0 + sg_n + uint(h.x);
     const uint c_hi = c_lo + 16u;
     if (r0 < a.rows) {
         device bfloat* y0 = Y + ulong(r0) * a.ldy + a.col_off;
-        #pragma unroll
-        for (short e = 0; e < 4; ++e) {
-            if (c_lo + uint(e) < a.n) y0[c_lo + uint(e)] = q4_bnax_post(cc[e], a.act_mode, a.streams);
-            if (c_hi + uint(e) < a.n) y0[c_hi + uint(e)] = q4_bnax_post(cc[8 + e], a.act_mode, a.streams);
-        }
+        q4_bnax_store4(y0, cc[0], cc[1], cc[2], cc[3], c_lo, a.n, vec_ok, a.act_mode, a.streams);
+        q4_bnax_store4(y0, cc[8], cc[9], cc[10], cc[11], c_hi, a.n, vec_ok, a.act_mode, a.streams);
     }
     if (r1 < a.rows) {
         device bfloat* y1 = Y + ulong(r1) * a.ldy + a.col_off;
+        q4_bnax_store4(y1, cc[4], cc[5], cc[6], cc[7], c_lo, a.n, vec_ok, a.act_mode, a.streams);
+        q4_bnax_store4(y1, cc[12], cc[13], cc[14], cc[15], c_hi, a.n, vec_ok, a.act_mode, a.streams);
+    }
+}
+
+// Prefill fused HC down + inject on NAX: reads pre_normed once across both projections (eliminates 80 ksplit passes + 2.56 GB reads/chunk).
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_hc_down_inject_nax(
+    const device bfloat* X [[buffer(0)]],
+    const device bfloat* W_down [[buffer(1)]],
+    const device bfloat* W_inj [[buffer(2)]],
+    device bfloat* Y_down [[buffer(3)]],
+    device bfloat* Y_inj [[buffer(4)]],
+    constant Qwen4HcDownInjectNaxArgs& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr uint BM = 32u, BN = 64u, BK = 64u, LD = 68u;
+    const uint m0 = tg.y * BM;
+    const uint n0 = tg.x * BN;
+    if (m0 >= a.rows || n0 >= a.n_down) return;
+
+    threadgroup bfloat As[BM * LD];
+    threadgroup bfloat Bs[BN * LD];
+    threadgroup bfloat Bi[32u * LD];
+
+    using namespace mpp::tensor_ops;
+    constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroup> op;
+    auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    auto ci = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    #pragma clang loop unroll(full)
+    for (short e = 0; e < 16; ++e) { cc[e] = 0.0f; ci[e] = 0.0f; }
+
+    const uint sg_m = (sg >> 1) * 16u;
+    const uint sg_n = (sg & 1u) * 32u;
+    const short2 h = q4_bnax_home(ushort(lane));
+    const uint lr = tid >> 3;
+    const uint lc = (tid & 7u) << 3;
+    const bool full_m = (m0 + BM <= a.rows);
+    const bool full_n = (n0 + BN <= a.n_down);
+    const bool tg_inj = (tg.x == 0u);
+    const bool sg_inj = tg_inj && ((sg & 1u) == 0u);
+
+    for (uint k0 = 0u; k0 < a.k; k0 += BK) {
         #pragma unroll
-        for (short e = 0; e < 4; ++e) {
-            if (c_lo + uint(e) < a.n) y1[c_lo + uint(e)] = q4_bnax_post(cc[4 + e], a.act_mode, a.streams);
-            if (c_hi + uint(e) < a.n) y1[c_hi + uint(e)] = q4_bnax_post(cc[12 + e], a.act_mode, a.streams);
+        for (uint i = 0u; i < 2u; ++i) {
+            const uint r = lr + i * 16u;
+            const uint gr = m0 + r;
+            q4_bnax_load8(As + r * LD + lc, X + ulong(gr) * a.k + k0 + lc, full_m || gr < a.rows, k0, lc, a.k);
+        }
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint r = lr + i * 16u;
+            const uint gn = n0 + r;
+            q4_bnax_load8(Bs + r * LD + lc, W_down + ulong(gn) * a.k + k0 + lc, full_n || gn < a.n_down, k0, lc, a.k);
+        }
+        if (tg_inj) {
+            #pragma unroll
+            for (uint i = 0u; i < 2u; ++i) {
+                const uint r = lr + i * 16u;
+                q4_bnax_load8(Bi + r * LD + lc, W_inj + ulong(r) * a.k + k0 + lc, r < a.n_inj, k0, lc, a.k);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint bk = 0u; bk < BK; bk += 16u) {
+            q4_bnax_load_a(left, As + sg_m * LD + bk, LD, h);
+            q4_bnax_load_b(right, Bs + sg_n * LD + bk, LD, h);
+            op.run(left, right, cc);
+            if (sg_inj) {
+                q4_bnax_load_b(right, Bi + bk, LD, h);
+                op.run(left, right, ci);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const bool vec_down = ((a.ldy_down & 3u) == 0u);
+    const uint r0 = m0 + sg_m + uint(h.y);
+    const uint r1 = r0 + 8u;
+    const uint c_lo = n0 + sg_n + uint(h.x);
+    const uint c_hi = c_lo + 16u;
+    if (r0 < a.rows) {
+        device bfloat* y0 = Y_down + ulong(r0) * a.ldy_down;
+        q4_bnax_store4(y0, cc[0], cc[1], cc[2], cc[3], c_lo, a.n_down, vec_down, 1u, a.streams);
+        q4_bnax_store4(y0, cc[8], cc[9], cc[10], cc[11], c_hi, a.n_down, vec_down, 1u, a.streams);
+    }
+    if (r1 < a.rows) {
+        device bfloat* y1 = Y_down + ulong(r1) * a.ldy_down;
+        q4_bnax_store4(y1, cc[4], cc[5], cc[6], cc[7], c_lo, a.n_down, vec_down, 1u, a.streams);
+        q4_bnax_store4(y1, cc[12], cc[13], cc[14], cc[15], c_hi, a.n_down, vec_down, 1u, a.streams);
+    }
+    if (sg_inj) {
+        const bool vec_inj = ((a.ldy_inj & 3u) == 0u);
+        const uint ic_lo = uint(h.x);
+        const uint ic_hi = ic_lo + 16u;
+        if (r0 < a.rows) {
+            device bfloat* yi0 = Y_inj + ulong(r0) * a.ldy_inj;
+            q4_bnax_store4(yi0, ci[0], ci[1], ci[2], ci[3], ic_lo, a.n_inj, vec_inj, 2u, a.streams);
+            q4_bnax_store4(yi0, ci[8], ci[9], ci[10], ci[11], ic_hi, a.n_inj, vec_inj, 2u, a.streams);
+        }
+        if (r1 < a.rows) {
+            device bfloat* yi1 = Y_inj + ulong(r1) * a.ldy_inj;
+            q4_bnax_store4(yi1, ci[4], ci[5], ci[6], ci[7], ic_lo, a.n_inj, vec_inj, 2u, a.streams);
+            q4_bnax_store4(yi1, ci[12], ci[13], ci[14], ci[15], ic_hi, a.n_inj, vec_inj, 2u, a.streams);
         }
     }
 }
@@ -319,25 +440,32 @@ inline void q4_bnax_load8(threadgroup bfloat* dst, const device bfloat* src, boo
         const float e = metal::exp(-metal::abs(g));
         return bfloat(float(bfloat((g < 0.0f ? g * e : g) / (1.0f + e))) * u);
     };
+    const bool vec_ok = ((a.ldy & 3u) == 0u);
+    auto store_sw4 = [&](device bfloat* dst, float g0, float u0, float g1, float u1, float g2, float u2, float g3, float u3, uint col) {
+        if (vec_ok && (col + 4u <= a.n)) {
+            *(device bfloat4*)(dst + col) = bfloat4(swiglu_b(g0, u0), swiglu_b(g1, u1), swiglu_b(g2, u2), swiglu_b(g3, u3));
+            return;
+        }
+        const float gs[4] = { g0, g1, g2, g3 };
+        const float us[4] = { u0, u1, u2, u3 };
+        #pragma unroll
+        for (uint e = 0u; e < 4u; ++e) {
+            if (col + e < a.n) dst[col + e] = swiglu_b(gs[e], us[e]);
+        }
+    };
     const uint r0 = m0 + sg_m + uint(h.y);
     const uint r1 = r0 + 8u;
     const uint c_lo = n0 + sg_n + uint(h.x);
     const uint c_hi = c_lo + 16u;
     if (r0 < a.rows) {
         device bfloat* y0 = ACT + ulong(r0) * a.ldy;
-        #pragma unroll
-        for (short e = 0; e < 4; ++e) {
-            if (c_lo + uint(e) < a.n) y0[c_lo + uint(e)] = swiglu_b(gg[e], uu[e]);
-            if (c_hi + uint(e) < a.n) y0[c_hi + uint(e)] = swiglu_b(gg[8 + e], uu[8 + e]);
-        }
+        store_sw4(y0, gg[0], uu[0], gg[1], uu[1], gg[2], uu[2], gg[3], uu[3], c_lo);
+        store_sw4(y0, gg[8], uu[8], gg[9], uu[9], gg[10], uu[10], gg[11], uu[11], c_hi);
     }
     if (r1 < a.rows) {
         device bfloat* y1 = ACT + ulong(r1) * a.ldy;
-        #pragma unroll
-        for (short e = 0; e < 4; ++e) {
-            if (c_lo + uint(e) < a.n) y1[c_lo + uint(e)] = swiglu_b(gg[4 + e], uu[4 + e]);
-            if (c_hi + uint(e) < a.n) y1[c_hi + uint(e)] = swiglu_b(gg[12 + e], uu[12 + e]);
-        }
+        store_sw4(y1, gg[4], uu[4], gg[5], uu[5], gg[6], uu[6], gg[7], uu[7], c_lo);
+        store_sw4(y1, gg[12], uu[12], gg[13], uu[13], gg[14], uu[14], gg[15], uu[15], c_hi);
     }
 }
 

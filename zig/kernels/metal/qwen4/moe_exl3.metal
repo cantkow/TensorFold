@@ -316,8 +316,8 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     }
 }
 
-// 1. Fused gate + up input rotation: 1 SG reads x once and emits rotated half inputs for both projections.
-[[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_moe_exl3_rot_gu_in(
+// 1. Fused gate + up input rotation: 4 SGs (128 threads/TG) read 4 x-blocks per TG (4x fewer TG launches).
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_moe_exl3_rot_gu_in(
     const device ushort* x [[buffer(0)]],
     const device Qwen4Exl3Expert* desc_g [[buffer(1)]],
     const device Qwen4Exl3Expert* desc_u [[buffer(2)]],
@@ -325,14 +325,16 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     device half* x_rot_g [[buffer(4)]],
     device half* x_rot_u [[buffer(5)]],
     constant Qwen4Exl3Args& a [[buffer(6)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
     const uint pair = tg.y, pairs = a.rows * a.top_k;
-    if (pair >= pairs) return;
+    const uint base = (tg.x * 4u + sg) * 128u;
+    if (pair >= pairs || base >= a.hidden) return;
     const int expert_i = picks[pair];
     if (expert_i < 0 || uint(expert_i) >= a.num_experts) return;
-    const uint expert = uint(expert_i), row = pair / a.top_k, base = tg.x * 128u;
+    const uint expert = uint(expert_i), row = pair / a.top_k;
     const device Qwen4Exl3Expert* dg = desc_g + expert, *du = desc_u + expert;
     float vg[4], vu[4];
     #pragma unroll
@@ -454,19 +456,20 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     }
 }
 
-// 3. Zero-barrier 32-thread register-only gate/up rotate_out + SwiGLU + down rotate_in.
-[[kernel, max_total_threads_per_threadgroup(32)]] void qwen4_moe_exl3_swiglu_rot_in(
+// 3. Zero-barrier 4-SG (128 threads/TG) gate/up rotate_out + SwiGLU + down rotate_in (4x fewer TG launches).
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_moe_exl3_swiglu_rot_in(
     const device float* sums_g [[buffer(0)]], const device float* sums_u [[buffer(1)]],
     const device Qwen4Exl3Expert* desc_g [[buffer(2)]], const device Qwen4Exl3Expert* desc_u [[buffer(3)]],
     const device Qwen4Exl3Expert* desc_d [[buffer(4)]], const device int* picks [[buffer(5)]],
     device half* act_rot [[buffer(6)]], constant Qwen4Exl3Args& a [[buffer(7)]],
-    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]
 ) {
     const uint pair = tg.y, pairs = a.rows * a.top_k;
-    if (pair >= pairs) return;
+    const uint base = (tg.x * 4u + sg) * 128u;
+    if (pair >= pairs || base >= a.moe_inter) return;
     const int expert_i = picks[pair];
     if (expert_i < 0 || uint(expert_i) >= a.num_experts) return;
-    const uint expert = uint(expert_i), base = tg.x * 128u;
+    const uint expert = uint(expert_i);
     const device Qwen4Exl3Expert* dg = desc_g + expert;
     const device Qwen4Exl3Expert* du = desc_u + expert;
     const device Qwen4Exl3Expert* dd = desc_d + expert;

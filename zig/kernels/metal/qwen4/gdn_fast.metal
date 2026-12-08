@@ -245,6 +245,37 @@ inline float q4_gdn_softplus(float x) {
     *(device bfloat4*)(row_out + lane * 4u) = bfloat4(out4);
 }
 
+// 4-row/TG (4 simdgroups, 128 threads) prefill RMSNorm + output gate epilogue (4x fewer TG launches, bit-identical).
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_gdn_norm_gate_b4(
+    const device bfloat* P [[buffer(0)]],
+    const device float* NW [[buffer(1)]],
+    device bfloat* OUT [[buffer(2)]],
+    constant Qwen4GdnFastArgs& a [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint DK = 128u, DV = 128u;
+    const uint hv = tg.x, r = tg.y * 4u + sg;
+    if (hv >= a.nv || r >= a.rows) return;
+    const uint C = (2u * a.nk + a.nv) * DK;
+    const uint PW = C + a.nv * DV + 2u * a.nv;
+    device bfloat* row_out = OUT + (ulong(r) * a.nv + hv) * DV;
+    const float4 yv = float4(*(const device bfloat4*)(row_out + lane * 4u));
+    const float red = metal::rsqrt(simd_sum(dot(yv, yv)) / float(DV) + a.eps);
+    const device bfloat* zp = P + ulong(r) * PW + C + ulong(hv) * DV;
+    const float4 nw = *(const device float4*)(NW + lane * 4u);
+    const float4 zv = float4(*(const device bfloat4*)(zp + lane * 4u));
+    float4 out4;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const float weighted = nw[i] * float(bfloat(yv[i] * red));
+        const float y = (a.norm_round != 0u) ? float(bfloat(weighted)) : weighted;
+        out4[i] = y * (a.is_sigmoid != 0u ? q4_gdn_fsig(zv[i]) : q4_gdn_fsilu(zv[i]));
+    }
+    *(device bfloat4*)(row_out + lane * 4u) = bfloat4(out4);
+}
+
 // Single-dispatch rows=1 GDN recurrence: 1 KB TG memory (vs 16 KB) and compile-time R=1.
 [[kernel, max_total_threads_per_threadgroup(1024)]] void qwen4_gdn_step_r1(
     const device bfloat* P [[buffer(0)]],

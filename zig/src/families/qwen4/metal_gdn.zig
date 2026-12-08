@@ -81,6 +81,7 @@ pub fn Kernels(comptime metal: type) type {
         fast_r1: ?metal.Pipeline = null,
         fast_step: ?metal.Pipeline = null,
         fast_norm: ?metal.Pipeline = null,
+        fast_norm_b4: ?metal.Pipeline = null,
         chunk_nax: ?ChunkNax = null,
         keys: usize,
         values: usize,
@@ -102,7 +103,9 @@ pub fn Kernels(comptime metal: type) type {
             var fast_r1: ?metal.Pipeline = null;
             var fast_step: ?metal.Pipeline = null;
             var fast_norm: ?metal.Pipeline = null;
+            var fast_norm_b4: ?metal.Pipeline = null;
             errdefer {
+                if (fast_norm_b4) |p| p.deinit();
                 if (fast_norm) |p| p.deinit();
                 if (fast_step) |p| p.deinit();
                 if (fast_r1) |p| p.deinit();
@@ -116,22 +119,27 @@ pub fn Kernels(comptime metal: type) type {
                 errdefer fs.deinit();
                 const fn_p = try metal.Pipeline.init(device, flib, "qwen4_gdn_norm_gate", false);
                 errdefer fn_p.deinit();
-                if (fr1.maxThreads() >= 256 and fs.maxThreads() >= 256 and fn_p.maxThreads() >= 32) {
+                const fn_b4 = try metal.Pipeline.init(device, flib, "qwen4_gdn_norm_gate_b4", false);
+                errdefer fn_b4.deinit();
+                if (fr1.maxThreads() >= 256 and fs.maxThreads() >= 256 and fn_p.maxThreads() >= 32 and fn_b4.maxThreads() >= 128) {
                     fast_r1 = fr1;
                     fast_step = fs;
                     fast_norm = fn_p;
+                    fast_norm_b4 = fn_b4;
                 } else {
+                    fn_b4.deinit();
                     fn_p.deinit();
                     fs.deinit();
                     fr1.deinit();
                 }
             }
             const chunk_nax = if (control == .production) ChunkNax.load(device, values) else null;
-            return .{ .device = device, .pipe = pipe, .fast_r1 = fast_r1, .fast_step = fast_step, .fast_norm = fast_norm, .chunk_nax = chunk_nax, .keys = keys, .values = values, .gate = gate, .control = control };
+            return .{ .device = device, .pipe = pipe, .fast_r1 = fast_r1, .fast_step = fast_step, .fast_norm = fast_norm, .fast_norm_b4 = fast_norm_b4, .chunk_nax = chunk_nax, .keys = keys, .values = values, .gate = gate, .control = control };
         }
         /// The owner drains its queue before releasing a recurrence used by queued work.
         pub fn deinit(self: *Self) void {
             if (self.chunk_nax) |*cn| cn.deinit();
+            if (self.fast_norm_b4) |p| p.deinit();
             if (self.fast_norm) |p| p.deinit();
             if (self.fast_step) |p| p.deinit();
             if (self.fast_r1) |p| p.deinit();
@@ -267,12 +275,21 @@ pub fn Kernels(comptime metal: type) type {
                     .last_only = 1,
                     .state_stride = @intCast(p.row_stride),
                 };
-                encoder.setPipeline(fn_p);
-                encoder.setBuffer(views[0].buffer, views[0].offset, 0);
-                encoder.setBuffer(views[6].buffer, views[6].offset, 1);
-                encoder.setBuffer(views[7].buffer, views[7].offset, 2);
-                encoder.setBytes(std.mem.asBytes(&args), 3);
-                encoder.dispatchGroups(metal.Size.of(p.values, p.rows, 1), metal.Size.of(32, 1, 1));
+                if (self.fast_norm_b4) |fn_b4| {
+                    encoder.setPipeline(fn_b4);
+                    encoder.setBuffer(views[0].buffer, views[0].offset, 0);
+                    encoder.setBuffer(views[6].buffer, views[6].offset, 1);
+                    encoder.setBuffer(views[7].buffer, views[7].offset, 2);
+                    encoder.setBytes(std.mem.asBytes(&args), 3);
+                    encoder.dispatchGroups(metal.Size.of(p.values, (p.rows + 3) / 4, 1), metal.Size.of(128, 1, 1));
+                } else {
+                    encoder.setPipeline(fn_p);
+                    encoder.setBuffer(views[0].buffer, views[0].offset, 0);
+                    encoder.setBuffer(views[6].buffer, views[6].offset, 1);
+                    encoder.setBuffer(views[7].buffer, views[7].offset, 2);
+                    encoder.setBytes(std.mem.asBytes(&args), 3);
+                    encoder.dispatchGroups(metal.Size.of(p.values, p.rows, 1), metal.Size.of(32, 1, 1));
+                }
                 encoder.barrier();
                 return;
             };
@@ -295,12 +312,21 @@ pub fn Kernels(comptime metal: type) type {
                 encoder.setBytes(std.mem.asBytes(&args), 9);
                 encoder.dispatchGroups(metal.Size.of(p.values, 4, 1), metal.Size.of(256, 1, 1));
                 encoder.barrier();
-                encoder.setPipeline(fn_p);
-                encoder.setBuffer(views[0].buffer, views[0].offset, 0);
-                encoder.setBuffer(views[6].buffer, views[6].offset, 1);
-                encoder.setBuffer(views[7].buffer, views[7].offset, 2);
-                encoder.setBytes(std.mem.asBytes(&args), 3);
-                encoder.dispatchGroups(metal.Size.of(p.values, p.rows, 1), metal.Size.of(32, 1, 1));
+                if (self.fast_norm_b4) |fn_b4| {
+                    encoder.setPipeline(fn_b4);
+                    encoder.setBuffer(views[0].buffer, views[0].offset, 0);
+                    encoder.setBuffer(views[6].buffer, views[6].offset, 1);
+                    encoder.setBuffer(views[7].buffer, views[7].offset, 2);
+                    encoder.setBytes(std.mem.asBytes(&args), 3);
+                    encoder.dispatchGroups(metal.Size.of(p.values, (p.rows + 3) / 4, 1), metal.Size.of(128, 1, 1));
+                } else {
+                    encoder.setPipeline(fn_p);
+                    encoder.setBuffer(views[0].buffer, views[0].offset, 0);
+                    encoder.setBuffer(views[6].buffer, views[6].offset, 1);
+                    encoder.setBuffer(views[7].buffer, views[7].offset, 2);
+                    encoder.setBytes(std.mem.asBytes(&args), 3);
+                    encoder.dispatchGroups(metal.Size.of(p.values, p.rows, 1), metal.Size.of(32, 1, 1));
+                }
                 encoder.barrier();
                 return;
             };

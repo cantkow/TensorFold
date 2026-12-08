@@ -237,7 +237,7 @@ pub fn Experts(comptime M: type) type {
             errdefer down_matmul.deinit();
             const rot_out_combine = try M.Pipeline.init(device, elib, "qwen4_moe_exl3_rot_out_combine", false);
             errdefer rot_out_combine.deinit();
-            if (route.maxThreads() < 32 or gu_matmul.simdWidth() != 32 or gu_matmul.maxThreads() < 256 or down_matmul.maxThreads() < 128 or rot_out_combine.maxThreads() < 256) return error.Qwen4RouteThreadLimit;
+            if (route.maxThreads() < 32 or rot_gu_in.maxThreads() < 128 or swiglu_rot_in.maxThreads() < 128 or gu_matmul.simdWidth() != 32 or gu_matmul.maxThreads() < 256 or down_matmul.maxThreads() < 128 or rot_out_combine.maxThreads() < 256) return error.Qwen4RouteThreadLimit;
             const sc_bytes = try scratchBytes(g.c, rows);
             const scratch = try g.backend.allocate(sc_bytes);
             errdefer g.backend.release(scratch);
@@ -447,7 +447,7 @@ pub fn Experts(comptime M: type) type {
             enc.setPipeline(s.rot_gu_in);
             inline for (.{ .{ x.buffer, x.offset }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.xrg }, .{ s.scratch, off.xru } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
             enc.setBytes(std.mem.asBytes(&args), 6);
-            enc.dispatchGroups(.{ .width = g.c.hidden / 128, .height = pairs, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+            enc.dispatchGroups(.{ .width = (g.c.hidden + 511) / 512, .height = pairs, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             if (with_barrier) enc.barrier();
         }
 
@@ -524,7 +524,7 @@ pub fn Experts(comptime M: type) type {
             enc.setPipeline(s.swiglu_rot_in);
             inline for (.{ .{ s.scratch, off.sg }, .{ s.scratch, off.su }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ l.down, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.act } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
             enc.setBytes(std.mem.asBytes(&args), 7);
-            enc.dispatchGroups(.{ .width = inter / 128, .height = pairs, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+            enc.dispatchGroups(.{ .width = (inter + 511) / 512, .height = pairs, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             if (with_barrier) enc.barrier();
         }
 

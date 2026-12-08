@@ -601,7 +601,7 @@ Q4_NAX_DOWN_P32_KERNEL(qwen4_moe_exl3_nax_down_p32_mul1, false, false)
 Q4_NAX_GU_P32_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_8bpw, false, true)
 Q4_NAX_DOWN_P32_KERNEL(qwen4_moe_exl3_nax_down_p32_mul1_8bpw, false, true)
 
-// Prefill grouped EXL3 NAX matmul (bmax=64, SK=1, 4 SGs = 128 N-cols/TG, 2.56 KB TG-staged Xs[64][20]).
+// Prefill grouped EXL3 NAX matmul (bmax=64, BK=32, SK=1, 4 SGs = 128 N-cols/TG, 4.6 KB TG-staged Xs[64][36]).
 template <bool IS_MCG, bool IS_8BPW>
 static inline void q4_nax_moe_prefill64_impl(
     const device half* X,
@@ -629,11 +629,11 @@ static inline void q4_nax_moe_prefill64_impl(
     const uint b_off = b.offset;
     const uint count = b.count;
     constexpr uint TILE_B = IS_8BPW ? 512u : 256u;
-    constexpr uint XLD = 20u;
+    constexpr uint XLD = 36u;
 
-    const uint load_r0 = tid >> 2;
-    const uint load_r1 = load_r0 + 32u;
-    const uint load_c = (tid & 3u) << 2;
+    const uint load_r0 = tid >> 2;         // 0..31
+    const uint load_r1 = load_r0 + 32u;    // 32..63
+    const uint load_c = (tid & 3u) << 3;   // 0, 8, 16, 24 (two half4s = 16 B/thread -> full BK=32!)
     const bool load_ok0 = load_r0 < count;
     const bool load_ok1 = load_r1 < count;
     const device half* x_base0 = X + ulong(load_ok0 ? bucket_pairs[b_off + load_r0] : 0u) * k_dim + load_c;
@@ -666,26 +666,47 @@ static inline void q4_nax_moe_prefill64_impl(
     #pragma clang loop unroll(full)
     for (short e = 0; e < 16; ++e) { acc0[e] = 0.0f; acc1[e] = 0.0f; acc2[e] = 0.0f; acc3[e] = 0.0f; }
 
-    auto run_m = [&](uint mb, decltype(acc0)& cc) {
-        const half4 lx0 = *(const threadgroup half4*)(Xs + (mb + hy) * XLD + hx);
-        const half4 lx1 = *(const threadgroup half4*)(Xs + (mb + hy + 8u) * XLD + hx);
+    auto run_m = [&](uint mb, uint bk_off, decltype(acc0)& cc) {
+        const half4 lx0 = *(const threadgroup half4*)(Xs + (mb + hy) * XLD + bk_off + hx);
+        const half4 lx1 = *(const threadgroup half4*)(Xs + (mb + hy + 8u) * XLD + bk_off + hx);
         left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
         left[4] = lx1[0]; left[5] = lx1[1]; left[6] = lx1[2]; left[7] = lx1[3];
         op.run(left, right, cc);
     };
 
-    for (uint step = 0u; step < k_tiles; ++step) {
-        *(threadgroup half4*)(Xs + load_r0 * XLD + load_c) = load_ok0 ? *(const device half4*)(x_base0 + step * 16u) : half4(half(0.0));
-        if (has_m2) *(threadgroup half4*)(Xs + load_r1 * XLD + load_c) = load_ok1 ? *(const device half4*)(x_base1 + step * 16u) : half4(half(0.0));
+    for (uint step = 0u; step < k_tiles; step += 2u) {
+        const uint k0 = step * 16u;
+        const bool has_s1 = (step + 1u) < k_tiles;
+        if (load_ok0) {
+            *(threadgroup half4*)(Xs + load_r0 * XLD + load_c) = *(const device half4*)(x_base0 + k0);
+            *(threadgroup half4*)(Xs + load_r0 * XLD + load_c + 4u) = (has_s1 || load_c < 16u) ? *(const device half4*)(x_base0 + k0 + 4u) : half4(half(0.0));
+        } else {
+            *(threadgroup half4*)(Xs + load_r0 * XLD + load_c) = half4(half(0.0));
+            *(threadgroup half4*)(Xs + load_r0 * XLD + load_c + 4u) = half4(half(0.0));
+        }
+        if (has_m2) {
+            if (load_ok1) {
+                *(threadgroup half4*)(Xs + load_r1 * XLD + load_c) = *(const device half4*)(x_base1 + k0);
+                *(threadgroup half4*)(Xs + load_r1 * XLD + load_c + 4u) = (has_s1 || load_c < 16u) ? *(const device half4*)(x_base1 + k0 + 4u) : half4(half(0.0));
+            } else {
+                *(threadgroup half4*)(Xs + load_r1 * XLD + load_c) = half4(half(0.0));
+                *(threadgroup half4*)(Xs + load_r1 * XLD + load_c + 4u) = half4(half(0.0));
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (active_sg) {
-            if constexpr (IS_8BPW) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, right);
-            else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
-            r0 += TILE_B;
-            run_m(0u, acc0);
-            if (has_m1) run_m(16u, acc1);
-            if (has_m2) run_m(32u, acc2);
-            if (has_m3) run_m(48u, acc3);
+            #pragma unroll
+            for (uint sub = 0u; sub < 2u; ++sub) {
+                if (sub == 1u && !has_s1) break;
+                if constexpr (IS_8BPW) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, right);
+                else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
+                r0 += TILE_B;
+                const uint bk_off = sub * 16u;
+                run_m(0u, bk_off, acc0);
+                if (has_m1) run_m(16u, bk_off, acc1);
+                if (has_m2) run_m(32u, bk_off, acc2);
+                if (has_m3) run_m(48u, bk_off, acc3);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -718,7 +739,7 @@ static inline void q4_nax_moe_prefill64_impl(
     constant Qwen4Exl3NaxArgs& a [[buffer(10)]], \
     uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { \
     (void)picks; \
-    threadgroup half Xs[64u * 20u]; \
+    threadgroup half Xs[64u * 36u]; \
     if (tg.z == 0u) q4_nax_moe_prefill64_impl<IS_MCG, IS_8BPW>(x_rot_g, desc_g, buckets, bucket_pairs, bucket_count, sums_g, a.hidden, a.moe_inter, tg.x, tg.y, sg, lane, tid, Xs); \
     else q4_nax_moe_prefill64_impl<IS_MCG, IS_8BPW>(x_rot_u, desc_u, buckets, bucket_pairs, bucket_count, sums_u, a.hidden, a.moe_inter, tg.x, tg.y, sg, lane, tid, Xs); \
 }
@@ -731,7 +752,7 @@ static inline void q4_nax_moe_prefill64_impl(
     device float* sums_d [[buffer(6)]], constant Qwen4Exl3NaxArgs& a [[buffer(7)]], \
     uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { \
     (void)picks; \
-    threadgroup half Xs[64u * 20u]; \
+    threadgroup half Xs[64u * 36u]; \
     q4_nax_moe_prefill64_impl<IS_MCG, IS_8BPW>(act_rot, desc_d, buckets, bucket_pairs, bucket_count, sums_d, a.moe_inter, a.hidden, tg.x, tg.y, sg, lane, tid, Xs); \
 }
 

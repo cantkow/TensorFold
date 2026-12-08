@@ -294,6 +294,7 @@ inline float q4_gc_softplus(float x) {
             const uint ra = r0 + uint(h.y), rb = ra + 8u;
             const uint ca = c0 + uint(h.x), cb = ca + 16u;
             const float ga = Gp[ra], gb = Gp[rb], ba = Bt[ra], bb = Bt[rb];
+            bfloat4 maa, mab, mba, mbb;
             #pragma unroll
             for (short e = 0; e < 4; ++e) {
                 const uint ja = ca + uint(e), jb = cb + uint(e);
@@ -305,11 +306,15 @@ inline float q4_gc_softplus(float x) {
                 Tm[ra * C + jb] = (jb < ra) ? (ba * d_ab * kk[8 + e]) : ((jb == ra) ? 1.0f : 0.0f);
                 Tm[rb * C + ja] = (ja < rb) ? (bb * d_ba * kk[4 + e]) : ((ja == rb) ? 1.0f : 0.0f);
                 Tm[rb * C + jb] = (jb < rb) ? (bb * d_bb * kk[12 + e]) : ((jb == rb) ? 1.0f : 0.0f);
-                M_c[ra * C + ja] = bfloat((ja <= ra) ? (d_aa * qk[e]) : 0.0f);
-                M_c[ra * C + jb] = bfloat((jb <= ra) ? (d_ab * qk[8 + e]) : 0.0f);
-                M_c[rb * C + ja] = bfloat((ja <= rb) ? (d_ba * qk[4 + e]) : 0.0f);
-                M_c[rb * C + jb] = bfloat((jb <= rb) ? (d_bb * qk[12 + e]) : 0.0f);
+                maa[e] = bfloat((ja <= ra) ? (d_aa * qk[e]) : 0.0f);
+                mab[e] = bfloat((jb <= ra) ? (d_ab * qk[8 + e]) : 0.0f);
+                mba[e] = bfloat((ja <= rb) ? (d_ba * qk[4 + e]) : 0.0f);
+                mbb[e] = bfloat((jb <= rb) ? (d_bb * qk[12 + e]) : 0.0f);
             }
+            *(device bfloat4*)(M_c + ra * C + ca) = maa;
+            *(device bfloat4*)(M_c + ra * C + cb) = mab;
+            *(device bfloat4*)(M_c + rb * C + ca) = mba;
+            *(device bfloat4*)(M_c + rb * C + cb) = mbb;
         };
         write_am(kk0, qk0, 0u);
         write_am(kk1, qk1, 32u);
@@ -449,27 +454,29 @@ inline float q4_gc_softplus(float x) {
             const uint ca = n0 + uint(h.x), cb = ca + 16u;
             device bfloat* wa = W_c + ulong(ra) * DK, *wb = W_c + ulong(rb) * DK;
             device bfloat* ua = U_c + ulong(ra) * DV, *ub = U_c + ulong(rb) * DV;
-            #pragma unroll
-            for (short e = 0; e < 4; ++e) {
-                wa[ca + uint(e)] = bfloat(acc_w[e]);
-                wa[cb + uint(e)] = bfloat(acc_w[8 + e]);
-                wb[ca + uint(e)] = bfloat(acc_w[4 + e]);
-                wb[cb + uint(e)] = bfloat(acc_w[12 + e]);
-                ua[ca + uint(e)] = bfloat(acc_u[e]);
-                ua[cb + uint(e)] = bfloat(acc_u[8 + e]);
-                ub[ca + uint(e)] = bfloat(acc_u[4 + e]);
-                ub[cb + uint(e)] = bfloat(acc_u[12 + e]);
-            }
+            *(device bfloat4*)(wa + ca) = bfloat4(bfloat(acc_w[0]), bfloat(acc_w[1]), bfloat(acc_w[2]), bfloat(acc_w[3]));
+            *(device bfloat4*)(wa + cb) = bfloat4(bfloat(acc_w[8]), bfloat(acc_w[9]), bfloat(acc_w[10]), bfloat(acc_w[11]));
+            *(device bfloat4*)(wb + ca) = bfloat4(bfloat(acc_w[4]), bfloat(acc_w[5]), bfloat(acc_w[6]), bfloat(acc_w[7]));
+            *(device bfloat4*)(wb + cb) = bfloat4(bfloat(acc_w[12]), bfloat(acc_w[13]), bfloat(acc_w[14]), bfloat(acc_w[15]));
+            *(device bfloat4*)(ua + ca) = bfloat4(bfloat(acc_u[0]), bfloat(acc_u[1]), bfloat(acc_u[2]), bfloat(acc_u[3]));
+            *(device bfloat4*)(ua + cb) = bfloat4(bfloat(acc_u[8]), bfloat(acc_u[9]), bfloat(acc_u[10]), bfloat(acc_u[11]));
+            *(device bfloat4*)(ub + ca) = bfloat4(bfloat(acc_u[4]), bfloat(acc_u[5]), bfloat(acc_u[6]), bfloat(acc_u[7]));
+            *(device bfloat4*)(ub + cb) = bfloat4(bfloat(acc_u[12]), bfloat(acc_u[13]), bfloat(acc_u[14]), bfloat(acc_u[15]));
         }
     }
 
-    // 4. Scale Q -> Qd = exp(G) * Q in-place, and write coalesced KdT[dk, t] = exp(G_end - G[t]) * K[t, dk].
+    // 4. Scale Q -> Qd = exp(G) * Q in-place (vectorized bfloat4), and write coalesced KdT[dk, t] = exp(G_end - G[t]) * K[t, dk].
     const float g_end = Gp[C - 1u];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup bfloat* Ktg = reinterpret_cast<threadgroup bfloat*>(Tm); // 64 * 68 * 2 = 8,704 B inside Tm (16 KB)
-    for (uint t = 0u; t < C; ++t) {
+    const uint q_r = tid >> 5;          // 0..3 (4 rows/step)
+    const uint q_c = (tid & 31u) << 2;  // 0, 4, ..., 124 (bfloat4)
+    #pragma unroll
+    for (uint ti = 0u; ti < 16u; ++ti) {
+        const uint t = q_r + ti * 4u;
         const float eq = ExpG[t];
-        Q_c[ulong(t) * DK + tid] = bfloat(float(Q_c[ulong(t) * DK + tid]) * eq);
+        device bfloat4* qp = reinterpret_cast<device bfloat4*>(Q_c + ulong(t) * DK + q_c);
+        *qp = bfloat4(float4(*qp) * eq);
     }
     #pragma unroll
     for (uint half_d = 0u; half_d < 2u; ++half_d) {
@@ -597,14 +604,17 @@ inline float q4_gc_softplus(float x) {
         const device bfloat* KdT_c = KdT_h + ulong(ch) * DK * C;
         const device bfloat* M_c = M_h + ulong(ch) * C * C;
 
-        // 1. U_net_sub = U_c - W_c @ Hb  ([64, 32], SG sg handles rows [sg*16..+15])
+        // 1+2a. Fuse U_net_sub = U_c - W_c @ Hb and Qd_c @ Hb in a single k0 pass (halves Hb TG reads).
         auto u_acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+        auto o_acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
         #pragma clang loop unroll(full)
-        for (short e = 0; e < 16; ++e) u_acc[e] = 0.0f;
+        for (short e = 0; e < 16; ++e) { u_acc[e] = 0.0f; o_acc[e] = 0.0f; }
         for (uint k0 = 0u; k0 < DK; k0 += 16u) {
-            load_dev_l(left, W_c, DK, r_sg, k0);
             load_tg_r(right, Hb, k0);
+            load_dev_l(left, W_c, DK, r_sg, k0);
             op.run(left, right, u_acc);
+            load_dev_l(left, Qd_c, DK, r_sg, k0);
+            op.run(left, right, o_acc);
         }
         {
             const uint ra = r_sg + uint(h.y), rb = ra + 8u;
@@ -613,25 +623,18 @@ inline float q4_gc_softplus(float x) {
             const device bfloat* ub = U_c + ulong(rb) * DV + v0;
             threadgroup bfloat* da = Unet + ra * LD;
             threadgroup bfloat* db = Unet + rb * LD;
-            #pragma unroll
-            for (short e = 0; e < 4; ++e) {
-                da[ca + uint(e)] = bfloat(float(ua[ca + uint(e)]) - u_acc[e]);
-                da[cb + uint(e)] = bfloat(float(ua[cb + uint(e)]) - u_acc[8 + e]);
-                db[ca + uint(e)] = bfloat(float(ub[ca + uint(e)]) - u_acc[4 + e]);
-                db[cb + uint(e)] = bfloat(float(ub[cb + uint(e)]) - u_acc[12 + e]);
-            }
+            const float4 u_aa = float4(*(const device bfloat4*)(ua + ca));
+            const float4 u_ab = float4(*(const device bfloat4*)(ua + cb));
+            const float4 u_ba = float4(*(const device bfloat4*)(ub + ca));
+            const float4 u_bb = float4(*(const device bfloat4*)(ub + cb));
+            *(threadgroup bfloat4*)(da + ca) = bfloat4(u_aa - float4(u_acc[0], u_acc[1], u_acc[2], u_acc[3]));
+            *(threadgroup bfloat4*)(da + cb) = bfloat4(u_ab - float4(u_acc[8], u_acc[9], u_acc[10], u_acc[11]));
+            *(threadgroup bfloat4*)(db + ca) = bfloat4(u_ba - float4(u_acc[4], u_acc[5], u_acc[6], u_acc[7]));
+            *(threadgroup bfloat4*)(db + cb) = bfloat4(u_bb - float4(u_acc[12], u_acc[13], u_acc[14], u_acc[15]));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 2. O_sub = Qd_c @ Hb + M_c @ Unet  ([64, 32])
-        auto o_acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
-        #pragma clang loop unroll(full)
-        for (short e = 0; e < 16; ++e) o_acc[e] = 0.0f;
-        for (uint k0 = 0u; k0 < DK; k0 += 16u) {
-            load_dev_l(left, Qd_c, DK, r_sg, k0);
-            load_tg_r(right, Hb, k0);
-            op.run(left, right, o_acc);
-        }
+        // 2b. O_sub += M_c @ Unet  ([64, 32])
         for (uint t0 = 0u; t0 <= r_sg; t0 += 16u) {
             load_dev_l(left, M_c, C, r_sg, t0);
             load_tg_r(right, Unet, t0);
@@ -642,19 +645,13 @@ inline float q4_gc_softplus(float x) {
             const uint ca = v0 + uint(h.x), cb = ca + 16u;
             if (ra < a.rows) {
                 device bfloat* oa = OUT + (ulong(ra) * a.nv + hv) * DV;
-                #pragma unroll
-                for (short e = 0; e < 4; ++e) {
-                    oa[ca + uint(e)] = bfloat(o_acc[e]);
-                    oa[cb + uint(e)] = bfloat(o_acc[8 + e]);
-                }
+                *(device bfloat4*)(oa + ca) = bfloat4(bfloat(o_acc[0]), bfloat(o_acc[1]), bfloat(o_acc[2]), bfloat(o_acc[3]));
+                *(device bfloat4*)(oa + cb) = bfloat4(bfloat(o_acc[8]), bfloat(o_acc[9]), bfloat(o_acc[10]), bfloat(o_acc[11]));
             }
             if (rb < a.rows) {
                 device bfloat* ob = OUT + (ulong(rb) * a.nv + hv) * DV;
-                #pragma unroll
-                for (short e = 0; e < 4; ++e) {
-                    ob[ca + uint(e)] = bfloat(o_acc[4 + e]);
-                    ob[cb + uint(e)] = bfloat(o_acc[12 + e]);
-                }
+                *(device bfloat4*)(ob + ca) = bfloat4(bfloat(o_acc[4]), bfloat(o_acc[5]), bfloat(o_acc[6]), bfloat(o_acc[7]));
+                *(device bfloat4*)(ob + cb) = bfloat4(bfloat(o_acc[12]), bfloat(o_acc[13]), bfloat(o_acc[14]), bfloat(o_acc[15]));
             }
         }
 

@@ -18,6 +18,7 @@ const Args = extern struct {
 const HcNormArgs = extern struct { rows: u32, hidden: u32, streams: u32, eps: f32 };
 const HcWbNormArgs = extern struct { rows: u32, hidden: u32, streams: u32, round_mid: u32, eps: f32, pad0: u32 = 0 };
 const HcUpMixArgs = extern struct { rows: u32, hidden: u32, k: u32, streams: u32 };
+const HcDownInjectArgs = extern struct { rows: u32, n_down: u32, n_inj: u32, k: u32, ldy_down: u32, ldy_inj: u32, streams: u32, pad0: u32 = 0 };
 pub const MtpExpertDesc = extern struct { gate: u64, up: u64, down: u64 };
 const MtpMoeArgs = extern struct { hidden: u32, inter: u32, num_experts: u32, top_k: u32 };
 
@@ -49,13 +50,18 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_bf16_gu_swiglu_r4",
             "qwen4_bf16_gu_swiglu_r8",
             "qwen4_bf16_gu_swiglu_r16",
+            "qwen4_hc_down_inject_ksplit_r1",
+            "qwen4_hc_down_inject_ksplit_r4",
+            "qwen4_hc_down_inject_ksplit_r8",
+            "qwen4_hc_down_inject_ksplit_r16",
         };
-        const min_threads = [_]usize{ 128, 64, 64, 64, 128, 128, 128, 128, 256, 128, 64, 64, 64, 1024, 32, 256, 256, 256, 256, 256, 128, 128, 128, 128 };
+        const min_threads = [_]usize{ 128, 64, 64, 64, 128, 128, 128, 128, 256, 128, 64, 64, 64, 1024, 32, 256, 256, 256, 256, 256, 128, 128, 128, 128, 128, 128, 128, 128 };
         const NaxPipes = struct {
             gemm: M.Pipeline,
             gemm_sn: M.Pipeline,
             gu_swiglu: M.Pipeline,
             hc_up_mix: M.Pipeline,
+            hc_down_inject: M.Pipeline,
             fn load(device: M.Device) ?NaxPipes {
                 if (!device.tensorUnits()) return null;
                 const lib = M.Library.fromSourceNoLog(device, nax_source, M.CompileOptions.mlx()) catch return null;
@@ -68,10 +74,13 @@ pub fn Kernels(comptime M: type) type {
                 errdefer gu_swiglu.deinit();
                 const hc_up_mix = M.Pipeline.initOptional(device, lib, "qwen4_hc_up_mix_nax", false) catch return null;
                 errdefer hc_up_mix.deinit();
-                if (gemm.maxThreads() < 128 or gemm_sn.maxThreads() < 128 or gu_swiglu.maxThreads() < 128 or hc_up_mix.maxThreads() < 128) return null;
-                return .{ .gemm = gemm, .gemm_sn = gemm_sn, .gu_swiglu = gu_swiglu, .hc_up_mix = hc_up_mix };
+                const hc_down_inject = M.Pipeline.initOptional(device, lib, "qwen4_hc_down_inject_nax", false) catch return null;
+                errdefer hc_down_inject.deinit();
+                if (gemm.maxThreads() < 128 or gemm_sn.maxThreads() < 128 or gu_swiglu.maxThreads() < 128 or hc_up_mix.maxThreads() < 128 or hc_down_inject.maxThreads() < 128) return null;
+                return .{ .gemm = gemm, .gemm_sn = gemm_sn, .gu_swiglu = gu_swiglu, .hc_up_mix = hc_up_mix, .hc_down_inject = hc_down_inject };
             }
             fn deinit(n: *NaxPipes) void {
+                n.hc_down_inject.deinit();
                 n.hc_up_mix.deinit();
                 n.gu_swiglu.deinit();
                 n.gemm_sn.deinit();
@@ -152,7 +161,7 @@ pub fn Kernels(comptime M: type) type {
                 .act_mode = act_mode,
                 .streams = streams,
             };
-            if (rows >= 32 and n >= 32) if (k.nax) |nax| {
+            if (rows >= 32 and n >= 32 and (y_off & 7) == 0) if (k.nax) |nax| {
                 const small_n = n <= 512;
                 enc.setPipeline(if (small_n) nax.gemm_sn else nax.gemm);
                 enc.setBuffer(x_buf, x_off, 0);
@@ -197,7 +206,7 @@ pub fn Kernels(comptime M: type) type {
             const rows: u32 = @intCast(p.rows);
             const n: u32 = @intCast(p.n);
             const args: Args = .{ .rows = rows, .n = n, .k = @intCast(p.k), .ldy = n, .col_off = 0 };
-            if (rows >= 32 and n >= 32) if (k.nax) |nax| {
+            if (rows >= 32 and n >= 32 and (act_off & 7) == 0) if (k.nax) |nax| {
                 enc.setPipeline(nax.gu_swiglu);
                 enc.setBuffer(x_buf, x_off, 0);
                 enc.setBuffer(wg_buf, 0, 1);
@@ -217,6 +226,66 @@ pub fn Kernels(comptime M: type) type {
             enc.setBytes(std.mem.asBytes(&args), 4);
             enc.dispatchGroups(M.Size.of(n, 1, 1), M.Size.of(128, 1, 1));
             if (with_barrier) enc.barrier();
+        }
+
+        pub fn encodeHcDownInject(
+            k: *const Self,
+            enc: M.ComputeEncoder,
+            down_p: wo.Params,
+            inj_p: wo.Params,
+            x_buf: M.Buffer,
+            x_off: usize,
+            w_down: M.Buffer,
+            w_inj: M.Buffer,
+            y_down: M.Buffer,
+            y_down_off: usize,
+            ldy_down: usize,
+            y_inj: M.Buffer,
+            y_inj_off: usize,
+            ldy_inj: usize,
+            streams: u32,
+        ) void {
+            const rows: u32 = @intCast(down_p.rows);
+            const n_down: u32 = @intCast(down_p.n);
+            const n_inj: u32 = @intCast(inj_p.n);
+            const kdim: u32 = @intCast(down_p.k);
+            const args: HcDownInjectArgs = .{
+                .rows = rows,
+                .n_down = n_down,
+                .n_inj = n_inj,
+                .k = kdim,
+                .ldy_down = @intCast(ldy_down),
+                .ldy_inj = @intCast(ldy_inj),
+                .streams = streams,
+            };
+            if (rows >= 32 and n_down >= 32 and n_inj <= 32 and (y_down_off & 7) == 0 and (y_inj_off & 7) == 0) if (k.nax) |nax| {
+                enc.setPipeline(nax.hc_down_inject);
+                enc.setBuffer(x_buf, x_off, 0);
+                enc.setBuffer(w_down, 0, 1);
+                enc.setBuffer(w_inj, 0, 2);
+                enc.setBuffer(y_down, y_down_off, 3);
+                enc.setBuffer(y_inj, y_inj_off, 4);
+                enc.setBytes(std.mem.asBytes(&args), 5);
+                enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 63) / 64, (@as(usize, rows) + 31) / 32, 1), M.Size.of(128, 1, 1));
+                enc.barrier();
+                return;
+            };
+            if (n_down <= 640 and kdim >= 1024) {
+                const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3;
+                const grid_y: usize = if (row_idx == 3) (@as(usize, rows) + 15) / 16 else 1;
+                enc.setPipeline(k.pipes[24 + row_idx]);
+                enc.setBuffer(x_buf, x_off, 0);
+                enc.setBuffer(w_down, 0, 1);
+                enc.setBuffer(w_inj, 0, 2);
+                enc.setBuffer(y_down, y_down_off, 3);
+                enc.setBuffer(y_inj, y_inj_off, 4);
+                enc.setBytes(std.mem.asBytes(&args), 5);
+                enc.dispatchGroups(M.Size.of(@as(usize, n_down) + @as(usize, n_inj), grid_y, 1), M.Size.of(128, 1, 1));
+                enc.barrier();
+                return;
+            }
+            k.encodeAct(enc, down_p, x_buf, x_off, w_down, y_down, y_down_off, ldy_down, 0, 1, streams, false);
+            k.encodeAct(enc, inj_p, x_buf, x_off, w_inj, y_inj, y_inj_off, ldy_inj, 0, 2, streams, true);
         }
 
         pub fn hcNormFused(k: *const Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, streams: usize, eps: f32, h_buf: M.Buffer, h_off: usize, nw_buf: M.Buffer, y_buf: M.Buffer, y_off: usize) void {

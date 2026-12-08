@@ -324,9 +324,10 @@ pub fn Gpu(comptime M: type) type {
             }
             const enc = try g.encoder();
             fast.hcNormFused(enc, h.rows, g.c.hidden, g.c.streams, eps, h.buffer, h.offset, hc.norm.buffer, normed.buffer, normed.offset);
-            fast.encodeAct(enc, down_p, normed.buffer, normed.offset, hc.down.weight, low.buffer, low.offset, low.width, 0, 1, @intCast(g.c.streams), inject_out == null);
             if (inject_out) |inj| {
-                fast.encodeAct(enc, inj_p, normed.buffer, normed.offset, hc.inject.?.weight, inj.buffer, inj.offset, inj.width, 0, 2, @intCast(g.c.streams), true);
+                fast.encodeHcDownInject(enc, down_p, inj_p, normed.buffer, normed.offset, hc.down.weight, hc.inject.?.weight, low.buffer, low.offset, low.width, inj.buffer, inj.offset, inj.width, @intCast(g.c.streams));
+            } else {
+                fast.encodeAct(enc, down_p, normed.buffer, normed.offset, hc.down.weight, low.buffer, low.offset, low.width, 0, 1, @intCast(g.c.streams), true);
             }
             fast.hcUpMix(enc, h.rows, g.c.hidden, low.width, g.c.streams, low.buffer, low.offset, hc.up.weight, normed.buffer, normed.offset, mixed.buffer, mixed.offset);
             return true;
@@ -371,9 +372,10 @@ pub fn Gpu(comptime M: type) type {
                 if (!Bf16.canHandle(inj_p, 0)) return false;
             }
             const enc = try g.encoder();
-            fast.encodeAct(enc, down_p, pn, 0, hc.down.weight, low.buffer, low.offset, low.width, 0, 1, @intCast(g.c.streams), inject_out == null);
             if (inject_out) |inj| {
-                fast.encodeAct(enc, inj_p, pn, 0, hc.inject.?.weight, inj.buffer, inj.offset, inj.width, 0, 2, @intCast(g.c.streams), true);
+                fast.encodeHcDownInject(enc, down_p, inj_p, pn, 0, hc.down.weight, hc.inject.?.weight, low.buffer, low.offset, low.width, inj.buffer, inj.offset, inj.width, @intCast(g.c.streams));
+            } else {
+                fast.encodeAct(enc, down_p, pn, 0, hc.down.weight, low.buffer, low.offset, low.width, 0, 1, @intCast(g.c.streams), true);
             }
             fast.hcUpMix(enc, rows, g.c.hidden, low.width, g.c.streams, low.buffer, low.offset, hc.up.weight, pn, 0, mixed.buffer, mixed.offset);
             return true;

@@ -3,6 +3,7 @@
 using namespace metal;
 
 struct Qwen4Bf16Args { uint rows, n, k, ldy, col_off, act_mode, streams, pad0; };
+struct Qwen4HcDownInjectArgs { uint rows, n_down, n_inj, k, ldy_down, ldy_inj, streams, pad0; };
 struct Qwen4HcNormArgs { uint rows, hidden, streams; float eps; };
 struct Qwen4HcWbNormArgs { uint rows, hidden, streams, round_mid; float eps; uint pad0; };
 struct Qwen4HcUpMixArgs { uint rows, hidden, k, streams; };
@@ -113,7 +114,7 @@ Q4_BF16_GEMV_KERNEL(qwen4_bf16_gemv_r16, 16u)
 // K-split GEMV for small-N / large-K projections (HC down/inject, router, shared gate/up): 1 col/TG, 4 SGs split K.
 template <uint ROWS, bool FULL>
 inline void q4_bf16_ksplit_chunk(
-    const device bfloat* X, const device bfloat* w, constant Qwen4Bf16Args& a, device bfloat* Y,
+    const device bfloat* X, const device bfloat* w, Qwen4Bf16Args a, device bfloat* Y,
     uint j, uint sg, uint lane, uint tid, uint base, uint active, threadgroup float (&part)[4][ROWS]
 ) {
     float acc[ROWS];
@@ -181,6 +182,60 @@ Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r8, 8u)
     const uint active = min(16u, a.rows - base);
     if (active == 16u) q4_bf16_ksplit_chunk<16u, true>(X, w, a, Y, j, sg, lane, tid, base, 16u, part);
     else q4_bf16_ksplit_chunk<16u, false>(X, w, a, Y, j, sg, lane, tid, base, active, part);
+}
+
+// Fused HC down + inject k-split GEMV (decode/DFlash2 rows <= 16): bit-exact single dispatch, eliminates 80 dispatches/step.
+template <uint ROWS>
+inline void q4_hc_down_inject_ksplit_multi(
+    const device bfloat* X, const device bfloat* W_down, const device bfloat* W_inj,
+    device bfloat* Y_down, device bfloat* Y_inj, constant Qwen4HcDownInjectArgs& a,
+    uint tg, uint sg, uint lane, uint tid, threadgroup float (&part)[4][ROWS]
+) {
+    const bool is_inj = tg >= a.n_down;
+    const uint j = is_inj ? (tg - a.n_down) : tg;
+    const uint n = is_inj ? a.n_inj : a.n_down;
+    if (a.rows == 0u || j >= n) return;
+    const Qwen4Bf16Args b = { a.rows, n, a.k, is_inj ? a.ldy_inj : a.ldy_down, 0u, is_inj ? 2u : 1u, a.streams, 0u };
+    const device bfloat* w = (is_inj ? W_inj : W_down) + ulong(j) * a.k;
+    device bfloat* Y = is_inj ? Y_inj : Y_down;
+    for (uint base = 0u; base < a.rows; base += ROWS) {
+        if (base != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint active = min(ROWS, a.rows - base);
+        if (active == ROWS) q4_bf16_ksplit_chunk<ROWS, true>(X, w, b, Y, j, sg, lane, tid, base, ROWS, part);
+        else q4_bf16_ksplit_chunk<ROWS, false>(X, w, b, Y, j, sg, lane, tid, base, active, part);
+    }
+}
+
+#define Q4_HC_DOWN_INJECT_KSPLIT_KERNEL(NAME, ROWS) \
+[[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
+    const device bfloat* X [[buffer(0)]], const device bfloat* W_down [[buffer(1)]], const device bfloat* W_inj [[buffer(2)]], \
+    device bfloat* Y_down [[buffer(3)]], device bfloat* Y_inj [[buffer(4)]], constant Qwen4HcDownInjectArgs& a [[buffer(5)]], \
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup float part[4][ROWS]; \
+    q4_hc_down_inject_ksplit_multi<ROWS>(X, W_down, W_inj, Y_down, Y_inj, a, tg, sg, lane, tid, part); \
+}
+Q4_HC_DOWN_INJECT_KSPLIT_KERNEL(qwen4_hc_down_inject_ksplit_r1, 1u)
+Q4_HC_DOWN_INJECT_KSPLIT_KERNEL(qwen4_hc_down_inject_ksplit_r4, 4u)
+Q4_HC_DOWN_INJECT_KSPLIT_KERNEL(qwen4_hc_down_inject_ksplit_r8, 8u)
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_hc_down_inject_ksplit_r16(
+    const device bfloat* X [[buffer(0)]], const device bfloat* W_down [[buffer(1)]], const device bfloat* W_inj [[buffer(2)]],
+    device bfloat* Y_down [[buffer(3)]], device bfloat* Y_inj [[buffer(4)]], constant Qwen4HcDownInjectArgs& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float part[4][16];
+    const bool is_inj = tg.x >= a.n_down;
+    const uint j = is_inj ? (tg.x - a.n_down) : tg.x;
+    const uint n = is_inj ? a.n_inj : a.n_down;
+    const uint base = tg.y * 16u;
+    if (base >= a.rows || j >= n) return;
+    const Qwen4Bf16Args b = { a.rows, n, a.k, is_inj ? a.ldy_inj : a.ldy_down, 0u, is_inj ? 2u : 1u, a.streams, 0u };
+    const device bfloat* w = (is_inj ? W_inj : W_down) + ulong(j) * a.k;
+    device bfloat* Y = is_inj ? Y_inj : Y_down;
+    const uint active = min(16u, a.rows - base);
+    if (active == 16u) q4_bf16_ksplit_chunk<16u, true>(X, w, b, Y, j, sg, lane, tid, base, 16u, part);
+    else q4_bf16_ksplit_chunk<16u, false>(X, w, b, Y, j, sg, lane, tid, base, active, part);
 }
 
 // Single-pass register-cached HC stream RMS norm: reads H once when hidden==2048.
