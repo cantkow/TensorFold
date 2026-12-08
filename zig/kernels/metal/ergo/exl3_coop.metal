@@ -394,12 +394,15 @@ inline half2 ergo_cp_pair(uint w0, uint w1, uint w2, uint w3) {
 template <uint HALVES, bool IS_MCG, typename R>
 inline void ergo_cp_dec(uint a0, uint a1, uint a2, uint a3, uint a4, uint b0, uint b1, uint b2, uint b3, uint b4,
                         uint sl, uint sr, uint cmask, thread R& right) {
-  const uint w0a = (a0 << sl) | ((a1 >> sr) & cmask), w1a = (a1 << sl) | ((a2 >> sr) & cmask);
-  const uint w2a = (HALVES >= 7u) ? ((a2 << sl) | ((a3 >> sr) & cmask)) : 0u;
-  const uint w0b = (b0 << sl) | ((b1 >> sr) & cmask), w1b = (b1 << sl) | ((b2 >> sr) & cmask);
-  const uint w2b = (HALVES >= 7u) ? ((b2 << sl) | ((b3 >> sr) & cmask)) : 0u;
-  const uint w3a = (HALVES >= 13u) ? ((a3 << sl) | ((a4 >> sr) & cmask)) : 0u;
-  const uint w3b = (HALVES >= 13u) ? ((b3 << sl) | ((b4 >> sr) & cmask)) : 0u;
+  constexpr bool ODD_E0 = ((HALVES & 2u) != 0u);
+  const uint w0a = ODD_E0 ? ((a0 << sl) | (a1 >> sr)) : ((a0 << sl) | ((a1 >> sr) & cmask));
+  const uint w1a = ODD_E0 ? ((a1 << sl) | (a2 >> sr)) : ((a1 << sl) | ((a2 >> sr) & cmask));
+  const uint w2a = (HALVES >= 7u) ? (ODD_E0 ? ((a2 << sl) | (a3 >> sr)) : ((a2 << sl) | ((a3 >> sr) & cmask))) : 0u;
+  const uint w0b = ODD_E0 ? ((b0 << sl) | (b1 >> sr)) : ((b0 << sl) | ((b1 >> sr) & cmask));
+  const uint w1b = ODD_E0 ? ((b1 << sl) | (b2 >> sr)) : ((b1 << sl) | ((b2 >> sr) & cmask));
+  const uint w2b = (HALVES >= 7u) ? (ODD_E0 ? ((b2 << sl) | (b3 >> sr)) : ((b2 << sl) | ((b3 >> sr) & cmask))) : 0u;
+  const uint w3a = (HALVES >= 13u) ? (ODD_E0 ? ((a3 << sl) | (a4 >> sr)) : ((a3 << sl) | ((a4 >> sr) & cmask))) : 0u;
+  const uint w3b = (HALVES >= 13u) ? (ODD_E0 ? ((b3 << sl) | (b4 >> sr)) : ((b3 << sl) | ((b4 >> sr) & cmask))) : 0u;
   constexpr uint H = HALVES, O1 = (H + 1u) >> 1;
   half2 p;
   p = ergo_cp_pair<0u, O1, IS_MCG>(w0a, w1a, w2a, w3a);   right[0] = p.x;  right[1] = p.y;

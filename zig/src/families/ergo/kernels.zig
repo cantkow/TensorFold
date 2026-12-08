@@ -371,8 +371,8 @@ pub const Kernels = struct {
         e.setBuffer(wbuf, b_off, 3);
         e.setBuffer(y, y_off, 4);
         e.setValue(args, 5);
-        // Keep target rows 1..8 on 0-ULP 2-col/SG for exact parity; drafter (5..16) and batched 9..16 use NAX.
-        const sm4_min: u32 = if (is_drafter and is_q4) 5 else 9;
+        // Keep target rows 1..12 on 0-ULP 2c/hi for EXACT_MAX parity; drafter (5..16) and batched 13..16 use NAX.
+        const sm4_min: u32 = if (is_drafter and is_q4) 5 else 13;
         const k_align: u32 = if (is_q4) 256 else 512;
         if (!force_gemm and rows >= sm4_min and rows <= 16 and in_k >= k_align and (in_k & (k_align - 1)) == 0) {
             if (p_sm4) |p| {

@@ -15,11 +15,12 @@ pub const Snap = struct {
 pub fn bytes(e: *const Engine, at: u32) u64 {
     const kv = &e.m.kv;
     const row_b: u64 = @as(u64, kv.kv_heads) * kv.head_dim * 2;
-    const g_row_b: u64 = @as(u64, kv.kv_heads) * kv.head_dim * (if (kv.global_i8) @as(u64, 1) else 2);
+    const g_k_row_b: u64 = kv.globalKRowBytes();
+    const g_v_row_b: u64 = kv.globalVRowBytes();
     const sc_row_b: u64 = if (kv.global_i8) @as(u64, kv.kv_heads) * 8 else 0;
     const local_rows: u64 = @min(at, kv.ring_size);
     const local_b: u64 = @as(u64, e.m.c.localLayerCount()) * 2 * local_rows * row_b;
-    const global_b: u64 = @as(u64, e.m.c.globalLayerCount()) * 2 * @as(u64, at) * (g_row_b + sc_row_b);
+    const global_b: u64 = @as(u64, e.m.c.globalLayerCount()) * @as(u64, at) * (g_k_row_b + g_v_row_b + 2 * sc_row_b);
     var ds_b: u64 = 0;
     if (e.dspark) |d| {
         const ds_kvh: u64 = d.c.num_kv_heads;
@@ -37,11 +38,13 @@ fn copy(e: *Engine, slot: u32, at: u32, buf: mtl.Buffer, out: bool) !void {
     const b = cb.blit();
     const kv = &e.m.kv;
     const row_b: usize = @as(usize, kv.kv_heads) * kv.head_dim * 2;
-    const g_row_b: usize = @as(usize, kv.kv_heads) * kv.head_dim * (if (kv.global_i8) @as(usize, 1) else 2);
+    const g_k_row_b: usize = kv.globalKRowBytes();
+    const g_v_row_b: usize = kv.globalVRowBytes();
     const sc_row_b: usize = if (kv.global_i8) @as(usize, kv.kv_heads) * 8 else 0;
     const local_n: usize = @min(at, kv.ring_size);
     const local_bytes: usize = local_n * row_b;
-    const global_bytes: usize = @as(usize, at) * g_row_b;
+    const gk_bytes: usize = @as(usize, at) * g_k_row_b;
+    const gv_bytes: usize = @as(usize, at) * g_v_row_b;
     const sc_bytes: usize = @as(usize, at) * sc_row_b;
     var off: usize = 0;
 
@@ -57,15 +60,16 @@ fn copy(e: *Engine, slot: u32, at: u32, buf: mtl.Buffer, out: bool) !void {
         off += 2 * local_bytes;
     }
     for (0..e.m.c.globalLayerCount()) |gi| {
-        const slot_off = gi * kv.global_layer_stride + @as(usize, slot) * kv.context * g_row_b;
+        const k_slot_off = gi * kv.global_k_layer_stride + @as(usize, slot) * kv.context * g_k_row_b;
+        const v_slot_off = gi * kv.global_v_layer_stride + @as(usize, slot) * kv.context * g_v_row_b;
         if (out) {
-            b.copy(kv.global_k, slot_off, buf, off, global_bytes);
-            b.copy(kv.global_v, slot_off, buf, off + global_bytes, global_bytes);
+            b.copy(kv.global_k, k_slot_off, buf, off, gk_bytes);
+            b.copy(kv.global_v, v_slot_off, buf, off + gk_bytes, gv_bytes);
         } else {
-            b.copy(buf, off, kv.global_k, slot_off, global_bytes);
-            b.copy(buf, off + global_bytes, kv.global_v, slot_off, global_bytes);
+            b.copy(buf, off, kv.global_k, k_slot_off, gk_bytes);
+            b.copy(buf, off + gk_bytes, kv.global_v, v_slot_off, gv_bytes);
         }
-        off += 2 * global_bytes;
+        off += gk_bytes + gv_bytes;
         if (kv.global_i8) {
             const sc_slot_off = gi * kv.global_sc_layer_stride + @as(usize, slot) * kv.context * sc_row_b;
             if (out) {

@@ -23,7 +23,10 @@ pub const KvCache = struct {
     global_v_sc: ?mtl.Buffer = null,
     local_layer_stride: usize,
     global_layer_stride: usize,
+    global_k_layer_stride: usize = 0,
+    global_v_layer_stride: usize = 0,
     global_sc_layer_stride: usize = 0,
+    global_kv_quant: cfg.KvQuant = .bf16,
     global_i8: bool = false,
     ring_size: u32,
     context: u32,
@@ -31,14 +34,49 @@ pub const KvCache = struct {
     kv_heads: u32,
     head_dim: u32,
 
+    pub fn globalKvMode(kv: *const KvCache) u32 {
+        return switch (kv.global_kv_quant) {
+            .bf16, .i8 => 0,
+            .k8v4 => 1,
+            .i4 => 2,
+        };
+    }
+
+    pub fn globalKRowBytes(kv: *const KvCache) usize {
+        return switch (kv.global_kv_quant) {
+            .bf16 => @as(usize, kv.kv_heads) * kv.head_dim * 2,
+            .i8, .k8v4 => @as(usize, kv.kv_heads) * kv.head_dim,
+            .i4 => (@as(usize, kv.kv_heads) * kv.head_dim) / 2,
+        };
+    }
+
+    pub fn globalVRowBytes(kv: *const KvCache) usize {
+        return switch (kv.global_kv_quant) {
+            .bf16 => @as(usize, kv.kv_heads) * kv.head_dim * 2,
+            .i8 => @as(usize, kv.kv_heads) * kv.head_dim,
+            .k8v4, .i4 => (@as(usize, kv.kv_heads) * kv.head_dim) / 2,
+        };
+    }
+
     pub fn init(device: mtl.Device, c: *const cfg.Config, world: u32, rank: u32, slots: u32, context: u32) !KvCache {
         const kvh = c.kvHeads(world, rank).len();
         const ring: u32 = c.local_attention_window + prompt_rows;
         const local_layers = c.localLayerCount();
         const global_layers = c.globalLayerCount();
-        const global_i8 = c.kv_quant == .i8;
+        const global_i8 = c.kv_quant != .bf16;
         const local_layer_stride = @as(usize, slots) * ring * kvh * c.head_dim * 2;
-        const global_layer_stride = @as(usize, slots) * context * kvh * c.head_dim * (if (global_i8) @as(usize, 1) else 2);
+        const k_row_b: usize = switch (c.kv_quant) {
+            .bf16 => @as(usize, kvh) * c.head_dim * 2,
+            .i8, .k8v4 => @as(usize, kvh) * c.head_dim,
+            .i4 => (@as(usize, kvh) * c.head_dim) / 2,
+        };
+        const v_row_b: usize = switch (c.kv_quant) {
+            .bf16 => @as(usize, kvh) * c.head_dim * 2,
+            .i8 => @as(usize, kvh) * c.head_dim,
+            .k8v4, .i4 => (@as(usize, kvh) * c.head_dim) / 2,
+        };
+        const global_k_layer_stride = @as(usize, slots) * context * k_row_b;
+        const global_v_layer_stride = @as(usize, slots) * context * v_row_b;
         const global_sc_layer_stride: usize = if (global_i8) @as(usize, slots) * context * kvh * 8 else 0;
         const opts = mtl.ResourceOptions.private;
 
@@ -46,9 +84,9 @@ pub const KvCache = struct {
         errdefer lk.deinit();
         const lv = try device.buffer(@max(@as(usize, 64), local_layer_stride * local_layers), opts);
         errdefer lv.deinit();
-        const gk = try device.buffer(@max(@as(usize, 64), global_layer_stride * global_layers), opts);
+        const gk = try device.buffer(@max(@as(usize, 64), global_k_layer_stride * global_layers), opts);
         errdefer gk.deinit();
-        const gv = try device.buffer(@max(@as(usize, 64), global_layer_stride * global_layers), opts);
+        const gv = try device.buffer(@max(@as(usize, 64), global_v_layer_stride * global_layers), opts);
         errdefer gv.deinit();
         const gks: ?mtl.Buffer = if (global_i8) try device.buffer(@max(@as(usize, 64), global_sc_layer_stride * global_layers), opts) else null;
         errdefer if (gks) |b| b.deinit();
@@ -63,8 +101,11 @@ pub const KvCache = struct {
             .global_k_sc = gks,
             .global_v_sc = gvs,
             .local_layer_stride = local_layer_stride,
-            .global_layer_stride = global_layer_stride,
+            .global_layer_stride = global_k_layer_stride,
+            .global_k_layer_stride = global_k_layer_stride,
+            .global_v_layer_stride = global_v_layer_stride,
             .global_sc_layer_stride = global_sc_layer_stride,
+            .global_kv_quant = c.kv_quant,
             .global_i8 = global_i8,
             .ring_size = ring,
             .context = context,
@@ -185,7 +226,7 @@ pub const Scratch = struct {
         const dense_exl3_bytes: usize = if (need_dense_exl3) try exl3_dense.maxScratchBytes(c, world, rank, w_r) else 64;
         const dense_exl3_scratch = try device.buffer(dense_exl3_bytes, opts);
         errdefer dense_exl3_scratch.deinit();
-        const dense_w_fp16 = try device.buffer(if (need_dense_exl3) 64 * 1024 * 1024 else 64, mtl.ResourceOptions.private);
+        const dense_w_fp16 = try device.buffer(if (need_dense_exl3 or c.kv_quant != .bf16) 64 * 1024 * 1024 else 64, mtl.ResourceOptions.private);
         errdefer dense_w_fp16.deinit();
         const moe_group = try device.buffer(@max(@as(usize, 16384), ((2832 + 2 * pairs) * 4 + 63) & ~@as(usize, 63)), opts);
         errdefer moe_group.deinit();

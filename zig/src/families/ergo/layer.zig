@@ -254,7 +254,7 @@ fn encodeAttnEx(
                 .dst = s.dense_exl3_scratch,
             };
         } else null;
-        wo_pre_rot = K.kv_i8_pipes.encodeAttn(enc, K.flash_attn_reduce, wr, s.q_bf16, kv, l.global_idx, s.seq_lens, s.slots, u32_off, s.attn_split_f32, s.attn_out_bf16, s.tree_info, ti_off, .{
+        wo_pre_rot = K.kv_i8_pipes.encodeAttn(enc, K.flash_attn_reduce, wr, s.q_bf16, kv, l.global_idx, s.seq_lens, s.slots, u32_off, s.attn_split_f32, s.attn_out_bf16, s.dense_w_fp16, s.tree_info, ti_off, .{
             .rows = rows,
             .num_heads = qh,
             .num_kv_heads = kvh,

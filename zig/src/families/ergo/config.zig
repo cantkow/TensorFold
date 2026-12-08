@@ -3,7 +3,7 @@ const std = @import("std");
 
 pub const QuantFormat = enum { bf16, mxfp4, exl3 };
 pub const DenseQuant = enum { bf16, q8_64, q4_64 };
-pub const KvQuant = enum { bf16, i8 };
+pub const KvQuant = enum { bf16, i8, k8v4, i4 };
 
 pub const Part = struct {
     lo: u32,
@@ -138,6 +138,8 @@ pub const Config = struct {
     fn parseKvQuant(s: []const u8) ?KvQuant {
         if (std.mem.eql(u8, s, "bf16")) return .bf16;
         if (std.mem.eql(u8, s, "i8") or std.mem.eql(u8, s, "int8") or std.mem.eql(u8, s, "q8")) return .i8;
+        if (std.mem.eql(u8, s, "k8v4")) return .k8v4;
+        if (std.mem.eql(u8, s, "i4") or std.mem.eql(u8, s, "int4") or std.mem.eql(u8, s, "q4")) return .i4;
         return null;
     }
 
