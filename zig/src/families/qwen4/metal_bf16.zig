@@ -3,6 +3,7 @@ const std = @import("std");
 const wo = @import("core").weight_only;
 
 pub const source: []const u8 = @embedFile("../../../kernels/metal/qwen4/bf16_proj.metal");
+pub const nax_source: []const u8 = @embedFile("../../../kernels/metal/qwen4/bf16_nax.metal");
 
 const Args = extern struct {
     rows: u32,
@@ -50,7 +51,35 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_bf16_gu_swiglu_r16",
         };
         const min_threads = [_]usize{ 128, 64, 64, 64, 128, 128, 128, 128, 256, 128, 64, 64, 64, 1024, 32, 256, 256, 256, 256, 256, 128, 128, 128, 128 };
+        const NaxPipes = struct {
+            gemm: M.Pipeline,
+            gemm_sn: M.Pipeline,
+            gu_swiglu: M.Pipeline,
+            hc_up_mix: M.Pipeline,
+            fn load(device: M.Device) ?NaxPipes {
+                if (!device.tensorUnits()) return null;
+                const lib = M.Library.fromSourceNoLog(device, nax_source, M.CompileOptions.mlx()) catch return null;
+                defer lib.deinit();
+                const gemm = M.Pipeline.initOptional(device, lib, "qwen4_bf16_nax_gemm", false) catch return null;
+                errdefer gemm.deinit();
+                const gemm_sn = M.Pipeline.initOptional(device, lib, "qwen4_bf16_nax_gemm_sn", false) catch return null;
+                errdefer gemm_sn.deinit();
+                const gu_swiglu = M.Pipeline.initOptional(device, lib, "qwen4_bf16_gu_swiglu_nax", false) catch return null;
+                errdefer gu_swiglu.deinit();
+                const hc_up_mix = M.Pipeline.initOptional(device, lib, "qwen4_hc_up_mix_nax", false) catch return null;
+                errdefer hc_up_mix.deinit();
+                if (gemm.maxThreads() < 128 or gemm_sn.maxThreads() < 128 or gu_swiglu.maxThreads() < 128 or hc_up_mix.maxThreads() < 128) return null;
+                return .{ .gemm = gemm, .gemm_sn = gemm_sn, .gu_swiglu = gu_swiglu, .hc_up_mix = hc_up_mix };
+            }
+            fn deinit(n: *NaxPipes) void {
+                n.hc_up_mix.deinit();
+                n.gu_swiglu.deinit();
+                n.gemm_sn.deinit();
+                n.gemm.deinit();
+            }
+        };
         pipes: [names.len]M.Pipeline = undefined,
+        nax: ?NaxPipes = null,
         count: usize = 0,
 
         pub fn load(device: M.Device) !Self {
@@ -66,10 +95,12 @@ pub fn Kernels(comptime M: type) type {
                 out.count += 1;
                 if (pipe.simdWidth() != 32 or pipe.maxThreads() < need) return error.WeightOnlyThreads;
             }
+            out.nax = NaxPipes.load(device);
             return out;
         }
 
         pub fn deinit(k: *Self) void {
+            if (k.nax) |*n| n.deinit();
             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
             k.* = undefined;
         }
@@ -121,17 +152,33 @@ pub fn Kernels(comptime M: type) type {
                 .act_mode = act_mode,
                 .streams = streams,
             };
+            if (rows >= 32 and n >= 32) if (k.nax) |nax| {
+                const small_n = n <= 512;
+                enc.setPipeline(if (small_n) nax.gemm_sn else nax.gemm);
+                enc.setBuffer(x_buf, x_off, 0);
+                enc.setBuffer(w_buf, 0, 1);
+                enc.setBuffer(y_buf, y_off, 2);
+                enc.setBytes(std.mem.asBytes(&args), 3);
+                if (small_n) {
+                    enc.dispatchGroups(M.Size.of((@as(usize, n) + 63) / 64, (@as(usize, rows) + 31) / 32, 1), M.Size.of(128, 1, 1));
+                } else {
+                    enc.dispatchGroups(M.Size.of((@as(usize, n) + 127) / 128, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
+                }
+                if (with_barrier) enc.barrier();
+                return;
+            };
             const use_ksplit = n <= 640 and kdim >= 1024;
             const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3;
             const pipe_idx: usize = (if (use_ksplit) @as(usize, 4) else 0) + row_idx;
             const tg_threads: usize = if (use_ksplit or rows == 1) 128 else 64;
             const grid_x: usize = if (use_ksplit) @as(usize, n) else if (rows == 1) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 1) / 2;
+            const grid_y: usize = if (use_ksplit and row_idx == 3) (@as(usize, rows) + 15) / 16 else 1;
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(x_buf, x_off, 0);
             enc.setBuffer(w_buf, 0, 1);
             enc.setBuffer(y_buf, y_off, 2);
             enc.setBytes(std.mem.asBytes(&args), 3);
-            enc.dispatchGroups(M.Size.of(grid_x, 1, 1), M.Size.of(tg_threads, 1, 1));
+            enc.dispatchGroups(M.Size.of(grid_x, grid_y, 1), M.Size.of(tg_threads, 1, 1));
             if (with_barrier) enc.barrier();
         }
 
@@ -150,6 +197,17 @@ pub fn Kernels(comptime M: type) type {
             const rows: u32 = @intCast(p.rows);
             const n: u32 = @intCast(p.n);
             const args: Args = .{ .rows = rows, .n = n, .k = @intCast(p.k), .ldy = n, .col_off = 0 };
+            if (rows >= 32 and n >= 32) if (k.nax) |nax| {
+                enc.setPipeline(nax.gu_swiglu);
+                enc.setBuffer(x_buf, x_off, 0);
+                enc.setBuffer(wg_buf, 0, 1);
+                enc.setBuffer(wu_buf, 0, 2);
+                enc.setBuffer(act_buf, act_off, 3);
+                enc.setBytes(std.mem.asBytes(&args), 4);
+                enc.dispatchGroups(M.Size.of((@as(usize, n) + 63) / 64, (@as(usize, rows) + 31) / 32, 1), M.Size.of(128, 1, 1));
+                if (with_barrier) enc.barrier();
+                return;
+            };
             const pipe_idx: usize = 20 + @as(usize, if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3);
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(x_buf, x_off, 0);
@@ -174,6 +232,17 @@ pub fn Kernels(comptime M: type) type {
 
         pub fn hcUpMix(k: *const Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, kdim: usize, streams: usize, low_buf: M.Buffer, low_off: usize, w_buf: M.Buffer, normed_buf: M.Buffer, normed_off: usize, y_buf: M.Buffer, y_off: usize) void {
             const args: HcUpMixArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .k = @intCast(kdim), .streams = @intCast(streams) };
+            if (rows >= 32 and hidden >= 32) if (k.nax) |nax| {
+                enc.setPipeline(nax.hc_up_mix);
+                enc.setBuffer(low_buf, low_off, 0);
+                enc.setBuffer(w_buf, 0, 1);
+                enc.setBuffer(normed_buf, normed_off, 2);
+                enc.setBuffer(y_buf, y_off, 3);
+                enc.setBytes(std.mem.asBytes(&args), 4);
+                enc.dispatchGroups(M.Size.of((hidden + 63) / 64, (rows + 31) / 32, 1), M.Size.of(128, 1, 1));
+                enc.barrier();
+                return;
+            };
             const pipe_idx: usize = if (rows == 1) 9 else if (rows <= 4) 10 else if (rows <= 8) 11 else 12;
             const tg_threads: usize = if (rows == 1) 128 else 64;
             const grid_x: usize = if (rows == 1) (hidden + 7) / 8 else (hidden + 1) / 2;

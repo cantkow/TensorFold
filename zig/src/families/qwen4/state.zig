@@ -34,6 +34,7 @@ pub fn State(comptime B: type) type {
         row_base: usize = 1,
         phase: Phase = .empty,
         base_valid: bool = false,
+        last_only_run: bool = false,
         vision: ?Vision = null,
         recorded: [cfg.max_layers]bool = @splat(false),
         /// Allocation alone queues no writes; reset initializes the frame after ownership has transferred.
@@ -69,6 +70,7 @@ pub fn State(comptime B: type) type {
             s.base_slot = 0;
             s.row_base = 1;
             s.base_valid = false;
+            s.last_only_run = false;
             s.vision = null;
             s.phase = .ready;
         }
@@ -91,12 +93,12 @@ pub fn State(comptime B: type) type {
         }
         pub fn row(s: *const Self, index: usize, range: layout_.Range) !View {
             if ((s.phase != .working and s.phase != .verified) or index >= s.rows) return error.Qwen4StateRow;
-            return s.frame(s.row_base + index, range);
+            return s.frame(if (s.last_only_run) s.row_base else s.row_base + index, range);
         }
         /// One layer's outputs occupy consecutive slots of its per-range stripe (contiguous range.bytes stride).
         pub fn rowSpan(s: *const Self, range: layout_.Range) !View {
             var out = try s.row(0, range);
-            out.len = try std.math.mul(usize, s.rows, range.bytes);
+            out.len = if (s.last_only_run) range.bytes else try std.math.mul(usize, s.rows, range.bytes);
             if (out.offset > s.bytes or out.len > s.bytes - out.offset) return error.Qwen4StateRange;
             return out;
         }
@@ -110,16 +112,24 @@ pub fn State(comptime B: type) type {
             s.pos = to;
         }
         pub fn canBegin(s: *const Self, rows: usize) !void {
+            return s.canBeginMode(rows, false);
+        }
+        pub fn canBeginMode(s: *const Self, rows: usize, last_only: bool) !void {
             if (s.phase != .ready) return error.Qwen4StatePhase;
-            if (rows == 0 or rows > s.window or rows > s.layout.capacity - s.pos) return error.Qwen4StateCapacity;
+            if (rows == 0 or (!last_only and rows > s.window) or rows > s.layout.capacity - s.pos) return error.Qwen4StateCapacity;
         }
         pub fn begin(s: *Self, rows: usize) !void {
-            try s.canBegin(rows);
+            return s.beginMode(rows, false);
+        }
+        pub fn beginMode(s: *Self, rows: usize, last_only: bool) !void {
+            try s.canBeginMode(rows, last_only);
             s.base_valid = false;
             s.poison();
             const slots = s.window + 2;
             const cur = s.current_slot;
-            if (cur + 1 + rows <= slots) {
+            if (last_only) {
+                s.row_base = if (cur == 0) 1 else 0;
+            } else if (cur + 1 + rows <= slots) {
                 s.row_base = if (cur == 0 and rows == s.window) slots - rows else cur + 1;
             } else if (rows <= cur) {
                 s.row_base = 0;
@@ -139,6 +149,7 @@ pub fn State(comptime B: type) type {
             s.base_pos = s.pos;
             s.rows = rows;
             s.base_valid = true;
+            s.last_only_run = last_only;
             s.recorded = @splat(false);
             s.phase = .working;
         }
@@ -163,10 +174,12 @@ pub fn State(comptime B: type) type {
         /// The shared lane verifier passes a prefix count; zero-copy slot swap commits the accepted frame in place.
         pub fn keep(s: *Self, count: usize) !void {
             if (s.phase != .verified or count > s.rows) return error.Qwen4StatePhase;
-            s.current_slot = if (count == 0) s.base_slot else s.row_base + count - 1;
+            if (s.last_only_run and count != 0 and count != s.rows) return error.Qwen4StatePhase;
+            s.current_slot = if (count == 0) s.base_slot else if (s.last_only_run) s.row_base else s.row_base + count - 1;
             s.pos = s.base_pos + count;
             s.rows = 0;
             s.base_valid = false;
+            s.last_only_run = false;
             s.phase = .ready;
         }
         /// An interrupted forward rolls back to its untouched base frame without copying.
@@ -176,6 +189,7 @@ pub fn State(comptime B: type) type {
             s.pos = s.base_pos;
             s.rows = 0;
             s.base_valid = false;
+            s.last_only_run = false;
             s.phase = .ready;
         }
     };

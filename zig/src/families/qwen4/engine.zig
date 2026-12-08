@@ -191,14 +191,15 @@ pub fn Engine(comptime G: type) type {
         /// A selected head window changes no layer rows; callbacks receive only the explicitly requested logits.
         pub fn forwardRows(e: *Self, items: []const Segment, selection: @import("arena.zig").HeadRows, after: anytype, p: *cfg.Problem) !void {
             if (!e.healthy()) return error.Qwen4EngineFailed;
-            var batch: Batch = .{ .items = items };
+            const last_only = (selection == .none or selection == .last) and e.trace == null and items.len == 1 and G.kind == .metal;
+            var batch: Batch = .{ .items = items, .last_only = last_only };
             const count = try batch.count();
             if (count > e.plan.rows) return error.Qwen4BatchRows;
             const head_rows = try selection.range(count);
             if (e.trace != null and (head_rows.start != 0 or head_rows.count != count)) return error.Qwen4HeadTraceRequiresAll;
             for (items) |item| {
                 _ = try e.own(item.state);
-                try item.state.canBegin(item.tokens.len);
+                try item.state.canBeginMode(item.tokens.len, last_only);
                 for (item.tokens) |token| if (token >= e.c.vocab) return error.TokenOutOfRange;
             }
             const tokens = try e.a.alloc(u32, count);
@@ -258,7 +259,6 @@ pub fn Engine(comptime G: type) type {
                 .tap_buf = e.tap_scratch,
                 .embed_patches = patches[0..patch_count],
             };
-            const last_only = (selection == .none or selection == .last) and e.trace == null and items.len == 1;
             if (comptime @hasField(G, "last_state_only")) e.gpu.last_state_only = last_only;
             defer if (comptime @hasField(G, "last_state_only")) {
                 e.gpu.last_state_only = false;
@@ -285,15 +285,19 @@ pub fn Engine(comptime G: type) type {
                 off += item.tokens.len;
             }
         }
-        /// TF_QWEN4_PROFILE times decode tokens only: one-row forwards on a backend that can split its command buffer.
+        /// TF_QWEN4_PROFILE times decode tokens (or prefill chunks when TF_QWEN4_PROFILE=prefill).
         fn profiled(e: *Self, rows: usize) ?*@import("profile.zig").Profile {
             if (comptime !@hasDecl(G, "profileCut")) return null;
-            if (rows != 1) return null;
-            return if (e.gpu.profile) |*q| q else null;
+            if (e.gpu.profile) |*q| {
+                const pre = if (std.c.getenv("TF_QWEN4_PROFILE")) |v| std.mem.eql(u8, std.mem.span(v), "prefill") else false;
+                if (if (pre) rows > 1 else rows == 1) return q;
+            }
+            return null;
         }
         /// Final hyper-connection rows (the residual before the readout) of a stream's last `featureRows()` positions.
         pub fn featureRows(e: *const Self) usize {
-            return @max(2 * e.o.window, e.absorb_rows + e.o.window);
+            const win = @max(e.o.window, admission.prefillWindow(e.o));
+            return @max(2 * win, e.absorb_rows + win);
         }
         /// A drafter reads final rows from here on; each forward then copies its rows in, reading the residual only.
         pub fn keepFeatures(e: *Self) !void {

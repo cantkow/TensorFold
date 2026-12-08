@@ -386,7 +386,8 @@ pub fn Ops(comptime G: type) type {
             const router_w = l.router orelse return error.Qwen4RoutedLayer;
             const shared_router_w = l.shared_router orelse return error.Qwen4RoutedLayer;
             if (comptime @hasDecl(G, "routedFused")) {
-                if (o.profile == null) if (l.dense) |dense| {
+                if (l.dense) |dense| {
+                    try o.at(.experts);
                     const mark = o.scratch.used;
                     const logits = try o.take(x.rows, @intCast(router_w.params.n));
                     const shared_gate = try o.take(x.rows, @intCast(shared_router_w.params.n));
@@ -402,7 +403,7 @@ pub fn Ops(comptime G: type) type {
                         return y;
                     }
                     try o.scratch.rewind(mark);
-                };
+                }
             }
             try o.at(.router);
             const router_pair = blk: {

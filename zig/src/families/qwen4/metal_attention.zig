@@ -5,6 +5,8 @@ const generation = @import("metal_attention_source.zig");
 const Plan = @import("attention_plan.zig").Plan;
 const wo = @import("core").weight_only;
 pub const source = generation.source;
+pub const flash_nax_source: []const u8 = @embedFile("../../../kernels/metal/qwen4/qsa_flash_nax.metal");
+const FlashArgs = extern struct { rows: u32, start: u32, heads: u32, kv: u32, proj_w: u32, round_mid: u32, scale: f32, pad0: u32 = 0 };
 pub const Sizes = struct { bytes: [18]usize, score_stride: usize };
 pub fn sizes(g: qsa.Geometry, p: qsa.Call) !Sizes {
     try generation.validate(g);
@@ -26,6 +28,7 @@ pub fn Kernels(comptime metal: type) type {
         geometry: qsa.Geometry,
         pipes: [6]metal.Pipeline = undefined,
         mrope_pipes: [2]metal.Pipeline = undefined,
+        flash_nax: ?metal.Pipeline = null,
         count: usize = 0,
         mrope_count: usize = 0,
         pub fn load(a: std.mem.Allocator, device: metal.Device, g: qsa.Geometry) !Self {
@@ -50,10 +53,19 @@ pub fn Kernels(comptime metal: type) type {
                 out.mrope_count += 1;
                 if (out.mrope_pipes[i].maxThreads() < n or out.mrope_pipes[i].simdWidth() != 32) return error.Qwen4AttentionThreads;
             }
+            if (device.tensorUnits()) {
+                if (metal.Library.fromSourceNoLog(device, flash_nax_source, metal.CompileOptions.mlx())) |flib| {
+                    defer flib.deinit();
+                    if (metal.Pipeline.initOptional(device, flib, "qwen4_qsa_flash_nax", false)) |fp| {
+                        if (fp.maxThreads() >= 128) out.flash_nax = fp else fp.deinit();
+                    } else |_| {}
+                } else |_| {}
+            }
             return out;
         }
         /// The owner drains its inference session before releasing pipelines referenced by earlier encoders.
         pub fn deinit(k: *Self) void {
+            if (k.flash_nax) |fp| fp.deinit();
             for (k.mrope_pipes[0..k.mrope_count]) |pipe| pipe.deinit();
             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
             k.* = undefined;
@@ -210,6 +222,23 @@ pub fn Kernels(comptime metal: type) type {
                 e.dispatchGroups(metal.Size.of(p.rows, 1, 1), metal.Size.of(1024, 1, 1));
                 e.barrier();
             }
+            if (widest == 0 and p.rows >= 32 and !need_scores) if (k.flash_nax) |fp| if (gated_out) |go| {
+                const fa: FlashArgs = .{
+                    .rows = @intCast(p.rows),
+                    .start = @intCast(p.start),
+                    .heads = @intCast(g.heads),
+                    .kv = @intCast(g.kv),
+                    .proj_w = @intCast(g.projectionWidth()),
+                    .round_mid = round_mid,
+                    .scale = 0.0625,
+                };
+                e.setPipeline(fp);
+                bind(e, &.{ v[6], v[8], v[9], v[0], go }, &.{ 0, 1, 2, 3, 4 });
+                e.setBytes(std.mem.asBytes(&fa), 5);
+                e.dispatchGroups(metal.Size.of(g.heads, (p.rows + 31) / 32, 1), metal.Size.of(128, 1, 1));
+                e.barrier();
+                return;
+            };
             e.setPipeline(k.pipes[4]);
             bind(e, &.{ v[6], v[8], v[9], v[14], v[15], v[16] }, &.{ 0, 1, 3, 4, 9, 10 });
             ints(e, &.{ 1, @intCast(g.kv), @intCast(p.capacity), 256 }, 2);

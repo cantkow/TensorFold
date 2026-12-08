@@ -144,7 +144,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 return error.Cancelled;
             }
             if (lane.filled == s.prompt_len) return true;
-            var end = @min(s.prompt_len, lane.filled + l.e.o.window);
+            const prefill_win = if (l.e.o.prefill_window > 0) (if (s.images.len > 0) @min(l.e.o.prefill_window, @as(usize, 256)) else l.e.o.prefill_window) else l.e.o.window;
+            var end = @min(s.prompt_len, lane.filled + prefill_win);
             for (s.chunks) |cut| if (cut > lane.filled) {
                 end = @min(end, cut);
                 break;

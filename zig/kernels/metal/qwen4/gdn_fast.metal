@@ -62,7 +62,7 @@ inline float q4_gdn_softplus(float x) {
 ) {
     constexpr uint DK = 128u, DV = 128u, TAPS = 4u, RPS = 4u, RPT = 32u;
     const uint hv = tg.x, sub = tg.y;
-    if (hv >= a.nv || sub >= 4u || a.rows == 0u || a.rows > 16u) return;
+    if (hv >= a.nv || sub >= 4u || a.rows == 0u || (a.last_only == 0u && a.rows > 16u)) return;
     const uint NK = a.nk, NV = a.nv, R = a.rows;
     const uint ratio = NV / NK;
     const uint hk = hv / ratio;
@@ -87,120 +87,129 @@ inline float q4_gdn_softplus(float x) {
     threadgroup bfloat xv[16][RPT];
     threadgroup float inv[16][2];
     threadgroup float gates[16][2];
+    device float4* SO4 = reinterpret_cast<device float4*>(SO);
 
-    if (tid < R) {
-        const float b = float(P[ulong(tid) * PW + C + NV * DV + hv]);
-        const float av = float(P[ulong(tid) * PW + C + NV * DV + NV + hv]);
-        gates[tid][0] = metal::exp(-metal::exp(ALOG[hv]) * q4_gdn_softplus(av + DT[hv]));
-        gates[tid][1] = q4_gdn_bsig(b);
-    }
+    const uint c_qk = (tid < DK) ? (hk * DK + tid) : (NK * DK + hk * DK + (tid - DK));
+    const float4 cw_qk = *(const device float4*)(CW + ulong(c_qk) * TAPS);
+    const uint c_v = 2u * NK * DK + hv * DV + v0 + min(tid, RPT - 1u);
+    const float4 cw_v = (tid < RPT) ? *(const device float4*)(CW + ulong(c_v) * TAPS) : float4(0.0f);
 
-    // Q and K channels (256 per row — exact 1 thread per channel, float4 conv weights loaded once per channel).
-    {
-        const uint c = (tid < DK) ? (hk * DK + tid) : (NK * DK + hk * DK + (tid - DK));
-        const float4 cw = *(const device float4*)(CW + ulong(c) * TAPS);
-        for (uint r = 0u; r < R; ++r) {
-            const float x0 = (r + 0u < 3u) ? float(CS[ulong(r) * C + c]) : float(P[ulong(r - 3u) * PW + c]);
-            const float x1 = (r + 1u < 3u) ? float(CS[ulong(r + 1u) * C + c]) : float(P[ulong(r - 2u) * PW + c]);
-            const float x2 = (r + 2u < 3u) ? float(CS[ulong(r + 2u) * C + c]) : float(P[ulong(r - 1u) * PW + c]);
-            const float x3 = float(P[ulong(r) * PW + c]);
-            float conv = fma(cw.x, x0, 0.0f);
-            conv = fma(cw.y, x1, conv);
-            conv = fma(cw.z, x2, conv);
-            conv = fma(cw.w, x3, conv);
+    for (uint base = 0u; base < R; base += 16u) {
+        const uint chunk = min(16u, R - base);
+        if (base != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < chunk) {
+            const uint gr = base + tid;
+            const float b = float(P[ulong(gr) * PW + C + NV * DV + hv]);
+            const float av = float(P[ulong(gr) * PW + C + NV * DV + NV + hv]);
+            gates[tid][0] = metal::exp(-metal::exp(ALOG[hv]) * q4_gdn_softplus(av + DT[hv]));
+            gates[tid][1] = q4_gdn_bsig(b);
+        }
+
+        // Q and K channels (256 per row - exact 1 thread per channel, float4 conv weights loaded once per channel).
+        for (uint r = 0u; r < chunk; ++r) {
+            const uint gr = base + r;
+            const float x0 = (gr + 0u < 3u) ? float(CS[ulong(gr) * C + c_qk]) : float(P[ulong(gr - 3u) * PW + c_qk]);
+            const float x1 = (gr + 1u < 3u) ? float(CS[ulong(gr + 1u) * C + c_qk]) : float(P[ulong(gr - 2u) * PW + c_qk]);
+            const float x2 = (gr + 2u < 3u) ? float(CS[ulong(gr + 2u) * C + c_qk]) : float(P[ulong(gr - 1u) * PW + c_qk]);
+            const float x3 = float(P[ulong(gr) * PW + c_qk]);
+            float conv = fma(cw_qk.x, x0, 0.0f);
+            conv = fma(cw_qk.y, x1, conv);
+            conv = fma(cw_qk.z, x2, conv);
+            conv = fma(cw_qk.w, x3, conv);
             const bfloat act = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
             if (tid < DK) xq[r][tid] = act;
             else xk[r][tid - DK] = act;
-            if (writes_qk && (a.last_only == 0u || r + 1u == R)) {
-                CSO[ulong(r) * cso_stride + 0u * C + c] = (r + 1u < 3u) ? CS[ulong(r + 1u) * C + c] : P[ulong(r - 2u) * PW + c];
-                CSO[ulong(r) * cso_stride + 1u * C + c] = (r + 2u < 3u) ? CS[ulong(r + 2u) * C + c] : P[ulong(r - 1u) * PW + c];
-                CSO[ulong(r) * cso_stride + 2u * C + c] = P[ulong(r) * PW + c];
+            if (writes_qk && (a.last_only == 0u || gr + 1u == R)) {
+                const ulong dst_c = (a.last_only != 0u) ? 0ul : ulong(gr) * cso_stride;
+                CSO[dst_c + 0u * C + c_qk] = (gr + 1u < 3u) ? CS[ulong(gr + 1u) * C + c_qk] : P[ulong(gr - 2u) * PW + c_qk];
+                CSO[dst_c + 1u * C + c_qk] = (gr + 2u < 3u) ? CS[ulong(gr + 2u) * C + c_qk] : P[ulong(gr - 1u) * PW + c_qk];
+                CSO[dst_c + 2u * C + c_qk] = P[ulong(gr) * PW + c_qk];
             }
         }
-    }
 
-    // V channels owned by this slice (32 per row, 1 thread per channel).
-    if (tid < RPT) {
-        const uint c = 2u * NK * DK + hv * DV + v0 + tid;
-        const float4 cw = *(const device float4*)(CW + ulong(c) * TAPS);
-        for (uint r = 0u; r < R; ++r) {
-            const float x0 = (r + 0u < 3u) ? float(CS[ulong(r) * C + c]) : float(P[ulong(r - 3u) * PW + c]);
-            const float x1 = (r + 1u < 3u) ? float(CS[ulong(r + 1u) * C + c]) : float(P[ulong(r - 2u) * PW + c]);
-            const float x2 = (r + 2u < 3u) ? float(CS[ulong(r + 2u) * C + c]) : float(P[ulong(r - 1u) * PW + c]);
-            const float x3 = float(P[ulong(r) * PW + c]);
-            float conv = fma(cw.x, x0, 0.0f);
-            conv = fma(cw.y, x1, conv);
-            conv = fma(cw.z, x2, conv);
-            conv = fma(cw.w, x3, conv);
-            xv[r][tid] = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
-            if (a.last_only == 0u || r + 1u == R) {
-                CSO[ulong(r) * cso_stride + 0u * C + c] = (r + 1u < 3u) ? CS[ulong(r + 1u) * C + c] : P[ulong(r - 2u) * PW + c];
-                CSO[ulong(r) * cso_stride + 1u * C + c] = (r + 2u < 3u) ? CS[ulong(r + 2u) * C + c] : P[ulong(r - 1u) * PW + c];
-                CSO[ulong(r) * cso_stride + 2u * C + c] = P[ulong(r) * PW + c];
+        // V channels owned by this slice (32 per row, 1 thread per channel).
+        if (tid < RPT) {
+            for (uint r = 0u; r < chunk; ++r) {
+                const uint gr = base + r;
+                const float x0 = (gr + 0u < 3u) ? float(CS[ulong(gr) * C + c_v]) : float(P[ulong(gr - 3u) * PW + c_v]);
+                const float x1 = (gr + 1u < 3u) ? float(CS[ulong(gr + 1u) * C + c_v]) : float(P[ulong(gr - 2u) * PW + c_v]);
+                const float x2 = (gr + 2u < 3u) ? float(CS[ulong(gr + 2u) * C + c_v]) : float(P[ulong(gr - 1u) * PW + c_v]);
+                const float x3 = float(P[ulong(gr) * PW + c_v]);
+                float conv = fma(cw_v.x, x0, 0.0f);
+                conv = fma(cw_v.y, x1, conv);
+                conv = fma(cw_v.z, x2, conv);
+                conv = fma(cw_v.w, x3, conv);
+                xv[r][tid] = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
+                if (a.last_only == 0u || gr + 1u == R) {
+                    const ulong dst_c = (a.last_only != 0u) ? 0ul : ulong(gr) * cso_stride;
+                    CSO[dst_c + 0u * C + c_v] = (gr + 1u < 3u) ? CS[ulong(gr + 1u) * C + c_v] : P[ulong(gr - 2u) * PW + c_v];
+                    CSO[dst_c + 1u * C + c_v] = (gr + 2u < 3u) ? CS[ulong(gr + 2u) * C + c_v] : P[ulong(gr - 1u) * PW + c_v];
+                    CSO[dst_c + 2u * C + c_v] = P[ulong(gr) * PW + c_v];
+                }
             }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint s = sg; s < 2u * R; s += 8u) {
-        const uint r = s >> 1;
-        const bool isq = (s & 1u) == 0u;
-        threadgroup bfloat* x = isq ? xq[r] : xk[r];
-        float ss = 0.0f;
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            const float v = float(x[lane * 4u + i]);
-            ss = fma(v, v, ss);
-        }
-        ss = simd_sum(ss);
-        if (lane == 0u) inv[r][isq ? 0u : 1u] = metal::rsqrt(ss + 1e-6f) * (isq ? metal::rsqrt(float(DK)) : 1.0f);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device float4* SO4 = reinterpret_cast<device float4*>(SO);
-    for (uint r = 0u; r < R; ++r) {
-        const float g = gates[r][0], beta = gates[r][1], iq = inv[r][0], ik = inv[r][1];
-        float kk[4], qq[4], kv[RPS], out[RPS];
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            kk[i] = float(xk[r][lane * 4u + i]) * ik;
-            qq[i] = float(xq[r][lane * 4u + i]) * iq;
-        }
-        #pragma unroll
-        for (uint j = 0u; j < RPS; ++j) {
-            kv[j] = 0.0f;
+        for (uint s = sg; s < 2u * chunk; s += 8u) {
+            const uint r = s >> 1;
+            const bool isq = (s & 1u) == 0u;
+            threadgroup bfloat* x = isq ? xq[r] : xk[r];
+            float ss = 0.0f;
             #pragma unroll
             for (uint i = 0u; i < 4u; ++i) {
-                state[j][i] = state[j][i] * g;
-                kv[j] += state[j][i] * kk[i];
+                const float v = float(x[lane * 4u + i]);
+                ss = fma(v, v, ss);
             }
+            ss = simd_sum(ss);
+            if (lane == 0u) inv[r][isq ? 0u : 1u] = metal::rsqrt(ss + 1e-6f) * (isq ? metal::rsqrt(float(DK)) : 1.0f);
         }
-        #pragma unroll
-        for (uint j = 0u; j < RPS; ++j) kv[j] = simd_sum(kv[j]);
-        #pragma unroll
-        for (uint j = 0u; j < RPS; ++j) {
-            const float delta = (float(xv[r][sg * RPS + j]) - kv[j]) * beta;
-            out[j] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint r = 0u; r < chunk; ++r) {
+            const uint gr = base + r;
+            const float g = gates[r][0], beta = gates[r][1], iq = inv[r][0], ik = inv[r][1];
+            float kk[4], qq[4], kv[RPS], out[RPS];
             #pragma unroll
             for (uint i = 0u; i < 4u; ++i) {
-                state[j][i] = state[j][i] + kk[i] * delta;
-                out[j] += state[j][i] * qq[i];
+                kk[i] = float(xk[r][lane * 4u + i]) * ik;
+                qq[i] = float(xq[r][lane * 4u + i]) * iq;
             }
-        }
-        #pragma unroll
-        for (uint j = 0u; j < RPS; ++j) out[j] = simd_sum(out[j]);
-        if (lane == 0u) {
             #pragma unroll
             for (uint j = 0u; j < RPS; ++j) {
-                OUT[(ulong(r) * NV + hv) * DV + row_base + j] = bfloat(out[j]);
+                kv[j] = 0.0f;
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    state[j][i] = state[j][i] * g;
+                    kv[j] += state[j][i] * kk[i];
+                }
             }
-        }
-        if (a.last_only == 0u || r + 1u == R) {
-            const ulong dst_r = ulong(r) * so4_stride;
+            #pragma unroll
+            for (uint j = 0u; j < RPS; ++j) kv[j] = simd_sum(kv[j]);
             #pragma unroll
             for (uint j = 0u; j < RPS; ++j) {
-                SO4[dst_r + ((ulong(hv) * DV + row_base + j) * DK) / 4u + lane] =
-                    float4(state[j][0], state[j][1], state[j][2], state[j][3]);
+                const float delta = (float(xv[r][sg * RPS + j]) - kv[j]) * beta;
+                out[j] = 0.0f;
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    state[j][i] = state[j][i] + kk[i] * delta;
+                    out[j] += state[j][i] * qq[i];
+                }
+            }
+            #pragma unroll
+            for (uint j = 0u; j < RPS; ++j) out[j] = simd_sum(out[j]);
+            if (lane == 0u) {
+                #pragma unroll
+                for (uint j = 0u; j < RPS; ++j) {
+                    OUT[(ulong(gr) * NV + hv) * DV + row_base + j] = bfloat(out[j]);
+                }
+            }
+            if (a.last_only == 0u || gr + 1u == R) {
+                const ulong dst_r = (a.last_only != 0u) ? 0ul : ulong(gr) * so4_stride;
+                #pragma unroll
+                for (uint j = 0u; j < RPS; ++j) {
+                    SO4[dst_r + ((ulong(hv) * DV + row_base + j) * DK) / 4u + lane] =
+                        float4(state[j][0], state[j][1], state[j][2], state[j][3]);
+                }
             }
         }
     }

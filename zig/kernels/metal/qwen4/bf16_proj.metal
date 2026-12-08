@@ -168,7 +168,20 @@ inline void q4_bf16_ksplit_multi(
 Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r1, 1u)
 Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r4, 4u)
 Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r8, 8u)
-Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r16, 16u)
+[[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_bf16_ksplit_r16(
+    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]], device bfloat* Y [[buffer(2)]],
+    constant Qwen4Bf16Args& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float part[4][16];
+    const uint j = tg.x;
+    const uint base = tg.y * 16u;
+    if (base >= a.rows || j >= a.n) return;
+    const device bfloat* w = W + ulong(j) * a.k;
+    const uint active = min(16u, a.rows - base);
+    if (active == 16u) q4_bf16_ksplit_chunk<16u, true>(X, w, a, Y, j, sg, lane, tid, base, 16u, part);
+    else q4_bf16_ksplit_chunk<16u, false>(X, w, a, Y, j, sg, lane, tid, base, active, part);
+}
 
 // Single-pass register-cached HC stream RMS norm: reads H once when hidden==2048.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_hc_norm_fused(

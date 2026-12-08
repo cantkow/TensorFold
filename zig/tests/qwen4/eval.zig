@@ -23,7 +23,10 @@ const Loader = struct {
     pub fn load(_: @This(), a: std.mem.Allocator, b: *B, c: *const F.Config, p: *F.Problem) !G {
         var g = try G.load(a, b, c, p, .hf);
         if (std.c.getenv("TF_QWEN4_PROFILE")) |raw| {
-            if (std.fmt.parseInt(u64, std.mem.span(raw), 10)) |n| {
+            const span = std.mem.span(raw);
+            if (std.mem.eql(u8, span, "prefill")) {
+                g.profile = .{ .every = 1 };
+            } else if (std.fmt.parseInt(u64, span, 10)) |n| {
                 if (F.profile.every(n)) |every| g.profile = .{ .every = every };
             } else |_| {}
         }
@@ -77,10 +80,14 @@ const Session = struct {
     engine: *E,
 
     pub fn init(a: std.mem.Allocator, io: std.Io, dir: []const u8, capacity: usize, window: usize) !*Session {
-        return initStreams(a, io, dir, capacity, window, 1);
+        return initOpts(a, io, dir, capacity, window, 0, 1);
     }
 
     pub fn initStreams(a: std.mem.Allocator, io: std.Io, dir: []const u8, capacity: usize, window: usize, streams: usize) !*Session {
+        return initOpts(a, io, dir, capacity, window, 0, streams);
+    }
+
+    pub fn initOpts(a: std.mem.Allocator, io: std.Io, dir: []const u8, capacity: usize, window: usize, prefill_window: usize, streams: usize) !*Session {
         const s = try a.create(Session);
         errdefer a.destroy(s);
         s.device = try M.Device.init();
@@ -93,7 +100,7 @@ const Session = struct {
         const ceiling = s.device.maxWorkingSet();
         const budget = if (ceiling > 0) ceiling -| s.device.allocated() else std.math.maxInt(u64);
         var p: F.Problem = .{};
-        s.engine = E.open(a, io, dir, &s.storage, .{ .capacity = capacity, .window = window, .streams = streams, .budget = budget }, &p, Loader{}) catch |err| {
+        s.engine = E.open(a, io, dir, &s.storage, .{ .capacity = capacity, .window = window, .prefill_window = prefill_window, .streams = streams, .budget = budget }, &p, Loader{}) catch |err| {
             std.debug.print("qwen4 open failed ({s}): {s}\n", .{ p.name(), @errorName(err) });
             return err;
         };
@@ -159,16 +166,24 @@ fn runBench(a: std.mem.Allocator, io: std.Io, dir: []const u8, tok_path: []const
     defer a.free(tokens);
     if (tokens.len == 0) return error.EmptyTokens;
     const window: usize = 16;
-    const s = try Session.init(a, io, dir, @max(tokens.len + steps + 16, 64), window);
+    const prefill_window: usize = blk: {
+        if (std.c.getenv("TF_QWEN4_PREFILL_ROWS")) |raw| {
+            if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
+                if (v >= 1 and v <= 1024) break :blk v;
+            } else |_| {}
+        }
+        break :blk 1024;
+    };
+    const s = try Session.initOpts(a, io, dir, @max(tokens.len + steps + 16, 64), window, prefill_window, 1);
     defer s.deinit(a);
     const c = &s.engine.c;
     const gib = @as(f64, @floatFromInt(s.engine.plan.weights)) / @as(f64, 1 << 30);
-    std.debug.print("model: moe={} layers={d} hidden={d} experts={d} topk={d} quant={s} weights={d:.2} GiB\n", .{
-        c.experts > 0, c.layers, c.hidden, c.experts, c.top_k, @tagName(c.quant.mode), gib,
+    std.debug.print("model: moe={} layers={d} hidden={d} experts={d} topk={d} quant={s} weights={d:.2} GiB prefill_chunk={d}\n", .{
+        c.experts > 0, c.layers, c.hidden, c.experts, c.top_k, @tagName(c.quant.mode), gib, prefill_window,
     });
     const slot = try s.engine.lease();
     defer s.engine.release(slot) catch {};
-    var drawer = try D.load(a, &s.storage, c.vocab, s.engine.plan.rows, 1);
+    var drawer = try D.load(a, &s.storage, c.vocab, window, 1);
     defer drawer.close() catch {};
     var p: F.Problem = .{};
 
@@ -176,7 +191,7 @@ fn runBench(a: std.mem.Allocator, io: std.Io, dir: []const u8, tok_path: []const
     const t_pre0 = nowNs();
     var pos: usize = 0;
     while (pos < tokens.len) {
-        const n = @min(window, tokens.len - pos);
+        const n = @min(prefill_window, tokens.len - pos);
         try s.engine.forwardRows(&.{.{ .state = &slot.state, .tokens = tokens[pos .. pos + n] }}, if (pos + n == tokens.len) .last else .none, E.NoDraw{}, &p);
         try s.engine.keep(slot, n);
         pos += n;

@@ -26,7 +26,7 @@ pub fn Gpu(comptime M: type) type {
         pub const Metal = M;
         pub const Storage = B;
         pub const kind: @import("native_admission.zig").Backend = .metal;
-        pub const projection_rows = core.weight_only.max_rows; // Ops.project slices longer calls
+        pub const projection_rows = 1024; // Bf16 handles arbitrary rows; weight_only slices at core.weight_only.max_rows
         pub const MtpExperts = struct {
             descs: M.Buffer,
             ids: []M.objc.Id,
@@ -71,7 +71,7 @@ pub fn Gpu(comptime M: type) type {
             out.projection = try Projection.Kernels.load(b.device, projection_text, false);
             out.bf16 = try Bf16.load(b.device);
             out.argmax_out = try b.allocate(4);
-            out.pre_normed = try b.allocate(16 * c.wide() * 2);
+            out.pre_normed = try b.allocate(1024 * c.wide() * 2);
             const activation_text = try Activation.source(a, body, hc_body, @embedFile("../../../kernels/metal/core/hc_activation.metal"), false);
             defer a.free(activation_text);
             out.activation = try Activation.Kernels.load(b.device, activation_text, false);
@@ -264,7 +264,13 @@ pub fn Gpu(comptime M: type) type {
                 fast.encode(try g.encoder(), p, x.buffer, x.offset, w.weight, y.buffer, y.offset, y.width, 0, true);
                 return;
             };
-            try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, y));
+            var from: usize = 0;
+            while (from < x.rows) : (from += core.weight_only.max_rows) {
+                const n = @min(core.weight_only.max_rows, x.rows - from);
+                var sp = p;
+                sp.rows = @intCast(n);
+                try g.projection.?.encode(try g.encoder(), sp, try view(Projection.View, try x.subRows(from, n)), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, try y.subRows(from, n)));
+            }
         }
         pub fn projectPair(g: *Self, w0: Model.Matrix, w1: Model.Matrix, x: Tensor, y0: Tensor, y1: Tensor) !bool {
             const fast = if (g.bf16) |*f| f else return false;
@@ -328,7 +334,7 @@ pub fn Gpu(comptime M: type) type {
         pub fn hcWritebackNorm(g: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_norm: Model.Norm, eps: f32) !bool {
             const fast = if (g.bf16) |*f| f else return false;
             const pn = g.pre_normed orelse return false;
-            if (!next_norm.prepared or h.rows == 0 or h.rows > 16) return false;
+            if (!next_norm.prepared or h.rows == 0 or h.rows > 1024) return false;
             if ((h.offset & 7) != 0 or (branch.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
             fast.hcWritebackNorm(
                 try g.encoder(),
@@ -351,7 +357,7 @@ pub fn Gpu(comptime M: type) type {
         pub fn hcFusedPreNormed(g: *Self, hc: Model.Hc, rows: usize, low: Tensor, mixed: Tensor, inject_out: ?Tensor) !bool {
             const fast = if (g.bf16) |*f| f else return false;
             const pn = g.pre_normed orelse return false;
-            if (rows == 0 or rows > 16 or rows > projection_rows or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
+            if (rows == 0 or rows > 1024 or rows > projection_rows or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
             var down_p = hc.down.params;
             down_p.rows = @intCast(rows);
             var up_p = hc.up.params;
@@ -465,17 +471,29 @@ pub fn Gpu(comptime M: type) type {
             try g.hc.?.encode(try g.encoder(), .norm, p, &.{ try view(Hc.View, x), try view(Hc.View, sums), raw(Hc.View, n.buffer), try view(Hc.View, y) });
         }
         pub fn hcActivation(g: *Self, x: Tensor, y: Tensor, streams: usize, injection: bool) !void {
-            try g.activation.?.encode(try g.encoder(), .{ .rows = @intCast(x.rows), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, x), try view(Activation.View, y));
+            var from: usize = 0;
+            while (from < x.rows) : (from += 128) {
+                const n = @min(@as(usize, 128), x.rows - from);
+                try g.activation.?.encode(try g.encoder(), .{ .rows = @intCast(n), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, try x.subRows(from, n)), try view(Activation.View, try y.subRows(from, n)));
+            }
         }
         pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, _: Tensor) !void {
             try g.hc.?.encode(try g.encoder(), .mix, .{ .rows = x.rows }, &.{ try view(Hc.View, up), try view(Hc.View, x), try view(Hc.View, y) });
         }
         pub fn writeback(g: *Self, x: Tensor, branch: Tensor, injection: Tensor, y: Tensor) !void {
-            const p: core.hc_pointwise.Params = .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding };
-            try g.pointwise.?.encode(try g.encoder(), p, .{ try view(Pointwise.View, x), try view(Pointwise.View, branch), try view(Pointwise.View, injection), try view(Pointwise.View, y) });
+            var from: usize = 0;
+            while (from < x.rows) : (from += 128) {
+                const n = @min(@as(usize, 128), x.rows - from);
+                const p: core.hc_pointwise.Params = .{ .rows = @intCast(n), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding };
+                try g.pointwise.?.encode(try g.encoder(), p, .{ try view(Pointwise.View, try x.subRows(from, n)), try view(Pointwise.View, try branch.subRows(from, n)), try view(Pointwise.View, try injection.subRows(from, n)), try view(Pointwise.View, try y.subRows(from, n)) });
+            }
         }
         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
-            try g.hc.?.encode(try g.encoder(), .act, .{ .rows = gate.rows, .width = gate.width }, &.{ try view(Hc.View, gate), try view(Hc.View, up), try view(Hc.View, y) });
+            var from: usize = 0;
+            while (from < gate.rows) : (from += 128) {
+                const n = @min(@as(usize, 128), gate.rows - from);
+                try g.hc.?.encode(try g.encoder(), .act, .{ .rows = n, .width = gate.width }, &.{ try view(Hc.View, try gate.subRows(from, n)), try view(Hc.View, try up.subRows(from, n)), try view(Hc.View, try y.subRows(from, n)) });
+            }
         }
         fn stateView(comptime V: type, v: anytype) V {
             return .{ .buffer = v.buffer, .offset = v.offset, .len = v.len };
@@ -529,9 +547,9 @@ pub fn Gpu(comptime M: type) type {
             const gated_view: ?Attention.View = if (fuse_gate) try view(Attention.View, y) else null;
             if (state.vision) |*vis| {
                 const plan = try @import("attention_plan.zig").Plan.init(k.geometry, p);
-                var pos3_buf: [128 * 3]i32 = undefined;
-                var bpos3_buf: [64 * 3]i32 = undefined;
-                if (p.rows > 128 or plan.pool_count > 64) return error.Qwen4AttentionBuffer;
+                var pos3_buf: [256 * 3]i32 = undefined;
+                var bpos3_buf: [128 * 3]i32 = undefined;
+                if (p.rows > 256 or plan.pool_count > 128) return error.Qwen4AttentionBuffer;
                 for (0..p.rows) |r| pos3_buf[r * 3 ..][0..3].* = vis.atPos(p.start + r);
                 for (0..plan.pool_count) |j| bpos3_buf[j * 3 ..][0..3].* = vis.atPos((plan.first_pool + j) * g.c.index_ratio);
                 try k.encodeFastMrope(g.backend.commands.?, p, v, cache_pipe, merge_pipe, gated_view, @intFromBool(g.rounding == .hf), g.trace != null, .{ .pos3 = pos3_buf[0 .. p.rows * 3], .block_pos3 = bpos3_buf[0 .. plan.pool_count * 3] });
@@ -568,11 +586,11 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn ple(g: *Self, _: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
             const l = state.layout.layers[layer];
-            try g.lexical.?.encode(g.backend.commands.?, h.rows, .{
+            try g.lexical.?.encodeLastOnly(g.backend.commands.?, h.rows, .{
                 try view(Ple.View, projections),               try view(Ple.View, h),      raw(Ple.View, w.key_norm.buffer), raw(Ple.View, w.query_norm.buffer), raw(Ple.View, w.conv_norm.buffer),
                 try view(Ple.View, gated),                     try view(Ple.View, normed), try view(Ple.View, cin),          raw(Ple.View, w.conv),              stateView(Ple.View, try state.current(l.ple)),
                 stateView(Ple.View, try state.rowSpan(l.ple)),
-            }, l.ple.bytes);
+            }, l.ple.bytes, g.last_state_only);
         }
     };
 }

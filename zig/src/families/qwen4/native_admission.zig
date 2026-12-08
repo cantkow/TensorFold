@@ -30,6 +30,7 @@ pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geome
 pub const Options = struct {
     capacity: usize,
     window: usize = 16,
+    prefill_window: usize = 0,
     streams: usize = 1,
     budget: u64,
     config_digest: ?[32]u8 = null,
@@ -38,8 +39,12 @@ pub const Options = struct {
     pinned_budget: u64 = std.math.maxInt(u64),
     shared_pool: bool = false,
 };
+pub fn prefillWindow(o: Options) usize {
+    return if (o.prefill_window > 0) o.prefill_window else o.window;
+}
 pub fn maxBatchRows(o: Options) !usize {
-    return @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
+    const verify_rows = @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
+    return @max(prefillWindow(o), verify_rows);
 }
 pub const Plan = struct {
     rows: usize,
@@ -54,9 +59,12 @@ pub const Plan = struct {
         const g = try check(c, backend, p);
         if (o.capacity == 0 or o.capacity > c.context or o.capacity > std.math.maxInt(i32)) return p.reject("--context");
         if (o.window == 0 or o.window > 16) return p.reject("--window");
+        if (o.prefill_window > 1024) return p.reject("--window");
         if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
         const rows = try maxBatchRows(o);
-        const scratch = try scratchBytes(c, g, backend, .{ .rows = rows, .call_rows = @min(o.window, o.capacity), .logit_rows = rows, .streams = o.streams, .capacity = o.capacity });
+        const call_rows = @min(@max(o.window, prefillWindow(o)), o.capacity);
+        const logit_rows = @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
+        const scratch = try scratchBytes(c, g, backend, .{ .rows = rows, .call_rows = call_rows, .logit_rows = logit_rows, .streams = o.streams, .capacity = o.capacity });
         const layout = try @import("state_layout.zig").Layout.of(c, o.capacity);
         const state = try layout.deviceBytes(o.window);
         const logits = try std.math.mul(usize, c.vocab, 2);

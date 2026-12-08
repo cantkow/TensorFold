@@ -7,6 +7,27 @@ pub fn source(a: std.mem.Allocator, keys: usize, values: usize, gate: gdn.Gate) 
     return @import("../flashnext/hybrid_sources.zig").Gdn.metal(a, @embedFile("../../../kernels/metal/decode/fn_gdn.metal"), @embedFile("../../../kernels/metal/flashnext/q4_gdn_step_af87f500308a9afb.metal"), keys, values, gate == .sigmoid);
 }
 pub const fast_source: []const u8 = @embedFile("../../../kernels/metal/qwen4/gdn_fast.metal");
+pub const chunk_nax_source: []const u8 = @embedFile("../../../kernels/metal/qwen4/gdn_chunk_nax.metal");
+const ChunkNaxArgs = extern struct {
+    nk: u32,
+    nv: u32,
+    rows: u32,
+    nc: u32,
+    is_sigmoid: u32,
+    norm_round: u32,
+    conv_round: u32,
+    eps: f32,
+    off_q: u64,
+    off_k: u64,
+    off_v: u64,
+    off_w: u64,
+    off_u: u64,
+    off_kdt: u64,
+    off_m: u64,
+    off_lg: u64,
+    off_beta: u64,
+    off_gend: u64,
+};
 const FastArgs = extern struct {
     nk: u32,
     nv: u32,
@@ -22,11 +43,45 @@ pub fn Kernels(comptime metal: type) type {
     return struct {
         const Self = @This();
         pub const View = struct { buffer: metal.Buffer, offset: usize = 0, len: usize };
+        const ChunkNax = struct {
+            qkv: metal.Pipeline,
+            wy: metal.Pipeline,
+            recur: metal.Pipeline,
+            scratch: metal.Buffer,
+            fn load(device: metal.Device, values: usize) ?ChunkNax {
+                if (!device.tensorUnits()) return null;
+                const lib = metal.Library.fromSourceNoLog(device, chunk_nax_source, metal.CompileOptions.mlx()) catch return null;
+                defer lib.deinit();
+                const qkv = metal.Pipeline.initOptional(device, lib, "qwen4_gdn_chunk_qkv", false) catch return null;
+                errdefer qkv.deinit();
+                const wy = metal.Pipeline.initOptional(device, lib, "qwen4_gdn_chunk_wy", false) catch return null;
+                errdefer wy.deinit();
+                const recur = metal.Pipeline.initOptional(device, lib, "qwen4_gdn_chunk_recur_nax", false) catch return null;
+                errdefer recur.deinit();
+                if (qkv.maxThreads() < 128 or wy.maxThreads() < 128 or recur.maxThreads() < 128) return null;
+                const max_r: usize = 1024;
+                const max_nc: usize = max_r / 64;
+                const mat_b = values * max_r * 128 * 2;
+                const m_b = values * max_nc * 64 * 64 * 2;
+                const vec_b = values * max_r * 4;
+                const gend_b = values * max_nc * 4;
+                const total = mat_b * 6 + m_b + vec_b * 2 + gend_b + 256;
+                const scratch = device.buffer(total, metal.ResourceOptions.shared) catch return null;
+                return .{ .qkv = qkv, .wy = wy, .recur = recur, .scratch = scratch };
+            }
+            fn deinit(cn: *ChunkNax) void {
+                cn.scratch.deinit();
+                cn.recur.deinit();
+                cn.wy.deinit();
+                cn.qkv.deinit();
+            }
+        };
         device: metal.Device,
         pipe: metal.Pipeline,
         fast_r1: ?metal.Pipeline = null,
         fast_step: ?metal.Pipeline = null,
         fast_norm: ?metal.Pipeline = null,
+        chunk_nax: ?ChunkNax = null,
         keys: usize,
         values: usize,
         gate: gdn.Gate,
@@ -71,10 +126,12 @@ pub fn Kernels(comptime metal: type) type {
                     fr1.deinit();
                 }
             }
-            return .{ .device = device, .pipe = pipe, .fast_r1 = fast_r1, .fast_step = fast_step, .fast_norm = fast_norm, .keys = keys, .values = values, .gate = gate, .control = control };
+            const chunk_nax = if (control == .production) ChunkNax.load(device, values) else null;
+            return .{ .device = device, .pipe = pipe, .fast_r1 = fast_r1, .fast_step = fast_step, .fast_norm = fast_norm, .chunk_nax = chunk_nax, .keys = keys, .values = values, .gate = gate, .control = control };
         }
         /// The owner drains its queue before releasing a recurrence used by queued work.
         pub fn deinit(self: *Self) void {
+            if (self.chunk_nax) |*cn| cn.deinit();
             if (self.fast_norm) |p| p.deinit();
             if (self.fast_step) |p| p.deinit();
             if (self.fast_r1) |p| p.deinit();
@@ -91,10 +148,13 @@ pub fn Kernels(comptime metal: type) type {
             return self.encodeMode(encoder, p, views, repeat, false);
         }
         fn encodeMode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View, repeat: u32, last_only: bool) !void {
-            if (p.rows > 16 or p.weight_flags & 3 != 3 or p.keys != self.keys or p.values != self.values or p.gate != self.gate) return error.Qwen4GdnShape;
+            const max_rows: usize = if (last_only and self.control == .production) 1024 else 16;
+            if (p.rows > max_rows or p.weight_flags & 3 != 3 or p.keys != self.keys or p.values != self.values or p.gate != self.gate) return error.Qwen4GdnShape;
             const sizes = try gdn.sizes(p);
             if (encoder.deviceId() != self.device.id) return error.Qwen4GdnContext;
-            const needs = [_]usize{ sizes.projection, sizes.conv_state, sizes.state, sizes.conv_weight, sizes.scalar, sizes.scalar, sizes.norm, sizes.output, try gdn.extent(p, sizes.conv_state), sizes.snapshots };
+            const conv_out_need = if (last_only) sizes.conv_state else try gdn.extent(p, sizes.conv_state);
+            const state_out_need = if (last_only) sizes.state else sizes.snapshots;
+            const needs = [_]usize{ sizes.projection, sizes.conv_state, sizes.state, sizes.conv_weight, sizes.scalar, sizes.scalar, sizes.norm, sizes.output, conv_out_need, state_out_need };
             var ranges: [10]wo.Range = undefined;
             for (views, needs, 0..) |view, need, i| {
                 if (view.buffer.deviceId() != self.device.id) return error.Qwen4GdnContext;
@@ -148,7 +208,75 @@ pub fn Kernels(comptime metal: type) type {
                 encoder.barrier();
                 return;
             };
-            if (self.control == .production and p.rows > 1 and p.rows <= 16) if (self.fast_step) |fs| if (self.fast_norm) |fn_p| {
+            if (self.control == .production and last_only and p.rows >= 32 and p.rows <= 1024) if (self.chunk_nax) |cn| if (self.fast_norm) |fn_p| {
+                const nc: usize = (p.rows + 63) / 64;
+                const r_pad: usize = nc * 64;
+                const mat_b: u64 = @intCast(self.values * r_pad * 128 * 2);
+                const m_b: u64 = @intCast(self.values * nc * 64 * 64 * 2);
+                const vec_b: u64 = @intCast(self.values * r_pad * 4);
+                const cargs: ChunkNaxArgs = .{
+                    .nk = @intCast(self.keys),
+                    .nv = @intCast(self.values),
+                    .rows = @intCast(p.rows),
+                    .nc = @intCast(nc),
+                    .is_sigmoid = @intFromBool(self.gate == .sigmoid),
+                    .norm_round = if (p.weight_flags & 4 == 0) 1 else 0,
+                    .conv_round = @intFromBool(p.weight_flags & 8 != 0),
+                    .eps = p.eps,
+                    .off_q = 0,
+                    .off_k = mat_b,
+                    .off_v = mat_b * 2,
+                    .off_w = mat_b * 3,
+                    .off_u = mat_b * 4,
+                    .off_kdt = mat_b * 5,
+                    .off_m = mat_b * 6,
+                    .off_lg = mat_b * 6 + m_b,
+                    .off_beta = mat_b * 6 + m_b + vec_b,
+                    .off_gend = mat_b * 6 + m_b + vec_b * 2,
+                };
+                encoder.setPipeline(cn.qkv);
+                for ([_]usize{ 0, 1, 3, 4, 5, 8 }, 0..) |vi, bi| encoder.setBuffer(views[vi].buffer, views[vi].offset, bi);
+                encoder.setBuffer(cn.scratch, 0, 6);
+                encoder.setBytes(std.mem.asBytes(&cargs), 7);
+                encoder.dispatchGroups(metal.Size.of(self.values, r_pad, 1), metal.Size.of(128, 1, 1));
+                encoder.barrier();
+
+                encoder.setPipeline(cn.wy);
+                encoder.setBuffer(cn.scratch, 0, 0);
+                encoder.setBytes(std.mem.asBytes(&cargs), 1);
+                encoder.dispatchGroups(metal.Size.of(self.values, nc, 1), metal.Size.of(128, 1, 1));
+                encoder.barrier();
+
+                encoder.setPipeline(cn.recur);
+                encoder.setBuffer(views[2].buffer, views[2].offset, 0);
+                encoder.setBuffer(cn.scratch, 0, 1);
+                encoder.setBuffer(views[7].buffer, views[7].offset, 2);
+                encoder.setBuffer(views[9].buffer, views[9].offset, 3);
+                encoder.setBytes(std.mem.asBytes(&cargs), 4);
+                encoder.dispatchGroups(metal.Size.of(self.values, 4, 1), metal.Size.of(128, 1, 1));
+                encoder.barrier();
+
+                const args: FastArgs = .{
+                    .nk = @intCast(self.keys),
+                    .nv = @intCast(self.values),
+                    .rows = @intCast(p.rows),
+                    .is_sigmoid = @intFromBool(self.gate == .sigmoid),
+                    .norm_round = if (p.weight_flags & 4 == 0) 1 else 0,
+                    .conv_round = @intFromBool(p.weight_flags & 8 != 0),
+                    .eps = p.eps,
+                    .last_only = 1,
+                    .state_stride = @intCast(p.row_stride),
+                };
+                encoder.setPipeline(fn_p);
+                encoder.setBuffer(views[0].buffer, views[0].offset, 0);
+                encoder.setBuffer(views[6].buffer, views[6].offset, 1);
+                encoder.setBuffer(views[7].buffer, views[7].offset, 2);
+                encoder.setBytes(std.mem.asBytes(&args), 3);
+                encoder.dispatchGroups(metal.Size.of(p.values, p.rows, 1), metal.Size.of(32, 1, 1));
+                encoder.barrier();
+                return;
+            };
+            if (self.control == .production and p.rows > 1 and p.rows <= max_rows) if (self.fast_step) |fs| if (self.fast_norm) |fn_p| {
                 const args: FastArgs = .{
                     .nk = @intCast(self.keys),
                     .nv = @intCast(self.values),
