@@ -89,30 +89,46 @@ pub fn encodeAttn(
     const kv_off = if (l.is_local) @as(usize, l.local_idx) * kv.local_layer_stride else @as(usize, l.global_idx) * kv.global_layer_stride;
     const kv_slot_stride: u32 = if (l.is_local) kv.ring_size else kv.context;
     const ring_sz: u32 = if (l.is_local) kv.ring_size else 0;
+    const use_global_i8 = !l.is_local and kv.global_i8;
 
-    enc.setPipeline(K.qk_norm_rope);
-    enc.setBuffer(s.qkv_bf16, 0, 0);
-    enc.setBuffer(l.norms_buf, l.q_norm_off, 1);
-    enc.setBuffer(l.norms_buf, l.k_norm_off, 2);
-    enc.setBuffer(s.cos_sin, cs_off, 3);
-    enc.setBuffer(s.positions, u32_off, 4);
-    enc.setBuffer(s.slots, u32_off, 5);
-    enc.setBuffer(s.q_bf16, 0, 6);
-    enc.setBuffer(k_buf, kv_off, 7);
-    enc.setBuffer(v_buf, kv_off, 8);
-    enc.setValue(kn.QkArgs{
-        .rows = rows,
-        .num_heads = qh,
-        .num_kv_heads = kvh,
-        .head_dim = hd,
-        .qkv_stride = qkv_stride,
-        .use_rope = @intFromBool(l.is_local),
-        .ring_size = ring_sz,
-        .kv_slot_stride = kv_slot_stride,
-        .eps = c.rms_norm_eps,
-        .qk_scale = qk_scale,
-    }, 9);
-    enc.dispatchGroups(.{ .width = qh + kvh, .height = rows }, .{ .width = 32 });
+    if (use_global_i8) {
+        K.kv_i8_pipes.encodeQkNorm(enc, s.qkv_bf16, l.norms_buf, l.q_norm_off, l.k_norm_off, s.positions, s.slots, u32_off, s.q_bf16, kv, l.global_idx, .{
+            .rows = rows,
+            .num_heads = qh,
+            .num_kv_heads = kvh,
+            .head_dim = hd,
+            .qkv_stride = qkv_stride,
+            .use_rope = 0,
+            .ring_size = 0,
+            .kv_slot_stride = kv_slot_stride,
+            .eps = c.rms_norm_eps,
+            .qk_scale = qk_scale,
+        });
+    } else {
+        enc.setPipeline(K.qk_norm_rope);
+        enc.setBuffer(s.qkv_bf16, 0, 0);
+        enc.setBuffer(l.norms_buf, l.q_norm_off, 1);
+        enc.setBuffer(l.norms_buf, l.k_norm_off, 2);
+        enc.setBuffer(s.cos_sin, cs_off, 3);
+        enc.setBuffer(s.positions, u32_off, 4);
+        enc.setBuffer(s.slots, u32_off, 5);
+        enc.setBuffer(s.q_bf16, 0, 6);
+        enc.setBuffer(k_buf, kv_off, 7);
+        enc.setBuffer(v_buf, kv_off, 8);
+        enc.setValue(kn.QkArgs{
+            .rows = rows,
+            .num_heads = qh,
+            .num_kv_heads = kvh,
+            .head_dim = hd,
+            .qkv_stride = qkv_stride,
+            .use_rope = @intFromBool(l.is_local),
+            .ring_size = ring_sz,
+            .kv_slot_stride = kv_slot_stride,
+            .eps = c.rms_norm_eps,
+            .qk_scale = qk_scale,
+        }, 9);
+        enc.dispatchGroups(.{ .width = qh + kvh, .height = rows }, .{ .width = 32 });
+    }
     enc.barrier();
 
     const attn_args: kn.AttnArgs = .{
@@ -127,7 +143,17 @@ pub fn encodeAttn(
     const use_prefill_attn = is_prefill and K.flash_attn_prefill_m4 != null;
     const use_global_m4 = use_prefill_attn and !l.is_local and K.flash_attn_global_m4 != null and @as(u64, kv.context) * @as(u64, kvh) * @as(u64, hd) <= std.math.maxInt(i32);
     const use_split_attn = !use_prefill_attn and !l.is_local and rows <= gpu.max_rows and (qh / kvh) <= 8 and K.flash_attn_split != null and K.flash_attn_reduce != null;
-    if (use_split_attn) {
+    if (use_global_i8) {
+        K.kv_i8_pipes.encodeAttn(enc, K.flash_attn_reduce, s.q_bf16, kv, l.global_idx, s.seq_lens, s.slots, u32_off, s.attn_split_f32, s.attn_out_bf16, s.tree_info, ti_off, .{
+            .rows = rows,
+            .num_heads = qh,
+            .num_kv_heads = kvh,
+            .ring_size = 0,
+            .sliding_window = 0,
+            .kv_slot_stride = kv_slot_stride,
+            .scale = attn_scale,
+        }, is_prefill);
+    } else if (use_split_attn) {
         enc.setPipeline(K.flash_attn_split.?);
         enc.setBuffer(s.q_bf16, 0, 0);
         enc.setBuffer(k_buf, kv_off, 1);

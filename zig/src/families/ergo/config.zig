@@ -3,6 +3,7 @@ const std = @import("std");
 
 pub const QuantFormat = enum { bf16, mxfp4, exl3 };
 pub const DenseQuant = enum { bf16, q8_64, q4_64 };
+pub const KvQuant = enum { bf16, i8 };
 
 pub const Part = struct {
     lo: u32,
@@ -37,6 +38,7 @@ pub const Config = struct {
     eos_token_id: u32 = 1,
     quant: QuantFormat = .bf16,
     dense_quant: DenseQuant = .bf16,
+    kv_quant: KvQuant = .bf16,
     dense_exl3: bool = false,
 
     pub fn isLocalLayer(c: *const Config, li: usize) bool {
@@ -127,7 +129,16 @@ pub const Config = struct {
         if (@import("sys").environment.rawText("TF_ERGO_DENSE_QUANT")) |ov| {
             c.dense_quant = parseDenseQuant(ov) orelse return error.UnsupportedQuantization;
         }
+        if (@import("sys").environment.rawText("TF_ERGO_KV_QUANT")) |ov| {
+            c.kv_quant = parseKvQuant(ov) orelse return error.UnsupportedQuantization;
+        }
         return c;
+    }
+
+    fn parseKvQuant(s: []const u8) ?KvQuant {
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "i8") or std.mem.eql(u8, s, "int8") or std.mem.eql(u8, s, "q8")) return .i8;
+        return null;
     }
 
     fn parseDenseQuant(s: []const u8) ?DenseQuant {

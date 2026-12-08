@@ -16,11 +16,15 @@ pub const KvCache = struct {
     /// Local sliding-window KV: [local_layers][slots][ring_size][local_kv_heads][head_dim] BF16.
     local_k: mtl.Buffer,
     local_v: mtl.Buffer,
-    /// Global NoPE KV: [global_layers][slots][context][local_kv_heads][head_dim] BF16.
+    /// Global NoPE KV: [global_layers][slots][context][local_kv_heads][head_dim] BF16 or INT8.
     global_k: mtl.Buffer,
     global_v: mtl.Buffer,
+    global_k_sc: ?mtl.Buffer = null,
+    global_v_sc: ?mtl.Buffer = null,
     local_layer_stride: usize,
     global_layer_stride: usize,
+    global_sc_layer_stride: usize = 0,
+    global_i8: bool = false,
     ring_size: u32,
     context: u32,
     slots: u32,
@@ -32,9 +36,10 @@ pub const KvCache = struct {
         const ring: u32 = c.local_attention_window + prompt_rows;
         const local_layers = c.localLayerCount();
         const global_layers = c.globalLayerCount();
-        const elem_bytes: usize = 2; // BF16
-        const local_layer_stride = @as(usize, slots) * ring * kvh * c.head_dim * elem_bytes;
-        const global_layer_stride = @as(usize, slots) * context * kvh * c.head_dim * elem_bytes;
+        const global_i8 = c.kv_quant == .i8;
+        const local_layer_stride = @as(usize, slots) * ring * kvh * c.head_dim * 2;
+        const global_layer_stride = @as(usize, slots) * context * kvh * c.head_dim * (if (global_i8) @as(usize, 1) else 2);
+        const global_sc_layer_stride: usize = if (global_i8) @as(usize, slots) * context * kvh * 2 else 0;
         const opts = mtl.ResourceOptions.private;
 
         const lk = try device.buffer(@max(@as(usize, 64), local_layer_stride * local_layers), opts);
@@ -45,14 +50,22 @@ pub const KvCache = struct {
         errdefer gk.deinit();
         const gv = try device.buffer(@max(@as(usize, 64), global_layer_stride * global_layers), opts);
         errdefer gv.deinit();
+        const gks: ?mtl.Buffer = if (global_i8) try device.buffer(@max(@as(usize, 64), global_sc_layer_stride * global_layers), opts) else null;
+        errdefer if (gks) |b| b.deinit();
+        const gvs: ?mtl.Buffer = if (global_i8) try device.buffer(@max(@as(usize, 64), global_sc_layer_stride * global_layers), opts) else null;
+        errdefer if (gvs) |b| b.deinit();
 
         return .{
             .local_k = lk,
             .local_v = lv,
             .global_k = gk,
             .global_v = gv,
+            .global_k_sc = gks,
+            .global_v_sc = gvs,
             .local_layer_stride = local_layer_stride,
             .global_layer_stride = global_layer_stride,
+            .global_sc_layer_stride = global_sc_layer_stride,
+            .global_i8 = global_i8,
             .ring_size = ring,
             .context = context,
             .slots = slots,
@@ -62,7 +75,10 @@ pub const KvCache = struct {
     }
 
     pub fn bytes(kv: *const KvCache) u64 {
-        return kv.local_k.length() + kv.local_v.length() + kv.global_k.length() + kv.global_v.length();
+        var total = kv.local_k.length() + kv.local_v.length() + kv.global_k.length() + kv.global_v.length();
+        if (kv.global_k_sc) |b| total += b.length();
+        if (kv.global_v_sc) |b| total += b.length();
+        return total;
     }
 
     pub fn deinit(kv: *KvCache) void {
@@ -70,6 +86,8 @@ pub const KvCache = struct {
         kv.local_v.deinit();
         kv.global_k.deinit();
         kv.global_v.deinit();
+        if (kv.global_k_sc) |b| b.deinit();
+        if (kv.global_v_sc) |b| b.deinit();
     }
 };
 

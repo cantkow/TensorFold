@@ -247,19 +247,23 @@ pub const Model = struct {
             .path = pbuf,
         }, 2);
         enc.dispatchGroups(.{ .width = m.c.localLayerCount() }, .{ .width = 256 });
-        enc.setBuffer(m.kv.global_k, 0, 0);
-        enc.setBuffer(m.kv.global_v, 0, 1);
-        enc.setValue(kn.KvCompactArgs{
-            .slot = slot,
-            .base = base,
-            .kept = kept,
-            .ring_size = 0,
-            .kv_slot_stride = m.kv.context,
-            .row_b4 = row_b4,
-            .layer_stride_b4 = @intCast(m.kv.global_layer_stride / 8),
-            .path = pbuf,
-        }, 2);
-        enc.dispatchGroups(.{ .width = m.c.globalLayerCount() }, .{ .width = 256 });
+        if (m.kv.global_i8) {
+            m.K.kv_i8_pipes.encodeCompact(enc, &m.kv, m.c.globalLayerCount(), slot, base, kept, pbuf);
+        } else {
+            enc.setBuffer(m.kv.global_k, 0, 0);
+            enc.setBuffer(m.kv.global_v, 0, 1);
+            enc.setValue(kn.KvCompactArgs{
+                .slot = slot,
+                .base = base,
+                .kept = kept,
+                .ring_size = 0,
+                .kv_slot_stride = m.kv.context,
+                .row_b4 = row_b4,
+                .layer_stride_b4 = @intCast(m.kv.global_layer_stride / 8),
+                .path = pbuf,
+            }, 2);
+            enc.dispatchGroups(.{ .width = m.c.globalLayerCount() }, .{ .width = 256 });
+        }
         enc.end();
         cb.commitBare();
     }

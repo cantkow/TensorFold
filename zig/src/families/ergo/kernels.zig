@@ -5,6 +5,7 @@ const sources = @import("kernel_sources");
 const exl3 = @import("../../core/exl3_projection.zig");
 const pr = @import("../../core/pair.zig");
 const exl3_dense = @import("exl3_dense.zig");
+const kv_i8 = @import("kv_i8.zig");
 const q4 = @import("q4.zig");
 const q8 = @import("q8.zig");
 const wt = @import("weights.zig");
@@ -138,6 +139,7 @@ pub const Kernels = struct {
     q4_gemm_m4: ?mtl.Pipeline,
     gpu_hold: mtl.Pipeline,
     kv_compact: mtl.Pipeline,
+    kv_i8_pipes: kv_i8.Pipelines,
     exl3_pipes: exl3.Pipelines,
 
     pub fn load(device: mtl.Device) !Kernels {
@@ -241,6 +243,8 @@ pub const Kernels = struct {
         const kv_compact = try mtl.Pipeline.init(device, moe_lib, "ergo_kv_compact", false);
         errdefer kv_compact.deinit();
 
+        var kv_i8_pipes = try kv_i8.Pipelines.load(device);
+        errdefer kv_i8_pipes.deinit();
         var exl3_pipes = try exl3.Pipelines.load(device);
         errdefer exl3_pipes.deinit();
 
@@ -290,6 +294,7 @@ pub const Kernels = struct {
             .q4_gemm_m4 = q4_gemm_m4,
             .gpu_hold = gpu_hold,
             .kv_compact = kv_compact,
+            .kv_i8_pipes = kv_i8_pipes,
             .exl3_pipes = exl3_pipes,
         };
     }
@@ -313,6 +318,7 @@ pub const Kernels = struct {
         for (&k.exl3_fast) |*s| s.deinit();
         k.exl3_dense_fast.deinit();
         if (k.fast_lib) |lib| lib.deinit();
+        k.kv_i8_pipes.deinit();
         k.exl3_pipes.deinit();
     }
 

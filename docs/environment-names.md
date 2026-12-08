@@ -522,6 +522,7 @@ reports the setting's own value, does not count as logging.
 | `TF_DSV41_WIN_PROF` | tool, test | logs |
 | `TF_DSV41_X3LD_EPI` | tool, test | other |
 | `TF_ERGO_DENSE_QUANT` | release, tool, test | other |
+| `TF_ERGO_KV_QUANT` | release, tool, test | other |
 | `TF_EXL3_DISP` | release, tool, test | logs |
 | `TF_EXL3_PDL` | release, tool, test | other |
 | `TF_EXPERIMENTAL` | tool, test | other |
