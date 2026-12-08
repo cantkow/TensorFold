@@ -560,7 +560,9 @@ pub const Kernels = struct {
         next_w: mtl.Buffer,
         next_w_off: usize,
         residual: mtl.Buffer,
+        res_off: usize,
         next_in: mtl.Buffer,
+        next_in_off: usize,
         rows: u32,
         hidden: u32,
         has_shared: bool,
@@ -575,8 +577,8 @@ pub const Kernels = struct {
         e.setBuffer(post_w, post_w_off, 3);
         e.setBuffer(res_scale, res_scale_off, 4);
         e.setBuffer(next_w, next_w_off, 5);
-        e.setBuffer(residual, 0, 6);
-        e.setBuffer(next_in, 0, 7);
+        e.setBuffer(residual, res_off, 6);
+        e.setBuffer(next_in, next_in_off, 7);
         e.setValue(ResidualArgs{
             .rows = rows,
             .hidden = hidden,

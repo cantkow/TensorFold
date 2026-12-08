@@ -24,11 +24,50 @@ pub fn encode(
     pair: ?*pr.Pair,
     world: u32,
     rank: u32,
+    row_off: u32,
     rows: u32,
     is_prefill: bool,
 ) !void {
     var enc = enc_ptr.*;
     defer enc_ptr.* = enc;
+    const attn_bytes = encodeAttn(enc, K, c, l, kv, s, pair, world, rank, row_off, rows, is_prefill);
+    if (pair) |p| {
+        enc.end();
+        const ex = p.asyncExchange(queue, cb_ptr, attn_bytes);
+        enc = cb_ptr.compute(if (l.is_moe) .concurrent else .serial);
+        encodeAttnRes(enc, K, c, l, ex, s, row_off, rows, is_prefill);
+    } else {
+        encodeAttnRes(enc, K, c, l, null, s, row_off, rows, is_prefill);
+    }
+    enc.barrier();
+
+    const ffn_bytes = try encodeFfn(enc, K, c, l, s, pair, world, rank, row_off, rows, is_prefill);
+    if (pair) |p| {
+        enc.end();
+        const ex = p.asyncExchange(queue, cb_ptr, ffn_bytes);
+        enc = cb_ptr.compute(.serial);
+        encodeFfnRes(enc, K, c, l, ex, next_norm_buf, next_norm_off, has_next_norm, s, row_off, rows, is_prefill);
+    } else {
+        encodeFfnRes(enc, K, c, l, null, next_norm_buf, next_norm_off, has_next_norm, s, row_off, rows, is_prefill);
+    }
+    enc.barrier();
+}
+
+/// Encode attention (wqkv -> QK-norm/RoPE -> Flash GQA -> wo -> RDMA pack) for `[row_off .. row_off+rows)`.
+pub fn encodeAttn(
+    enc: mtl.ComputeEncoder,
+    K: *const kn.Kernels,
+    c: *const cfg.Config,
+    l: *const wt.LayerWeights,
+    kv: *const gpu.KvCache,
+    s: *const gpu.Scratch,
+    pair: ?*pr.Pair,
+    world: u32,
+    rank: u32,
+    row_off: u32,
+    rows: u32,
+    is_prefill: bool,
+) usize {
     const H: u32 = c.hidden_size;
     const hd: u32 = c.head_dim;
     const qh: u32 = c.qHeads(world, rank).len();
@@ -36,9 +75,12 @@ pub fn encode(
     const qkv_stride: u32 = (qh + 2 * kvh) * hd;
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const qk_scale: f32 = if (l.is_local) 0.0 else ref.qkScale(c.global_attention_scale);
+    const norm_off: usize = @as(usize, row_off) * H * 2;
+    const u32_off: usize = @as(usize, row_off) * 4;
+    const cs_off: usize = @as(usize, row_off) * (hd / 2) * 8;
+    const ti_off: usize = @as(usize, row_off) * 16;
 
-    // 1. Attention: wqkv -> QK-norm + RoPE/NoPE -> Flash GQA -> wo (TP=2 row-sharded -> FP32 partial)
-    K.denseLinearMode(enc, s.normed_bf16, 0, l.wqkv, s.qkv_bf16, 0, rows, H, qkv_stride, false, is_prefill);
+    K.denseLinearMode(enc, s.normed_bf16, norm_off, l.wqkv, s.qkv_bf16, 0, rows, H, qkv_stride, false, is_prefill);
     enc.barrier();
 
     const k_buf = if (l.is_local) kv.local_k else kv.global_k;
@@ -51,9 +93,9 @@ pub fn encode(
     enc.setBuffer(s.qkv_bf16, 0, 0);
     enc.setBuffer(l.norms_buf, l.q_norm_off, 1);
     enc.setBuffer(l.norms_buf, l.k_norm_off, 2);
-    enc.setBuffer(s.cos_sin, 0, 3);
-    enc.setBuffer(s.positions, 0, 4);
-    enc.setBuffer(s.slots, 0, 5);
+    enc.setBuffer(s.cos_sin, cs_off, 3);
+    enc.setBuffer(s.positions, u32_off, 4);
+    enc.setBuffer(s.slots, u32_off, 5);
     enc.setBuffer(s.q_bf16, 0, 6);
     enc.setBuffer(k_buf, kv_off, 7);
     enc.setBuffer(v_buf, kv_off, 8);
@@ -89,11 +131,11 @@ pub fn encode(
         enc.setBuffer(s.q_bf16, 0, 0);
         enc.setBuffer(k_buf, kv_off, 1);
         enc.setBuffer(v_buf, kv_off, 2);
-        enc.setBuffer(s.seq_lens, 0, 3);
-        enc.setBuffer(s.slots, 0, 4);
+        enc.setBuffer(s.seq_lens, u32_off, 3);
+        enc.setBuffer(s.slots, u32_off, 4);
         enc.setBuffer(s.attn_split_f32, 0, 5);
         enc.setValue(attn_args, 6);
-        enc.setBuffer(s.tree_info, 0, 7);
+        enc.setBuffer(s.tree_info, ti_off, 7);
         enc.dispatchGroups(.{ .width = kvh, .height = (rows + 3) / 4, .depth = gpu.attn_splits }, .{ .width = 256 });
         enc.barrier();
         enc.setPipeline(K.flash_attn_reduce.?);
@@ -106,56 +148,57 @@ pub fn encode(
         enc.setBuffer(s.q_bf16, 0, 0);
         enc.setBuffer(k_buf, kv_off, 1);
         enc.setBuffer(v_buf, kv_off, 2);
-        enc.setBuffer(s.seq_lens, 0, 3);
-        enc.setBuffer(s.slots, 0, 4);
+        enc.setBuffer(s.seq_lens, u32_off, 3);
+        enc.setBuffer(s.slots, u32_off, 4);
         enc.setBuffer(s.attn_out_bf16, 0, 5);
         enc.setValue(attn_args, 6);
-        if (!use_prefill_attn) enc.setBuffer(s.tree_info, 0, 7);
+        if (!use_prefill_attn) enc.setBuffer(s.tree_info, ti_off, 7);
         enc.dispatchGroups(.{ .width = qh, .height = if (use_prefill_attn) (rows + 31) / 32 else rows }, .{ .width = 128 });
     }
     enc.barrier();
 
-    // 2. Output projection wo -> s.delta_f32 (+ INT8/INT16 pack on 2-Mac) + Spherical Residual Boundary 1 -> ffn_norm
-    const use_i8 = is_prefill;
-    const row_bytes = if (use_i8) kn.packedRowBytesI8(H) else kn.packedRowBytes(H);
+    const row_bytes = if (is_prefill) kn.packedRowBytesI8(H) else kn.packedRowBytes(H);
     K.denseLinearMode(enc, s.attn_out_bf16, 0, l.wo, s.delta_f32, 0, rows, qh * hd, H, true, is_prefill);
     enc.barrier();
-
     if (pair) |p| {
         const dst = p.part();
-        K.packMode(enc, s.delta_f32, 0, dst.buf, dst.off, rows, H, use_i8);
-        enc.end();
-        const ex = p.asyncExchange(queue, cb_ptr, @as(usize, rows) * row_bytes);
-        enc = cb_ptr.compute(if (l.is_moe) .concurrent else .serial);
-        K.residualPair(
-            enc,
-            ex,
-            l.norms_buf,
-            l.post_attn_norm_off,
-            l.norms_buf,
-            l.post_attn_norm_off,
-            l.norms_buf,
-            l.post_attn_scale_off,
-            l.norms_buf,
-            l.ffn_norm_off,
-            s.res_f32,
-            s.normed_bf16,
-            rows,
-            H,
-            false,
-            true,
-            c.rms_norm_eps,
-            use_i8,
-        );
-    } else {
-        encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_scale_off, l.norms_buf, l.ffn_norm_off, s.res_f32, s.normed_bf16, rows, H, false, true, c.rms_norm_eps);
+        K.packMode(enc, s.delta_f32, 0, dst.buf, dst.off, rows, H, is_prefill);
     }
-    enc.barrier();
+    return @as(usize, rows) * row_bytes;
+}
 
-    // 3. Feed-Forward: L0 Dense ReLU^2 (TP=2) or L1..L63 MoE (EP=2) + Shared Expert (TP=2)
+/// Encode attention spherical residual boundary + pre-FFN RMSNorm for slice `[row_off .. row_off+rows)`.
+pub fn encodeAttnRes(enc: mtl.ComputeEncoder, K: *const kn.Kernels, c: *const cfg.Config, l: *const wt.LayerWeights, ex: ?pr.Pair.Exchange, s: *const gpu.Scratch, row_off: u32, rows: u32, is_prefill: bool) void {
+    const H: u32 = c.hidden_size;
+    const res_off: usize = @as(usize, row_off) * H * 4;
+    const norm_off: usize = @as(usize, row_off) * H * 2;
+    if (ex) |e| {
+        K.residualPair(enc, e, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_scale_off, l.norms_buf, l.ffn_norm_off, s.res_f32, res_off, s.normed_bf16, norm_off, rows, H, false, true, c.rms_norm_eps, is_prefill);
+    } else {
+        encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_scale_off, l.norms_buf, l.ffn_norm_off, s.res_f32, res_off, s.normed_bf16, norm_off, rows, H, false, true, c.rms_norm_eps);
+    }
+}
+
+/// Encode FFN (L0 dense ReLU^2 or L1..L63 MoE + shared -> RDMA pack) for `[row_off .. row_off+rows)`.
+pub fn encodeFfn(
+    enc: mtl.ComputeEncoder,
+    K: *const kn.Kernels,
+    c: *const cfg.Config,
+    l: *const wt.LayerWeights,
+    s: *const gpu.Scratch,
+    pair: ?*pr.Pair,
+    world: u32,
+    rank: u32,
+    row_off: u32,
+    rows: u32,
+    is_prefill: bool,
+) !usize {
+    const H: u32 = c.hidden_size;
+    const norm_off: usize = @as(usize, row_off) * H * 2;
+    const row_bytes = if (is_prefill) kn.packedRowBytesI8(H) else kn.packedRowBytes(H);
     if (!l.is_moe) {
         const dense_w = c.denseCols(world, rank).len();
-        K.denseLinearMode(enc, s.normed_bf16, 0, l.ffn_up, s.dense_act_bf16, 0, rows, H, dense_w, false, is_prefill);
+        K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, rows, H, dense_w, false, is_prefill);
         enc.barrier();
         const cnt: u32 = rows * dense_w;
         enc.setPipeline(K.relu2);
@@ -164,29 +207,19 @@ pub fn encode(
         enc.setValue(cnt, 2);
         enc.dispatchThreads(.{ .width = cnt }, .{ .width = 256 });
         enc.barrier();
-
         K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.delta_f32, 0, rows, dense_w, H, true, is_prefill);
         enc.barrier();
-
         if (pair) |p| {
             const dst = p.part();
-            K.packMode(enc, s.delta_f32, 0, dst.buf, dst.off, rows, H, use_i8);
-            enc.end();
-            const ex = p.asyncExchange(queue, cb_ptr, @as(usize, rows) * row_bytes);
-            enc = cb_ptr.compute(.serial);
-            K.residualPair(enc, ex, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, false, has_next_norm, c.rms_norm_eps, use_i8);
-        } else {
-            encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, false, has_next_norm, c.rms_norm_eps);
+            K.packMode(enc, s.delta_f32, 0, dst.buf, dst.off, rows, H, is_prefill);
         }
-        enc.barrier();
-        return;
+        return @as(usize, rows) * row_bytes;
     }
 
-    // 3a. Router (replicated: identical top-8 IDs/weights + fused local EP IDs)
     const ep = c.expertRange(world, rank);
     const sh_w = c.sharedCols(world, rank).len();
     const sh_cnt: u32 = rows * sh_w;
-    K.bf16LinearMode(enc, s.normed_bf16, 0, l.norms_buf, l.gate_t_off, s.router_logits, 0, rows, H, c.num_experts, true, is_prefill);
+    K.bf16LinearMode(enc, s.normed_bf16, norm_off, l.norms_buf, l.gate_t_off, s.router_logits, 0, rows, H, c.num_experts, true, is_prefill);
     enc.barrier();
     enc.setPipeline(K.router);
     enc.setBuffer(s.router_logits, 0, 0);
@@ -194,27 +227,18 @@ pub fn encode(
     enc.setBuffer(s.router_ids, 0, 2);
     enc.setBuffer(s.router_w, 0, 3);
     enc.setBuffer(s.router_local_ids, 0, 4);
-    enc.setValue(kn.RouterArgs{
-        .rows = rows,
-        .hidden = H,
-        .n_experts = c.num_experts,
-        .top_k = c.num_experts_per_tok,
-        .routed_scale = c.moe_routed_scaling_factor,
-        .e_lo = ep.lo,
-        .e_hi = ep.hi,
-    }, 5);
+    enc.setValue(kn.RouterArgs{ .rows = rows, .hidden = H, .n_experts = c.num_experts, .top_k = c.num_experts_per_tok, .routed_scale = c.moe_routed_scaling_factor, .e_lo = ep.lo, .e_hi = ep.hi }, 5);
     enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
     enc.barrier();
 
-    // 3b+3c. Routed Experts (EP=2) overlapped with Shared Expert (TP=2) on .concurrent encoder
     const inter: u32 = c.moe_intermediate_size;
     const moe_dst_buf = if (pair) |p| p.part().buf else s.delta_f32;
     const moe_dst_off = if (pair) |p| p.part().off else 0;
-    const pack_i16: u32 = if (pair == null) 0 else if (use_i8) 2 else 1;
+    const pack_i16: u32 = if (pair == null) 0 else if (is_prefill) 2 else 1;
     switch (l.routed) {
         .exl3 => |*xm| {
             xm.useResources(enc);
-            const dn_sums_off = try encodeExl3Pair(K, enc, l, xm, c, s, rows, sh_w, sh_cnt, is_prefill);
+            const dn_sums_off = try encodeExl3Pair(K, enc, l, xm, c, s, norm_off, rows, sh_w, sh_cnt, is_prefill);
             const dn_exp = xm.downExperts(c);
             enc.setPipeline(K.exl3_combine);
             enc.setBuffer(s.exl3_scratch, dn_sums_off, 0);
@@ -225,13 +249,13 @@ pub fn encode(
             enc.setBuffer(moe_dst_buf, moe_dst_off, 5);
             enc.setValue(kn.CombineArgs{ .rows = rows, .hidden = H, .top_k = c.num_experts_per_tok, .e_lo = ep.lo, .e_hi = ep.hi, .pack_i16 = pack_i16, .eps = c.rms_norm_eps }, 6);
             enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 1024 });
-            if (pair) |p| K.packMode(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H, use_i8);
+            if (pair) |p| K.packMode(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H, is_prefill);
             enc.barrier();
         },
         .mxfp4 => |*mm| {
-            K.denseLinearMode(enc, s.normed_bf16, 0, l.ffn_up, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
+            K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
             enc.setPipeline(K.mxfp4_routed);
-            enc.setBuffer(s.normed_bf16, 0, 0);
+            enc.setBuffer(s.normed_bf16, norm_off, 0);
             enc.setBuffer(mm.up_blocks, 0, 1);
             enc.setBuffer(mm.up_scales, 0, 2);
             enc.setBuffer(s.router_ids, 0, 3);
@@ -266,22 +290,25 @@ pub fn encode(
             enc.setBuffer(moe_dst_buf, moe_dst_off, 4);
             enc.setValue(kn.CombineArgs{ .rows = rows, .hidden = H, .top_k = c.num_experts_per_tok, .e_lo = ep.lo, .e_hi = ep.hi, .pack_i16 = pack_i16, .eps = c.rms_norm_eps }, 5);
             enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 1024 });
-            if (pair) |p| K.packMode(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H, use_i8);
+            if (pair) |p| K.packMode(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H, is_prefill);
             enc.barrier();
         },
         .none => return error.MissingRoutedWeights,
     }
+    return 2 * @as(usize, rows) * row_bytes;
+}
 
-    // 3d. Batched RDMA exchange of [routed, shared] + Spherical Residual Boundary 2
-    if (pair) |p| {
-        enc.end();
-        const ex = p.asyncExchange(queue, cb_ptr, 2 * @as(usize, rows) * row_bytes);
-        enc = cb_ptr.compute(.serial);
-        K.residualPair(enc, ex, l.norms_buf, l.shared_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, true, has_next_norm, c.rms_norm_eps, use_i8);
+/// Encode FFN/MoE spherical residual boundary + next-layer RMSNorm for slice `[row_off .. row_off+rows)`.
+pub fn encodeFfnRes(enc: mtl.ComputeEncoder, K: *const kn.Kernels, c: *const cfg.Config, l: *const wt.LayerWeights, ex: ?pr.Pair.Exchange, next_norm_buf: mtl.Buffer, next_norm_off: usize, has_next_norm: bool, s: *const gpu.Scratch, row_off: u32, rows: u32, is_prefill: bool) void {
+    const H: u32 = c.hidden_size;
+    const res_off: usize = @as(usize, row_off) * H * 4;
+    const norm_off: usize = @as(usize, row_off) * H * 2;
+    const sh_off = if (l.is_moe) l.shared_norm_off else l.post_ffn_norm_off;
+    if (ex) |e| {
+        K.residualPair(enc, e, l.norms_buf, sh_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, res_off, s.normed_bf16, norm_off, rows, H, l.is_moe, has_next_norm, c.rms_norm_eps, is_prefill);
     } else {
-        encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, l.shared_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, true, has_next_norm, c.rms_norm_eps);
+        encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, sh_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, res_off, s.normed_bf16, norm_off, rows, H, l.is_moe, has_next_norm, c.rms_norm_eps);
     }
-    enc.barrier();
 }
 
 fn encodeResidualSingle(
@@ -298,7 +325,9 @@ fn encodeResidualSingle(
     next_w: mtl.Buffer,
     next_w_off: usize,
     residual: mtl.Buffer,
+    res_off: usize,
     next_in: mtl.Buffer,
+    next_in_off: usize,
     rows: u32,
     hidden: u32,
     has_shared: bool,
@@ -312,8 +341,8 @@ fn encodeResidualSingle(
     enc.setBuffer(post_w, post_w_off, 3);
     enc.setBuffer(res_scale, res_scale_off, 4);
     enc.setBuffer(next_w, next_w_off, 5);
-    enc.setBuffer(residual, 0, 6);
-    enc.setBuffer(next_in, 0, 7);
+    enc.setBuffer(residual, res_off, 6);
+    enc.setBuffer(next_in, next_in_off, 7);
     enc.setValue(kn.ResidualArgs{
         .rows = rows,
         .hidden = hidden,
@@ -333,6 +362,7 @@ fn encodeExl3Pair(
     xm: *const wt.Exl3Moe,
     c: *const cfg.Config,
     s: *const gpu.Scratch,
+    norm_off: usize,
     rows: u32,
     sh_w: u32,
     sh_cnt: u32,
@@ -355,7 +385,7 @@ fn encodeExl3Pair(
     enc.setBuffer(s.moe_group, 0, 1);
     enc.setValue(kn.Exl3GroupArgs{ .pairs = pairs, .local_count = xm.local_count, .up_n = inter, .dn_n = H }, 2);
     enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
-    try exl3.encodeRotateIndexed(&K.exl3_pipes, enc, up_exp, .{ .buffer = s.normed_bf16 }, .{ .buffer = s.router_local_ids }, sc, pairs, c.num_experts_per_tok, H);
+    try exl3.encodeRotateIndexed(&K.exl3_pipes, enc, up_exp, .{ .buffer = s.normed_bf16, .offset = norm_off }, .{ .buffer = s.router_local_ids }, sc, pairs, c.num_experts_per_tok, H);
     enc.barrier();
 
     // Overlap routed up_proj with shared expert ffn_up (fills GPU cores at small batch widths).
@@ -367,7 +397,7 @@ fn encodeExl3Pair(
     enc.setBuffer(s.exl3_scratch, up_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = H, .n = inter }, 4);
     enc.dispatchIndirect(s.moe_group, up_ind_off, .{ .width = sel_up.tg });
-    K.denseLinearMode(enc, s.normed_bf16, 0, l.ffn_up, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
+    K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
     enc.barrier();
 
     if (inter <= H) {

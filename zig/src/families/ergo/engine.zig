@@ -74,9 +74,9 @@ pub const Engine = struct {
         const device = try mtl.Device.init();
         errdefer device.deinit();
 
-        // Paired mode exchanges [2, prompt_rows] Block-128 INT16 partials or [max_rows, vlen] FP32 logits via events.
+        // Paired mode uses a 4-slot ring for race-free A/B ping-pong INT8 prefill and INT16 decode exchanges.
         const pair: ?*pr.Pair = if (speed_up) |sp| blk: {
-            const p = try pr.Pair.init(gpa, io, device, sp, 2 * @as(usize, gpu.prompt_rows) * kn.packedRowBytes(8192));
+            const p = try pr.Pair.initSlots(gpa, io, device, sp, 2 * @as(usize, gpu.work_rows) * kn.packedRowBytesI8(8192), 4);
             errdefer {
                 p.deinit();
                 gpa.destroy(p);
@@ -161,9 +161,9 @@ pub const Engine = struct {
         return .{
             .ctx = d,
             .encode = struct {
-                fn call(ctx: *const anyopaque, enc: mtl.ComputeEncoder, li: usize, res_f32: mtl.Buffer, taps_bf16: mtl.Buffer, rows: u32) void {
+                fn call(ctx: *const anyopaque, enc: mtl.ComputeEncoder, li: usize, res_f32: mtl.Buffer, res_off: usize, taps_bf16: mtl.Buffer, taps_off: usize, rows: u32) void {
                     const dr: *const dsp.Drafter = @ptrCast(@alignCast(ctx));
-                    dr.encodeTap(enc, li, res_f32, taps_bf16, rows);
+                    dr.encodeTap(enc, li, res_f32, res_off, taps_bf16, taps_off, rows);
                 }
             }.call,
         };

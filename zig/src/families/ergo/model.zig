@@ -13,7 +13,7 @@ const wt = @import("weights.zig");
 
 pub const TapHook = struct {
     ctx: *const anyopaque,
-    encode: *const fn (*const anyopaque, mtl.ComputeEncoder, usize, mtl.Buffer, mtl.Buffer, u32) void,
+    encode: *const fn (*const anyopaque, mtl.ComputeEncoder, usize, mtl.Buffer, usize, mtl.Buffer, usize, u32) void,
 };
 
 /// On-demand 9ms single-simdgroup zero-DRAM GPU clock-hold thread for 2-Mac RDMA seams (0% GPU when idle).
@@ -319,22 +319,42 @@ pub const Model = struct {
         enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
         enc.barrier();
 
-        // 2. All 64 layers (async pipelined MTL4 CBs on 2-Mac pair; 8-layer CBs on single-Mac).
-        const cb_stride: usize = 8;
-        for (0..m.layers.len) |li| {
-            const has_next = (li + 1 < m.layers.len) or want_logits;
-            const next_buf = if (li + 1 < m.layers.len) m.layers[li + 1].norms_buf else m.vocab.final_norm;
-            const next_off = if (li + 1 < m.layers.len) m.layers[li + 1].attn_norm_off else 0;
-            try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rows, contiguous_prefill);
-            if (taps) |th| {
-                th.encode(th.ctx, enc, li, m.scratch.res_f32, m.scratch.taps_bf16, rows);
-                enc.barrier();
-            }
-            if (m.pair == null and (li + 1) % cb_stride == 0 and li + 1 < m.layers.len) {
-                enc.end();
-                cb.commit();
-                cb = m.queue.commandBuffer();
-                enc = cb.compute(.serial);
+        // 2. All 64 layers: A/B micro-batch ping-pong hides 2-Mac TB5 RDMA behind GPU compute on prefill >= 512 rows.
+        if (m.pair != null and contiguous_prefill and rows >= 512) {
+            try m.encodePingPong(&cb, &enc, rows, want_logits, all_row_logits, taps);
+        } else {
+            const cb_stride: usize = 8;
+            for (0..m.layers.len) |li| {
+                const has_next = (li + 1 < m.layers.len) or want_logits;
+                const next_buf = if (li + 1 < m.layers.len) m.layers[li + 1].norms_buf else m.vocab.final_norm;
+                const next_off = if (li + 1 < m.layers.len) m.layers[li + 1].attn_norm_off else 0;
+                if (rows <= gpu.work_rows) {
+                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rows, contiguous_prefill);
+                    if (taps) |th| {
+                        th.encode(th.ctx, enc, li, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rows);
+                        enc.barrier();
+                    }
+                } else {
+                    const rA: u32 = rows / 2;
+                    const rB: u32 = rows - rA;
+                    const H: usize = m.c.hidden_size;
+                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rA, contiguous_prefill);
+                    if (taps) |th| {
+                        th.encode(th.ctx, enc, li, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rA);
+                        enc.barrier();
+                    }
+                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rA, rB, contiguous_prefill);
+                    if (taps) |th| {
+                        th.encode(th.ctx, enc, li, m.scratch.res_f32, @as(usize, rA) * H * 4, m.scratch.taps_bf16, @as(usize, rA) * gpu.dspark_taps.len * H * 2, rB);
+                        enc.barrier();
+                    }
+                }
+                if (m.pair == null and (li + 1) % cb_stride == 0 and li + 1 < m.layers.len) {
+                    enc.end();
+                    cb.commit();
+                    cb = m.queue.commandBuffer();
+                    enc = cb.compute(.serial);
+                }
             }
         }
 
@@ -398,5 +418,94 @@ pub const Model = struct {
         if (want_logits and !gather_logits) if (picks_out) |dst| {
             @memcpy(dst[0..logit_rows], m.scratch.picks_u32.slice(u32, logit_rows));
         };
+    }
+
+    /// Two-half A/B micro-batch ping-pong across all 64 layers: hides TB5 RDMA exchanges behind opposite-half GPU work.
+    fn encodePingPong(m: *Model, cb_ptr: *mtl.CommandBuffer, enc_ptr: *mtl.ComputeEncoder, rows: u32, want_logits: bool, all_row_logits: bool, taps: ?TapHook) !void {
+        const p = m.pair.?;
+        const rA: u32 = rows / 2;
+        const rB: u32 = rows - rA;
+        const H: usize = m.c.hidden_size;
+        const b_res_off: usize = @as(usize, rA) * H * 4;
+        const b_taps_off: usize = @as(usize, rA) * gpu.dspark_taps.len * H * 2;
+        var cb = cb_ptr.*;
+        var enc = enc_ptr.*;
+        defer {
+            cb_ptr.* = cb;
+            enc_ptr.* = enc;
+        }
+        var prev_am: ?pr.Pair.Exchange = null;
+        var prev_bm: ?pr.Pair.Exchange = null;
+        for (0..m.layers.len) |li| {
+            // Phase 1: finish prev-layer A FFN residual (if li > 0), then run layer li A attention and post RDMA.
+            if (li > 0) {
+                p.waitLanded(cb, prev_am.?);
+                enc = cb.compute(.serial);
+                ly.encodeFfnRes(enc, &m.K, &m.c, &m.layers[li - 1], prev_am.?, m.layers[li].norms_buf, m.layers[li].attn_norm_off, true, &m.scratch, 0, rA, true);
+                if (taps) |th| {
+                    enc.barrier();
+                    th.encode(th.ctx, enc, li - 1, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rA);
+                }
+                enc.barrier();
+            }
+            const b_aa = ly.encodeAttn(enc, &m.K, &m.c, &m.layers[li], &m.kv, &m.scratch, p, m.world, m.rank, 0, rA, true);
+            enc.end();
+            const ex_aa = p.postExchange(m.queue, &cb, b_aa);
+
+            // Phase 2: while A attn transfers, finish prev-layer B FFN residual (if li > 0), run B attn, post RDMA.
+            if (li > 0) p.waitLanded(cb, prev_bm.?);
+            enc = cb.compute(.serial);
+            if (li > 0) {
+                ly.encodeFfnRes(enc, &m.K, &m.c, &m.layers[li - 1], prev_bm.?, m.layers[li].norms_buf, m.layers[li].attn_norm_off, true, &m.scratch, rA, rB, true);
+                if (taps) |th| {
+                    enc.barrier();
+                    th.encode(th.ctx, enc, li - 1, m.scratch.res_f32, b_res_off, m.scratch.taps_bf16, b_taps_off, rB);
+                }
+                enc.barrier();
+            }
+            const b_ba = ly.encodeAttn(enc, &m.K, &m.c, &m.layers[li], &m.kv, &m.scratch, p, m.world, m.rank, rA, rB, true);
+            enc.end();
+            const ex_ba = p.postExchange(m.queue, &cb, b_ba);
+
+            // Phase 3: while B attn transfers, finish A attn residual, run A FFN/MoE, and post RDMA.
+            p.waitLanded(cb, ex_aa);
+            enc = cb.compute(if (m.layers[li].is_moe) .concurrent else .serial);
+            ly.encodeAttnRes(enc, &m.K, &m.c, &m.layers[li], ex_aa, &m.scratch, 0, rA, true);
+            enc.barrier();
+            const b_am = try ly.encodeFfn(enc, &m.K, &m.c, &m.layers[li], &m.scratch, p, m.world, m.rank, 0, rA, true);
+            enc.end();
+            prev_am = p.postExchange(m.queue, &cb, b_am);
+
+            // Phase 4: while A FFN/MoE transfers, finish B attn residual, run B FFN/MoE, and post RDMA.
+            p.waitLanded(cb, ex_ba);
+            enc = cb.compute(if (m.layers[li].is_moe) .concurrent else .serial);
+            ly.encodeAttnRes(enc, &m.K, &m.c, &m.layers[li], ex_ba, &m.scratch, rA, rB, true);
+            enc.barrier();
+            const b_bm = try ly.encodeFfn(enc, &m.K, &m.c, &m.layers[li], &m.scratch, p, m.world, m.rank, rA, rB, true);
+            enc.end();
+            prev_bm = p.postExchange(m.queue, &cb, b_bm);
+        }
+
+        // Drain last layer's A and B FFN residuals + optional final RMSNorm and DSpark taps.
+        const last = m.layers.len - 1;
+        p.waitLanded(cb, prev_am.?);
+        enc = cb.compute(.serial);
+        ly.encodeFfnRes(enc, &m.K, &m.c, &m.layers[last], prev_am.?, m.vocab.final_norm, 0, want_logits and all_row_logits, &m.scratch, 0, rA, true);
+        if (taps) |th| {
+            enc.barrier();
+            th.encode(th.ctx, enc, last, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rA);
+        }
+        enc.end();
+        cb.commitBare();
+        cb = m.queue.commandBuffer();
+
+        p.waitLanded(cb, prev_bm.?);
+        enc = cb.compute(.serial);
+        ly.encodeFfnRes(enc, &m.K, &m.c, &m.layers[last], prev_bm.?, m.vocab.final_norm, 0, want_logits, &m.scratch, rA, rB, true);
+        if (taps) |th| {
+            enc.barrier();
+            th.encode(th.ctx, enc, last, m.scratch.res_f32, b_res_off, m.scratch.taps_bf16, b_taps_off, rB);
+        }
+        enc.barrier();
     }
 };

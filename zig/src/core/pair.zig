@@ -19,18 +19,19 @@ pub const command_words = 262144 + 64;
 const CMD_BYTES = pages(8 + 4 * command_words);
 const JOBS = 4096;
 
-/// The window on both Macs: parts in and out by parity (a page before each out), commands in and out, flags, GPU words.
+/// The window on both Macs: parts in and out by slot ring (page before each out), commands, flags, GPU words.
 const Layout = struct {
     slot: usize,
+    slots: usize = 2,
 
     fn recv(l: Layout, x: u64) usize {
-        return @as(usize, @intCast(x % 2)) * l.slot;
+        return @as(usize, @intCast(x % l.slots)) * l.slot;
     }
     fn send(l: Layout, x: u64) usize {
-        return 2 * l.slot + @as(usize, @intCast(x % 2)) * (PAGE + l.slot) + PAGE;
+        return l.slots * l.slot + @as(usize, @intCast(x % l.slots)) * (PAGE + l.slot) + PAGE;
     }
     fn cmdIn(l: Layout) usize {
-        return 4 * l.slot + 2 * PAGE;
+        return 2 * l.slots * l.slot + l.slots * PAGE;
     }
     fn cmdOut(l: Layout) usize {
         return l.cmdIn() + CMD_BYTES + PAGE;
@@ -117,7 +118,12 @@ pub const Pair = struct {
 
     /// Connect to the peer named in `settings_path` (speed-up mode's file), exchanges up to `bytes`, and start sending.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, settings_path: []const u8, bytes: usize) !*Pair {
-        const l: Layout = .{ .slot = pages(bytes) };
+        return initSlots(gpa, io, device, settings_path, bytes, 2);
+    }
+
+    /// Connect with a custom `slots`-deep ring (`>= 4` makes A/B micro-batch ping-pong RDMA overlap race-free).
+    pub fn initSlots(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, settings_path: []const u8, bytes: usize, slots: usize) !*Pair {
+        const l: Layout = .{ .slot = pages(bytes), .slots = @max(slots, 2) };
         const text = try std.Io.Dir.cwd().readFileAlloc(io, settings_path, gpa, .limited(1 << 20));
         const s = try settings.read(gpa, text);
         if (s.rank > 1 or s.links.len != 1) return error.PairTwoRanksOneLink;
@@ -195,6 +201,7 @@ pub const Pair = struct {
     /// Buffer offsets for a custom GPU-fused RDMA exchange (such as Ergo's spherical residual).
     pub const Exchange = struct {
         x: u32,
+        x64: u64 = 0,
         wbuf: mtl.Buffer,
         send_off: usize,
         recv_off: usize,
@@ -220,21 +227,24 @@ pub const Pair = struct {
 
     /// Async pipelined seam: signal `posted=x` on producer CB, commit, open consumer CB waiting on `landed=x`.
     pub fn asyncExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) Exchange {
+        const ex = p.postExchange(q, cb, bytes);
+        cb.waitFor(p.landed.?, ex.x64);
+        return ex;
+    }
+
+    /// Post an async RDMA exchange without stalling the next CB (for A/B micro-batch ping-pong overlap).
+    pub fn postExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) Exchange {
         const x = p.queue(bytes);
         const x64 = p.x;
         cb.signal(p.posted.?, x64);
         cb.commitBare();
         cb.* = q.commandBuffer();
-        cb.waitFor(p.landed.?, x64);
-        return .{
-            .x = x,
-            .wbuf = p.wbuf,
-            .send_off = p.l.send(x64),
-            .recv_off = p.l.recv(x64),
-            .sync_off = p.l.sync(),
-            .flag_off = p.l.flags() + FLAG,
-            .rank = p.rank,
-        };
+        return .{ .x = x, .x64 = x64, .wbuf = p.wbuf, .send_off = p.l.send(x64), .recv_off = p.l.recv(x64), .sync_off = p.l.sync(), .flag_off = p.l.flags() + FLAG, .rank = p.rank };
+    }
+
+    /// Wait on `cb` until a previously posted exchange has landed from the peer.
+    pub fn waitLanded(p: *Pair, cb: mtl.CommandBuffer, ex: Exchange) void {
+        cb.waitFor(p.landed.?, ex.x64);
     }
 
     /// Final async exchange (no follow-up GPU CB): signal `posted=x`, commit, and spin-wait `landed>=x` on host.

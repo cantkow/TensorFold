@@ -139,7 +139,7 @@ pub const Drafter = struct {
             total += 2 * ring_bytes;
         }
 
-        const pr_rows: usize = @min(@as(usize, gpu.prompt_rows), ring_size);
+        const pr_rows: usize = @min(@as(usize, gpu.work_rows), ring_size);
         const blk: usize = c.block_size;
         const batch_cap: u32 = @intCast(@min(@max(slots, 1), max_batch));
         const bblk: usize = @as(usize, batch_cap) * blk;
@@ -249,12 +249,12 @@ pub const Drafter = struct {
     }
 
     /// Encode target residual tap packing after target layer `li` if `li` is one of the 5 DSpark tap layers.
-    pub fn encodeTap(d: *const Drafter, enc: mtl.ComputeEncoder, li: usize, res_f32: mtl.Buffer, taps_bf16: mtl.Buffer, rows: u32) void {
+    pub fn encodeTap(d: *const Drafter, enc: mtl.ComputeEncoder, li: usize, res_f32: mtl.Buffer, res_off: usize, taps_bf16: mtl.Buffer, taps_off: usize, rows: u32) void {
         for (d.c.target_layers, 0..) |tl, ti| {
             if (li == tl) {
                 enc.setPipeline(d.tap_pack);
-                enc.setBuffer(res_f32, 0, 0);
-                enc.setBuffer(taps_bf16, 0, 1);
+                enc.setBuffer(res_f32, res_off, 0);
+                enc.setBuffer(taps_bf16, taps_off, 1);
                 enc.setValue(TapArgs{ .rows = rows, .hidden = d.c.hidden_size, .num_taps = dw.max_taps, .tap_idx = @intCast(ti) }, 2);
                 enc.dispatchThreads(.{ .width = d.c.hidden_size, .height = rows }, .{ .width = 32, .height = 8 });
             }
@@ -264,10 +264,17 @@ pub const Drafter = struct {
     /// Asynchronously absorb `rows` target residual taps at `[start_pos .. start_pos + rows)` into all 5 KV rings.
     pub fn absorb(d: *Drafter, m: *const mdl.Model, slot: u32, start_pos: u32, taps_off: usize, rows: u32) !void {
         if (rows == 0) return;
-        const keep: u32 = @min(rows, d.ring_size);
-        const skip: u32 = rows - keep;
-        const eff_start: u32 = start_pos + skip;
-        const eff_taps_off: usize = taps_off + @as(usize, skip) * dw.max_taps * d.c.hidden_size * 2;
+        const max_chunk: u32 = @min(gpu.work_rows, d.ring_size);
+        const keep_tot: u32 = @min(rows, d.ring_size);
+        var done: u32 = rows - keep_tot;
+        while (done < rows) {
+            const keep: u32 = @min(rows - done, max_chunk);
+            try d.absorbChunk(m, slot, start_pos + done, taps_off + @as(usize, done) * dw.max_taps * d.c.hidden_size * 2, keep);
+            done += keep;
+        }
+    }
+
+    fn absorbChunk(d: *Drafter, m: *const mdl.Model, slot: u32, eff_start: u32, eff_taps_off: usize, keep: u32) !void {
         if (eff_start > d.slot_end[slot]) d.slot_from[slot] = eff_start;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
@@ -275,7 +282,6 @@ pub const Drafter = struct {
         const enc = cb.compute(.concurrent);
         const H = d.c.hidden_size;
         const kvh = d.c.num_kv_heads;
-
         q4Linear(m, enc, m.scratch.taps_bf16, eff_taps_off, &d.w.fc, d.fc_bf16, 0, keep, false);
         enc.barrier();
         enc.setPipeline(d.rmsnorm);
@@ -285,7 +291,6 @@ pub const Drafter = struct {
         enc.setValue(NormArgs{ .rows = keep, .hidden = H, .eps = d.c.rms_norm_eps }, 3);
         enc.dispatchGroups(.{ .width = 1, .height = keep }, .{ .width = 256 });
         enc.barrier();
-
         const qw = d.c.num_heads * d.c.head_dim;
         const kvw = kvh * d.c.head_dim;
         for (d.w.layers, 0..) |*l, li| {
@@ -299,19 +304,7 @@ pub const Drafter = struct {
             enc.setBuffer(d.q_rot_bf16, 0, 3);
             enc.setBuffer(d.k_rings[li], 0, 4);
             enc.setBuffer(d.v_rings[li], 0, 5);
-            enc.setValue(QkArgs{
-                .rows = keep,
-                .num_heads = 0,
-                .num_kv_heads = kvh,
-                .ring_size = d.ring_size,
-                .kv_only = 1,
-                .blk_size = keep,
-                .n_streams = 1,
-                .eps = d.c.rms_norm_eps,
-                .theta = d.c.rope_theta,
-                .slots = .{ slot, 0, 0, 0 },
-                .pos0 = .{ eff_start, 0, 0, 0 },
-            }, 6);
+            enc.setValue(QkArgs{ .rows = keep, .num_heads = 0, .num_kv_heads = kvh, .ring_size = d.ring_size, .kv_only = 1, .blk_size = keep, .n_streams = 1, .eps = d.c.rms_norm_eps, .theta = d.c.rope_theta, .slots = .{ slot, 0, 0, 0 }, .pos0 = .{ eff_start, 0, 0, 0 } }, 6);
             enc.dispatchGroups(.{ .width = kvh, .height = keep }, .{ .width = 32 });
             enc.barrier();
         }
