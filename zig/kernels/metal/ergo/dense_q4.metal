@@ -58,7 +58,9 @@ void ergo_q4_linear_2c(const device bfloat* x [[buffer(0)]], const device uint2*
     for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); }
   } else if (rows == 2u) {
     for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); }
-  } else if (rows <= 4u) {
+  } else if (rows == 3u) {
+    for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); }
+  } else if (rows == 4u) {
     for (uint c = lane; c < k16; c += 32u) {
       Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); Q4_DOT(a3, c3, s3);
     }
@@ -242,6 +244,72 @@ void ergo_q4_gemm_m4(device bfloat* x [[buffer(0)]], const device uint4* w [[buf
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+
+// Metal 4 direct register-NAX 16x32x16 SK=4 Q4/64 small-M linear (rows=5..16, K%256==0): 0 TG-SRAM K-loop (128 th/TG).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void ergo_q4_small_m4(const device bfloat* x [[buffer(0)]], const device ushort* w [[buffer(1)]],
+                      const device bfloat* sc [[buffer(2)]], const device bfloat* bi [[buffer(3)]],
+                      device uchar* y [[buffer(4)]], constant ErgoQ4Args& a [[buffer(5)]],
+                      uint2 gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+  const uint w0 = 32u * gid.x, K = a.k, N = a.n, M = a.rows, gpr = K >> 6, k4 = K >> 2;
+  if (w0 >= N || M == 0u) return;
+  const uint steps = K >> 6, k_sg = uint(sg) * steps;
+  const uint hx = uint((lane & 8) + ((lane & 1) << 2)), hy = uint(((lane & 16) >> 2) | ((lane >> 1) & 3)), hx4 = hx >> 2;
+  const uint c0 = w0 + hy, c1 = c0 + 8u, c2 = c0 + 16u, c3 = c0 + 24u;
+  const bool v0 = c0 < N, v1 = c1 < N, v2 = c2 < N, v3 = c3 < N;
+  const device ushort *w0p = w + ulong(v0 ? c0 : 0u) * k4 + (k_sg << 2) + hx4, *w1p = w + ulong(v1 ? c1 : 0u) * k4 + (k_sg << 2) + hx4;
+  const device ushort *w2p = w + ulong(v2 ? c2 : 0u) * k4 + (k_sg << 2) + hx4, *w3p = w + ulong(v3 ? c3 : 0u) * k4 + (k_sg << 2) + hx4;
+  const device bfloat *s0 = sc + ulong(v0 ? c0 : 0u) * gpr, *b0 = bi + ulong(v0 ? c0 : 0u) * gpr;
+  const device bfloat *s1 = sc + ulong(v1 ? c1 : 0u) * gpr, *b1 = bi + ulong(v1 ? c1 : 0u) * gpr;
+  const device bfloat *s2 = sc + ulong(v2 ? c2 : 0u) * gpr, *b2 = bi + ulong(v2 ? c2 : 0u) * gpr;
+  const device bfloat *s3 = sc + ulong(v3 ? c3 : 0u) * gpr, *b3 = bi + ulong(v3 ? c3 : 0u) * gpr;
+  const bool live0 = hy < M, live1 = (hy + 8u) < M;
+  const device bfloat4* x0 = reinterpret_cast<const device bfloat4*>(x + ulong(live0 ? hy : 0u) * K + 16u * k_sg + hx);
+  const device bfloat4* x1 = reinterpret_cast<const device bfloat4*>(x + ulong(live1 ? (hy + 8u) : 0u) * K + 16u * k_sg + hx);
+  using namespace mpp::tensor_ops;
+  constexpr auto sh = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<sh, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+  #pragma clang loop unroll(full)
+  for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
+  const uint g_lo = k_sg >> 2, g_hi = (k_sg + steps) >> 2;
+  for (uint g = g_lo; g < g_hi; ++g) {
+    const float4 sv0 = v0 ? float4(float(s0[g])) : float4(0), bv0 = v0 ? float4(float(b0[g])) : float4(0);
+    const float4 sv1 = v1 ? float4(float(s1[g])) : float4(0), bv1 = v1 ? float4(float(b1[g])) : float4(0);
+    const float4 sv2 = v2 ? float4(float(s2[g])) : float4(0), bv2 = v2 ? float4(float(b2[g])) : float4(0);
+    const float4 sv3 = v3 ? float4(float(s3[g])) : float4(0), bv3 = v3 ? float4(float(b3[g])) : float4(0);
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 4u; ++s) {
+      const bfloat4 lx0 = live0 ? x0[0] : bfloat4(0), lx1 = live1 ? x1[0] : bfloat4(0);
+      x0 += 4u; x1 += 4u;
+      const bfloat4 r0 = bfloat4(ergo_q4_lo(uint(w0p[0]), sv0, bv0)), r1 = bfloat4(ergo_q4_lo(uint(w1p[0]), sv1, bv1));
+      const bfloat4 r2 = bfloat4(ergo_q4_lo(uint(w2p[0]), sv2, bv2)), r3 = bfloat4(ergo_q4_lo(uint(w3p[0]), sv3, bv3));
+      w0p += 4u; w1p += 4u; w2p += 4u; w3p += 4u;
+      left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
+      left[4] = lx1[0]; left[5] = lx1[1]; left[6] = lx1[2]; left[7] = lx1[3];
+      right[0] = r0[0]; right[1] = r0[1]; right[2] = r0[2]; right[3] = r0[3];
+      right[4] = r1[0]; right[5] = r1[1]; right[6] = r1[2]; right[7] = r1[3];
+      right[8] = r2[0]; right[9] = r2[1]; right[10] = r2[2]; right[11] = r2[3];
+      right[12] = r3[0]; right[13] = r3[1]; right[14] = r3[2]; right[15] = r3[3];
+      op.run(left, right, acc);
+    }
+  }
+  threadgroup float part[4u * 8u * 32u];
+  auto flush8 = [&](bool live, uint row_off, uint n_rows, short base_e) {
+    if (live) { const uint b = (uint(sg) * 8u + hy) * 32u + hx; for (short e = 0; e < 4; ++e) { part[b + e] = acc[base_e + e]; part[b + 16u + e] = acc[base_e + 8 + e]; } }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (w0 + lane < N) for (uint r = uint(sg); r < n_rows; r += 4u) {
+      float v = part[r * 32u + lane]; for (uint o = 1u; o < 4u; ++o) v += part[(o * 8u + r) * 32u + lane];
+      const ulong oi = ulong(row_off + r) * N + w0 + lane;
+      if (a.out_f32 != 0u) ((device float*)y)[oi] = v; else ((device bfloat*)y)[oi] = bfloat(v);
+    }
+  };
+  flush8(live0, 0u, min(8u, M), 0);
+  if (M > 8u) { threadgroup_barrier(mem_flags::mem_threadgroup); flush8(live1, 8u, M - 8u, 4); }
+}
 #endif
 
 struct ErgoPackI8Args { uint rows, hidden, rank, pad1; };
@@ -355,5 +423,103 @@ kernel void ergo_pair_residual_norm_i8(const device uchar* mine [[buffer(0)]], d
       uint i = tid + j * 1024u;
       if (i < h4) out4[off4 + i] = bfloat4(rn[j] * inv_r * nw4[i]);
     }
+  }
+}
+
+struct ErgoCombResDesc {
+  const device uchar* trellis; const device ushort* su; const device ushort* sv; const device half* bias;
+  ulong tile_k_stride, tile_n_stride; uint halves, codebook, su_signs, sv_signs, has_bias, reserved;
+};
+struct ErgoCombResArgs { uint rows, hidden, top_k, e_lo, e_hi, has_next_norm; float eps, pad; };
+inline float ergo_cr_scale(const device ushort* s, uint idx, uint is_signs) {
+  return is_signs ? ((s[idx >> 4] & (1u << (idx & 15u))) ? -1.0f : 1.0f) : float(as_type<half>(s[idx]));
+}
+inline void ergo_cr_had128(thread float v[4], ushort lane) {
+  for (ushort d = 1u; d < 32u; d <<= 1)
+    for (uint j = 0u; j < 4u; ++j) { const float p = simd_shuffle_xor(v[j], d); v[j] = (lane & d) ? (p - v[j]) : (v[j] + p); }
+  const float a = v[0], b = v[1], c = v[2], d = v[3];
+  v[0] = a + b; v[1] = a - b; v[2] = c + d; v[3] = c - d;
+  const float e = v[0], f = v[1], g = v[2], h = v[3];
+  v[0] = e + g; v[1] = f + h; v[2] = e - g; v[3] = f - h;
+}
+inline float ergo_cr_sum32(float v, threadgroup float* sh, ushort sg, ushort lane) {
+  v = simd_sum(v); if (lane == 0u) sh[sg] = v; threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) { float t = simd_sum(sh[lane]); if (lane == 0u) sh[0] = t; }
+  threadgroup_barrier(mem_flags::mem_threadgroup); return sh[0];
+}
+
+// Single-Mac fused EXL3 down combine + shared RMSNorm + post-FFN spherical residual + next RMSNorm (1024 th/row).
+kernel void ergo_exl3_combine_res(const device float* dn_sums [[buffer(0)]], const device ErgoCombResDesc* dn_descs [[buffer(1)]],
+                                  const device uint* expert_ids [[buffer(2)]], const device float* expert_w [[buffer(3)]],
+                                  const device float* norm_scale [[buffer(4)]], const device float* shared_f32 [[buffer(5)]],
+                                  const device float* shared_scale [[buffer(6)]], const device float* post_w [[buffer(7)]],
+                                  const device float* res_scale [[buffer(8)]], const device float* next_w [[buffer(9)]],
+                                  device float* residual [[buffer(10)]], device bfloat* next_in [[buffer(11)]],
+                                  constant ErgoCombResArgs& a [[buffer(12)]], uint2 gid [[threadgroup_position_in_grid]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  const uint row = gid.y; if (row >= a.rows) return;
+  const uint H = a.hidden, blocks = H >> 7, b0 = uint(sg), b1 = uint(sg) + 32u;
+  const bool has0 = b0 < blocks, has1 = b1 < blocks;
+  const ulong roff = ulong(row) * H;
+  threadgroup float sh[2][32];
+  float acc0[4] = { 0, 0, 0, 0 }, acc1[4] = { 0, 0, 0, 0 };
+  for (uint k = 0u; k < a.top_k; ++k) {
+    const ulong pair = ulong(row) * a.top_k + k;
+    const uint ge = expert_ids[pair]; if (ge < a.e_lo || ge >= a.e_hi) continue;
+    const uint le = ge - a.e_lo;
+    const device ErgoCombResDesc* d = dn_descs + le;
+    const float w = expert_w[pair];
+    const device float* src = dn_sums + pair * H;
+    float v0[4] = { 0, 0, 0, 0 }, v1[4] = { 0, 0, 0, 0 }, sq = 0.0f;
+    if (has0) {
+      const uint base = b0 * 128u;
+      for (uint j = 0u; j < 4u; ++j) v0[j] = src[base + lane + 32u * j];
+      ergo_cr_had128(v0, lane);
+      for (uint j = 0u; j < 4u; ++j) {
+        const uint n = base + lane + 32u * j;
+        float x = (v0[j] * 0.08838834764831845f) * ergo_cr_scale(d->sv, n, d->sv_signs);
+        if (d->has_bias) x += float(d->bias[n]);
+        v0[j] = x; sq = fma(x, x, sq);
+      }
+    }
+    if (has1) {
+      const uint base = b1 * 128u;
+      for (uint j = 0u; j < 4u; ++j) v1[j] = src[base + lane + 32u * j];
+      ergo_cr_had128(v1, lane);
+      for (uint j = 0u; j < 4u; ++j) {
+        const uint n = base + lane + 32u * j;
+        float x = (v1[j] * 0.08838834764831845f) * ergo_cr_scale(d->sv, n, d->sv_signs);
+        if (d->has_bias) x += float(d->bias[n]);
+        v1[j] = x; sq = fma(x, x, sq);
+      }
+    }
+    const float inv = rsqrt(ergo_cr_sum32(sq, sh[k & 1u], sg, lane) / float(H) + a.eps);
+    const device float* ns = norm_scale + ulong(le) * H;
+    if (has0) for (uint j = 0u; j < 4u; ++j) { const uint n = b0 * 128u + lane + 32u * j; acc0[j] = fma(w, float(bfloat(v0[j] * inv * ns[n])), acc0[j]); }
+    if (has1) for (uint j = 0u; j < 4u; ++j) { const uint n = b1 * 128u + lane + 32u * j; acc1[j] = fma(w, float(bfloat(v1[j] * inv * ns[n])), acc1[j]); }
+  }
+  float sv0[4] = { 0, 0, 0, 0 }, sv1[4] = { 0, 0, 0, 0 }, sq_s = 0.0f;
+  if (has0) for (uint j = 0u; j < 4u; ++j) { const uint n = b0 * 128u + lane + 32u * j; acc0[j] = float(bfloat(acc0[j])); sv0[j] = float(bfloat(shared_f32[roff + n])); sq_s = fma(sv0[j], sv0[j], sq_s); }
+  if (has1) for (uint j = 0u; j < 4u; ++j) { const uint n = b1 * 128u + lane + 32u * j; acc1[j] = float(bfloat(acc1[j])); sv1[j] = float(bfloat(shared_f32[roff + n])); sq_s = fma(sv1[j], sv1[j], sq_s); }
+  const float inv_s = rsqrt(ergo_cr_sum32(sq_s, sh[a.top_k & 1u], sg, lane) / float(H) + a.eps);
+  float sq_b = 0.0f;
+  if (has0) for (uint j = 0u; j < 4u; ++j) { const uint n = b0 * 128u + lane + 32u * j; acc0[j] = float(bfloat(acc0[j] + float(bfloat(sv0[j] * inv_s * shared_scale[n])))); sq_b = fma(acc0[j], acc0[j], sq_b); }
+  if (has1) for (uint j = 0u; j < 4u; ++j) { const uint n = b1 * 128u + lane + 32u * j; acc1[j] = float(bfloat(acc1[j] + float(bfloat(sv1[j] * inv_s * shared_scale[n])))); sq_b = fma(acc1[j], acc1[j], sq_b); }
+  const float inv_b = rsqrt(ergo_cr_sum32(sq_b, sh[(a.top_k + 1u) & 1u], sg, lane) / float(H) + a.eps);
+  float sq_r = 0.0f;
+  if (has0) for (uint j = 0u; j < 4u; ++j) {
+    const uint n = b0 * 128u + lane + 32u * j; const float2 c = ergo_i8_sph2(res_scale[n]);
+    const float rn = fma(c.x, acc0[j] * inv_b * post_w[n], c.y * residual[roff + n]);
+    residual[roff + n] = rn; acc0[j] = rn; sq_r = fma(rn, rn, sq_r);
+  }
+  if (has1) for (uint j = 0u; j < 4u; ++j) {
+    const uint n = b1 * 128u + lane + 32u * j; const float2 c = ergo_i8_sph2(res_scale[n]);
+    const float rn = fma(c.x, acc1[j] * inv_b * post_w[n], c.y * residual[roff + n]);
+    residual[roff + n] = rn; acc1[j] = rn; sq_r = fma(rn, rn, sq_r);
+  }
+  if (a.has_next_norm != 0u) {
+    const float inv_r = rsqrt(ergo_cr_sum32(sq_r, sh[a.top_k & 1u], sg, lane) / float(H) + a.eps);
+    if (has0) for (uint j = 0u; j < 4u; ++j) { const uint n = b0 * 128u + lane + 32u * j; next_in[roff + n] = bfloat(acc0[j] * inv_r * next_w[n]); }
+    if (has1) for (uint j = 0u; j < 4u; ++j) { const uint n = b1 * 128u + lane + 32u * j; next_in[roff + n] = bfloat(acc1[j] * inv_r * next_w[n]); }
   }
 }

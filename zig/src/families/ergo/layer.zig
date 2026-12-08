@@ -28,10 +28,11 @@ pub fn encode(
     row_off: u32,
     rows: u32,
     is_prefill: bool,
+    split_global: bool,
 ) !void {
     var enc = enc_ptr.*;
     defer enc_ptr.* = enc;
-    const attn_bytes = encodeAttn(enc, K, c, l, kv, s, pair, world, rank, row_off, rows, is_prefill);
+    const attn_bytes = encodeAttn(enc, K, c, l, kv, s, pair, world, rank, row_off, rows, is_prefill, split_global);
     if (pair) |p| {
         enc.end();
         const ex = p.asyncExchange(queue, cb_ptr, attn_bytes);
@@ -42,6 +43,11 @@ pub fn encode(
     }
     enc.barrier();
 
+    if (pair == null and l.is_moe and l.routed == .exl3 and l.ffn_down != .exl3) {
+        try encodeExl3FfnFusedSingle(enc, K, c, l, next_norm_buf, next_norm_off, has_next_norm, s, world, rank, row_off, rows, is_prefill);
+        enc.barrier();
+        return;
+    }
     const ffn_bytes = try encodeFfn(enc, K, c, l, s, pair, world, rank, row_off, rows, is_prefill);
     if (pair) |p| {
         enc.end();
@@ -68,6 +74,7 @@ pub fn encodeAttn(
     row_off: u32,
     rows: u32,
     is_prefill: bool,
+    split_global: bool,
 ) usize {
     const H: u32 = c.hidden_size;
     const hd: u32 = c.head_dim;
@@ -126,7 +133,7 @@ pub fn encodeAttn(
     };
     const use_prefill_attn = is_prefill and K.flash_attn_prefill_m4 != null;
     const use_global_m4 = use_prefill_attn and !l.is_local and K.flash_attn_global_m4 != null and @as(u64, kv.context) * @as(u64, kvh) * @as(u64, hd) <= std.math.maxInt(i32);
-    const use_split_attn = !use_prefill_attn and !l.is_local and rows <= gpu.max_rows and (qh / kvh) <= 8 and K.flash_attn_split != null and K.flash_attn_reduce != null;
+    const use_split_attn = split_global and !use_prefill_attn and !l.is_local and rows <= gpu.max_rows and (qh / kvh) <= 8 and K.flash_attn_split != null and K.flash_attn_reduce != null;
     if (use_split_attn) {
         enc.setPipeline(K.flash_attn_split.?);
         enc.setBuffer(s.q_bf16, 0, 0);
@@ -305,6 +312,60 @@ pub fn encodeFfn(
         .none => return error.MissingRoutedWeights,
     }
     return 2 * @as(usize, rows) * row_bytes;
+}
+
+/// Single-Mac fused EXL3 MoE FFN + combine + shared/post-FFN spherical residual + next-layer RMSNorm.
+fn encodeExl3FfnFusedSingle(
+    enc: mtl.ComputeEncoder,
+    K: *const kn.Kernels,
+    c: *const cfg.Config,
+    l: *const wt.LayerWeights,
+    next_norm_buf: mtl.Buffer,
+    next_norm_off: usize,
+    has_next_norm: bool,
+    s: *const gpu.Scratch,
+    world: u32,
+    rank: u32,
+    row_off: u32,
+    rows: u32,
+    is_prefill: bool,
+) !void {
+    const H: u32 = c.hidden_size;
+    const norm_off: usize = @as(usize, row_off) * H * 2;
+    const res_off: usize = @as(usize, row_off) * H * 4;
+    const ep = c.expertRange(world, rank);
+    const sh_w = c.sharedCols(world, rank).len();
+    const sh_cnt: u32 = rows * sh_w;
+    K.bf16LinearMode(enc, s.normed_bf16, norm_off, l.norms_buf, l.gate_t_off, s.router_logits, 0, rows, H, c.num_experts, true, is_prefill);
+    enc.barrier();
+    enc.setPipeline(K.router);
+    enc.setBuffer(s.router_logits, 0, 0);
+    enc.setBuffer(l.norms_buf, l.router_bias_off, 1);
+    enc.setBuffer(s.router_ids, 0, 2);
+    enc.setBuffer(s.router_w, 0, 3);
+    enc.setBuffer(s.router_local_ids, 0, 4);
+    enc.setValue(kn.RouterArgs{ .rows = rows, .hidden = H, .n_experts = c.num_experts, .top_k = c.num_experts_per_tok, .routed_scale = c.moe_routed_scaling_factor, .e_lo = ep.lo, .e_hi = ep.hi }, 5);
+    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
+    enc.barrier();
+    const xm = &l.routed.exl3;
+    xm.useResources(enc);
+    const res = try encodeExl3Pair(K, enc, l, xm, c, s, norm_off, rows, sh_w, sh_cnt, is_prefill);
+    const dn_exp = xm.downExperts(c);
+    enc.setPipeline(K.exl3_combine_res);
+    enc.setBuffer(s.exl3_scratch, res.dn_sums_off, 0);
+    enc.setBuffer(dn_exp.descriptors.buffer, dn_exp.descriptors.offset, 1);
+    enc.setBuffer(s.router_ids, 0, 2);
+    enc.setBuffer(s.router_w, 0, 3);
+    enc.setBuffer(l.norms_buf, l.expert_norm_off, 4);
+    enc.setBuffer(s.shared_f32, 0, 5);
+    enc.setBuffer(l.norms_buf, l.shared_norm_off, 6);
+    enc.setBuffer(l.norms_buf, l.post_ffn_norm_off, 7);
+    enc.setBuffer(l.norms_buf, l.post_ffn_scale_off, 8);
+    enc.setBuffer(next_norm_buf, next_norm_off, 9);
+    enc.setBuffer(s.res_f32, res_off, 10);
+    enc.setBuffer(s.normed_bf16, norm_off, 11);
+    enc.setValue(kn.CombineResArgs{ .rows = rows, .hidden = H, .top_k = c.num_experts_per_tok, .e_lo = ep.lo, .e_hi = ep.hi, .has_next_norm = @intFromBool(has_next_norm), .eps = c.rms_norm_eps }, 12);
+    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 1024 });
 }
 
 /// Encode FFN/MoE spherical residual boundary + next-layer RMSNorm for slice `[row_off .. row_off+rows)`.

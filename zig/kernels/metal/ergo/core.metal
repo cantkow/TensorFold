@@ -3,31 +3,16 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
-inline float ergo_fma4(float4 a, float4 b, float acc) {
-  return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, fma(a.w, b.w, acc))));
-}
-
+inline float ergo_fma4(float4 a, float4 b, float acc) { return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, fma(a.w, b.w, acc)))); }
 inline float ergo_tg_sum(float v, threadgroup float* scratch, ushort sg, ushort lane) {
-  v = simd_sum(v);
-  if (lane == 0) scratch[sg] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float tot = 0.0f;
-  for (uint g = 0; g < 8; ++g) tot += scratch[g];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return tot;
+  v = simd_sum(v); if (lane == 0) scratch[sg] = v; threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.0f; for (uint g = 0; g < 8; ++g) tot += scratch[g];
+  threadgroup_barrier(mem_flags::mem_threadgroup); return tot;
 }
-
 inline float ergo_tg_sum32(float v, threadgroup float* sh, ushort sg, ushort lane) {
-  v = simd_sum(v);
-  if (lane == 0) sh[sg] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0) {
-    float tot = simd_sum(sh[lane]);
-    if (lane == 0) sh[0] = tot;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float res = sh[0];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  v = simd_sum(v); if (lane == 0) sh[sg] = v; threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) { float tot = simd_sum(sh[lane]); if (lane == 0) sh[0] = tot; }
+  threadgroup_barrier(mem_flags::mem_threadgroup); float res = sh[0]; threadgroup_barrier(mem_flags::mem_threadgroup);
   return res;
 }
 
@@ -537,9 +522,15 @@ kernel void ergo_argmax_single(const device float* logits [[buffer(0)]], constan
                                ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]]) {
   if (r >= rv.x) return;
-  const device float* row = logits + ulong(r) * rv.y;
+  const device float4* row4 = (const device float4*)(logits + ulong(r) * rv.y);
+  const uint v4 = rv.y >> 2;
   float best = -INFINITY; uint best_i = 0u;
-  for (uint i = tid; i < rv.y; i += 1024u) { float v = row[i]; if (v > best) { best = v; best_i = i; } }
+  for (uint i = tid; i < v4; i += 1024u) {
+    const float4 v = row4[i]; const uint b = i << 2;
+    if (v.x > best) { best = v.x; best_i = b; } if (v.y > best) { best = v.y; best_i = b + 1u; }
+    if (v.z > best) { best = v.z; best_i = b + 2u; } if (v.w > best) { best = v.w; best_i = b + 3u; }
+  }
+  if (tid < (rv.y & 3u)) { const uint i = (v4 << 2) + tid; float v = logits[ulong(r) * rv.y + i]; if (v > best) { best = v; best_i = i; } }
   for (ushort o = 16; o > 0; o >>= 1) {
     float ob = simd_shuffle_xor(best, o); uint oi = simd_shuffle_xor(best_i, o);
     if (ob > best || (ob == best && oi < best_i)) { best = ob; best_i = oi; }

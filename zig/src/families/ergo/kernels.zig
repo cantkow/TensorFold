@@ -13,61 +13,15 @@ pub const Exl3FastSet = exl3_dense.Exl3FastSet;
 const fast_names = exl3_dense.fast_names;
 
 pub const EmbedArgs = extern struct { rows: u32, hidden: u32, embed_f32: u32, eps: f32 };
-pub const QkArgs = extern struct {
-    rows: u32,
-    num_heads: u32,
-    num_kv_heads: u32,
-    head_dim: u32,
-    qkv_stride: u32,
-    use_rope: u32,
-    ring_size: u32,
-    kv_slot_stride: u32,
-    eps: f32,
-    qk_scale: f32,
-};
-pub const AttnArgs = extern struct {
-    rows: u32,
-    num_heads: u32,
-    num_kv_heads: u32,
-    ring_size: u32,
-    sliding_window: u32,
-    kv_slot_stride: u32,
-    scale: f32,
-    pad: f32 = 0,
-};
+pub const QkArgs = extern struct { rows: u32, num_heads: u32, num_kv_heads: u32, head_dim: u32, qkv_stride: u32, use_rope: u32, ring_size: u32, kv_slot_stride: u32, eps: f32, qk_scale: f32 };
+pub const AttnArgs = extern struct { rows: u32, num_heads: u32, num_kv_heads: u32, ring_size: u32, sliding_window: u32, kv_slot_stride: u32, scale: f32, pad: f32 = 0 };
 pub const LinearArgs = extern struct { rows: u32, k: u32, n: u32, out_f32: u32 };
-pub const ResidualArgs = extern struct {
-    rows: u32,
-    hidden: u32,
-    has_shared: u32,
-    has_next_norm: u32,
-    rank: u32,
-    x_seq: u32,
-    eps: f32,
-    pad: f32 = 0,
-};
+pub const ResidualArgs = extern struct { rows: u32, hidden: u32, has_shared: u32, has_next_norm: u32, rank: u32, x_seq: u32, eps: f32, pad: f32 = 0 };
 pub const PackI16Args = extern struct { rows: u32, hidden: u32, pad0: u32 = 0, pad1: u32 = 0 };
-pub const RouterArgs = extern struct {
-    rows: u32,
-    hidden: u32,
-    n_experts: u32,
-    top_k: u32,
-    routed_scale: f32,
-    e_lo: u32,
-    e_hi: u32,
-    pad2: u32 = 0,
-};
-pub const Mxfp4Args = extern struct {
-    rows: u32,
-    top_k: u32,
-    k: u32,
-    n: u32,
-    e_lo: u32,
-    e_hi: u32,
-    apply_relu2: u32,
-    out_f32: u32,
-};
+pub const RouterArgs = extern struct { rows: u32, hidden: u32, n_experts: u32, top_k: u32, routed_scale: f32, e_lo: u32, e_hi: u32, pad2: u32 = 0 };
+pub const Mxfp4Args = extern struct { rows: u32, top_k: u32, k: u32, n: u32, e_lo: u32, e_hi: u32, apply_relu2: u32, out_f32: u32 };
 pub const CombineArgs = extern struct { rows: u32, hidden: u32, top_k: u32, e_lo: u32, e_hi: u32, pack_i16: u32, eps: f32, pad: f32 = 0 };
+pub const CombineResArgs = extern struct { rows: u32, hidden: u32, top_k: u32, e_lo: u32, e_hi: u32, has_next_norm: u32, eps: f32, pad: f32 = 0 };
 
 pub fn packedRowBytes(hidden: u32) usize {
     const scale_bytes: usize = ((@as(usize, hidden >> 7) * 4) + 15) & ~@as(usize, 15);
@@ -121,6 +75,7 @@ pub const Kernels = struct {
     mxfp4_routed: mtl.Pipeline,
     combine: mtl.Pipeline,
     exl3_combine: mtl.Pipeline,
+    exl3_combine_res: mtl.Pipeline,
     exl3_group: mtl.Pipeline,
     exl3_up_relu2_down_rot: mtl.Pipeline,
     exl3_dense_up_relu2_dn_rot: mtl.Pipeline,
@@ -132,10 +87,12 @@ pub const Kernels = struct {
     q8_linear_hi: mtl.Pipeline,
     q8_gemm: mtl.Pipeline,
     q8_gemm_m4: ?mtl.Pipeline,
+    q8_small_m4: ?mtl.Pipeline,
     q4_linear_2c: mtl.Pipeline,
     q4_linear_hi: mtl.Pipeline,
     q4_gemm: mtl.Pipeline,
     q4_gemm_m4: ?mtl.Pipeline,
+    q4_small_m4: ?mtl.Pipeline,
     gpu_hold: mtl.Pipeline,
     kv_compact: mtl.Pipeline,
     exl3_pipes: exl3.Pipelines,
@@ -223,6 +180,8 @@ pub const Kernels = struct {
         errdefer q8_gemm.deinit();
         const q8_gemm_m4 = mtl.Pipeline.init(device, fast_lib, "ergo_q8_gemm_m4", false) catch null;
         errdefer if (q8_gemm_m4) |p| p.deinit();
+        const q8_small_m4 = mtl.Pipeline.init(device, fast_lib, "ergo_q8_small_m4", false) catch null;
+        errdefer if (q8_small_m4) |p| p.deinit();
         const q4_linear_2c = try mtl.Pipeline.init(device, q4_lib, "ergo_q4_linear_2c", false);
         errdefer q4_linear_2c.deinit();
         const q4_linear_hi = try mtl.Pipeline.init(device, q4_lib, "ergo_q4_linear_hi", false);
@@ -231,10 +190,14 @@ pub const Kernels = struct {
         errdefer q4_gemm.deinit();
         const q4_gemm_m4 = mtl.Pipeline.init(device, q4_lib, "ergo_q4_gemm_m4", false) catch null;
         errdefer if (q4_gemm_m4) |p| p.deinit();
+        const q4_small_m4 = mtl.Pipeline.init(device, q4_lib, "ergo_q4_small_m4", false) catch null;
+        errdefer if (q4_small_m4) |p| p.deinit();
         const pack_i8 = try mtl.Pipeline.init(device, q4_lib, "ergo_pack_i8", false);
         errdefer pack_i8.deinit();
         const residual_pair_i8 = try mtl.Pipeline.init(device, q4_lib, "ergo_pair_residual_norm_i8", false);
         errdefer residual_pair_i8.deinit();
+        const exl3_combine_res = try mtl.Pipeline.init(device, q4_lib, "ergo_exl3_combine_res", false);
+        errdefer exl3_combine_res.deinit();
         const gpu_hold = try mtl.Pipeline.init(device, fast_lib, "ergo_gpu_hold", false);
         errdefer gpu_hold.deinit();
         const exl3_fast: [fast_names.len]Exl3FastSet = @splat(.{});
@@ -273,6 +236,7 @@ pub const Kernels = struct {
             .mxfp4_routed = mxfp4_routed,
             .combine = combine,
             .exl3_combine = exl3_combine,
+            .exl3_combine_res = exl3_combine_res,
             .exl3_group = exl3_group,
             .exl3_up_relu2_down_rot = exl3_up_relu2_down_rot,
             .exl3_dense_up_relu2_dn_rot = exl3_dense_up_relu2_dn_rot,
@@ -284,10 +248,12 @@ pub const Kernels = struct {
             .q8_linear_hi = q8_linear_hi,
             .q8_gemm = q8_gemm,
             .q8_gemm_m4 = q8_gemm_m4,
+            .q8_small_m4 = q8_small_m4,
             .q4_linear_2c = q4_linear_2c,
             .q4_linear_hi = q4_linear_hi,
             .q4_gemm = q4_gemm,
             .q4_gemm_m4 = q4_gemm_m4,
+            .q4_small_m4 = q4_small_m4,
             .gpu_hold = gpu_hold,
             .kv_compact = kv_compact,
             .exl3_pipes = exl3_pipes,
@@ -296,19 +262,20 @@ pub const Kernels = struct {
 
     pub fn deinit(k: *Kernels) void {
         for ([_]mtl.Pipeline{
-            k.embed_norm,             k.qk_norm_rope,               k.flash_attn,        k.bf16_linear,
-            k.bf16_gemm,              k.residual_single,            k.residual_pair,     k.residual_pair_i8,
-            k.pack_i16,               k.pack_i8,                    k.f32_to_bf16,       k.argmax_single,
-            k.pair_argmax,            k.pair_pick,                  k.router,            k.relu2,
-            k.mxfp4_routed,           k.combine,                    k.exl3_combine,      k.exl3_group,
-            k.exl3_up_relu2_down_rot, k.exl3_dense_up_relu2_dn_rot, k.exl3_mul1_grouped, k.q8_linear_2c,
-            k.q8_linear_hi,           k.q8_gemm,                    k.q4_linear_2c,      k.q4_linear_hi,
-            k.q4_gemm,                k.gpu_hold,                   k.kv_compact,
+            k.embed_norm,   k.qk_norm_rope,           k.flash_attn,                 k.bf16_linear,
+            k.bf16_gemm,    k.residual_single,        k.residual_pair,              k.residual_pair_i8,
+            k.pack_i16,     k.pack_i8,                k.f32_to_bf16,                k.argmax_single,
+            k.pair_argmax,  k.pair_pick,              k.router,                     k.relu2,
+            k.mxfp4_routed, k.combine,                k.exl3_combine,               k.exl3_combine_res,
+            k.exl3_group,   k.exl3_up_relu2_down_rot, k.exl3_dense_up_relu2_dn_rot, k.exl3_mul1_grouped,
+            k.q8_linear_2c, k.q8_linear_hi,           k.q8_gemm,                    k.q4_linear_2c,
+            k.q4_linear_hi, k.q4_gemm,                k.gpu_hold,                   k.kv_compact,
         }) |p| p.deinit();
         for ([_]?mtl.Pipeline{
             k.flash_attn_split,  k.flash_attn_reduce, k.flash_attn_prefill_m4, k.flash_attn_global_m4,
             k.bf16_linear_1c_tg, k.bf16_linear_2c,    k.bf16_linear_hi,        k.bf16_small_m4,
-            k.bf16_gemm_m4,      k.q8_gemm_m4,        k.q4_gemm_m4,
+            k.bf16_gemm_m4,      k.q8_gemm_m4,        k.q8_small_m4,           k.q4_gemm_m4,
+            k.q4_small_m4,
         }) |opt| if (opt) |p| p.deinit();
         for (&k.exl3_fast) |*s| s.deinit();
         k.exl3_dense_fast.deinit();
@@ -394,6 +361,7 @@ pub const Kernels = struct {
     fn affineLinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, wbuf: mtl.Buffer, w_off: usize, s_off: usize, b_off: usize, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool, is_q4: bool) void {
         const args: LinearArgs = .{ .rows = rows, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
         const p_m4 = if (is_q4) k.q4_gemm_m4 else k.q8_gemm_m4;
+        const p_sm4 = if (is_q4) k.q4_small_m4 else k.q8_small_m4;
         const p_gm = if (is_q4) k.q4_gemm else k.q8_gemm;
         const p_hi = if (is_q4) k.q4_linear_hi else k.q8_linear_hi;
         const p_2c = if (is_q4) k.q4_linear_2c else k.q8_linear_2c;
@@ -403,6 +371,17 @@ pub const Kernels = struct {
         e.setBuffer(wbuf, b_off, 3);
         e.setBuffer(y, y_off, 4);
         e.setValue(args, 5);
+        const use_sm4 = if (is_q4)
+            (rows >= 5 and rows <= 16 and in_k >= 256 and (in_k & 255) == 0)
+        else
+            (rows <= 16 and in_k >= 512 and (in_k & 511) == 0 and (rows >= 9 or (rows >= 6 and out_n <= 65536)));
+        if (!force_gemm and use_sm4) {
+            if (p_sm4) |p| {
+                e.setPipeline(p);
+                e.dispatchGroups(.{ .width = (out_n + 31) / 32, .height = 1 }, .{ .width = if (is_q4) 128 else 256 });
+                return;
+            }
+        }
         if (force_gemm or rows > 12) {
             if (p_m4) |p| if (@as(u64, rows) * @as(u64, in_k) <= std.math.maxInt(i32)) {
                 e.setPipeline(p);

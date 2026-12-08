@@ -198,13 +198,15 @@ struct ErgoExl3Desc {
 
 struct ErgoExl3GroupArgs { uint pairs, local_count, up_n, dn_n; };
 
-// Group active local EP pairs into CSR lists + indirect dispatch grids (and flattened 32-row prefill tiles).
+// Parallel 256-thread SIMD prefix-scan CSR grouping + indirect dispatch grids (and 32-row prefill tiles).
 kernel void ergo_exl3_group(const device uint* local_ids [[buffer(0)]], device uint* gbuf [[buffer(1)]],
-                            constant ErgoExl3GroupArgs& a [[buffer(2)]], ushort tid [[thread_index_in_threadgroup]]) {
+                            constant ErgoExl3GroupArgs& a [[buffer(2)]], ushort tid [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   device uint *ind_up = gbuf, *ind_dn = gbuf + 4u, *ind_pf_up = gbuf + 8u, *ind_pf_dn = gbuf + 12u;
   device uint *active = gbuf + 16u, *counts = gbuf + 272u, *offsets = gbuf + 528u;
   device uint *tiles = gbuf + 784u, *members = gbuf + 2832u;
   threadgroup atomic_uint tg_cnt[256];
+  threadgroup uint sg_off[8], sg_act[8], sg_tile[8];
   if (tid < a.local_count) atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint p = tid; p < a.pairs; p += 256u) {
@@ -212,23 +214,35 @@ kernel void ergo_exl3_group(const device uint* local_ids [[buffer(0)]], device u
     if (le < a.local_count) atomic_fetch_add_explicit(&tg_cnt[le], 1u, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0u) {
-    uint num_active = 0u, num_tiles = 0u, cur = 0u;
-    for (uint e = 0u; e < a.local_count; ++e) {
-      uint c = atomic_load_explicit(&tg_cnt[e], memory_order_relaxed);
-      offsets[e] = cur;
-      counts[e] = c;
-      if (c != 0u) {
-        active[num_active++] = e;
-        cur += c;
-        for (uint m0 = 0u; m0 < c; m0 += 32u) tiles[num_tiles++] = e | (m0 << 16);
-      }
-      atomic_store_explicit(&tg_cnt[e], 0u, memory_order_relaxed);
+  const bool valid = tid < a.local_count;
+  const uint c = valid ? atomic_load_explicit(&tg_cnt[tid], memory_order_relaxed) : 0u;
+  if (valid) atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
+  const uint is_act = uint(c != 0u), nt = (c + 31u) >> 5;
+  const uint lo_off = simd_prefix_exclusive_sum(c), lo_act = simd_prefix_exclusive_sum(is_act), lo_tile = simd_prefix_exclusive_sum(nt);
+  if (lane == 31u) { sg_off[sg] = lo_off + c; sg_act[sg] = lo_act + is_act; sg_tile[sg] = lo_tile + nt; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const uint vo = (lane < 8u) ? sg_off[lane] : 0u, va = (lane < 8u) ? sg_act[lane] : 0u, vt = (lane < 8u) ? sg_tile[lane] : 0u;
+    const uint po = simd_prefix_exclusive_sum(vo), pa = simd_prefix_exclusive_sum(va), pt = simd_prefix_exclusive_sum(vt);
+    if (lane < 8u) { sg_off[lane] = po; sg_act[lane] = pa; sg_tile[lane] = pt; }
+    if (lane == 7u) {
+      const uint num_active = pa + va, num_tiles = pt + vt;
+      ind_up[0] = a.up_n / 32u; ind_up[1] = num_active; ind_up[2] = 1u;
+      ind_dn[0] = a.dn_n / 32u; ind_dn[1] = num_active; ind_dn[2] = 1u;
+      ind_pf_up[0] = num_tiles; ind_pf_up[1] = a.up_n / 32u; ind_pf_up[2] = 1u;
+      ind_pf_dn[0] = num_tiles; ind_pf_dn[1] = a.dn_n / 32u; ind_pf_dn[2] = 1u;
     }
-    ind_up[0] = a.up_n / 32u; ind_up[1] = num_active; ind_up[2] = 1u;
-    ind_dn[0] = a.dn_n / 32u; ind_dn[1] = num_active; ind_dn[2] = 1u;
-    ind_pf_up[0] = num_tiles; ind_pf_up[1] = a.up_n / 32u; ind_pf_up[2] = 1u;
-    ind_pf_dn[0] = num_tiles; ind_pf_dn[1] = a.dn_n / 32u; ind_pf_dn[2] = 1u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (valid) {
+    const uint e_off = sg_off[sg] + lo_off;
+    offsets[tid] = e_off;
+    counts[tid] = c;
+    if (c != 0u) {
+      active[sg_act[sg] + lo_act] = tid;
+      const uint t0 = sg_tile[sg] + lo_tile;
+      for (uint t = 0u; t < nt; ++t) tiles[t0 + t] = uint(tid) | ((t * 32u) << 16);
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint p = tid; p < a.pairs; p += 256u) {

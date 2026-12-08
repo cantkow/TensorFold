@@ -329,16 +329,18 @@ pub const Model = struct {
         enc.barrier();
 
         // 2. All 64 layers: A/B micro-batch ping-pong hides 2-Mac TB5 RDMA behind GPU compute on prefill >= 512 rows.
+        var max_seq: u32 = 0;
+        for (seq_lens) |sl| max_seq = @max(max_seq, sl);
+        const split_global = max_seq > 512;
         if (m.pair != null and contiguous_prefill and rows >= 512) {
             try m.encodePingPong(&cb, &enc, rows, want_logits, all_row_logits, taps);
         } else {
-            const cb_stride: usize = 8;
             for (0..m.layers.len) |li| {
                 const has_next = (li + 1 < m.layers.len) or want_logits;
                 const next_buf = if (li + 1 < m.layers.len) m.layers[li + 1].norms_buf else m.vocab.final_norm;
                 const next_off = if (li + 1 < m.layers.len) m.layers[li + 1].attn_norm_off else 0;
                 if (rows <= gpu.work_rows) {
-                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rows, contiguous_prefill);
+                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rows, contiguous_prefill, split_global);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rows);
                         enc.barrier();
@@ -347,22 +349,16 @@ pub const Model = struct {
                     const rA: u32 = rows / 2;
                     const rB: u32 = rows - rA;
                     const H: usize = m.c.hidden_size;
-                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rA, contiguous_prefill);
+                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rA, contiguous_prefill, split_global);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rA);
                         enc.barrier();
                     }
-                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rA, rB, contiguous_prefill);
+                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rA, rB, contiguous_prefill, split_global);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, @as(usize, rA) * H * 4, m.scratch.taps_bf16, @as(usize, rA) * gpu.dspark_taps.len * H * 2, rB);
                         enc.barrier();
                     }
-                }
-                if (m.pair == null and (li + 1) % cb_stride == 0 and li + 1 < m.layers.len) {
-                    enc.end();
-                    cb.commit();
-                    cb = m.queue.commandBuffer();
-                    enc = cb.compute(.serial);
                 }
             }
         }
@@ -457,7 +453,7 @@ pub const Model = struct {
                 }
                 enc.barrier();
             }
-            const b_aa = ly.encodeAttn(enc, &m.K, &m.c, &m.layers[li], &m.kv, &m.scratch, p, m.world, m.rank, 0, rA, true);
+            const b_aa = ly.encodeAttn(enc, &m.K, &m.c, &m.layers[li], &m.kv, &m.scratch, p, m.world, m.rank, 0, rA, true, true);
             enc.end();
             const ex_aa = p.postExchange(m.queue, &cb, b_aa);
 
@@ -472,7 +468,7 @@ pub const Model = struct {
                 }
                 enc.barrier();
             }
-            const b_ba = ly.encodeAttn(enc, &m.K, &m.c, &m.layers[li], &m.kv, &m.scratch, p, m.world, m.rank, rA, rB, true);
+            const b_ba = ly.encodeAttn(enc, &m.K, &m.c, &m.layers[li], &m.kv, &m.scratch, p, m.world, m.rank, rA, rB, true, true);
             enc.end();
             const ex_ba = p.postExchange(m.queue, &cb, b_ba);
 
