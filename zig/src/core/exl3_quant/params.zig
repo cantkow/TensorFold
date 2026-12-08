@@ -26,6 +26,10 @@ pub const Options = struct {
     workspace_mib: u32 = 512,
     /// Use 12-bit Threadgroup-SRAM DDFSE Viterbi (`tf_exl3q_viterbi_tiles_fast`) instead of exact 16-bit DP.
     fast_sram: bool = false,
+    /// Input-channel Hessian salience exponent for suh balancing (0.0 = disabled, 0.05..0.35).
+    suh_alpha: f32 = 0.0,
+    /// Run a 2nd LDLQ pass using refitted svh and monotonically keep the lower-proxy_err result.
+    refine_pass: bool = false,
 };
 
 /// Quality telemetry returned for one quantized projection.
@@ -87,6 +91,7 @@ pub fn validateWidth(w: Width, cb: Codebook) !void {
 pub fn validateOptions(o: Options) !void {
     try validateWidth(o.width, o.codebook);
     if (!std.math.isFinite(o.damp) or o.damp <= 0.0) return error.InvalidDamping;
+    if (!std.math.isFinite(o.suh_alpha) or o.suh_alpha < 0.0 or o.suh_alpha > 0.5) return error.InvalidDamping;
 }
 
 /// Number of new bits emitted into the circular bitstream at tile step p in 0..255.

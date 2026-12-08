@@ -294,7 +294,7 @@ fn buildFeedbackUF32Into(r_mat: []const f32, u_f32: []f32, k: usize) bool {
                     }
                     while (col < cols) : (col += 1) dst[col] *= inv_diag;
                     for (dst) |v| {
-                        if (!std.math.isFinite(v) or @abs(v) > 1.0e4) {
+                        if (!std.math.isFinite(v) or @abs(v) > 16.0) {
                             c.bad.store(true, .monotonic);
                             return;
                         }

@@ -175,3 +175,118 @@ pub fn encodeViterbiStrip(
         }, fast_sram);
     }
 }
+
+/// Encodes one 128-row LDLQ superblock (8 strips of 16 rows + intra-superblock and cross-superblock updates).
+pub fn encodeLdlqSuperblock(
+    pipes: *const metal_pipelines.Pipelines,
+    lut_buf: mtl.Buffer,
+    cost_a_buf: ?mtl.Buffer,
+    cost_b_buf: ?mtl.Buffer,
+    pred_buf: mtl.Buffer,
+    enc: mtl.ComputeEncoder,
+    t_buf: mtl.Buffer,
+    u_buf: mtl.Buffer,
+    w_rot_buf: mtl.Buffer,
+    w_hat_buf: mtl.Buffer,
+    trellis_buf: mtl.Buffer,
+    k_pad: usize,
+    n_pad: usize,
+    sb: usize,
+    batch: usize,
+    width: params.Width,
+    codebook: params.Codebook,
+    q_stride: usize,
+    fast_sram: bool,
+) void {
+    const tiles_n = n_pad / params.tile_dim;
+    const sb_start = sb * 128;
+    var s: usize = 8;
+    while (s > 0) {
+        s -= 1;
+        const strip_idx = sb * 8 + s;
+        const strip_row: u32 = @intCast(strip_idx * params.tile_dim);
+        encodeViterbiStrip(pipes, lut_buf, cost_a_buf, cost_b_buf, pred_buf, enc, t_buf, w_hat_buf, trellis_buf, n_pad, strip_row, strip_row, strip_idx * tiles_n, batch, width, codebook, q_stride, true, fast_sram);
+        if (s > 0) {
+            const span = strip_row - @as(u32, @intCast(sb_start));
+            enc.setPipeline(pipes.ldlq_update);
+            enc.setBuffer(t_buf, 0, 0);
+            enc.setBuffer(u_buf, 0, 1);
+            enc.setBuffer(w_rot_buf, 0, 2);
+            enc.setBuffer(w_hat_buf, 0, 3);
+            enc.setValue(LdlqArgs{ .k = @intCast(k_pad), .n = @intCast(n_pad), .block_k = strip_row, .hat_row = strip_row, .row_start = @intCast(sb_start) }, 4);
+            enc.dispatchGroups(.{ .width = (n_pad + 31) / 32, .height = (span + 31) / 32 }, .{ .width = 256 });
+        }
+    }
+    if (sb > 0) {
+        enc.setPipeline(pipes.ldlq_update_128);
+        enc.setBuffer(t_buf, 0, 0);
+        enc.setBuffer(u_buf, 0, 1);
+        enc.setBuffer(w_rot_buf, 0, 2);
+        enc.setBuffer(w_hat_buf, 0, 3);
+        enc.setValue(LdlqArgs{ .k = @intCast(k_pad), .n = @intCast(n_pad), .block_k = @intCast(sb_start), .hat_row = @intCast(sb_start) }, 4);
+        enc.dispatchGroups(.{ .width = n_pad / 64, .height = sb_start / 64 }, .{ .width = 256 });
+    }
+}
+
+/// Encodes fused GPU sgemm computing H @ W_hat and H @ W_orig in one kernel dispatch.
+pub fn encodeSgemmPair(
+    pipes: *const metal_pipelines.Pipelines,
+    enc: mtl.ComputeEncoder,
+    h_f32_buf: mtl.Buffer,
+    w_hat_buf: mtl.Buffer,
+    w_orig_buf: mtl.Buffer,
+    hw_hat_buf: mtl.Buffer,
+    hw_buf: mtl.Buffer,
+    k_pad: usize,
+    n_pad: usize,
+) void {
+    enc.setPipeline(pipes.sgemm_nn_pair);
+    enc.setBuffer(h_f32_buf, 0, 0);
+    enc.setBuffer(w_hat_buf, 0, 1);
+    enc.setBuffer(w_orig_buf, 0, 2);
+    enc.setBuffer(hw_hat_buf, 0, 3);
+    enc.setBuffer(hw_buf, 0, 4);
+    enc.setValue(LdlqArgs{ .k = @intCast(k_pad), .n = @intCast(n_pad), .block_k = 0, .hat_row = 0 }, 5);
+    enc.dispatchGroups(.{ .width = n_pad / 32, .height = k_pad / 64 }, .{ .width = 256 });
+}
+
+/// Encodes one wave of data-free Viterbi dispatches across [t0 .. total_tiles) up to waves_per_cb batches.
+pub fn encodeDataFreeWaves(
+    pipes: *const metal_pipelines.Pipelines,
+    lut_buf: mtl.Buffer,
+    cost_a_buf: ?mtl.Buffer,
+    cost_b_buf: ?mtl.Buffer,
+    pred_buf: mtl.Buffer,
+    enc: mtl.ComputeEncoder,
+    w_rot_buf: mtl.Buffer,
+    w_hat_buf: mtl.Buffer,
+    trellis_buf: mtl.Buffer,
+    n_pad: usize,
+    total_tiles: usize,
+    batch: usize,
+    q_stride: usize,
+    opts: params.Options,
+    t0: *usize,
+) void {
+    const waves_per_cb: usize = @max(@as(usize, 1), @min(@as(usize, 8), 4096 / @max(batch, 1)));
+    const cb_id = codebookId(opts.codebook);
+    const pack_shift = predPackShift(opts.width);
+    var w_idx: usize = 0;
+    while (t0.* < total_tiles and w_idx < waves_per_cb) : (w_idx += 1) {
+        const cnt = @min(batch, total_tiles - t0.*);
+        dispatchViterbi(pipes, lut_buf, cost_a_buf, cost_b_buf, pred_buf, enc, w_rot_buf, w_hat_buf, trellis_buf, .{
+            .n = @intCast(n_pad),
+            .strip_row = 0xFFFF_FFFF,
+            .hat_row = 0,
+            .tile_n_start = 0,
+            .batch_tiles = @intCast(cnt),
+            .halves = opts.width.halves,
+            .q_stride = @intCast(q_stride),
+            .trellis_base = @intCast(t0.*),
+            .write_deq = 1,
+            .codebook = cb_id,
+            .pred_pack_shift = pack_shift,
+        }, opts.fast_sram);
+        t0.* += cnt;
+    }
+}

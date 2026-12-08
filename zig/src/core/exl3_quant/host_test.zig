@@ -563,3 +563,7 @@ test "guardRotatedClip leaves well-scaled W_rot intact and scales down heavy-tai
     try std.testing.expectApproxEqRel(@as(f64, g), @as(f64, @floatCast(svh[0])), 1e-2);
     try std.testing.expect(@abs(w_rot[0]) <= @as(f32, @floatCast(1.55 * cb_max)));
 }
+
+test {
+    _ = @import("scale_opt.zig");
+}

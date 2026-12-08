@@ -13,7 +13,8 @@ pub const TfExl3Options = extern struct {
     transpose_nk: u8,
     out_scales: u8,
     refit_svh: u8,
-    reserved: u16 = 0, // bit 0 = fast_sram (12-bit SRAM DDFSE)
+    /// Flags: bit 0 = fast_sram, bit 1 = refine_pass, bits 2..4 = suh_alpha step (0..7 => step * 0.05).
+    reserved: u16 = 0,
     tile_batch: u32 = 0,
     workspace_mib: u32 = 0,
     seed: u64 = 0,
@@ -255,6 +256,8 @@ fn quantizeLayerDispatch(
         .tile_batch = c_opts.tile_batch,
         .workspace_mib = if (c_opts.workspace_mib == 0) ctx.default_workspace_mib else c_opts.workspace_mib,
         .fast_sram = (c_opts.reserved & 1) != 0,
+        .refine_pass = (c_opts.reserved & 2) != 0,
+        .suh_alpha = @as(f32, @floatFromInt((c_opts.reserved >> 2) & 0x7)) * 0.05,
     };
     params.validateOptions(opts) catch |err| {
         ctx.setError("invalid options: {s}", .{@errorName(err)});

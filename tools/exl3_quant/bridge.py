@@ -469,6 +469,8 @@ class Exl3MetalQuantizer:
         shape: Optional[Tuple[int, int]] = None,
         fast_sram: bool = False,
         return_weight_q: bool = False,
+        refine_pass: bool = False,
+        suh_alpha: float = 0.0,
     ) -> QuantizedTensor:
         """Quantize a single linear weight matrix on Metal and return owned EXL3 buffers."""
         if not self._ctx:
@@ -492,13 +494,15 @@ class Exl3MetalQuantizer:
             h_ptr, h_shape, _h_keep = _extract_array_2d(hessian, "f" if use_f32_h else "d", (k_orig, k_orig))
             if h_shape != (k_orig, k_orig):
                 raise ValueError(f"Hessian shape {h_shape} does not match ({k_orig}, {k_orig})")
+        alpha_step = max(0, min(7, int(round(float(suh_alpha) / 0.05))))
+        flags = (1 if fast_sram else 0) | (2 if refine_pass else 0) | (alpha_step << 2)
         opts = TfExl3Options(
             halves=halves,
             codebook=CODEBOOKS[cb],
             transpose_nk=1 if transpose_nk else 0,
             out_scales=1 if out_scales else 0,
             refit_svh=1 if refit_svh else 0,
-            reserved=1 if fast_sram else 0,
+            reserved=flags,
             tile_batch=int(tile_batch),
             workspace_mib=int(workspace_mib),
             seed=int(seed),
