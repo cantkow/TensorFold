@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const exl3 = @import("../../core/exl3_projection.zig");
 const cfg = @import("config.zig");
+const exl3_coop = @import("exl3_coop.zig");
 const sr = @import("shard_reader.zig");
 
 pub const Exl3FastKind = enum(u8) {
@@ -42,11 +43,15 @@ pub const Exl3FastKind = enum(u8) {
 };
 
 pub const Exl3FastSet = struct {
+    m1: ?mtl.Pipeline = null,
+    m4: ?mtl.Pipeline = null,
     m8: ?mtl.Pipeline = null,
     m16: ?mtl.Pipeline = null,
     prefill: ?mtl.Pipeline = null,
 
     pub fn deinit(s: *Exl3FastSet) void {
+        if (s.m1) |p| p.deinit();
+        if (s.m4) |p| p.deinit();
         if (s.m8) |p| p.deinit();
         if (s.m16) |p| p.deinit();
         if (s.prefill) |p| p.deinit();
@@ -70,6 +75,8 @@ pub const DenseFastTable = struct {
         inline for (fast_names, 0..) |nm, i| {
             if ((mask & (@as(u32, 1) << @intCast(i))) != 0 and t.sets[i].m8 == null) {
                 t.sets[i] = .{
+                    .m1 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_m1", false) catch null,
+                    .m4 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_m4", false) catch null,
                     .m8 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_m8", false) catch null,
                     .m16 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_m16", false) catch null,
                     .prefill = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_prefill", false) catch null,
@@ -81,6 +88,8 @@ pub const DenseFastTable = struct {
     pub fn select(t: *const DenseFastTable, kind: Exl3FastKind, rows: u32) ?struct { pipe: mtl.Pipeline, tg: usize, prefill: bool } {
         if (kind == .none) return null;
         const set = t.sets[@backingInt(kind) - 1];
+        if (rows == 1) if (set.m1) |p| return .{ .pipe = p, .tg = 256, .prefill = false };
+        if (rows <= 4) if (set.m4) |p| return .{ .pipe = p, .tg = 256, .prefill = false };
         if (rows <= 8) if (set.m8) |p| return .{ .pipe = p, .tg = 256, .prefill = false };
         if (rows <= 16) if (set.m16) |p| return .{ .pipe = p, .tg = 256, .prefill = false };
         if (set.prefill) |p| return .{ .pipe = p, .tg = 128, .prefill = true };
@@ -406,9 +415,10 @@ pub fn encodeFusedUpRelu2DnRot(pipe: mtl.Pipeline, enc: mtl.ComputeEncoder, up: 
     enc.dispatchGroups(.{ .width = inter / 128, .height = rows }, .{ .width = 32 });
 }
 
-pub fn encode(
+pub fn encodeFast(
     pipes: *const exl3.Pipelines,
     dense_fast: *const DenseFastTable,
+    coop: ?*const exl3_coop.Pipelines,
     enc: mtl.ComputeEncoder,
     m: Exl3Dense,
     x: mtl.Buffer,
@@ -416,20 +426,47 @@ pub fn encode(
     y: mtl.Buffer,
     y_off: usize,
     scratch: mtl.Buffer,
+    w_fp16: ?mtl.Buffer,
+    rows: u32,
+    in_k: u32,
+    out_n: u32,
+    out_f32: bool,
+    skip_rot_in: bool,
+    skip_rot_out: bool,
+) ?usize {
+    if (m.fast_kind == .none or dense_fast.select(m.fast_kind, rows) == null) return null;
+    const s_off = sumsOffset(rows, in_k);
+    if (!skip_rot_in) {
+        encodeRotateIn(pipes, enc, m, x, x_off, scratch, rows, in_k);
+        enc.barrier();
+    }
+    const used_coop = if (coop) |cp| cp.encodeDensePrefill(enc, m, scratch, s_off, w_fp16, rows, in_k, out_n) else false;
+    if (!used_coop) _ = encodeMatmulFast(dense_fast, enc, m, scratch, s_off, rows, in_k, out_n);
+    if (!skip_rot_out) {
+        enc.barrier();
+        encodeRotateOut(pipes, enc, m, scratch, s_off, y, y_off, rows, in_k, out_n, out_f32);
+    }
+    return s_off;
+}
+
+pub fn encode(
+    pipes: *const exl3.Pipelines,
+    dense_fast: *const DenseFastTable,
+    coop: ?*const exl3_coop.Pipelines,
+    enc: mtl.ComputeEncoder,
+    m: Exl3Dense,
+    x: mtl.Buffer,
+    x_off: usize,
+    y: mtl.Buffer,
+    y_off: usize,
+    scratch: mtl.Buffer,
+    w_fp16: ?mtl.Buffer,
     rows: u32,
     in_k: u32,
     out_n: u32,
     out_f32: bool,
 ) void {
-    if (m.fast_kind != .none and dense_fast.select(m.fast_kind, rows) != null) {
-        const s_off = sumsOffset(rows, in_k);
-        encodeRotateIn(pipes, enc, m, x, x_off, scratch, rows, in_k);
-        enc.barrier();
-        _ = encodeMatmulFast(dense_fast, enc, m, scratch, s_off, rows, in_k, out_n);
-        enc.barrier();
-        encodeRotateOut(pipes, enc, m, scratch, s_off, y, y_off, rows, in_k, out_n, out_f32);
-        return;
-    }
+    if (encodeFast(pipes, dense_fast, coop, enc, m, x, x_off, y, y_off, scratch, w_fp16, rows, in_k, out_n, out_f32, false, false) != null) return;
     exl3.encode(
         pipes,
         enc,

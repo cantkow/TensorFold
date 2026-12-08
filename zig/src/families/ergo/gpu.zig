@@ -93,6 +93,7 @@ pub const KvCache = struct {
 
 pub const Scratch = struct {
     max_r: u32,
+    work_r: u32,
     tokens: mtl.Buffer,
     positions: mtl.Buffer,
     seq_lens: mtl.Buffer,
@@ -116,6 +117,7 @@ pub const Scratch = struct {
     moe_out_f32: mtl.Buffer,
     exl3_scratch: mtl.Buffer,
     dense_exl3_scratch: mtl.Buffer,
+    dense_w_fp16: mtl.Buffer,
     moe_group: mtl.Buffer,
     logits_f32: mtl.Buffer,
     picks_u32: mtl.Buffer,
@@ -129,7 +131,7 @@ pub const Scratch = struct {
         const hd: usize = c.head_dim;
         const qkv_dim = (qh + 2 * kvh) * hd;
         const dense_w = @max(c.denseCols(world, rank).len(), c.sharedCols(world, rank).len());
-        const w_r: usize = @min(max_r, work_rows);
+        const w_r: usize = @min(max_r, if (world == 1) prompt_rows else work_rows);
         const pairs = w_r * c.num_experts_per_tok;
         const vocab_part = c.vocabRange(world, rank).len();
         const exl3_up = try exl3.scratchBytes(H, c.moe_intermediate_size, pairs);
@@ -183,7 +185,9 @@ pub const Scratch = struct {
         const dense_exl3_bytes: usize = if (need_dense_exl3) try exl3_dense.maxScratchBytes(c, world, rank, w_r) else 64;
         const dense_exl3_scratch = try device.buffer(dense_exl3_bytes, opts);
         errdefer dense_exl3_scratch.deinit();
-        const moe_group = try device.buffer(@max(@as(usize, 16384), ((2832 + pairs) * 4 + 63) & ~@as(usize, 63)), opts);
+        const dense_w_fp16 = try device.buffer(if (need_dense_exl3) 64 * 1024 * 1024 else 64, mtl.ResourceOptions.private);
+        errdefer dense_w_fp16.deinit();
+        const moe_group = try device.buffer(@max(@as(usize, 16384), ((2832 + 2 * pairs) * 4 + 63) & ~@as(usize, 63)), opts);
         errdefer moe_group.deinit();
         const logits_f32 = try device.buffer(@as(usize, @max(max_rows, 16)) * vocab_part * 4, opts);
         errdefer logits_f32.deinit();
@@ -194,6 +198,7 @@ pub const Scratch = struct {
 
         return .{
             .max_r = max_r,
+            .work_r = @intCast(w_r),
             .tokens = tokens,
             .positions = positions,
             .seq_lens = seq_lens,
@@ -217,6 +222,7 @@ pub const Scratch = struct {
             .moe_out_f32 = moe_out_f32,
             .exl3_scratch = exl3_scratch,
             .dense_exl3_scratch = dense_exl3_scratch,
+            .dense_w_fp16 = dense_w_fp16,
             .moe_group = moe_group,
             .logits_f32 = logits_f32,
             .picks_u32 = picks_u32,
@@ -248,6 +254,7 @@ pub const Scratch = struct {
         s.moe_out_f32.deinit();
         s.exl3_scratch.deinit();
         s.dense_exl3_scratch.deinit();
+        s.dense_w_fp16.deinit();
         s.moe_group.deinit();
         s.logits_f32.deinit();
         s.picks_u32.deinit();

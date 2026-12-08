@@ -337,12 +337,17 @@ pub const Model = struct {
             try m.encodePingPong(&cb, &enc, rows, want_logits, all_row_logits, taps);
         } else {
             const cb_stride: usize = 8;
+            var wqkv_pre_rot = false;
             for (0..m.layers.len) |li| {
                 const has_next = (li + 1 < m.layers.len) or want_logits;
                 const next_buf = if (li + 1 < m.layers.len) m.layers[li + 1].norms_buf else m.vocab.final_norm;
                 const next_off = if (li + 1 < m.layers.len) m.layers[li + 1].attn_norm_off else 0;
-                if (rows <= gpu.work_rows) {
-                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rows, contiguous_prefill);
+                if (rows <= m.scratch.work_r) {
+                    const next_wqkv = if (m.pair == null and li + 1 < m.layers.len and m.layers[li + 1].wqkv == .exl3 and m.K.exl3_dense_fast.select(m.layers[li + 1].wqkv.exl3.fast_kind, rows) != null)
+                        m.layers[li + 1].wqkv.exl3
+                    else
+                        null;
+                    wqkv_pre_rot = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, next_wqkv, wqkv_pre_rot, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rows, contiguous_prefill);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rows);
                         enc.barrier();
@@ -351,22 +356,23 @@ pub const Model = struct {
                     const rA: u32 = rows / 2;
                     const rB: u32 = rows - rA;
                     const H: usize = m.c.hidden_size;
-                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rA, contiguous_prefill);
+                    _ = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, null, false, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rA, contiguous_prefill);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rA);
                         enc.barrier();
                     }
-                    try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, &m.kv, &m.scratch, m.pair, m.world, m.rank, rA, rB, contiguous_prefill);
+                    _ = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, null, false, &m.kv, &m.scratch, m.pair, m.world, m.rank, rA, rB, contiguous_prefill);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, @as(usize, rA) * H * 4, m.scratch.taps_bf16, @as(usize, rA) * gpu.dspark_taps.len * H * 2, rB);
                         enc.barrier();
                     }
+                    wqkv_pre_rot = false;
                 }
                 if (m.pair == null and (li + 1) % cb_stride == 0 and li + 1 < m.layers.len) {
                     enc.end();
                     cb.commit();
                     cb = m.queue.commandBuffer();
-                    enc = cb.compute(.serial);
+                    enc = cb.compute(.concurrent);
                 }
             }
         }

@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const sources = @import("kernel_sources");
 const exl3 = @import("../../core/exl3_projection.zig");
 const pr = @import("../../core/pair.zig");
+const exl3_coop = @import("exl3_coop.zig");
 const exl3_dense = @import("exl3_dense.zig");
 const kv_i8 = @import("kv_i8.zig");
 const q4 = @import("q4.zig");
@@ -26,49 +27,13 @@ pub const QkArgs = extern struct {
     eps: f32,
     qk_scale: f32,
 };
-pub const AttnArgs = extern struct {
-    rows: u32,
-    num_heads: u32,
-    num_kv_heads: u32,
-    ring_size: u32,
-    sliding_window: u32,
-    kv_slot_stride: u32,
-    scale: f32,
-    pad: f32 = 0,
-};
+pub const AttnArgs = extern struct { rows: u32, num_heads: u32, num_kv_heads: u32, ring_size: u32, sliding_window: u32, kv_slot_stride: u32, scale: f32, pad: f32 = 0 };
 pub const LinearArgs = extern struct { rows: u32, k: u32, n: u32, out_f32: u32 };
-pub const ResidualArgs = extern struct {
-    rows: u32,
-    hidden: u32,
-    has_shared: u32,
-    has_next_norm: u32,
-    rank: u32,
-    x_seq: u32,
-    eps: f32,
-    pad: f32 = 0,
-};
+pub const ResidualArgs = extern struct { rows: u32, hidden: u32, has_shared: u32, has_next_norm: u32, rank: u32, x_seq: u32, eps: f32, pad: f32 = 0 };
 pub const PackI16Args = extern struct { rows: u32, hidden: u32, pad0: u32 = 0, pad1: u32 = 0 };
-pub const RouterArgs = extern struct {
-    rows: u32,
-    hidden: u32,
-    n_experts: u32,
-    top_k: u32,
-    routed_scale: f32,
-    e_lo: u32,
-    e_hi: u32,
-    pad2: u32 = 0,
-};
-pub const Mxfp4Args = extern struct {
-    rows: u32,
-    top_k: u32,
-    k: u32,
-    n: u32,
-    e_lo: u32,
-    e_hi: u32,
-    apply_relu2: u32,
-    out_f32: u32,
-};
-pub const CombineArgs = extern struct { rows: u32, hidden: u32, top_k: u32, e_lo: u32, e_hi: u32, pack_i16: u32, eps: f32, pad: f32 = 0 };
+pub const RouterArgs = extern struct { rows: u32, hidden: u32, n_experts: u32, top_k: u32, routed_scale: f32, e_lo: u32, e_hi: u32, pad2: u32 = 0 };
+pub const Mxfp4Args = extern struct { rows: u32, top_k: u32, k: u32, n: u32, e_lo: u32, e_hi: u32, apply_relu2: u32, out_f32: u32 };
+pub const CombineArgs = extern struct { rows: u32, hidden: u32, top_k: u32, e_lo: u32, e_hi: u32, pack_i16: u32, eps: f32, use_inv_perm: u32 = 0 };
 
 pub fn packedRowBytes(hidden: u32) usize {
     const scale_bytes: usize = ((@as(usize, hidden >> 7) * 4) + 15) & ~@as(usize, 15);
@@ -78,7 +43,7 @@ pub fn packedRowBytesI8(hidden: u32) usize {
     const scale_bytes: usize = ((@as(usize, hidden >> 7) * 4) + 15) & ~@as(usize, 15);
     return scale_bytes + @as(usize, hidden);
 }
-pub const Exl3GroupArgs = extern struct { pairs: u32, local_count: u32, up_n: u32, dn_n: u32 };
+pub const Exl3GroupArgs = extern struct { pairs: u32, local_count: u32, up_n: u32, dn_n: u32, pf_bm: u32 = 32, pf_bn: u32 = 32, pad0: u32 = 0, pad1: u32 = 0 };
 pub const Exl3FuseArgs = extern struct { pairs: u32, local_count: u32, inter: u32, pad: u32 = 0 };
 pub const Exl3MatArgs = extern struct { k: u32, n: u32, pad0: u32 = 0, pad1: u32 = 0 };
 pub const KvCompactArgs = extern struct {
@@ -97,10 +62,11 @@ pub const Kernels = struct {
     embed_norm: mtl.Pipeline,
     qk_norm_rope: mtl.Pipeline,
     flash_attn: mtl.Pipeline,
+    flash_attn_wo_rot: ?mtl.Pipeline,
     flash_attn_split: ?mtl.Pipeline,
     flash_attn_reduce: ?mtl.Pipeline,
+    flash_attn_reduce_wo_rot: ?mtl.Pipeline,
     flash_attn_prefill_m4: ?mtl.Pipeline,
-    flash_attn_global_m4: ?mtl.Pipeline,
     bf16_linear: mtl.Pipeline,
     bf16_linear_1c_tg: ?mtl.Pipeline,
     bf16_linear_2c: ?mtl.Pipeline,
@@ -140,6 +106,7 @@ pub const Kernels = struct {
     gpu_hold: mtl.Pipeline,
     kv_compact: mtl.Pipeline,
     kv_i8_pipes: kv_i8.Pipelines,
+    exl3_coop: exl3_coop.Pipelines,
     exl3_pipes: exl3.Pipelines,
 
     pub fn load(device: mtl.Device) !Kernels {
@@ -162,14 +129,16 @@ pub const Kernels = struct {
         errdefer qk_norm_rope.deinit();
         const flash_attn = try mtl.Pipeline.init(device, core_lib, "ergo_flash_attn", false);
         errdefer flash_attn.deinit();
+        const flash_attn_wo_rot = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_wo_rot", false) catch null else null;
+        errdefer if (flash_attn_wo_rot) |p| p.deinit();
         const flash_attn_split = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_split", false) catch null else null;
         errdefer if (flash_attn_split) |p| p.deinit();
         const flash_attn_reduce = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_reduce", false) catch null else null;
         errdefer if (flash_attn_reduce) |p| p.deinit();
+        const flash_attn_reduce_wo_rot = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_reduce_wo_rot", false) catch null else null;
+        errdefer if (flash_attn_reduce_wo_rot) |p| p.deinit();
         const flash_attn_prefill_m4 = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_prefill_m4", false) catch null else null;
         errdefer if (flash_attn_prefill_m4) |p| p.deinit();
-        const flash_attn_global_m4 = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_global_m4", false) catch null else null;
-        errdefer if (flash_attn_global_m4) |p| p.deinit();
         const bf16_linear = try mtl.Pipeline.init(device, core_lib, "ergo_bf16_linear", false);
         errdefer bf16_linear.deinit();
         const bf16_linear_1c_tg = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_bf16_linear_1c_tg", false) catch null else null;
@@ -245,6 +214,8 @@ pub const Kernels = struct {
 
         var kv_i8_pipes = try kv_i8.Pipelines.load(device);
         errdefer kv_i8_pipes.deinit();
+        var exl3_coop_pipes = try exl3_coop.Pipelines.load(device);
+        errdefer exl3_coop_pipes.deinit();
         var exl3_pipes = try exl3.Pipelines.load(device);
         errdefer exl3_pipes.deinit();
 
@@ -252,10 +223,11 @@ pub const Kernels = struct {
             .embed_norm = embed_norm,
             .qk_norm_rope = qk_norm_rope,
             .flash_attn = flash_attn,
+            .flash_attn_wo_rot = flash_attn_wo_rot,
             .flash_attn_split = flash_attn_split,
             .flash_attn_reduce = flash_attn_reduce,
+            .flash_attn_reduce_wo_rot = flash_attn_reduce_wo_rot,
             .flash_attn_prefill_m4 = flash_attn_prefill_m4,
-            .flash_attn_global_m4 = flash_attn_global_m4,
             .bf16_linear = bf16_linear,
             .bf16_linear_1c_tg = bf16_linear_1c_tg,
             .bf16_linear_2c = bf16_linear_2c,
@@ -295,6 +267,7 @@ pub const Kernels = struct {
             .gpu_hold = gpu_hold,
             .kv_compact = kv_compact,
             .kv_i8_pipes = kv_i8_pipes,
+            .exl3_coop = exl3_coop_pipes,
             .exl3_pipes = exl3_pipes,
         };
     }
@@ -311,13 +284,14 @@ pub const Kernels = struct {
             k.q4_gemm,                k.gpu_hold,                   k.kv_compact,
         }) |p| p.deinit();
         for ([_]?mtl.Pipeline{
-            k.flash_attn_split,  k.flash_attn_reduce, k.flash_attn_prefill_m4, k.flash_attn_global_m4,
-            k.bf16_linear_1c_tg, k.bf16_linear_2c,    k.bf16_linear_hi,        k.bf16_small_m4,
-            k.bf16_gemm_m4,      k.q8_gemm_m4,        k.q4_gemm_m4,
+            k.flash_attn_wo_rot,     k.flash_attn_split,  k.flash_attn_reduce, k.flash_attn_reduce_wo_rot,
+            k.flash_attn_prefill_m4, k.bf16_linear_1c_tg, k.bf16_linear_2c,    k.bf16_linear_hi,
+            k.bf16_small_m4,         k.bf16_gemm_m4,      k.q8_gemm_m4,        k.q4_gemm_m4,
         }) |opt| if (opt) |p| p.deinit();
         for (&k.exl3_fast) |*s| s.deinit();
         k.exl3_dense_fast.deinit();
         if (k.fast_lib) |lib| lib.deinit();
+        k.exl3_coop.deinit();
         k.kv_i8_pipes.deinit();
         k.exl3_pipes.deinit();
     }
@@ -334,6 +308,8 @@ pub const Kernels = struct {
         inline for (fast_names, 0..) |nm, i| {
             if ((mask & (@as(u32, 1) << @intCast(i))) != 0 and k.exl3_fast[i].m8 == null) {
                 k.exl3_fast[i] = .{
+                    .m1 = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_m1", false) catch null,
+                    .m4 = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_m4", false) catch null,
                     .m8 = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_m8", false) catch null,
                     .m16 = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_m16", false) catch null,
                     .prefill = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_prefill", false) catch null,
@@ -341,11 +317,14 @@ pub const Kernels = struct {
             }
         }
         k.exl3_dense_fast.prepare(device, lib, dense_mask);
+        k.exl3_coop.prepare(device, mask, dense_mask);
     }
 
     pub fn selectExl3Pipe(k: *const Kernels, kind: wt.Exl3FastKind, rows: u32) struct { pipe: mtl.Pipeline, tg: usize, prefill_tiled: bool } {
         if (kind != .none) {
             const set = k.exl3_fast[@backingInt(kind) - 1];
+            if (rows == 1) if (set.m1) |p| return .{ .pipe = p, .tg = 256, .prefill_tiled = false };
+            if (rows <= 4) if (set.m4) |p| return .{ .pipe = p, .tg = 256, .prefill_tiled = false };
             if (rows <= 8) if (set.m8) |p| return .{ .pipe = p, .tg = 256, .prefill_tiled = false };
             if (rows <= 16) if (set.m16) |p| return .{ .pipe = p, .tg = 256, .prefill_tiled = false };
             if (set.prefill) |p| return .{ .pipe = p, .tg = 128, .prefill_tiled = true };
@@ -353,43 +332,16 @@ pub const Kernels = struct {
         return .{ .pipe = k.exl3_mul1_grouped, .tg = 128, .prefill_tiled = false };
     }
 
-    pub fn denseLinear(
-        k: *const Kernels,
-        e: mtl.ComputeEncoder,
-        x: mtl.Buffer,
-        x_off: usize,
-        w: q8.DenseWeight,
-        y: mtl.Buffer,
-        y_off: usize,
-        scratch: mtl.Buffer,
-        rows: u32,
-        in_k: u32,
-        out_n: u32,
-        out_f32: bool,
-    ) void {
-        k.denseLinearMode(e, x, x_off, w, y, y_off, scratch, rows, in_k, out_n, out_f32, false);
+    pub fn denseLinear(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, w: q8.DenseWeight, y: mtl.Buffer, y_off: usize, scratch: mtl.Buffer, rows: u32, in_k: u32, out_n: u32, out_f32: bool) void {
+        k.denseLinearMode(e, x, x_off, w, y, y_off, scratch, null, rows, in_k, out_n, out_f32, false);
     }
 
-    pub fn denseLinearMode(
-        k: *const Kernels,
-        e: mtl.ComputeEncoder,
-        x: mtl.Buffer,
-        x_off: usize,
-        w: q8.DenseWeight,
-        y: mtl.Buffer,
-        y_off: usize,
-        scratch: mtl.Buffer,
-        rows: u32,
-        in_k: u32,
-        out_n: u32,
-        out_f32: bool,
-        force_gemm: bool,
-    ) void {
+    pub fn denseLinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, w: q8.DenseWeight, y: mtl.Buffer, y_off: usize, scratch: mtl.Buffer, w_fp16: ?mtl.Buffer, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool) void {
         switch (w) {
             .bf16 => |buf| k.bf16LinearMode(e, x, x_off, buf, 0, y, y_off, rows, in_k, out_n, out_f32, force_gemm),
             .q8 => |m| k.affineLinearMode(e, x, x_off, m.buf, 0, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, false),
             .q4 => |m| k.affineLinearMode(e, x, x_off, m.buf, m.w_off, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true),
-            .exl3 => |m| exl3_dense.encode(&k.exl3_pipes, &k.exl3_dense_fast, e, m, x, x_off, y, y_off, scratch, rows, in_k, out_n, out_f32),
+            .exl3 => |m| exl3_dense.encode(&k.exl3_pipes, &k.exl3_dense_fast, &k.exl3_coop, e, m, x, x_off, y, y_off, scratch, w_fp16, rows, in_k, out_n, out_f32),
         }
     }
 

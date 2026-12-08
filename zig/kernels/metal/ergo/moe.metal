@@ -108,7 +108,7 @@ kernel void ergo_mxfp4_routed(const device bfloat* x [[buffer(0)]], const device
     }
 }
 
-struct ErgoCombineArgs { uint rows, hidden, top_k, e_lo, e_hi, pack_i16; float eps, pad; };
+struct ErgoCombineArgs { uint rows, hidden, top_k, e_lo, e_hi, pack_i16; float eps; uint use_inv_perm; };
 
 // 1024-thread float4 per-expert RMSNorm on local [e_lo, e_hi) experts + weighted sum (FP32 or Block-128 INT16).
 kernel void ergo_expert_rmsnorm_combine_f32(const device float* expert_out [[buffer(0)]],
@@ -196,14 +196,15 @@ struct ErgoExl3Desc {
   uint halves, codebook, su_signs, sv_signs, has_bias, reserved;
 };
 
-struct ErgoExl3GroupArgs { uint pairs, local_count, up_n, dn_n; };
+struct ErgoExl3GroupArgs { uint pairs, local_count, up_n, dn_n, pf_bm, pf_bn, pad0, pad1; };
 
-// Group active local EP pairs into CSR lists + indirect dispatch grids (and flattened 32-row prefill tiles).
+// Group active local EP pairs into CSR lists, inverse permutation, and indirect dispatch grids.
 kernel void ergo_exl3_group(const device uint* local_ids [[buffer(0)]], device uint* gbuf [[buffer(1)]],
                             constant ErgoExl3GroupArgs& a [[buffer(2)]], ushort tid [[thread_index_in_threadgroup]]) {
   device uint *ind_up = gbuf, *ind_dn = gbuf + 4u, *ind_pf_up = gbuf + 8u, *ind_pf_dn = gbuf + 12u;
   device uint *active = gbuf + 16u, *counts = gbuf + 272u, *offsets = gbuf + 528u;
-  device uint *tiles = gbuf + 784u, *members = gbuf + 2832u;
+  device uint *tiles = gbuf + 784u, *members = gbuf + 2832u, *inv_perm = gbuf + 2832u + a.pairs;
+  const uint bm = (a.pf_bm != 0u) ? a.pf_bm : 32u, bn = (a.pf_bn != 0u) ? a.pf_bn : 32u;
   threadgroup atomic_uint tg_cnt[256];
   if (tid < a.local_count) atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -221,21 +222,23 @@ kernel void ergo_exl3_group(const device uint* local_ids [[buffer(0)]], device u
       if (c != 0u) {
         active[num_active++] = e;
         cur += c;
-        for (uint m0 = 0u; m0 < c; m0 += 32u) tiles[num_tiles++] = e | (m0 << 16);
+        for (uint m0 = 0u; m0 < c; m0 += bm) tiles[num_tiles++] = e | (m0 << 16);
       }
       atomic_store_explicit(&tg_cnt[e], 0u, memory_order_relaxed);
     }
+    gbuf[15u] = cur;
     ind_up[0] = a.up_n / 32u; ind_up[1] = num_active; ind_up[2] = 1u;
     ind_dn[0] = a.dn_n / 32u; ind_dn[1] = num_active; ind_dn[2] = 1u;
-    ind_pf_up[0] = num_tiles; ind_pf_up[1] = a.up_n / 32u; ind_pf_up[2] = 1u;
-    ind_pf_dn[0] = num_tiles; ind_pf_dn[1] = a.dn_n / 32u; ind_pf_dn[2] = 1u;
+    ind_pf_up[0] = num_tiles; ind_pf_up[1] = a.up_n / bn; ind_pf_up[2] = 1u;
+    ind_pf_dn[0] = num_tiles; ind_pf_dn[1] = a.dn_n / bn; ind_pf_dn[2] = 1u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint p = tid; p < a.pairs; p += 256u) {
     uint le = local_ids[p];
     if (le < a.local_count) {
-      uint pos = atomic_fetch_add_explicit(&tg_cnt[le], 1u, memory_order_relaxed);
-      members[offsets[le] + pos] = p;
+      uint sp = offsets[le] + atomic_fetch_add_explicit(&tg_cnt[le], 1u, memory_order_relaxed);
+      members[sp] = p;
+      inv_perm[p] = sp;
     }
   }
 }
@@ -321,12 +324,14 @@ kernel void ergo_exl3_dense_up_relu2_dn_rot(const device float* up_sums [[buffer
 kernel void ergo_exl3_combine(const device float* dn_sums [[buffer(0)]], const device ErgoExl3Desc* dn_descs [[buffer(1)]],
                               const device uint* expert_ids [[buffer(2)]], const device float* expert_w [[buffer(3)]],
                               const device float* norm_scale [[buffer(4)]], device uchar* dst_buf [[buffer(5)]],
-                              constant ErgoCombineArgs& a [[buffer(6)]], uint2 gid [[threadgroup_position_in_grid]],
+                              constant ErgoCombineArgs& a [[buffer(6)]], const device uint* gbuf [[buffer(7)]],
+                              uint2 gid [[threadgroup_position_in_grid]],
                               ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   const uint row = gid.y;
   if (row >= a.rows) return;
   const uint H = a.hidden, blocks = H >> 7, b0 = uint(sg), b1 = uint(sg) + 32u;
   const bool has0 = b0 < blocks, has1 = b1 < blocks;
+  const device uint* inv_perm = gbuf + 2832u + ulong(a.rows) * a.top_k;
   threadgroup float sh[32];
   float acc0[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, acc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
   for (uint k = 0u; k < a.top_k; ++k) {
@@ -336,7 +341,8 @@ kernel void ergo_exl3_combine(const device float* dn_sums [[buffer(0)]], const d
     const uint le = ge - a.e_lo;
     const device ErgoExl3Desc* d = dn_descs + le;
     const float w = expert_w[pair];
-    const device float* src = dn_sums + pair * H;
+    const ulong src_row = (a.use_inv_perm != 0u) ? ulong(inv_perm[pair]) : pair;
+    const device float* src = dn_sums + src_row * H;
     float v0[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, v1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     float sq = 0.0f;
     if (has0) {
