@@ -2,6 +2,7 @@
 const std = @import("std");
 const mtl = @import("metal");
 const q4 = @import("q4.zig");
+const q8 = @import("q8.zig");
 const ref = @import("ref.zig");
 const sr = @import("shard_reader.zig");
 
@@ -149,14 +150,14 @@ pub const Weights = struct {
     final_norm: mtl.Buffer,
     lm_head: q4.Q4Matrix,
     markov_w1: mtl.Buffer,
-    markov_w2: mtl.Buffer,
+    markov_w2: q8.Q8Matrix,
     conf_w: ?mtl.Buffer = null,
     conf_bias: f32 = 0.0,
     layers: []Layer,
 
     pub fn bytes(w: *const Weights) u64 {
         var total: u64 = w.fc.bytes() + w.hidden_norm.length() + w.final_norm.length() +
-            w.lm_head.bytes() + w.markov_w1.length() + w.markov_w2.length();
+            w.lm_head.bytes() + w.markov_w1.length() + w.markov_w2.bytes();
         if (w.conf_w) |cw| total += cw.length();
         for (w.layers) |*l| total += l.bytes();
         return total;
@@ -195,9 +196,8 @@ pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, targe
     try ck.read(w1_loc, markov_w1.contents()[0..w1_loc.len]);
 
     const w2_loc = try ck.get("markov_head.markov_w2.weight");
-    const markov_w2 = try device.buffer(align64(w2_loc.len), opts);
+    var markov_w2 = try q8.loadRowSliceBf16AsQ8(gpa, device, &ck, w2_loc, 0, c.vocab_size, c.markov_rank);
     errdefer markov_w2.deinit();
-    try ck.read(w2_loc, markov_w2.contents()[0..w2_loc.len]);
 
     var conf_w: ?mtl.Buffer = null;
     var conf_bias: f32 = 0.0;

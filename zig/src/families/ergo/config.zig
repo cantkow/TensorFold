@@ -2,6 +2,7 @@
 const std = @import("std");
 
 pub const QuantFormat = enum { bf16, mxfp4, exl3 };
+pub const DenseQuant = enum { bf16, q8_64, q4_64 };
 
 pub const Part = struct {
     lo: u32,
@@ -35,7 +36,7 @@ pub const Config = struct {
     bos_token_id: u32 = 2,
     eos_token_id: u32 = 1,
     quant: QuantFormat = .bf16,
-    dense_q8: bool = false,
+    dense_quant: DenseQuant = .bf16,
 
     pub fn isLocalLayer(c: *const Config, li: usize) bool {
         return ((li + 1) % @max(@as(usize, 1), c.global_attention_every_n_layers)) != 0;
@@ -121,7 +122,18 @@ pub const Config = struct {
         defer gpa.free(path);
         const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
         defer gpa.free(text);
-        return parseJson(gpa, text);
+        var c = try parseJson(gpa, text);
+        if (@import("sys").environment.rawText("TF_ERGO_DENSE_QUANT")) |ov| {
+            c.dense_quant = parseDenseQuant(ov) orelse return error.UnsupportedQuantization;
+        }
+        return c;
+    }
+
+    fn parseDenseQuant(s: []const u8) ?DenseQuant {
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "q8_64")) return .q8_64;
+        if (std.mem.eql(u8, s, "q4_64")) return .q4_64;
+        return null;
     }
 
     pub fn parseJson(gpa: std.mem.Allocator, text: []const u8) !Config {
@@ -172,9 +184,7 @@ pub const Config = struct {
                     } else return error.UnsupportedQuantization;
                 }
                 if (strField(qv.object, "dense_quant")) |dq| {
-                    if (std.mem.eql(u8, dq, "q8_64")) {
-                        c.dense_q8 = true;
-                    } else if (!std.mem.eql(u8, dq, "bf16")) return error.UnsupportedQuantization;
+                    c.dense_quant = parseDenseQuant(dq) orelse return error.UnsupportedQuantization;
                 }
             }
         }

@@ -1,6 +1,5 @@
-// Amazon-FMR/Ergo-dspark Metal kernels: Rank-0 Q4/64 linear, tap pack, norm, RoPE, GQA, SwiGLU, Markov, conf.
+// Amazon-FMR/Ergo-dspark Metal kernels: tap pack, norm, RoPE, GQA, SwiGLU, Q8/64 Markov (1x/3x/top3), conf.
 #include <metal_stdlib>
-#include <metal_simdgroup_matrix>
 using namespace metal;
 
 inline float ds_fma4(float4 a, float4 b, float c) {
@@ -17,168 +16,7 @@ inline float ds_tg_sum(float v, threadgroup float* sh, ushort sg, ushort lane) {
   return tot;
 }
 
-struct DsQ4Args {
-  uint rows, k, n, out_f32;
-};
-
-inline void ds_q4_unpack(uint u, float s, float b, thread float4& wa, thread float4& wb) {
-  const float4 sv = float4(s), bv = float4(b);
-  wa = fma(sv, float4(float(u & 0xfu), float((u >> 4u) & 0xfu), float((u >> 8u) & 0xfu), float((u >> 12u) & 0xfu)), bv);
-  wb = fma(sv, float4(float((u >> 16u) & 0xfu), float((u >> 20u) & 0xfu), float((u >> 24u) & 0xfu), float((u >> 28u) & 0xfu)), bv);
-}
-
-// Pure-register 2-col/simdgroup Q4/64 affine linear for rows = 1..8 (128 threads/TG = 8 cols/TG).
-[[max_total_threads_per_threadgroup(128)]]
-kernel void ergo_dspark_q4_linear(const device bfloat* x [[buffer(0)]], const device uint* w [[buffer(1)]],
-                                  const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
-                                  device uchar* out [[buffer(4)]], constant DsQ4Args& a [[buffer(5)]],
-                                  uint tg [[threadgroup_position_in_grid]],
-                                  ushort sg [[simdgroup_index_in_threadgroup]],
-                                  ushort lane [[thread_index_in_simdgroup]]) {
-  const uint col0 = (tg * 4u + sg) * 2u;
-  if (col0 >= a.n) return;
-  const bool has1 = (col0 + 1u) < a.n;
-  const uint rows = a.rows, wpr = a.k >> 3u, gpr = a.k >> 6u, k4 = a.k >> 2u;
-  const device uint* wr0 = w + ulong(col0) * wpr;
-  const device uint* wr1 = has1 ? (w + ulong(col0 + 1u) * wpr) : wr0;
-  const device bfloat *sr0 = scales + ulong(col0) * gpr, *br0 = biases + ulong(col0) * gpr;
-  const device bfloat *sr1 = has1 ? (scales + ulong(col0 + 1u) * gpr) : sr0;
-  const device bfloat *br1 = has1 ? (biases + ulong(col0 + 1u) * gpr) : br0;
-  const device bfloat4* x4 = (const device bfloat4*)x;
-  const ulong s1 = k4, s2 = 2ul * k4, s3 = 3ul * k4, s4 = 4ul * k4, s5 = 5ul * k4, s6 = 6ul * k4, s7 = 7ul * k4;
-  float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
-  float c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0, c7 = 0;
-
-  if (rows == 8u) {
-    for (uint wi = lane; wi < wpr; wi += 32u) {
-      const uint g = wi >> 3u; float4 w0a, w0b, w1a, w1b;
-      ds_q4_unpack(wr0[wi], float(sr0[g]), float(br0[g]), w0a, w0b);
-      ds_q4_unpack(wr1[wi], float(sr1[g]), float(br1[g]), w1a, w1b);
-      const ulong i = ulong(wi) << 1u; float4 xa, xb;
-      xa = float4(x4[i]); xb = float4(x4[i + 1u]); a0 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a0)); c0 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c0));
-      xa = float4(x4[s1 + i]); xb = float4(x4[s1 + i + 1u]); a1 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a1)); c1 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c1));
-      xa = float4(x4[s2 + i]); xb = float4(x4[s2 + i + 1u]); a2 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a2)); c2 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c2));
-      xa = float4(x4[s3 + i]); xb = float4(x4[s3 + i + 1u]); a3 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a3)); c3 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c3));
-      xa = float4(x4[s4 + i]); xb = float4(x4[s4 + i + 1u]); a4 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a4)); c4 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c4));
-      xa = float4(x4[s5 + i]); xb = float4(x4[s5 + i + 1u]); a5 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a5)); c5 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c5));
-      xa = float4(x4[s6 + i]); xb = float4(x4[s6 + i + 1u]); a6 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a6)); c6 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c6));
-      xa = float4(x4[s7 + i]); xb = float4(x4[s7 + i + 1u]); a7 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a7)); c7 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c7));
-    }
-  } else if (rows == 7u) {
-    for (uint wi = lane; wi < wpr; wi += 32u) {
-      const uint g = wi >> 3u; float4 w0a, w0b, w1a, w1b;
-      ds_q4_unpack(wr0[wi], float(sr0[g]), float(br0[g]), w0a, w0b);
-      ds_q4_unpack(wr1[wi], float(sr1[g]), float(br1[g]), w1a, w1b);
-      const ulong i = ulong(wi) << 1u; float4 xa, xb;
-      xa = float4(x4[i]); xb = float4(x4[i + 1u]); a0 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a0)); c0 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c0));
-      xa = float4(x4[s1 + i]); xb = float4(x4[s1 + i + 1u]); a1 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a1)); c1 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c1));
-      xa = float4(x4[s2 + i]); xb = float4(x4[s2 + i + 1u]); a2 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a2)); c2 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c2));
-      xa = float4(x4[s3 + i]); xb = float4(x4[s3 + i + 1u]); a3 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a3)); c3 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c3));
-      xa = float4(x4[s4 + i]); xb = float4(x4[s4 + i + 1u]); a4 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a4)); c4 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c4));
-      xa = float4(x4[s5 + i]); xb = float4(x4[s5 + i + 1u]); a5 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a5)); c5 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c5));
-      xa = float4(x4[s6 + i]); xb = float4(x4[s6 + i + 1u]); a6 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a6)); c6 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c6));
-    }
-  } else {
-    for (uint wi = lane; wi < wpr; wi += 32u) {
-      const uint g = wi >> 3u; float4 w0a, w0b, w1a, w1b;
-      ds_q4_unpack(wr0[wi], float(sr0[g]), float(br0[g]), w0a, w0b);
-      ds_q4_unpack(wr1[wi], float(sr1[g]), float(br1[g]), w1a, w1b);
-      const ulong i = ulong(wi) << 1u; float4 xa = float4(x4[i]), xb = float4(x4[i + 1u]);
-      a0 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a0)); c0 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c0));
-      if (rows > 1u) { xa = float4(x4[s1 + i]); xb = float4(x4[s1 + i + 1u]); a1 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a1)); c1 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c1)); }
-      if (rows > 2u) { xa = float4(x4[s2 + i]); xb = float4(x4[s2 + i + 1u]); a2 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a2)); c2 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c2)); }
-      if (rows > 3u) { xa = float4(x4[s3 + i]); xb = float4(x4[s3 + i + 1u]); a3 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a3)); c3 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c3)); }
-      if (rows > 4u) { xa = float4(x4[s4 + i]); xb = float4(x4[s4 + i + 1u]); a4 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a4)); c4 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c4)); }
-      if (rows > 5u) { xa = float4(x4[s5 + i]); xb = float4(x4[s5 + i + 1u]); a5 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a5)); c5 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c5)); }
-      if (rows > 6u) { xa = float4(x4[s6 + i]); xb = float4(x4[s6 + i + 1u]); a6 = ds_fma4(xa, w0a, ds_fma4(xb, w0b, a6)); c6 = ds_fma4(xa, w1a, ds_fma4(xb, w1b, c6)); }
-    }
-  }
-  auto store = [&](uint r, float v0, float v1) {
-    float t0 = simd_sum(v0), t1 = simd_sum(v1);
-    if (lane == 0u) {
-      ulong idx = ulong(r) * a.n + col0;
-      if (a.out_f32 != 0u) { ((device float*)out)[idx] = t0; if (has1) ((device float*)out)[idx + 1u] = t1; }
-      else { ((device bfloat*)out)[idx] = bfloat(t0); if (has1) ((device bfloat*)out)[idx + 1u] = bfloat(t1); }
-    }
-  };
-  store(0u, a0, c0);
-  if (rows > 1u) store(1u, a1, c1); if (rows > 2u) store(2u, a2, c2); if (rows > 3u) store(3u, a3, c3);
-  if (rows > 4u) store(4u, a4, c4); if (rows > 5u) store(5u, a5, c5); if (rows > 6u) store(6u, a6, c6); if (rows > 7u) store(7u, a7, c7);
-}
-
-// 32x32 simdgroup_matrix Q4/64 affine GEMM for prefill absorb (rows > 8, 128 threads/TG).
-[[max_total_threads_per_threadgroup(128)]]
-kernel void ergo_dspark_q4_gemm(const device bfloat* x [[buffer(0)]], const device uint* w [[buffer(1)]],
-                                const device bfloat* scales [[buffer(2)]], const device bfloat* biases [[buffer(3)]],
-                                device uchar* out [[buffer(4)]], constant DsQ4Args& a [[buffer(5)]],
-                                uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
-                                ushort sg [[simdgroup_index_in_threadgroup]]) {
-  const uint row0 = tg.y * 32u, col_tg = tg.x * 32u;
-  if (row0 >= a.rows || col_tg >= a.n) return;
-  const uint rc = min(32u, a.rows - row0);
-  const uint sg_r = (sg >> 1u) * 16u, sg_c = (sg & 1u) * 16u;
-  const uint wpr = a.k >> 3u, gpr = a.k >> 6u;
-
-  threadgroup bfloat Xs[32][64];
-  threadgroup bfloat Ws[32][64];
-  simdgroup_float8x8 acc[2][2];
-  for (uint i = 0; i < 2u; ++i)
-    for (uint j = 0; j < 2u; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-  const uint w_c = tid >> 2u, w_p = tid & 3u;
-  const uint col = col_tg + w_c;
-  const bool col_ok = col < a.n;
-  const device uint* wr = col_ok ? (w + ulong(col) * wpr) : w;
-  const device bfloat* sr = col_ok ? (scales + ulong(col) * gpr) : scales;
-  const device bfloat* br = col_ok ? (biases + ulong(col) * gpr) : biases;
-  const uint c4 = tid & 15u, r_base = tid >> 4u;
-
-  for (uint g = 0; g < gpr; ++g) {
-    for (uint s = 0; s < 4u; ++s) {
-      uint rr = r_base + s * 8u;
-      *(threadgroup bfloat4*)(&Xs[rr][c4 * 4u]) =
-          (rr < rc) ? ((const device bfloat4*)(x + ulong(row0 + rr) * a.k + ulong(g) * 64u))[c4] : bfloat4(0.0bf);
-    }
-    threadgroup bfloat4* wdst = (threadgroup bfloat4*)(&Ws[w_c][w_p * 16u]);
-    if (col_ok) {
-      const float4 sv = float4(float(sr[g])), bv = float4(float(br[g]));
-      const uint2 u = ((const device uint2*)wr)[g * 4u + w_p];
-      wdst[0] = bfloat4(fma(sv, float4(float(u.x & 0xfu), float((u.x >> 4u) & 0xfu), float((u.x >> 8u) & 0xfu), float((u.x >> 12u) & 0xfu)), bv));
-      wdst[1] = bfloat4(fma(sv, float4(float((u.x >> 16u) & 0xfu), float((u.x >> 20u) & 0xfu), float((u.x >> 24u) & 0xfu), float((u.x >> 28u) & 0xfu)), bv));
-      wdst[2] = bfloat4(fma(sv, float4(float(u.y & 0xfu), float((u.y >> 4u) & 0xfu), float((u.y >> 8u) & 0xfu), float((u.y >> 12u) & 0xfu)), bv));
-      wdst[3] = bfloat4(fma(sv, float4(float((u.y >> 16u) & 0xfu), float((u.y >> 20u) & 0xfu), float((u.y >> 24u) & 0xfu), float((u.y >> 28u) & 0xfu)), bv));
-    } else {
-      wdst[0] = bfloat4(0.0bf); wdst[1] = bfloat4(0.0bf); wdst[2] = bfloat4(0.0bf); wdst[3] = bfloat4(0.0bf);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint kk = 0; kk < 64u; kk += 8u) {
-      simdgroup_bfloat8x8 ma0, ma1, mb0, mb1;
-      simdgroup_load(ma0, &Xs[sg_r][kk], 64);
-      simdgroup_load(ma1, &Xs[sg_r + 8u][kk], 64);
-      simdgroup_load(mb0, &Ws[sg_c][kk], 64, ulong2(0), true);
-      simdgroup_load(mb1, &Ws[sg_c + 8u][kk], 64, ulong2(0), true);
-      simdgroup_multiply_accumulate(acc[0][0], ma0, mb0, acc[0][0]);
-      simdgroup_multiply_accumulate(acc[0][1], ma0, mb1, acc[0][1]);
-      simdgroup_multiply_accumulate(acc[1][0], ma1, mb0, acc[1][0]);
-      simdgroup_multiply_accumulate(acc[1][1], ma1, mb1, acc[1][1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  threadgroup float Out[32][32];
-  simdgroup_store(acc[0][0], &Out[sg_r][sg_c], 32);
-  simdgroup_store(acc[0][1], &Out[sg_r][sg_c + 8u], 32);
-  simdgroup_store(acc[1][0], &Out[sg_r + 8u][sg_c], 32);
-  simdgroup_store(acc[1][1], &Out[sg_r + 8u][sg_c + 8u], 32);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint idx = tid; idx < 1024u; idx += 128u) {
-    uint r = idx >> 5u, c = idx & 31u;
-    if (r < rc && col_tg + c < a.n) {
-      ulong oi = ulong(row0 + r) * a.n + (col_tg + c);
-      if (a.out_f32 != 0u) ((device float*)out)[oi] = Out[r][c];
-      else ((device bfloat*)out)[oi] = bfloat(Out[r][c]);
-    }
-  }
-}
+inline float4 ds_q8_u4(uchar4 q, float4 sv, float4 bv) { return fma(sv, float4(q), bv); }
 
 struct DsTapArgs {
   uint rows, hidden, num_taps, tap_idx;
@@ -391,34 +229,40 @@ struct DsMarkovArgs {
   uint vlen, rank, step, parts;
 };
 
-// Coalesced full-vocab Markov argmax part (8 simdgroups/TG; each simdgroup streams 1 vocab row at 16B/lane).
+// Coalesced Q8/64 full-vocab Markov argmax part (8 simdgroups/TG, 8B uint2/lane at rank=256).
 [[max_total_threads_per_threadgroup(256)]]
 kernel void ergo_dspark_markov_part(const device float* logits [[buffer(0)]], const device bfloat* w1 [[buffer(1)]],
-                                    const device bfloat* w2 [[buffer(2)]], const device uint* seq [[buffer(3)]],
-                                    device float* part_val [[buffer(4)]], device uint* part_id [[buffer(5)]],
-                                    constant DsMarkovArgs& a [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                                    const device uint2* w2q [[buffer(2)]], const device bfloat* w2s [[buffer(3)]],
+                                    const device bfloat* w2b [[buffer(4)]], const device uint* seq [[buffer(5)]],
+                                    device float* part_val [[buffer(6)]], device uint* part_id [[buffer(7)]],
+                                    constant DsMarkovArgs& a [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
                                     ushort sg [[simdgroup_index_in_threadgroup]],
                                     ushort lane [[thread_index_in_simdgroup]]) {
-  const uint prev = seq[a.step];
+  const uint prev = seq[a.step], gpr = a.rank >> 6u, stride = a.parts * 8u;
   const device float* lrow = logits + ulong(a.step) * a.vlen;
-  const uint stride = a.parts * 8u;
   float best = -INFINITY;
   uint best_id = 0xFFFFFFFFu;
   if (a.rank == 256u) {
     const device bfloat4* w1p = (const device bfloat4*)(w1 + ulong(prev) * 256u) + lane * 2u;
     const float4 e0 = float4(w1p[0]), e1 = float4(w1p[1]);
+    const uint g = lane >> 3u;
     for (uint v = tg * 8u + sg; v < a.vlen; v += stride) {
-      const device bfloat4* w2p = (const device bfloat4*)(w2 + ulong(v) * 256u) + lane * 2u;
-      float dot = ds_fma4(float4(w2p[0]), e0, ds_fma4(float4(w2p[1]), e1, 0.0f));
+      const uint2 u = w2q[ulong(v) * 32ul + lane];
+      const float4 sv = float4(float(w2s[ulong(v) * 4ul + g])), bv = float4(float(w2b[ulong(v) * 4ul + g]));
+      float dot = ds_fma4(ds_q8_u4(as_type<uchar4>(u.x), sv, bv), e0, ds_fma4(ds_q8_u4(as_type<uchar4>(u.y), sv, bv), e1, 0.0f));
       float tot = simd_sum(dot) + lrow[v];
       if (tot > best || (tot == best && v < best_id)) { best = tot; best_id = v; }
     }
   } else {
     const device bfloat* w1_row = w1 + ulong(prev) * a.rank;
+    const device uchar* w2u = (const device uchar*)w2q;
     for (uint v = tg * 8u + sg; v < a.vlen; v += stride) {
-      const device bfloat* w2_row = w2 + ulong(v) * a.rank;
       float dot = 0.0f;
-      for (uint i = lane; i < a.rank; i += 32u) dot = fma(float(w2_row[i]), float(w1_row[i]), dot);
+      for (uint i = lane; i < a.rank; i += 32u) {
+        const uint g = i >> 6u;
+        float wv = fma(float(w2s[ulong(v) * gpr + g]), float(w2u[ulong(v) * a.rank + i]), float(w2b[ulong(v) * gpr + g]));
+        dot = fma(wv, float(w1_row[i]), dot);
+      }
       float tot = simd_sum(dot) + lrow[v];
       if (tot > best || (tot == best && v < best_id)) { best = tot; best_id = v; }
     }
@@ -436,6 +280,56 @@ kernel void ergo_dspark_markov_part(const device float* logits [[buffer(0)]], co
     if (ob > best || (ob == best && oi < best_id)) { best = ob; best_id = oi; }
   }
   if (lane == 0u) { part_val[tg] = best; part_id[tg] = best_id; }
+}
+
+// Fused 3-query Q8/64 Markov argmax (main + 2 siblings in ONE single pass over markov_w2 at step 1..2).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void ergo_dspark_markov_part3(const device float* logits [[buffer(0)]], const device bfloat* w1 [[buffer(1)]],
+                                     const device uint2* w2q [[buffer(2)]], const device bfloat* w2s [[buffer(3)]],
+                                     const device bfloat* w2b [[buffer(4)]], const device uint* seq [[buffer(5)]],
+                                     const device uint* sib_seq [[buffer(6)]], device float* part_val [[buffer(7)]],
+                                     device uint* part_id [[buffer(8)]], constant DsMarkovArgs& a [[buffer(9)]],
+                                     uint tg [[threadgroup_position_in_grid]],
+                                     ushort sg [[simdgroup_index_in_threadgroup]],
+                                     ushort lane [[thread_index_in_simdgroup]]) {
+  const uint p0 = seq[a.step], p1 = sib_seq[a.step], p2 = sib_seq[4u + a.step];
+  const device float* lrow = logits + ulong(a.step) * a.vlen;
+  const uint stride = a.parts * 8u, g = lane >> 3u;
+  const device bfloat4* w10 = (const device bfloat4*)(w1 + ulong(p0) * 256u) + lane * 2u;
+  const device bfloat4* w11 = (const device bfloat4*)(w1 + ulong(p1) * 256u) + lane * 2u;
+  const device bfloat4* w12 = (const device bfloat4*)(w1 + ulong(p2) * 256u) + lane * 2u;
+  const float4 e00 = float4(w10[0]), e01 = float4(w10[1]);
+  const float4 e10 = float4(w11[0]), e11 = float4(w11[1]);
+  const float4 e20 = float4(w12[0]), e21 = float4(w12[1]);
+  float b0 = -INFINITY, b1 = -INFINITY, b2 = -INFINITY;
+  uint i0 = 0xFFFFFFFFu, i1 = 0xFFFFFFFFu, i2 = 0xFFFFFFFFu;
+  for (uint v = tg * 8u + sg; v < a.vlen; v += stride) {
+    const uint2 u = w2q[ulong(v) * 32ul + lane];
+    const float4 sv = float4(float(w2s[ulong(v) * 4ul + g])), bv = float4(float(w2b[ulong(v) * 4ul + g]));
+    const float4 q0 = ds_q8_u4(as_type<uchar4>(u.x), sv, bv), q1 = ds_q8_u4(as_type<uchar4>(u.y), sv, bv);
+    const float lv = lrow[v];
+    float t0 = simd_sum(ds_fma4(q0, e00, ds_fma4(q1, e01, 0.0f))) + lv;
+    float t1 = simd_sum(ds_fma4(q0, e10, ds_fma4(q1, e11, 0.0f))) + lv;
+    float t2 = simd_sum(ds_fma4(q0, e20, ds_fma4(q1, e21, 0.0f))) + lv;
+    if (t0 > b0 || (t0 == b0 && v < i0)) { b0 = t0; i0 = v; }
+    if (t1 > b1 || (t1 == b1 && v < i1)) { b1 = t1; i1 = v; }
+    if (t2 > b2 || (t2 == b2 && v < i2)) { b2 = t2; i2 = v; }
+  }
+  threadgroup float vb[24];
+  threadgroup uint vi[24];
+  if (lane == 0u) {
+    vb[sg] = b0; vi[sg] = i0; vb[8u + sg] = b1; vi[8u + sg] = i1; vb[16u + sg] = b2; vi[16u + sg] = i2;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < 3u) {
+    float bv = (lane < 8u) ? vb[sg * 8u + lane] : -INFINITY;
+    uint iv = (lane < 8u) ? vi[sg * 8u + lane] : 0xFFFFFFFFu;
+    for (ushort o = 4; o > 0; o >>= 1) {
+      float ob = simd_shuffle_xor(bv, o); uint oi = simd_shuffle_xor(iv, o);
+      if (ob > bv || (ob == bv && oi < iv)) { bv = ob; iv = oi; }
+    }
+    if (lane == 0u) { part_val[ulong(sg) * a.parts + tg] = bv; part_id[ulong(sg) * a.parts + tg] = iv; }
+  }
 }
 
 struct DsReduceArgs {
@@ -477,31 +371,36 @@ kernel void ergo_dspark_markov_reduce(const device float* part_val [[buffer(0)]]
   }
 }
 
-// Coalesced step-0 top-3 Markov + exact full-vocab log-sum-exp (zero extra DRAM passes).
+// Coalesced step-0 top-3 Q8/64 Markov + exact full-vocab log-sum-exp (zero extra DRAM passes).
 [[max_total_threads_per_threadgroup(256)]]
 kernel void ergo_dspark_markov_top3(const device float* logits [[buffer(0)]], const device bfloat* w1 [[buffer(1)]],
-                                    const device bfloat* w2 [[buffer(2)]], const device uint* seq [[buffer(3)]],
-                                    device float* part_val [[buffer(4)]], device uint* part_id [[buffer(5)]],
-                                    device float* part_lse [[buffer(6)]], constant DsMarkovArgs& a [[buffer(7)]],
+                                    const device uint2* w2q [[buffer(2)]], const device bfloat* w2s [[buffer(3)]],
+                                    const device bfloat* w2b [[buffer(4)]], const device uint* seq [[buffer(5)]],
+                                    device float* part_val [[buffer(6)]], device uint* part_id [[buffer(7)]],
+                                    device float* part_lse [[buffer(8)]], constant DsMarkovArgs& a [[buffer(9)]],
                                     uint tg [[threadgroup_position_in_grid]],
                                     ushort sg [[simdgroup_index_in_threadgroup]],
                                     ushort lane [[thread_index_in_simdgroup]]) {
-  const uint prev = seq[0];
-  const uint stride = a.parts * 8u;
+  const uint prev = seq[0], gpr = a.rank >> 6u, stride = a.parts * 8u, g256 = lane >> 3u;
   float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, lm = -INFINITY, ll = 0.0f;
   uint i0 = 0xFFFFFFFFu, i1 = 0xFFFFFFFFu, i2 = 0xFFFFFFFFu;
   const device bfloat4* w1p = (const device bfloat4*)(w1 + ulong(prev) * 256u) + lane * 2u;
   const float4 e0 = (a.rank == 256u) ? float4(w1p[0]) : float4(0.0f);
   const float4 e1 = (a.rank == 256u) ? float4(w1p[1]) : float4(0.0f);
   const device bfloat* w1_row = w1 + ulong(prev) * a.rank;
+  const device uchar* w2u = (const device uchar*)w2q;
   for (uint v = tg * 8u + sg; v < a.vlen; v += stride) {
     float dot = 0.0f;
     if (a.rank == 256u) {
-      const device bfloat4* w2p = (const device bfloat4*)(w2 + ulong(v) * 256u) + lane * 2u;
-      dot = ds_fma4(float4(w2p[0]), e0, ds_fma4(float4(w2p[1]), e1, 0.0f));
+      const uint2 u = w2q[ulong(v) * 32ul + lane];
+      const float4 sv = float4(float(w2s[ulong(v) * 4ul + g256])), bv = float4(float(w2b[ulong(v) * 4ul + g256]));
+      dot = ds_fma4(ds_q8_u4(as_type<uchar4>(u.x), sv, bv), e0, ds_fma4(ds_q8_u4(as_type<uchar4>(u.y), sv, bv), e1, 0.0f));
     } else {
-      const device bfloat* w2_row = w2 + ulong(v) * a.rank;
-      for (uint i = lane; i < a.rank; i += 32u) dot = fma(float(w2_row[i]), float(w1_row[i]), dot);
+      for (uint i = lane; i < a.rank; i += 32u) {
+        const uint g = i >> 6u;
+        float wv = fma(float(w2s[ulong(v) * gpr + g]), float(w2u[ulong(v) * a.rank + i]), float(w2b[ulong(v) * gpr + g]));
+        dot = fma(wv, float(w1_row[i]), dot);
+      }
     }
     float tot = simd_sum(dot) + logits[v];
     if (tot > lm) { ll = (lm == -INFINITY) ? 1.0f : fma(ll, exp(lm - tot), 1.0f); lm = tot; }

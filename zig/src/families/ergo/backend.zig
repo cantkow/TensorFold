@@ -155,13 +155,17 @@ pub const Backend = struct {
             try fl.keep(e, 0, 1, true);
         }
         for (0..CAL_MAX) |w| {
-            const t0 = std.Io.Clock.awake.now(io);
-            try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0 .. w + 1] }}, &picks, false);
-            const dt = ms(io, t0);
-            b.costs[w] = .{ .width = @intCast(w + 1), .ms = dt };
+            var best: f64 = std.math.inf(f64);
+            for (0..3) |_| {
+                const t0 = std.Io.Clock.awake.now(io);
+                try fl.window(e, &.{.{ .slot = 0, .tokens = toks[0 .. w + 1] }}, &picks, false);
+                best = @min(best, ms(io, t0));
+                try fl.keep(e, 0, 1, true);
+            }
+            if (w > 0 and best < b.costs[w - 1].ms) best = b.costs[w - 1].ms;
+            b.costs[w] = .{ .width = @intCast(w + 1), .ms = best };
             b.shared_costs[w] = b.costs[w];
-            try fl.keep(e, 0, 1, true);
-            std.log.info("ergo cal: width {d} = {d:.1} ms", .{ w + 1, dt });
+            std.log.info("ergo cal: width {d} = {d:.1} ms", .{ w + 1, best });
         }
         // Time multi-stream widths 10, 12, 14, 16 and interpolate odd widths for shared_costs.
         var prev_w: usize = CAL_MAX;

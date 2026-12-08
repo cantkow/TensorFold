@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const exl3 = @import("../../core/exl3_projection.zig");
 const cfg = @import("config.zig");
+const q4 = @import("q4.zig");
 const q8 = @import("q8.zig");
 const ref = @import("ref.zig");
 const sr = @import("shard_reader.zig");
@@ -185,7 +186,7 @@ pub fn loadVocab(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
 
     const head_loc = ck.getOptional("output.weight") orelse try ck.get("lm_head.weight");
     const vp = c.vocabRange(world, rank);
-    const lm_head: q8.DenseWeight = if (c.dense_q8 and head_loc.dtype == .bf16 and (c.hidden_size % q8.group_size) == 0)
+    const lm_head: q8.DenseWeight = if (c.dense_quant != .bf16 and head_loc.dtype == .bf16 and (c.hidden_size % q8.group_size) == 0)
         .{ .q8 = try q8.loadRowSliceBf16AsQ8(gpa, device, ck, head_loc, vp.lo, vp.len(), c.hidden_size) }
     else blk: {
         const head_bytes = @as(usize, vp.len()) * c.hidden_size * 2;
@@ -249,7 +250,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
         try ck.readSlice(loc, q_src, dst[0 .. q_rows * row_b]);
         try ck.readSlice(loc, (k_base + @as(u64, kvh.lo) * hd) * row_b, dst[q_rows * row_b ..][0 .. kv_rows * row_b]);
         try ck.readSlice(loc, (v_base + @as(u64, kvh.lo) * hd) * row_b, dst[(q_rows + kv_rows) * row_b ..][0 .. kv_rows * row_b]);
-        wqkv_w = try packDense(device, c.dense_q8, raw, @intCast(qkv_rows), @intCast(H));
+        wqkv_w = try packDense(device, c.dense_quant, raw, @intCast(qkv_rows), @intCast(H));
     }
     errdefer wqkv_w.deinit();
 
@@ -259,7 +260,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
         const raw = try gpa.alloc(u16, H * q_rows);
         defer gpa.free(raw);
         try readColsBf16(gpa, ck, try getLayer(ck, &kbuf, prefix, li, "attention.wo.weight"), H, @as(usize, c.num_attention_heads) * hd, @as(usize, qh.lo) * hd, q_rows, std.mem.sliceAsBytes(raw).ptr);
-        wo_w = try packDense(device, c.dense_q8, raw, @intCast(H), @intCast(q_rows));
+        wo_w = try packDense(device, c.dense_quant, raw, @intCast(H), @intCast(q_rows));
     }
     errdefer wo_w.deinit();
 
@@ -279,14 +280,14 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
             const raw = try gpa.alloc(u16, @as(usize, dp.len()) * H);
             defer gpa.free(raw);
             try ck.readSlice(up_loc, @as(u64, dp.lo) * H * 2, std.mem.sliceAsBytes(raw));
-            ffn_up = try packDense(device, c.dense_q8, raw, dp.len(), @intCast(H));
+            ffn_up = try packDense(device, c.dense_quant, raw, dp.len(), @intCast(H));
         }
         errdefer ffn_up.deinit();
         {
             const raw = try gpa.alloc(u16, H * dp.len());
             defer gpa.free(raw);
             try readColsBf16(gpa, ck, dn_loc, H, c.first_dense_intermediate_size, dp.lo, dp.len(), std.mem.sliceAsBytes(raw).ptr);
-            ffn_down = try packDense(device, c.dense_q8, raw, @intCast(H), dp.len());
+            ffn_down = try packDense(device, c.dense_quant, raw, @intCast(H), dp.len());
         }
         errdefer ffn_down.deinit();
     } else {
@@ -317,14 +318,14 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
             const raw = try gpa.alloc(u16, @as(usize, sp.len()) * H);
             defer gpa.free(raw);
             try readTransposedSliceBf16(gpa, ck, sup_loc, H, c.shared_intermediate_size, sp.lo, sp.len(), raw);
-            ffn_up = try packDense(device, c.dense_q8, raw, sp.len(), @intCast(H));
+            ffn_up = try packDense(device, c.dense_quant, raw, sp.len(), @intCast(H));
         }
         errdefer ffn_up.deinit();
         {
             const raw = try gpa.alloc(u16, H * sp.len());
             defer gpa.free(raw);
             try readTransposedRowsBf16(gpa, ck, sdn_loc, c.shared_intermediate_size, H, sp.lo, sp.len(), raw);
-            ffn_down = try packDense(device, c.dense_q8, raw, @intCast(H), sp.len());
+            ffn_down = try packDense(device, c.dense_quant, raw, @intCast(H), sp.len());
         }
         errdefer ffn_down.deinit();
 
@@ -381,8 +382,9 @@ fn loadExl3Moe(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardRe
     };
 }
 
-fn packDense(device: mtl.Device, use_q8: bool, raw: []const u16, rows: u32, cols: u32) !q8.DenseWeight {
-    if (use_q8 and (cols % q8.group_size) == 0) return .{ .q8 = try q8.quantizeBf16Slice(device, raw, rows, cols) };
+fn packDense(device: mtl.Device, dq: cfg.DenseQuant, raw: []const u16, rows: u32, cols: u32) !q8.DenseWeight {
+    if (dq == .q4_64 and (cols % q4.group_size) == 0) return .{ .q4 = try q4.quantizeBf16Slice(device, raw, rows, cols) };
+    if (dq == .q8_64 and (cols % q8.group_size) == 0) return .{ .q8 = try q8.quantizeBf16Slice(device, raw, rows, cols) };
     const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
     const bytes_n = raw.len * 2;
     const buf = try device.buffer(align64(bytes_n), opts);

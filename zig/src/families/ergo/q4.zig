@@ -50,6 +50,21 @@ pub fn layout(rows: u32, cols: u32) !Layout {
     };
 }
 
+/// Quantize an in-memory `[rows, cols]` BF16 weight buffer into a 4-bit/64 affine Metal buffer.
+pub fn quantizeBf16Slice(device: mtl.Device, src_bf16: []const u16, rows: u32, cols: u32) !Q4Matrix {
+    if (src_bf16.len != @as(usize, rows) * cols) return error.BadQ4Geometry;
+    const l = try layout(rows, cols);
+    const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+    const buf = try device.buffer(l.total_bytes, opts);
+    errdefer buf.deinit();
+    const dst_w: [*]u32 = @ptrCast(@alignCast(buf.contents()));
+    const dst_s: [*]u16 = @ptrCast(@alignCast(buf.contents() + l.scales_off));
+    const dst_b: [*]u16 = @ptrCast(@alignCast(buf.contents() + l.biases_off));
+    const groups = @as(usize, rows) * (@as(usize, cols) / group_size);
+    try quantizeParallel(src_bf16.ptr, dst_w, dst_s, dst_b, groups);
+    return .{ .buf = buf, .scales_off = l.scales_off, .biases_off = l.biases_off, .rows = rows, .cols = cols };
+}
+
 /// Stream a `[rows, cols]` BF16 tensor from `ck` in bounded strips and pack into a 4-bit/64 affine Metal buffer.
 pub fn loadBf16AsQ4(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, name: []const u8, rows: u32, cols: u32) !Q4Matrix {
     const loc = try ck.get(name);

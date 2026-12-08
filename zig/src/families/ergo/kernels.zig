@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const sources = @import("kernel_sources");
 const exl3 = @import("../../core/exl3_projection.zig");
 const pr = @import("../../core/pair.zig");
+const q4 = @import("q4.zig");
 const q8 = @import("q8.zig");
 const wt = @import("weights.zig");
 
@@ -106,6 +107,7 @@ pub const Kernels = struct {
     flash_attn: mtl.Pipeline,
     flash_attn_prefill_m4: ?mtl.Pipeline,
     bf16_linear: mtl.Pipeline,
+    bf16_linear_1c_tg: ?mtl.Pipeline,
     bf16_linear_2c: ?mtl.Pipeline,
     bf16_linear_hi: ?mtl.Pipeline,
     bf16_small_m4: ?mtl.Pipeline,
@@ -128,11 +130,15 @@ pub const Kernels = struct {
     exl3_mul1_grouped: mtl.Pipeline,
     exl3_fast: [fast_names.len]Exl3FastSet,
     fast_lib: ?mtl.Library = null,
-    gpu_hold: mtl.Pipeline,
     q8_linear_2c: mtl.Pipeline,
     q8_linear_hi: mtl.Pipeline,
     q8_gemm: mtl.Pipeline,
     q8_gemm_m4: ?mtl.Pipeline,
+    q4_linear_2c: mtl.Pipeline,
+    q4_linear_hi: mtl.Pipeline,
+    q4_gemm: mtl.Pipeline,
+    q4_gemm_m4: ?mtl.Pipeline,
+    gpu_hold: mtl.Pipeline,
     kv_compact: mtl.Pipeline,
     exl3_pipes: exl3.Pipelines,
 
@@ -147,6 +153,8 @@ pub const Kernels = struct {
         defer if (prefill_lib) |lib| lib.deinit();
         const fast_lib = try mtl.Library.fromSource(device, sources.ergo_fast_quant, mtl.CompileOptions.mlx());
         errdefer fast_lib.deinit();
+        const q4_lib = try mtl.Library.fromSource(device, sources.ergo_dense_q4, mtl.CompileOptions.mlx());
+        defer q4_lib.deinit();
 
         const embed_norm = try mtl.Pipeline.init(device, core_lib, "ergo_embed_norm", false);
         errdefer embed_norm.deinit();
@@ -158,6 +166,8 @@ pub const Kernels = struct {
         errdefer if (flash_attn_prefill_m4) |p| p.deinit();
         const bf16_linear = try mtl.Pipeline.init(device, core_lib, "ergo_bf16_linear", false);
         errdefer bf16_linear.deinit();
+        const bf16_linear_1c_tg = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_bf16_linear_1c_tg", false) catch null else null;
+        errdefer if (bf16_linear_1c_tg) |p| p.deinit();
         const bf16_linear_2c = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_bf16_linear_2c", false) catch null else null;
         errdefer if (bf16_linear_2c) |p| p.deinit();
         const bf16_linear_hi = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_bf16_linear_hi", false) catch null else null;
@@ -199,8 +209,6 @@ pub const Kernels = struct {
         errdefer exl3_up_relu2_down_rot.deinit();
         const exl3_mul1_grouped = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_mul1_grouped", false);
         errdefer exl3_mul1_grouped.deinit();
-        const gpu_hold = try mtl.Pipeline.init(device, fast_lib, "ergo_gpu_hold", false);
-        errdefer gpu_hold.deinit();
         const q8_linear_2c = try mtl.Pipeline.init(device, fast_lib, "ergo_q8_linear_2c", false);
         errdefer q8_linear_2c.deinit();
         const q8_linear_hi = try mtl.Pipeline.init(device, fast_lib, "ergo_q8_linear_hi", false);
@@ -209,6 +217,16 @@ pub const Kernels = struct {
         errdefer q8_gemm.deinit();
         const q8_gemm_m4 = mtl.Pipeline.init(device, fast_lib, "ergo_q8_gemm_m4", false) catch null;
         errdefer if (q8_gemm_m4) |p| p.deinit();
+        const q4_linear_2c = try mtl.Pipeline.init(device, q4_lib, "ergo_q4_linear_2c", false);
+        errdefer q4_linear_2c.deinit();
+        const q4_linear_hi = try mtl.Pipeline.init(device, q4_lib, "ergo_q4_linear_hi", false);
+        errdefer q4_linear_hi.deinit();
+        const q4_gemm = try mtl.Pipeline.init(device, q4_lib, "ergo_q4_gemm", false);
+        errdefer q4_gemm.deinit();
+        const q4_gemm_m4 = mtl.Pipeline.init(device, q4_lib, "ergo_q4_gemm_m4", false) catch null;
+        errdefer if (q4_gemm_m4) |p| p.deinit();
+        const gpu_hold = try mtl.Pipeline.init(device, fast_lib, "ergo_gpu_hold", false);
+        errdefer gpu_hold.deinit();
         const exl3_fast: [fast_names.len]Exl3FastSet = @splat(.{});
         const kv_compact = try mtl.Pipeline.init(device, moe_lib, "ergo_kv_compact", false);
         errdefer kv_compact.deinit();
@@ -222,6 +240,7 @@ pub const Kernels = struct {
             .flash_attn = flash_attn,
             .flash_attn_prefill_m4 = flash_attn_prefill_m4,
             .bf16_linear = bf16_linear,
+            .bf16_linear_1c_tg = bf16_linear_1c_tg,
             .bf16_linear_2c = bf16_linear_2c,
             .bf16_linear_hi = bf16_linear_hi,
             .bf16_small_m4 = bf16_small_m4,
@@ -244,11 +263,15 @@ pub const Kernels = struct {
             .exl3_mul1_grouped = exl3_mul1_grouped,
             .exl3_fast = exl3_fast,
             .fast_lib = fast_lib,
-            .gpu_hold = gpu_hold,
             .q8_linear_2c = q8_linear_2c,
             .q8_linear_hi = q8_linear_hi,
             .q8_gemm = q8_gemm,
             .q8_gemm_m4 = q8_gemm_m4,
+            .q4_linear_2c = q4_linear_2c,
+            .q4_linear_hi = q4_linear_hi,
+            .q4_gemm = q4_gemm,
+            .q4_gemm_m4 = q4_gemm_m4,
+            .gpu_hold = gpu_hold,
             .kv_compact = kv_compact,
             .exl3_pipes = exl3_pipes,
         };
@@ -260,6 +283,7 @@ pub const Kernels = struct {
         k.flash_attn.deinit();
         if (k.flash_attn_prefill_m4) |p| p.deinit();
         k.bf16_linear.deinit();
+        if (k.bf16_linear_1c_tg) |p| p.deinit();
         if (k.bf16_linear_2c) |p| p.deinit();
         if (k.bf16_linear_hi) |p| p.deinit();
         if (k.bf16_small_m4) |p| p.deinit();
@@ -282,11 +306,15 @@ pub const Kernels = struct {
         k.exl3_mul1_grouped.deinit();
         for (&k.exl3_fast) |*s| s.deinit();
         if (k.fast_lib) |lib| lib.deinit();
-        k.gpu_hold.deinit();
         k.q8_linear_2c.deinit();
         k.q8_linear_hi.deinit();
         k.q8_gemm.deinit();
         if (k.q8_gemm_m4) |p| p.deinit();
+        k.q4_linear_2c.deinit();
+        k.q4_linear_hi.deinit();
+        k.q4_gemm.deinit();
+        if (k.q4_gemm_m4) |p| p.deinit();
+        k.gpu_hold.deinit();
         k.kv_compact.deinit();
         k.exl3_pipes.deinit();
     }
@@ -353,68 +381,43 @@ pub const Kernels = struct {
     ) void {
         switch (w) {
             .bf16 => |buf| k.bf16LinearMode(e, x, x_off, buf, 0, y, y_off, rows, in_k, out_n, out_f32, force_gemm),
-            .q8 => |m| k.q8LinearMode(e, x, x_off, m, y, y_off, rows, in_k, out_n, out_f32, force_gemm),
+            .q8 => |m| k.affineLinearMode(e, x, x_off, m.buf, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, false),
+            .q4 => |m| k.affineLinearMode(e, x, x_off, m.buf, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true),
         }
     }
 
-    pub fn q8LinearMode(
-        k: *const Kernels,
-        e: mtl.ComputeEncoder,
-        x: mtl.Buffer,
-        x_off: usize,
-        m: q8.Q8Matrix,
-        y: mtl.Buffer,
-        y_off: usize,
-        rows: u32,
-        in_k: u32,
-        out_n: u32,
-        out_f32: bool,
-        force_gemm: bool,
-    ) void {
+    pub fn q4LinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, m: q4.Q4Matrix, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool) void {
+        k.affineLinearMode(e, x, x_off, m.buf, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true);
+    }
+
+    fn affineLinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, wbuf: mtl.Buffer, s_off: usize, b_off: usize, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool, is_q4: bool) void {
         const args: LinearArgs = .{ .rows = rows, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
+        const p_m4 = if (is_q4) k.q4_gemm_m4 else k.q8_gemm_m4;
+        const p_gm = if (is_q4) k.q4_gemm else k.q8_gemm;
+        const p_hi = if (is_q4) k.q4_linear_hi else k.q8_linear_hi;
+        const p_2c = if (is_q4) k.q4_linear_2c else k.q8_linear_2c;
+        e.setBuffer(x, x_off, 0);
+        e.setBuffer(wbuf, 0, 1);
+        e.setBuffer(wbuf, s_off, 2);
+        e.setBuffer(wbuf, b_off, 3);
+        e.setBuffer(y, y_off, 4);
+        e.setValue(args, 5);
         if (force_gemm or rows > 12) {
-            if (k.q8_gemm_m4) |p| {
-                const max_i32: u64 = std.math.maxInt(i32);
-                if (@as(u64, rows) * @as(u64, in_k) <= max_i32) {
-                    e.setPipeline(p);
-                    e.setBuffer(x, x_off, 0);
-                    e.setBuffer(m.buf, 0, 1);
-                    e.setBuffer(m.buf, m.scales_off, 2);
-                    e.setBuffer(m.buf, m.biases_off, 3);
-                    e.setBuffer(y, y_off, 4);
-                    e.setValue(args, 5);
-                    e.dispatchGroups(.{ .width = (out_n + 127) / 128, .height = (rows + 63) / 64 }, .{ .width = 256 });
-                    return;
-                }
-            }
-            e.setPipeline(k.q8_gemm);
-            e.setBuffer(x, x_off, 0);
-            e.setBuffer(m.buf, 0, 1);
-            e.setBuffer(m.buf, m.scales_off, 2);
-            e.setBuffer(m.buf, m.biases_off, 3);
-            e.setBuffer(y, y_off, 4);
-            e.setValue(args, 5);
+            if (p_m4) |p| if (@as(u64, rows) * @as(u64, in_k) <= std.math.maxInt(i32)) {
+                e.setPipeline(p);
+                e.dispatchGroups(.{ .width = (out_n + 127) / 128, .height = (rows + 63) / 64 }, .{ .width = 256 });
+                return;
+            };
+            e.setPipeline(p_gm);
             e.dispatchGroups(.{ .width = (out_n + 31) / 32, .height = (rows + 31) / 32 }, .{ .width = 128 });
             return;
         }
         if (rows >= 9) {
-            e.setPipeline(k.q8_linear_hi);
-            e.setBuffer(x, x_off, 0);
-            e.setBuffer(m.buf, 0, 1);
-            e.setBuffer(m.buf, m.scales_off, 2);
-            e.setBuffer(m.buf, m.biases_off, 3);
-            e.setBuffer(y, y_off, 4);
-            e.setValue(args, 5);
+            e.setPipeline(p_hi);
             e.dispatchGroups(.{ .width = (out_n + 7) / 8, .height = 1 }, .{ .width = 256 });
             return;
         }
-        e.setPipeline(k.q8_linear_2c);
-        e.setBuffer(x, x_off, 0);
-        e.setBuffer(m.buf, 0, 1);
-        e.setBuffer(m.buf, m.scales_off, 2);
-        e.setBuffer(m.buf, m.biases_off, 3);
-        e.setBuffer(y, y_off, 4);
-        e.setValue(args, 5);
+        e.setPipeline(p_2c);
         e.dispatchGroups(.{ .width = (out_n + 7) / 8, .height = 1 }, .{ .width = 128 });
     }
 
@@ -501,7 +504,16 @@ pub const Kernels = struct {
                 e.dispatchGroups(.{ .width = (out_n + 7) / 8, .height = 1 }, .{ .width = 256 });
                 return;
             };
-            if (rows == 8 and (in_k & 7) == 0) if (k.bf16_linear_2c) |p| {
+            if (rows >= 1 and rows <= 8 and out_n <= 512 and (in_k & 3) == 0) if (k.bf16_linear_1c_tg) |p| {
+                e.setPipeline(p);
+                e.setBuffer(x, x_off, 0);
+                e.setBuffer(w, w_off, 1);
+                e.setBuffer(y, y_off, 2);
+                e.setValue(args, 3);
+                e.dispatchGroups(.{ .width = out_n, .height = 1 }, .{ .width = 256 });
+                return;
+            };
+            if (rows >= 2 and rows <= 8 and (in_k & 7) == 0) if (k.bf16_linear_2c) |p| {
                 const nsg: u32 = 4;
                 e.setPipeline(p);
                 e.setBuffer(x, x_off, 0);

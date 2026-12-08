@@ -25,36 +25,10 @@ pub const ProposeReq = struct {
     n_sib_out: ?*u32 = null,
 };
 
-const Q4Args = extern struct { rows: u32, k: u32, n: u32, out_f32: u32 };
 const TapArgs = extern struct { rows: u32, hidden: u32, num_taps: u32, tap_idx: u32 };
 const NormArgs = extern struct { rows: u32, hidden: u32, eps: f32 };
-const QkArgs = extern struct {
-    rows: u32,
-    num_heads: u32,
-    num_kv_heads: u32,
-    ring_size: u32,
-    kv_only: u32,
-    blk_size: u32,
-    n_streams: u32,
-    pad: u32 = 0,
-    eps: f32,
-    theta: f32,
-    slots: [max_batch]u32,
-    pos0: [max_batch]u32,
-};
-const AttnArgs = extern struct {
-    rows: u32,
-    num_heads: u32,
-    num_kv_heads: u32,
-    ring_size: u32,
-    blk_size: u32,
-    n_streams: u32,
-    scale: f32,
-    pad: f32 = 0,
-    slots: [max_batch]u32,
-    lo_pos: [max_batch]u32,
-    hi_pos: [max_batch]u32,
-};
+const QkArgs = extern struct { rows: u32, num_heads: u32, num_kv_heads: u32, ring_size: u32, kv_only: u32, blk_size: u32, n_streams: u32, pad: u32 = 0, eps: f32, theta: f32, slots: [max_batch]u32, pos0: [max_batch]u32 };
+const AttnArgs = extern struct { rows: u32, num_heads: u32, num_kv_heads: u32, ring_size: u32, blk_size: u32, n_streams: u32, scale: f32, pad: f32 = 0, slots: [max_batch]u32, lo_pos: [max_batch]u32, hi_pos: [max_batch]u32 };
 const ConfHidArgs = extern struct { rows: u32, hidden: u32, bias: f32 };
 const MarkovArgs = extern struct { vlen: u32, rank: u32, step: u32, parts: u32 };
 const ReduceArgs = extern struct { parts: u32, step: u32, hidden: u32, rank: u32, has_conf: u32 };
@@ -69,8 +43,6 @@ pub const Drafter = struct {
     slot_from: []u32,
     slot_end: []u32,
     // Pipelines
-    q4_linear: mtl.Pipeline,
-    q4_gemm: mtl.Pipeline,
     tap_pack: mtl.Pipeline,
     rmsnorm: mtl.Pipeline,
     add_rmsnorm: mtl.Pipeline,
@@ -79,6 +51,7 @@ pub const Drafter = struct {
     swiglu: mtl.Pipeline,
     conf_hid: mtl.Pipeline,
     markov_part: mtl.Pipeline,
+    markov_part3: mtl.Pipeline,
     markov_reduce: mtl.Pipeline,
     markov_top3: mtl.Pipeline,
     markov_reduce_top3: mtl.Pipeline,
@@ -122,8 +95,6 @@ pub const Drafter = struct {
         defer lib.deinit();
 
         const p_names = .{
-            .{ "q4_linear", "ergo_dspark_q4_linear" },
-            .{ "q4_gemm", "ergo_dspark_q4_gemm" },
             .{ "tap_pack", "ergo_dspark_tap_pack" },
             .{ "rmsnorm", "ergo_dspark_rmsnorm" },
             .{ "add_rmsnorm", "ergo_dspark_add_rmsnorm" },
@@ -132,6 +103,7 @@ pub const Drafter = struct {
             .{ "swiglu", "ergo_dspark_swiglu" },
             .{ "conf_hid", "ergo_dspark_conf_hid" },
             .{ "markov_part", "ergo_dspark_markov_part" },
+            .{ "markov_part3", "ergo_dspark_markov_part3" },
             .{ "markov_reduce", "ergo_dspark_markov_reduce" },
             .{ "markov_top3", "ergo_dspark_markov_top3" },
             .{ "markov_reduce_top3", "ergo_dspark_markov_reduce_top3" },
@@ -178,8 +150,6 @@ pub const Drafter = struct {
             .batch_cap = batch_cap,
             .slot_from = try gpa.alloc(u32, slots),
             .slot_end = try gpa.alloc(u32, slots),
-            .q4_linear = undefined,
-            .q4_gemm = undefined,
             .tap_pack = undefined,
             .rmsnorm = undefined,
             .add_rmsnorm = undefined,
@@ -188,6 +158,7 @@ pub const Drafter = struct {
             .swiglu = undefined,
             .conf_hid = undefined,
             .markov_part = undefined,
+            .markov_part3 = undefined,
             .markov_reduce = undefined,
             .markov_top3 = undefined,
             .markov_reduce_top3 = undefined,
@@ -226,9 +197,9 @@ pub const Drafter = struct {
 
     pub fn deinit(d: *Drafter) void {
         for ([_]mtl.Pipeline{
-            d.q4_linear,     d.q4_gemm,     d.tap_pack,           d.rmsnorm,  d.add_rmsnorm,
-            d.qk_rope,       d.attn,        d.swiglu,             d.conf_hid, d.markov_part,
-            d.markov_reduce, d.markov_top3, d.markov_reduce_top3,
+            d.tap_pack,    d.rmsnorm,            d.add_rmsnorm, d.qk_rope,      d.attn,
+            d.swiglu,      d.conf_hid,           d.markov_part, d.markov_part3, d.markov_reduce,
+            d.markov_top3, d.markov_reduce_top3,
         }) |p| p.deinit();
         for ([_]mtl.Buffer{
             d.fc_bf16,   d.hctx_bf16,    d.ids_u32,      d.seq_u32,   d.res_f32,
@@ -259,7 +230,7 @@ pub const Drafter = struct {
     }
 
     pub fn appendResidency(d: *const Drafter, a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer)) !void {
-        try list.appendSlice(a, &.{ d.w.fc.buf, d.w.hidden_norm, d.w.final_norm, d.w.lm_head.buf, d.w.markov_w1, d.w.markov_w2 });
+        try list.appendSlice(a, &.{ d.w.fc.buf, d.w.hidden_norm, d.w.final_norm, d.w.lm_head.buf, d.w.markov_w1, d.w.markov_w2.buf });
         if (d.w.conf_w) |cw| try list.append(a, cw);
         for (d.w.layers) |*l| {
             try list.appendSlice(a, &.{ l.norms_buf, l.q_proj.buf, l.k_proj.buf, l.v_proj.buf, l.o_proj.buf, l.gate_proj.buf, l.up_proj.buf, l.down_proj.buf });
@@ -268,20 +239,8 @@ pub const Drafter = struct {
         try list.appendSlice(a, d.v_rings);
     }
 
-    fn q4Linear(d: *const Drafter, enc: mtl.ComputeEncoder, x_buf: mtl.Buffer, x_off: usize, mat: *const q4.Q4Matrix, y_buf: mtl.Buffer, y_off: usize, rows: u32, out_f32: bool) void {
-        const use_gemm = rows > 8;
-        enc.setPipeline(if (use_gemm) d.q4_gemm else d.q4_linear);
-        enc.setBuffer(x_buf, x_off, 0);
-        enc.setBuffer(mat.buf, 0, 1);
-        enc.setBuffer(mat.buf, mat.scales_off, 2);
-        enc.setBuffer(mat.buf, mat.biases_off, 3);
-        enc.setBuffer(y_buf, y_off, 4);
-        enc.setValue(Q4Args{ .rows = rows, .k = mat.cols, .n = mat.rows, .out_f32 = @intFromBool(out_f32) }, 5);
-        if (use_gemm) {
-            enc.dispatchGroups(.{ .width = (mat.rows + 31) / 32, .height = (rows + 31) / 32 }, .{ .width = 128 });
-        } else {
-            enc.dispatchGroups(.{ .width = (mat.rows + 7) / 8 }, .{ .width = 128 });
-        }
+    fn q4Linear(m: *const mdl.Model, enc: mtl.ComputeEncoder, x_buf: mtl.Buffer, x_off: usize, mat: *const q4.Q4Matrix, y_buf: mtl.Buffer, y_off: usize, rows: u32, out_f32: bool) void {
+        m.K.q4LinearMode(enc, x_buf, x_off, mat.*, y_buf, y_off, rows, mat.cols, mat.rows, out_f32, false);
     }
 
     /// Encode target residual tap packing after target layer `li` if `li` is one of the 5 DSpark tap layers.
@@ -308,7 +267,7 @@ pub const Drafter = struct {
         const H = d.c.hidden_size;
         const kvh = d.c.num_kv_heads;
 
-        d.q4Linear(enc, m.scratch.taps_bf16, taps_off, &d.w.fc, d.fc_bf16, 0, rows, false);
+        q4Linear(m, enc, m.scratch.taps_bf16, taps_off, &d.w.fc, d.fc_bf16, 0, rows, false);
         enc.barrier();
         enc.setPipeline(d.rmsnorm);
         enc.setBuffer(d.fc_bf16, 0, 0);
@@ -319,8 +278,8 @@ pub const Drafter = struct {
         enc.barrier();
 
         for (d.w.layers, 0..) |*l, li| {
-            d.q4Linear(enc, d.hctx_bf16, 0, &l.k_proj, d.k_bf16, 0, rows, false);
-            d.q4Linear(enc, d.hctx_bf16, 0, &l.v_proj, d.v_bf16, 0, rows, false);
+            q4Linear(m, enc, d.hctx_bf16, 0, &l.k_proj, d.k_bf16, 0, rows, false);
+            q4Linear(m, enc, d.hctx_bf16, 0, &l.v_proj, d.v_bf16, 0, rows, false);
             enc.barrier();
             enc.setPipeline(d.qk_rope);
             enc.setBuffer(d.q_bf16, 0, 0);
@@ -413,9 +372,9 @@ pub const Drafter = struct {
 
         // 2. Five unsharded Qwen3 sliding-window Q4 layers (single weight pass for all batched streams!)
         for (d.w.layers, 0..) |*l, li| {
-            d.q4Linear(enc, d.x_bf16, 0, &l.q_proj, d.q_bf16, 0, total_rows, false);
-            d.q4Linear(enc, d.x_bf16, 0, &l.k_proj, d.k_bf16, 0, total_rows, false);
-            d.q4Linear(enc, d.x_bf16, 0, &l.v_proj, d.v_bf16, 0, total_rows, false);
+            q4Linear(m, enc, d.x_bf16, 0, &l.q_proj, d.q_bf16, 0, total_rows, false);
+            q4Linear(m, enc, d.x_bf16, 0, &l.k_proj, d.k_bf16, 0, total_rows, false);
+            q4Linear(m, enc, d.x_bf16, 0, &l.v_proj, d.v_bf16, 0, total_rows, false);
             enc.barrier();
 
             enc.setPipeline(d.qk_rope);
@@ -440,13 +399,13 @@ pub const Drafter = struct {
             enc.dispatchGroups(.{ .width = qh, .height = total_rows }, .{ .width = 128 });
             enc.barrier();
 
-            d.q4Linear(enc, d.attn_bf16, 0, &l.o_proj, d.delta_f32, 0, total_rows, true);
+            q4Linear(m, enc, d.attn_bf16, 0, &l.o_proj, d.delta_f32, 0, total_rows, true);
             enc.barrier();
             d.encodeAddNorm(enc, l.norms_buf, l.post_norm_off, total_rows, H);
             enc.barrier();
 
-            d.q4Linear(enc, d.x_bf16, 0, &l.gate_proj, d.gate_bf16, 0, total_rows, false);
-            d.q4Linear(enc, d.x_bf16, 0, &l.up_proj, d.up_bf16, 0, total_rows, false);
+            q4Linear(m, enc, d.x_bf16, 0, &l.gate_proj, d.gate_bf16, 0, total_rows, false);
+            q4Linear(m, enc, d.x_bf16, 0, &l.up_proj, d.up_bf16, 0, total_rows, false);
             enc.barrier();
             const act_cnt: u32 = total_rows * mp;
             enc.setPipeline(d.swiglu);
@@ -457,7 +416,7 @@ pub const Drafter = struct {
             enc.dispatchThreads(.{ .width = act_cnt }, .{ .width = 256 });
             enc.barrier();
 
-            d.q4Linear(enc, d.gate_bf16, 0, &l.down_proj, d.delta_f32, 0, total_rows, true);
+            q4Linear(m, enc, d.gate_bf16, 0, &l.down_proj, d.delta_f32, 0, total_rows, true);
             enc.barrier();
             const next_buf = if (li + 1 < d.w.layers.len) d.w.layers[li + 1].norms_buf else d.w.final_norm;
             const next_off = if (li + 1 < d.w.layers.len) d.w.layers[li + 1].in_norm_off else 0;
@@ -467,7 +426,7 @@ pub const Drafter = struct {
 
         // 3. Full unsharded Q4/64 LM head + optional confidence hidden dot (single pass across all streams!)
         const lm_rows: u32 = if (n_st == 1) depths[0] else total_rows;
-        d.q4Linear(enc, d.x_bf16, 0, &d.w.lm_head, d.logits_f32, 0, lm_rows, true);
+        q4Linear(m, enc, d.x_bf16, 0, &d.w.lm_head, d.logits_f32, 0, lm_rows, true);
         if (d.w.conf_w) |cw| {
             enc.setPipeline(d.conf_hid);
             enc.setBuffer(d.x_bf16, 0, 0);
@@ -488,12 +447,14 @@ pub const Drafter = struct {
                 enc.setPipeline(d.markov_top3);
                 enc.setBuffer(d.logits_f32, 0, 0);
                 enc.setBuffer(d.w.markov_w1, 0, 1);
-                enc.setBuffer(d.w.markov_w2, 0, 2);
-                enc.setBuffer(d.seq_u32, 0, 3);
-                enc.setBuffer(d.part_val, 0, 4);
-                enc.setBuffer(d.part_id, 0, 5);
-                enc.setBuffer(d.part_lse, 0, 6);
-                enc.setValue(MarkovArgs{ .vlen = d.c.vocab_size, .rank = d.c.markov_rank, .step = 0, .parts = markov_parts }, 7);
+                enc.setBuffer(d.w.markov_w2.buf, 0, 2);
+                enc.setBuffer(d.w.markov_w2.buf, d.w.markov_w2.scales_off, 3);
+                enc.setBuffer(d.w.markov_w2.buf, d.w.markov_w2.biases_off, 4);
+                enc.setBuffer(d.seq_u32, 0, 5);
+                enc.setBuffer(d.part_val, 0, 6);
+                enc.setBuffer(d.part_id, 0, 7);
+                enc.setBuffer(d.part_lse, 0, 8);
+                enc.setValue(MarkovArgs{ .vlen = d.c.vocab_size, .rank = d.c.markov_rank, .step = 0, .parts = markov_parts }, 9);
                 enc.dispatchGroups(.{ .width = markov_parts }, .{ .width = 256 });
                 enc.barrier();
                 enc.setPipeline(d.markov_reduce_top3);
@@ -512,13 +473,28 @@ pub const Drafter = struct {
                 enc.barrier();
                 continue;
             }
-            for (0..items.len) |si| {
-                if (step >= depths[si]) continue;
-                d.encodeMarkovPart(enc, si * blk * vlen_bytes, d.seq_u32, si * seq_stride * 4, si, @intCast(step));
-            }
-            if (do_sibs and (step == 1 or step == 2)) {
-                d.encodeMarkovPart(enc, 0, d.sib_seq, 0, 1, @intCast(step));
-                d.encodeMarkovPart(enc, 0, d.sib_seq, 16, 2, @intCast(step));
+            if (do_sibs and (step == 1 or step == 2) and d.c.markov_rank == 256) {
+                enc.setPipeline(d.markov_part3);
+                enc.setBuffer(d.logits_f32, 0, 0);
+                enc.setBuffer(d.w.markov_w1, 0, 1);
+                enc.setBuffer(d.w.markov_w2.buf, 0, 2);
+                enc.setBuffer(d.w.markov_w2.buf, d.w.markov_w2.scales_off, 3);
+                enc.setBuffer(d.w.markov_w2.buf, d.w.markov_w2.biases_off, 4);
+                enc.setBuffer(d.seq_u32, 0, 5);
+                enc.setBuffer(d.sib_seq, 0, 6);
+                enc.setBuffer(d.part_val, 0, 7);
+                enc.setBuffer(d.part_id, 0, 8);
+                enc.setValue(MarkovArgs{ .vlen = d.c.vocab_size, .rank = d.c.markov_rank, .step = @intCast(step), .parts = markov_parts }, 9);
+                enc.dispatchGroups(.{ .width = markov_parts }, .{ .width = 256 });
+            } else {
+                for (0..items.len) |si| {
+                    if (step >= depths[si]) continue;
+                    d.encodeMarkovPart(enc, si * blk * vlen_bytes, d.seq_u32, si * seq_stride * 4, si, @intCast(step));
+                }
+                if (do_sibs and (step == 1 or step == 2)) {
+                    d.encodeMarkovPart(enc, 0, d.sib_seq, 0, 1, @intCast(step));
+                    d.encodeMarkovPart(enc, 0, d.sib_seq, 16, 2, @intCast(step));
+                }
             }
             enc.barrier();
             for (0..items.len) |si| {
@@ -566,11 +542,13 @@ pub const Drafter = struct {
         enc.setPipeline(d.markov_part);
         enc.setBuffer(d.logits_f32, l_off, 0);
         enc.setBuffer(d.w.markov_w1, 0, 1);
-        enc.setBuffer(d.w.markov_w2, 0, 2);
-        enc.setBuffer(seq_buf, seq_off, 3);
-        enc.setBuffer(d.part_val, part_slot * markov_parts * 4, 4);
-        enc.setBuffer(d.part_id, part_slot * markov_parts * 4, 5);
-        enc.setValue(MarkovArgs{ .vlen = d.c.vocab_size, .rank = d.c.markov_rank, .step = step, .parts = markov_parts }, 6);
+        enc.setBuffer(d.w.markov_w2.buf, 0, 2);
+        enc.setBuffer(d.w.markov_w2.buf, d.w.markov_w2.scales_off, 3);
+        enc.setBuffer(d.w.markov_w2.buf, d.w.markov_w2.biases_off, 4);
+        enc.setBuffer(seq_buf, seq_off, 5);
+        enc.setBuffer(d.part_val, part_slot * markov_parts * 4, 6);
+        enc.setBuffer(d.part_id, part_slot * markov_parts * 4, 7);
+        enc.setValue(MarkovArgs{ .vlen = d.c.vocab_size, .rank = d.c.markov_rank, .step = step, .parts = markov_parts }, 8);
         enc.dispatchGroups(.{ .width = markov_parts }, .{ .width = 256 });
     }
 
