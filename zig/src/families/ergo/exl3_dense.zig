@@ -1,19 +1,106 @@
-//! Resident EXL3 dense projection loader (TP=1/TP=2 K/N tile slicing) and encoder for Amazon-FMR/Ergo.
+//! Resident EXL3 dense projection loader (TP=1/TP=2 K/N tile slicing) and Metal 4 NAX encoder for Amazon-FMR/Ergo.
 const std = @import("std");
 const mtl = @import("metal");
 const exl3 = @import("../../core/exl3_projection.zig");
 const cfg = @import("config.zig");
 const sr = @import("shard_reader.zig");
 
+pub const Exl3FastKind = enum(u8) {
+    none = 0,
+    mul1_4 = 1,
+    mul1_5,
+    mul1_6,
+    mul1_7,
+    mul1_8,
+    mul1_9,
+    mul1_10,
+    mul1_11,
+    mul1_12,
+    mul1_13,
+    mul1_14,
+    mul1_15,
+    mul1_16,
+    mcg_4,
+    mcg_6,
+    mcg_8,
+    mcg_10,
+    mcg_12,
+    mcg_14,
+    mcg_16,
+
+    pub fn from(halves: u16, cb: exl3.format.Codebook) Exl3FastKind {
+        return switch (cb) {
+            .mul1 => if (halves >= 4 and halves <= 16) @fromBackingInt(@intCast(1 + (halves - 4))) else .none,
+            .mcg => if (halves >= 4 and halves <= 16 and (halves & 1) == 0) @fromBackingInt(@intCast(14 + ((halves - 4) >> 1))) else .none,
+            else => .none,
+        };
+    }
+
+    pub fn bit(k: Exl3FastKind) u32 {
+        return if (k == .none) 0 else @as(u32, 1) << @intCast(@backingInt(k) - 1);
+    }
+};
+
+pub const Exl3FastSet = struct {
+    m8: ?mtl.Pipeline = null,
+    m16: ?mtl.Pipeline = null,
+    prefill: ?mtl.Pipeline = null,
+
+    pub fn deinit(s: *Exl3FastSet) void {
+        if (s.m8) |p| p.deinit();
+        if (s.m16) |p| p.deinit();
+        if (s.prefill) |p| p.deinit();
+    }
+};
+
+pub const fast_names = [_][]const u8{
+    "mul1_4",  "mul1_5",  "mul1_6",  "mul1_7",  "mul1_8",  "mul1_9",  "mul1_10",
+    "mul1_11", "mul1_12", "mul1_13", "mul1_14", "mul1_15", "mul1_16", "mcg_4",
+    "mcg_6",   "mcg_8",   "mcg_10",  "mcg_12",  "mcg_14",  "mcg_16",
+};
+
+pub const DenseFastTable = struct {
+    sets: [fast_names.len]Exl3FastSet = @splat(.{}),
+
+    pub fn deinit(t: *DenseFastTable) void {
+        for (&t.sets) |*s| s.deinit();
+    }
+
+    pub fn prepare(t: *DenseFastTable, device: mtl.Device, lib: mtl.Library, mask: u32) void {
+        inline for (fast_names, 0..) |nm, i| {
+            if ((mask & (@as(u32, 1) << @intCast(i))) != 0 and t.sets[i].m8 == null) {
+                t.sets[i] = .{
+                    .m8 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_m8", false) catch null,
+                    .m16 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_m16", false) catch null,
+                    .prefill = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_prefill", false) catch null,
+                };
+            }
+        }
+    }
+
+    pub fn select(t: *const DenseFastTable, kind: Exl3FastKind, rows: u32) ?struct { pipe: mtl.Pipeline, tg: usize, prefill: bool } {
+        if (kind == .none) return null;
+        const set = t.sets[@backingInt(kind) - 1];
+        if (rows <= 8) if (set.m8) |p| return .{ .pipe = p, .tg = 256, .prefill = false };
+        if (rows <= 16) if (set.m16) |p| return .{ .pipe = p, .tg = 256, .prefill = false };
+        if (set.prefill) |p| return .{ .pipe = p, .tg = 128, .prefill = true };
+        return null;
+    }
+};
+
+pub const DenseMatArgs = extern struct { k: u32, n: u32, rows: u32, pad1: u32 = 0 };
+pub const DenseFuseArgs = extern struct { rows: u32, inter: u32, sv_signs: u32, su_signs: u32 };
+
 pub const Exl3Dense = struct {
     buf: mtl.Buffer,
     matrix: exl3.Matrix,
+    fast_kind: Exl3FastKind = .none,
 
     pub fn bytes(m: *const Exl3Dense) u64 {
         return m.buf.length();
     }
 
-    pub fn deinit(m: *Exl3Dense) void {
+    pub fn deinit(m: *const Exl3Dense) void {
         m.buf.deinit();
     }
 };
@@ -25,6 +112,10 @@ pub const SliceRange = struct {
 
 fn align64(n: usize) usize {
     return (n + 63) & ~@as(usize, 63);
+}
+
+pub fn sumsOffset(rows: u32, in_k: u32) usize {
+    return ((@as(usize, rows) * in_k * 2) + 15) & ~@as(usize, 15);
 }
 
 pub fn validateSliceRanges(total_k: usize, total_n: usize, k_range: SliceRange, n_ranges: []const SliceRange) !struct { k: usize, n: usize } {
@@ -57,6 +148,7 @@ pub fn loadSliced(
     total_n: usize,
     k_range: SliceRange,
     n_ranges: []const SliceRange,
+    use_fast: bool,
 ) !Exl3Dense {
     const dims = try validateSliceRanges(total_k, total_n, k_range, n_ranges);
     var kbuf: [224]u8 = undefined;
@@ -81,6 +173,7 @@ pub fn loadSliced(
     const tile_b: usize = @as(usize, halves) * 16;
     const out_kt = dims.k / 16;
     const out_nt = dims.n / 16;
+    const fk: Exl3FastKind = if (use_fast and (dims.k % 256) == 0 and (out_nt & 1) == 0) Exl3FastKind.from(halves, cb) else .none;
     const trellis_bytes = out_kt * out_nt * tile_b;
     const su_off = align64(trellis_bytes);
     const sv_off = align64(su_off + dims.k * 2);
@@ -92,24 +185,55 @@ pub fn loadSliced(
 
     const k_tile_lo = k_range.lo / 16;
     const full_row_b = full_nt * tile_b;
+    const out_row_b = out_nt * tile_b;
+    const pair_b = tile_b * 2;
     const contiguous_n = n_ranges.len == 1 and n_ranges[0].lo == 0 and n_ranges[0].len == total_n;
-    if (contiguous_n) {
-        try ck.readSlice(t_loc, @as(u64, k_tile_lo) * full_row_b, buf.contents()[0..trellis_bytes]);
+    const dst_all = buf.contents()[0..trellis_bytes];
+
+    if (fk != .none) {
+        // Repack [out_kt, out_nt, tile_b] -> K-contiguous [out_nt/2, out_kt, pair_b] for Metal 4 NAX streaming.
+        if (contiguous_n) {
+            const raw_tmp = try gpa.alloc(u8, trellis_bytes);
+            defer gpa.free(raw_tmp);
+            try ck.readSlice(t_loc, @as(u64, k_tile_lo) * full_row_b, raw_tmp);
+            for (0..out_kt) |ki| {
+                const src_k = raw_tmp[ki * out_row_b ..][0..out_row_b];
+                for (0..out_nt / 2) |np| {
+                    @memcpy(dst_all[(np * out_kt + ki) * pair_b ..][0..pair_b], src_k[np * pair_b ..][0..pair_b]);
+                }
+            }
+        } else {
+            const row_tmp = try gpa.alloc(u8, full_row_b);
+            defer gpa.free(row_tmp);
+            const out_row = try gpa.alloc(u8, out_row_b);
+            defer gpa.free(out_row);
+            for (0..out_kt) |ki| {
+                try ck.readSlice(t_loc, @as(u64, k_tile_lo + ki) * full_row_b, row_tmp);
+                var dst_nt: usize = 0;
+                for (n_ranges) |nr| {
+                    const nt_lo = nr.lo / 16;
+                    const nt_len = nr.len / 16;
+                    @memcpy(out_row[dst_nt * tile_b ..][0 .. nt_len * tile_b], row_tmp[nt_lo * tile_b ..][0 .. nt_len * tile_b]);
+                    dst_nt += nt_len;
+                }
+                for (0..out_nt / 2) |np| {
+                    @memcpy(dst_all[(np * out_kt + ki) * pair_b ..][0..pair_b], out_row[np * pair_b ..][0..pair_b]);
+                }
+            }
+        }
+    } else if (contiguous_n) {
+        try ck.readSlice(t_loc, @as(u64, k_tile_lo) * full_row_b, dst_all);
     } else {
         const row_tmp = try gpa.alloc(u8, full_row_b);
         defer gpa.free(row_tmp);
-        const out_row_b = out_nt * tile_b;
         for (0..out_kt) |ki| {
             try ck.readSlice(t_loc, @as(u64, k_tile_lo + ki) * full_row_b, row_tmp);
-            const dst_row = buf.contents()[ki * out_row_b ..][0..out_row_b];
+            const dst_row = dst_all[ki * out_row_b ..][0..out_row_b];
             var dst_nt: usize = 0;
             for (n_ranges) |nr| {
                 const nt_lo = nr.lo / 16;
                 const nt_len = nr.len / 16;
-                @memcpy(
-                    dst_row[dst_nt * tile_b ..][0 .. nt_len * tile_b],
-                    row_tmp[nt_lo * tile_b ..][0 .. nt_len * tile_b],
-                );
+                @memcpy(dst_row[dst_nt * tile_b ..][0 .. nt_len * tile_b], row_tmp[nt_lo * tile_b ..][0 .. nt_len * tile_b]);
                 dst_nt += nt_len;
             }
         }
@@ -132,7 +256,7 @@ pub fn loadSliced(
         .codebook = cb,
     };
     try mat.validate();
-    return .{ .buf = buf, .matrix = mat };
+    return .{ .buf = buf, .matrix = mat, .fast_kind = fk };
 }
 
 pub fn tryLoadWqkv(
@@ -144,6 +268,7 @@ pub fn tryLoadWqkv(
     li: usize,
     qh: cfg.Part,
     kvh: cfg.Part,
+    use_fast: bool,
 ) !?Exl3Dense {
     var kbuf: [224]u8 = undefined;
     if (!hasTensor(ck, &kbuf, prefix, li, "attention.wqkv")) return null;
@@ -158,48 +283,132 @@ pub fn tryLoadWqkv(
     };
     const is_full = qh.lo == 0 and qh.len() == c.num_attention_heads and kvh.lo == 0 and kvh.len() == c.num_key_value_heads;
     const full_slice = [_]SliceRange{.{ .lo = 0, .len = total_n }};
-    return try loadSliced(gpa, device, ck, prefix, li, "attention.wqkv", c.hidden_size, total_n, .{ .lo = 0, .len = c.hidden_size }, if (is_full) &full_slice else &ranges);
+    return try loadSliced(gpa, device, ck, prefix, li, "attention.wqkv", c.hidden_size, total_n, .{ .lo = 0, .len = c.hidden_size }, if (is_full) &full_slice else &ranges, use_fast);
 }
 
-pub fn tryLoadWo(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, qh: cfg.Part) !?Exl3Dense {
+pub fn tryLoadWo(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, qh: cfg.Part, use_fast: bool) !?Exl3Dense {
     var kbuf: [224]u8 = undefined;
     if (!hasTensor(ck, &kbuf, prefix, li, "attention.wo")) return null;
     const hd: usize = c.head_dim;
     const total_k = @as(usize, c.num_attention_heads) * hd;
     const full_n = [_]SliceRange{.{ .lo = 0, .len = c.hidden_size }};
-    return try loadSliced(gpa, device, ck, prefix, li, "attention.wo", total_k, c.hidden_size, .{ .lo = @as(usize, qh.lo) * hd, .len = @as(usize, qh.len()) * hd }, &full_n);
+    return try loadSliced(gpa, device, ck, prefix, li, "attention.wo", total_k, c.hidden_size, .{ .lo = @as(usize, qh.lo) * hd, .len = @as(usize, qh.len()) * hd }, &full_n, use_fast);
 }
 
-pub fn tryLoadDenseUp(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, dp: cfg.Part) !?Exl3Dense {
+pub fn tryLoadDenseUp(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, dp: cfg.Part, use_fast: bool) !?Exl3Dense {
     var kbuf: [224]u8 = undefined;
     const base: []const u8 = if (hasTensor(ck, &kbuf, prefix, li, "feed_forward.up")) "feed_forward.up" else if (hasTensor(ck, &kbuf, prefix, li, "feed_forward.up_proj")) "feed_forward.up_proj" else return null;
     const n_r = [_]SliceRange{.{ .lo = dp.lo, .len = dp.len() }};
-    return try loadSliced(gpa, device, ck, prefix, li, base, c.hidden_size, c.first_dense_intermediate_size, .{ .lo = 0, .len = c.hidden_size }, &n_r);
+    return try loadSliced(gpa, device, ck, prefix, li, base, c.hidden_size, c.first_dense_intermediate_size, .{ .lo = 0, .len = c.hidden_size }, &n_r, use_fast);
 }
 
-pub fn tryLoadDenseDown(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, dp: cfg.Part) !?Exl3Dense {
+pub fn tryLoadDenseDown(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, dp: cfg.Part, use_fast: bool) !?Exl3Dense {
     var kbuf: [224]u8 = undefined;
     const base: []const u8 = if (hasTensor(ck, &kbuf, prefix, li, "feed_forward.down")) "feed_forward.down" else if (hasTensor(ck, &kbuf, prefix, li, "feed_forward.down_proj")) "feed_forward.down_proj" else return null;
     const n_r = [_]SliceRange{.{ .lo = 0, .len = c.hidden_size }};
-    return try loadSliced(gpa, device, ck, prefix, li, base, c.first_dense_intermediate_size, c.hidden_size, .{ .lo = dp.lo, .len = dp.len() }, &n_r);
+    return try loadSliced(gpa, device, ck, prefix, li, base, c.first_dense_intermediate_size, c.hidden_size, .{ .lo = dp.lo, .len = dp.len() }, &n_r, use_fast);
 }
 
-pub fn tryLoadSharedUp(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, sp: cfg.Part) !?Exl3Dense {
+pub fn tryLoadSharedUp(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, sp: cfg.Part, use_fast: bool) !?Exl3Dense {
     var kbuf: [224]u8 = undefined;
     if (!hasTensor(ck, &kbuf, prefix, li, "feed_forward.shared_up_proj")) return null;
     const n_r = [_]SliceRange{.{ .lo = sp.lo, .len = sp.len() }};
-    return try loadSliced(gpa, device, ck, prefix, li, "feed_forward.shared_up_proj", c.hidden_size, c.shared_intermediate_size, .{ .lo = 0, .len = c.hidden_size }, &n_r);
+    return try loadSliced(gpa, device, ck, prefix, li, "feed_forward.shared_up_proj", c.hidden_size, c.shared_intermediate_size, .{ .lo = 0, .len = c.hidden_size }, &n_r, use_fast);
 }
 
-pub fn tryLoadSharedDown(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, sp: cfg.Part) !?Exl3Dense {
+pub fn tryLoadSharedDown(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, prefix: []const u8, li: usize, sp: cfg.Part, use_fast: bool) !?Exl3Dense {
     var kbuf: [224]u8 = undefined;
     if (!hasTensor(ck, &kbuf, prefix, li, "feed_forward.shared_down_proj")) return null;
     const n_r = [_]SliceRange{.{ .lo = 0, .len = c.hidden_size }};
-    return try loadSliced(gpa, device, ck, prefix, li, "feed_forward.shared_down_proj", c.shared_intermediate_size, c.hidden_size, .{ .lo = sp.lo, .len = sp.len() }, &n_r);
+    return try loadSliced(gpa, device, ck, prefix, li, "feed_forward.shared_down_proj", c.shared_intermediate_size, c.hidden_size, .{ .lo = sp.lo, .len = sp.len() }, &n_r, use_fast);
+}
+
+fn denseArgs(m: exl3.Matrix, rows: u32, in_k: u32, out_n: u32, out_f32: bool) exl3.Args {
+    return .{
+        .k = in_k,
+        .n = out_n,
+        .rows = rows,
+        .halves = m.width.halves,
+        .codebook = @intCast(@backingInt(m.codebook)),
+        .su_signs = @intFromBool(m.suh_format == .packed_signs),
+        .sv_signs = @intFromBool(m.svh_format == .packed_signs),
+        .has_bias = @intFromBool(m.bias != null),
+        .output_f32 = @intFromBool(out_f32),
+        .input_ids = 0,
+        .output_ids = 0,
+        .routed = 0,
+        .expert_id = 0,
+        .repeat = 1,
+        .indexed = 0,
+        .experts = 0,
+        .x_stride = in_k,
+        .y_stride = out_n,
+        .tile_k_stride = 0,
+        .tile_n_stride = 0,
+    };
+}
+
+pub fn encodeRotateIn(pipes: *const exl3.Pipelines, enc: mtl.ComputeEncoder, m: Exl3Dense, x: mtl.Buffer, x_off: usize, scratch: mtl.Buffer, rows: u32, in_k: u32) void {
+    const a = denseArgs(m.matrix, rows, in_k, @intCast(m.matrix.n), false);
+    enc.setPipeline(pipes.rotate_in);
+    enc.setBuffer(x, x_off, 0);
+    enc.setBuffer(m.matrix.suh.buffer, m.matrix.suh.offset, 1);
+    enc.setBuffer(scratch, 0, 2);
+    enc.setValue(a, 3);
+    enc.setBuffer(scratch, 0, 4);
+    enc.setBuffer(scratch, 0, 5);
+    enc.setBuffer(scratch, 0, 6);
+    enc.dispatchGroups(.{ .width = in_k / 128, .height = rows }, .{ .width = 32 });
+}
+
+pub fn encodeMatmulFast(dense_fast: *const DenseFastTable, enc: mtl.ComputeEncoder, m: Exl3Dense, scratch: mtl.Buffer, sums_off: usize, rows: u32, in_k: u32, out_n: u32) bool {
+    const sel = dense_fast.select(m.fast_kind, rows) orelse return false;
+    enc.setPipeline(sel.pipe);
+    enc.setBuffer(scratch, 0, 0);
+    enc.setBuffer(m.matrix.trellis.buffer, m.matrix.trellis.offset, 1);
+    enc.setBuffer(scratch, sums_off, 2);
+    enc.setValue(DenseMatArgs{ .k = in_k, .n = out_n, .rows = rows }, 3);
+    if (sel.prefill) {
+        enc.dispatchGroups(.{ .width = (rows + 31) / 32, .height = out_n / 32 }, .{ .width = sel.tg });
+    } else {
+        enc.dispatchGroups(.{ .width = out_n / 32, .height = 1 }, .{ .width = sel.tg });
+    }
+    return true;
+}
+
+pub fn encodeRotateOut(pipes: *const exl3.Pipelines, enc: mtl.ComputeEncoder, m: Exl3Dense, scratch: mtl.Buffer, sums_off: usize, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool) void {
+    const a = denseArgs(m.matrix, rows, in_k, out_n, out_f32);
+    const bias = m.matrix.bias orelse m.matrix.svh;
+    enc.setPipeline(pipes.rotate_out);
+    enc.setBuffer(scratch, sums_off, 0);
+    enc.setBuffer(m.matrix.svh.buffer, m.matrix.svh.offset, 1);
+    enc.setBuffer(bias.buffer, bias.offset, 2);
+    enc.setBuffer(y, y_off, 3);
+    enc.setValue(a, 4);
+    enc.setBuffer(scratch, 0, 5);
+    enc.setBuffer(scratch, 0, 6);
+    enc.setBuffer(scratch, 0, 7);
+    enc.dispatchGroups(.{ .width = out_n / 128, .height = rows }, .{ .width = 32 });
+}
+
+pub fn encodeFusedUpRelu2DnRot(pipe: mtl.Pipeline, enc: mtl.ComputeEncoder, up: Exl3Dense, dn: Exl3Dense, scratch: mtl.Buffer, up_sums_off: usize, rows: u32, inter: u32) void {
+    enc.setPipeline(pipe);
+    enc.setBuffer(scratch, up_sums_off, 0);
+    enc.setBuffer(up.matrix.svh.buffer, up.matrix.svh.offset, 1);
+    enc.setBuffer(dn.matrix.suh.buffer, dn.matrix.suh.offset, 2);
+    enc.setBuffer(scratch, 0, 3);
+    enc.setValue(DenseFuseArgs{
+        .rows = rows,
+        .inter = inter,
+        .sv_signs = @intFromBool(up.matrix.svh_format == .packed_signs),
+        .su_signs = @intFromBool(dn.matrix.suh_format == .packed_signs),
+    }, 4);
+    enc.dispatchGroups(.{ .width = inter / 128, .height = rows }, .{ .width = 32 });
 }
 
 pub fn encode(
     pipes: *const exl3.Pipelines,
+    dense_fast: *const DenseFastTable,
     enc: mtl.ComputeEncoder,
     m: Exl3Dense,
     x: mtl.Buffer,
@@ -212,6 +421,15 @@ pub fn encode(
     out_n: u32,
     out_f32: bool,
 ) void {
+    if (m.fast_kind != .none and dense_fast.select(m.fast_kind, rows) != null) {
+        const s_off = sumsOffset(rows, in_k);
+        encodeRotateIn(pipes, enc, m, x, x_off, scratch, rows, in_k);
+        enc.barrier();
+        _ = encodeMatmulFast(dense_fast, enc, m, scratch, s_off, rows, in_k, out_n);
+        enc.barrier();
+        encodeRotateOut(pipes, enc, m, scratch, s_off, y, y_off, rows, in_k, out_n, out_f32);
+        return;
+    }
     exl3.encode(
         pipes,
         enc,

@@ -9,22 +9,8 @@ const q4 = @import("q4.zig");
 const q8 = @import("q8.zig");
 const wt = @import("weights.zig");
 
-pub const Exl3FastSet = struct {
-    m8: ?mtl.Pipeline = null,
-    m16: ?mtl.Pipeline = null,
-    prefill: ?mtl.Pipeline = null,
-
-    pub fn deinit(s: *Exl3FastSet) void {
-        if (s.m8) |p| p.deinit();
-        if (s.m16) |p| p.deinit();
-        if (s.prefill) |p| p.deinit();
-    }
-};
-const fast_names = [_][]const u8{
-    "mul1_4",  "mul1_5",  "mul1_6",  "mul1_7",  "mul1_8",  "mul1_9",  "mul1_10",
-    "mul1_11", "mul1_12", "mul1_13", "mul1_14", "mul1_15", "mul1_16", "mcg_4",
-    "mcg_6",   "mcg_8",   "mcg_10",  "mcg_12",  "mcg_14",  "mcg_16",
-};
+pub const Exl3FastSet = exl3_dense.Exl3FastSet;
+const fast_names = exl3_dense.fast_names;
 
 pub const EmbedArgs = extern struct { rows: u32, hidden: u32, embed_f32: u32, eps: f32 };
 pub const QkArgs = extern struct {
@@ -137,8 +123,10 @@ pub const Kernels = struct {
     exl3_combine: mtl.Pipeline,
     exl3_group: mtl.Pipeline,
     exl3_up_relu2_down_rot: mtl.Pipeline,
+    exl3_dense_up_relu2_dn_rot: mtl.Pipeline,
     exl3_mul1_grouped: mtl.Pipeline,
     exl3_fast: [fast_names.len]Exl3FastSet,
+    exl3_dense_fast: exl3_dense.DenseFastTable = .{},
     fast_lib: ?mtl.Library = null,
     q8_linear_2c: mtl.Pipeline,
     q8_linear_hi: mtl.Pipeline,
@@ -223,6 +211,8 @@ pub const Kernels = struct {
         errdefer exl3_group.deinit();
         const exl3_up_relu2_down_rot = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_up_relu2_down_rot", false);
         errdefer exl3_up_relu2_down_rot.deinit();
+        const exl3_dense_up_relu2_dn_rot = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_dense_up_relu2_dn_rot", false);
+        errdefer exl3_dense_up_relu2_dn_rot.deinit();
         const exl3_mul1_grouped = try mtl.Pipeline.init(device, moe_lib, "ergo_exl3_mul1_grouped", false);
         errdefer exl3_mul1_grouped.deinit();
         const q8_linear_2c = try mtl.Pipeline.init(device, fast_lib, "ergo_q8_linear_2c", false);
@@ -285,8 +275,10 @@ pub const Kernels = struct {
             .exl3_combine = exl3_combine,
             .exl3_group = exl3_group,
             .exl3_up_relu2_down_rot = exl3_up_relu2_down_rot,
+            .exl3_dense_up_relu2_dn_rot = exl3_dense_up_relu2_dn_rot,
             .exl3_mul1_grouped = exl3_mul1_grouped,
             .exl3_fast = exl3_fast,
+            .exl3_dense_fast = .{},
             .fast_lib = fast_lib,
             .q8_linear_2c = q8_linear_2c,
             .q8_linear_hi = q8_linear_hi,
@@ -304,14 +296,14 @@ pub const Kernels = struct {
 
     pub fn deinit(k: *Kernels) void {
         for ([_]mtl.Pipeline{
-            k.embed_norm,             k.qk_norm_rope,      k.flash_attn,    k.bf16_linear,
-            k.bf16_gemm,              k.residual_single,   k.residual_pair, k.residual_pair_i8,
-            k.pack_i16,               k.pack_i8,           k.f32_to_bf16,   k.argmax_single,
-            k.pair_argmax,            k.pair_pick,         k.router,        k.relu2,
-            k.mxfp4_routed,           k.combine,           k.exl3_combine,  k.exl3_group,
-            k.exl3_up_relu2_down_rot, k.exl3_mul1_grouped, k.q8_linear_2c,  k.q8_linear_hi,
-            k.q8_gemm,                k.q4_linear_2c,      k.q4_linear_hi,  k.q4_gemm,
-            k.gpu_hold,               k.kv_compact,
+            k.embed_norm,             k.qk_norm_rope,               k.flash_attn,        k.bf16_linear,
+            k.bf16_gemm,              k.residual_single,            k.residual_pair,     k.residual_pair_i8,
+            k.pack_i16,               k.pack_i8,                    k.f32_to_bf16,       k.argmax_single,
+            k.pair_argmax,            k.pair_pick,                  k.router,            k.relu2,
+            k.mxfp4_routed,           k.combine,                    k.exl3_combine,      k.exl3_group,
+            k.exl3_up_relu2_down_rot, k.exl3_dense_up_relu2_dn_rot, k.exl3_mul1_grouped, k.q8_linear_2c,
+            k.q8_linear_hi,           k.q8_gemm,                    k.q4_linear_2c,      k.q4_linear_hi,
+            k.q4_gemm,                k.gpu_hold,                   k.kv_compact,
         }) |p| p.deinit();
         for ([_]?mtl.Pipeline{
             k.flash_attn_split,  k.flash_attn_reduce, k.flash_attn_prefill_m4, k.flash_attn_global_m4,
@@ -319,12 +311,13 @@ pub const Kernels = struct {
             k.bf16_gemm_m4,      k.q8_gemm_m4,        k.q4_gemm_m4,
         }) |opt| if (opt) |p| p.deinit();
         for (&k.exl3_fast) |*s| s.deinit();
+        k.exl3_dense_fast.deinit();
         if (k.fast_lib) |lib| lib.deinit();
         k.exl3_pipes.deinit();
     }
 
-    /// Compile only the EXL3 fast bitrate sets present in `mask` (bit i -> Exl3FastKind i+1), then release fast_lib.
-    pub fn prepareExl3Fast(k: *Kernels, device: mtl.Device, mask: u32) void {
+    /// Compile only the routed and dense EXL3 fast bitrate sets present in `mask`/`dense_mask`, then release fast_lib.
+    pub fn prepareExl3Fast(k: *Kernels, device: mtl.Device, mask: u32, dense_mask: u32) void {
         const lib = k.fast_lib orelse return;
         defer {
             lib.deinit();
@@ -341,6 +334,7 @@ pub const Kernels = struct {
                 };
             }
         }
+        k.exl3_dense_fast.prepare(device, lib, dense_mask);
     }
 
     pub fn selectExl3Pipe(k: *const Kernels, kind: wt.Exl3FastKind, rows: u32) struct { pipe: mtl.Pipeline, tg: usize, prefill_tiled: bool } {
@@ -389,7 +383,7 @@ pub const Kernels = struct {
             .bf16 => |buf| k.bf16LinearMode(e, x, x_off, buf, 0, y, y_off, rows, in_k, out_n, out_f32, force_gemm),
             .q8 => |m| k.affineLinearMode(e, x, x_off, m.buf, 0, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, false),
             .q4 => |m| k.affineLinearMode(e, x, x_off, m.buf, m.w_off, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true),
-            .exl3 => |m| exl3_dense.encode(&k.exl3_pipes, e, m, x, x_off, y, y_off, scratch, rows, in_k, out_n, out_f32),
+            .exl3 => |m| exl3_dense.encode(&k.exl3_pipes, &k.exl3_dense_fast, e, m, x, x_off, y, y_off, scratch, rows, in_k, out_n, out_f32),
         }
     }
 

@@ -134,18 +134,24 @@ pub const Model = struct {
             gpa.free(layers);
         }
         var fast_mask: u32 = 0;
+        var dense_fast_mask: u32 = 0;
+        const use_fast_dense = K.q8_gemm_m4 != null;
         var has_dense_exl3 = c.dense_exl3;
         var total_bytes: u64 = vocab.bytes();
         for (0..c.num_hidden_layers) |li| {
-            layers[li] = try wt.loadLayer(gpa, device, &ck, &c, li, world, rank);
+            layers[li] = try wt.loadLayer(gpa, device, &ck, &c, li, world, rank, use_fast_dense);
             ck.releaseTouched();
             loaded += 1;
             total_bytes += layers[li].bytes();
-            if (layers[li].wqkv == .exl3 or layers[li].wo == .exl3 or layers[li].ffn_up == .exl3 or layers[li].ffn_down == .exl3) has_dense_exl3 = true;
+            for ([_]@TypeOf(layers[li].wqkv){ layers[li].wqkv, layers[li].wo, layers[li].ffn_up, layers[li].ffn_down }) |dw| {
+                if (dw == .exl3) {
+                    has_dense_exl3 = true;
+                    dense_fast_mask |= dw.exl3.fast_kind.bit();
+                }
+            }
             switch (layers[li].routed) {
                 .exl3 => |x| {
-                    if (x.up_fast != .none) fast_mask |= @as(u32, 1) << @intCast(@backingInt(x.up_fast) - 1);
-                    if (x.dn_fast != .none) fast_mask |= @as(u32, 1) << @intCast(@backingInt(x.dn_fast) - 1);
+                    fast_mask |= x.up_fast.bit() | x.dn_fast.bit();
                 },
                 else => {},
             }
@@ -155,7 +161,7 @@ pub const Model = struct {
                 });
             }
         }
-        K.prepareExl3Fast(device, fast_mask);
+        K.prepareExl3Fast(device, fast_mask, dense_fast_mask);
 
         var kv = try gpu.KvCache.init(device, &c, world, rank, slots, context);
         errdefer kv.deinit();

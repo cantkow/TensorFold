@@ -9,37 +9,7 @@ const q8 = @import("q8.zig");
 const ref = @import("ref.zig");
 const sr = @import("shard_reader.zig");
 
-pub const Exl3FastKind = enum(u8) {
-    none = 0,
-    mul1_4 = 1,
-    mul1_5,
-    mul1_6,
-    mul1_7,
-    mul1_8,
-    mul1_9,
-    mul1_10,
-    mul1_11,
-    mul1_12,
-    mul1_13,
-    mul1_14,
-    mul1_15,
-    mul1_16,
-    mcg_4,
-    mcg_6,
-    mcg_8,
-    mcg_10,
-    mcg_12,
-    mcg_14,
-    mcg_16,
-
-    pub fn from(halves: u16, cb: exl3.format.Codebook) Exl3FastKind {
-        return switch (cb) {
-            .mul1 => if (halves >= 4 and halves <= 16) @fromBackingInt(@intCast(1 + (halves - 4))) else .none,
-            .mcg => if (halves >= 4 and halves <= 16 and (halves & 1) == 0) @fromBackingInt(@intCast(14 + ((halves - 4) >> 1))) else .none,
-            else => .none,
-        };
-    }
-};
+pub const Exl3FastKind = exl3_dense.Exl3FastKind;
 
 fn align64(n: usize) usize {
     return (n + 63) & ~@as(usize, 63);
@@ -201,7 +171,7 @@ pub fn loadVocab(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
     return .{ .embed = emb_buf, .embed_f32 = embed_f32, .final_norm = norm_buf, .lm_head = lm_head, .vocab_part = vp };
 }
 
-pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, li: usize, world: u32, rank: u32) !LayerWeights {
+pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, c: *const cfg.Config, li: usize, world: u32, rank: u32, use_fast_dense: bool) !LayerWeights {
     const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
     const prefix: []const u8 = if (ck.getOptional("model.layers.0.attention_norm.weight") != null) "model." else "";
     const H: usize = c.hidden_size;
@@ -238,7 +208,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
     const q_rows = @as(usize, qh.len()) * hd;
     const kv_rows = @as(usize, kvh.len()) * hd;
     const qkv_rows = q_rows + 2 * kv_rows;
-    var wqkv_w: q8.DenseWeight = if (try exl3_dense.tryLoadWqkv(gpa, device, ck, c, prefix, li, qh, kvh)) |xw| .{ .exl3 = xw } else blk: {
+    var wqkv_w: q8.DenseWeight = if (try exl3_dense.tryLoadWqkv(gpa, device, ck, c, prefix, li, qh, kvh, use_fast_dense)) |xw| .{ .exl3 = xw } else blk: {
         const raw = try gpa.alloc(u16, qkv_rows * H);
         defer gpa.free(raw);
         const loc = try getLayer(ck, &kbuf, prefix, li, "attention.wqkv.weight");
@@ -253,7 +223,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
         break :blk try packDense(device, c.dense_quant, raw, @intCast(qkv_rows), @intCast(H));
     };
     errdefer wqkv_w.deinit();
-    var wo_w: q8.DenseWeight = if (try exl3_dense.tryLoadWo(gpa, device, ck, c, prefix, li, qh)) |xw| .{ .exl3 = xw } else blk: {
+    var wo_w: q8.DenseWeight = if (try exl3_dense.tryLoadWo(gpa, device, ck, c, prefix, li, qh, use_fast_dense)) |xw| .{ .exl3 = xw } else blk: {
         const raw = try gpa.alloc(u16, H * q_rows);
         defer gpa.free(raw);
         try readColsBf16(gpa, ck, try getLayer(ck, &kbuf, prefix, li, "attention.wo.weight"), H, @as(usize, c.num_attention_heads) * hd, @as(usize, qh.lo) * hd, q_rows, std.mem.sliceAsBytes(raw).ptr);
@@ -271,7 +241,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
 
     if (!is_moe) {
         const dp = c.denseCols(world, rank);
-        ffn_up = if (try exl3_dense.tryLoadDenseUp(gpa, device, ck, c, prefix, li, dp)) |xw| .{ .exl3 = xw } else blk: {
+        ffn_up = if (try exl3_dense.tryLoadDenseUp(gpa, device, ck, c, prefix, li, dp, use_fast_dense)) |xw| .{ .exl3 = xw } else blk: {
             const up_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.up.weight") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.up_proj.weight");
             const raw = try gpa.alloc(u16, @as(usize, dp.len()) * H);
             defer gpa.free(raw);
@@ -279,7 +249,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
             break :blk try packDense(device, c.dense_quant, raw, dp.len(), @intCast(H));
         };
         errdefer ffn_up.deinit();
-        ffn_down = if (try exl3_dense.tryLoadDenseDown(gpa, device, ck, c, prefix, li, dp)) |xw| .{ .exl3 = xw } else blk: {
+        ffn_down = if (try exl3_dense.tryLoadDenseDown(gpa, device, ck, c, prefix, li, dp, use_fast_dense)) |xw| .{ .exl3 = xw } else blk: {
             const dn_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.down.weight") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.down_proj.weight");
             const raw = try gpa.alloc(u16, H * dp.len());
             defer gpa.free(raw);
@@ -308,7 +278,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
             off += align64(@as(usize, c.num_experts) * H * 2);
         }
         const sp = c.sharedCols(world, rank);
-        ffn_up = if (try exl3_dense.tryLoadSharedUp(gpa, device, ck, c, prefix, li, sp)) |xw| .{ .exl3 = xw } else blk: {
+        ffn_up = if (try exl3_dense.tryLoadSharedUp(gpa, device, ck, c, prefix, li, sp, use_fast_dense)) |xw| .{ .exl3 = xw } else blk: {
             const sup_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.shared_up_proj") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.shared_up_proj.weight");
             const raw = try gpa.alloc(u16, @as(usize, sp.len()) * H);
             defer gpa.free(raw);
@@ -316,7 +286,7 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
             break :blk try packDense(device, c.dense_quant, raw, sp.len(), @intCast(H));
         };
         errdefer ffn_up.deinit();
-        ffn_down = if (try exl3_dense.tryLoadSharedDown(gpa, device, ck, c, prefix, li, sp)) |xw| .{ .exl3 = xw } else blk: {
+        ffn_down = if (try exl3_dense.tryLoadSharedDown(gpa, device, ck, c, prefix, li, sp, use_fast_dense)) |xw| .{ .exl3 = xw } else blk: {
             const sdn_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.shared_down_proj") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.shared_down_proj.weight");
             const raw = try gpa.alloc(u16, H * sp.len());
             defer gpa.free(raw);

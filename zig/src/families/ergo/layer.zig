@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const exl3 = @import("../../core/exl3_projection.zig");
 const pr = @import("../../core/pair.zig");
 const cfg = @import("config.zig");
+const exl3_dense = @import("exl3_dense.zig");
 const gpu = @import("gpu.zig");
 const kn = @import("kernels.zig");
 const ref = @import("ref.zig");
@@ -238,10 +239,10 @@ pub fn encodeFfn(
     switch (l.routed) {
         .exl3 => |*xm| {
             xm.useResources(enc);
-            const dn_sums_off = try encodeExl3Pair(K, enc, l, xm, c, s, norm_off, rows, sh_w, sh_cnt, is_prefill);
+            const res = try encodeExl3Pair(K, enc, l, xm, c, s, norm_off, rows, sh_w, sh_cnt, is_prefill);
             const dn_exp = xm.downExperts(c);
             enc.setPipeline(K.exl3_combine);
-            enc.setBuffer(s.exl3_scratch, dn_sums_off, 0);
+            enc.setBuffer(s.exl3_scratch, res.dn_sums_off, 0);
             enc.setBuffer(dn_exp.descriptors.buffer, dn_exp.descriptors.offset, 1);
             enc.setBuffer(s.router_ids, 0, 2);
             enc.setBuffer(s.router_w, 0, 3);
@@ -249,7 +250,15 @@ pub fn encodeFfn(
             enc.setBuffer(moe_dst_buf, moe_dst_off, 5);
             enc.setValue(kn.CombineArgs{ .rows = rows, .hidden = H, .top_k = c.num_experts_per_tok, .e_lo = ep.lo, .e_hi = ep.hi, .pack_i16 = pack_i16, .eps = c.rms_norm_eps }, 6);
             enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 1024 });
-            if (pair) |p| K.packMode(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H, is_prefill);
+            if (res.sh_dn_sums_off) |sh_off| {
+                exl3_dense.encodeRotateOut(&K.exl3_pipes, enc, l.ffn_down.exl3, s.dense_exl3_scratch, sh_off, s.shared_f32, 0, rows, sh_w, H, true);
+                if (pair) |p| {
+                    enc.barrier();
+                    K.packMode(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H, is_prefill);
+                }
+            } else if (pair) |p| {
+                K.packMode(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H, is_prefill);
+            }
             enc.barrier();
         },
         .mxfp4 => |*mm| {
@@ -367,7 +376,7 @@ fn encodeExl3Pair(
     sh_w: u32,
     sh_cnt: u32,
     is_prefill: bool,
-) !usize {
+) !struct { dn_sums_off: usize, sh_dn_sums_off: ?usize } {
     const H: u32 = c.hidden_size;
     const inter: u32 = c.moe_intermediate_size;
     const pairs: u32 = rows * c.num_experts_per_tok;
@@ -378,14 +387,20 @@ fn encodeExl3Pair(
     const sc: exl3.View = .{ .buffer = s.exl3_scratch };
     const up_ind_off: usize = if (sel_up.prefill_tiled) 32 else 0;
     const dn_ind_off: usize = if (sel_dn.prefill_tiled) 48 else 16;
+    const shared_fast = l.ffn_up == .exl3 and l.ffn_down == .exl3 and sh_w <= H and
+        K.exl3_dense_fast.select(l.ffn_up.exl3.fast_kind, rows) != null and
+        K.exl3_dense_fast.select(l.ffn_down.exl3.fast_kind, rows) != null;
+    const sh_up_sums_off = exl3_dense.sumsOffset(rows, H);
+    const sh_dn_sums_off = exl3_dense.sumsOffset(rows, sh_w);
 
-    // Overlap CSR grouping with up-projection input Hadamard rotation (disjoint outputs).
+    // Overlap CSR grouping with routed and shared up-projection input Hadamard rotations.
     enc.setPipeline(K.exl3_group);
     enc.setBuffer(s.router_local_ids, 0, 0);
     enc.setBuffer(s.moe_group, 0, 1);
     enc.setValue(kn.Exl3GroupArgs{ .pairs = pairs, .local_count = xm.local_count, .up_n = inter, .dn_n = H }, 2);
     enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
     try exl3.encodeRotateIndexed(&K.exl3_pipes, enc, up_exp, .{ .buffer = s.normed_bf16, .offset = norm_off }, .{ .buffer = s.router_local_ids }, sc, pairs, c.num_experts_per_tok, H);
+    if (shared_fast) exl3_dense.encodeRotateIn(&K.exl3_pipes, enc, l.ffn_up.exl3, s.normed_bf16, norm_off, s.dense_exl3_scratch, rows, H);
     enc.barrier();
 
     // Overlap routed up_proj with shared expert ffn_up (fills GPU cores at small batch widths).
@@ -397,7 +412,11 @@ fn encodeExl3Pair(
     enc.setBuffer(s.exl3_scratch, up_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = H, .n = inter }, 4);
     enc.dispatchIndirect(s.moe_group, up_ind_off, .{ .width = sel_up.tg });
-    K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, s.dense_exl3_scratch, rows, H, sh_w, false, is_prefill);
+    if (shared_fast) {
+        _ = exl3_dense.encodeMatmulFast(&K.exl3_dense_fast, enc, l.ffn_up.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, H, sh_w);
+    } else {
+        K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, s.dense_exl3_scratch, rows, H, sh_w, false, is_prefill);
+    }
     enc.barrier();
 
     if (inter <= H) {
@@ -409,11 +428,15 @@ fn encodeExl3Pair(
         enc.setBuffer(s.exl3_scratch, 0, 4);
         enc.setValue(kn.Exl3FuseArgs{ .pairs = pairs, .local_count = xm.local_count, .inter = inter }, 5);
         enc.dispatchGroups(.{ .width = inter / 128, .height = pairs }, .{ .width = 32 });
-        enc.setPipeline(K.relu2);
-        enc.setBuffer(s.dense_act_bf16, 0, 0);
-        enc.setBuffer(s.dense_act_bf16, 0, 1);
-        enc.setValue(sh_cnt, 2);
-        enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
+        if (shared_fast) {
+            exl3_dense.encodeFusedUpRelu2DnRot(K.exl3_dense_up_relu2_dn_rot, enc, l.ffn_up.exl3, l.ffn_down.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, sh_w);
+        } else {
+            enc.setPipeline(K.relu2);
+            enc.setBuffer(s.dense_act_bf16, 0, 0);
+            enc.setBuffer(s.dense_act_bf16, 0, 1);
+            enc.setValue(sh_cnt, 2);
+            enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
+        }
         enc.barrier();
     } else {
         encodeExl3RotateOut(K, enc, up_exp, s.exl3_scratch, up_sums_off, s.moe_act_bf16, s.router_local_ids, pairs, c.num_experts_per_tok, H, inter, false);
@@ -423,11 +446,15 @@ fn encodeExl3Pair(
         enc.setBuffer(s.moe_act_bf16, 0, 1);
         enc.setValue(act_cnt, 2);
         enc.dispatchThreads(.{ .width = act_cnt }, .{ .width = 256 });
-        enc.setPipeline(K.relu2);
-        enc.setBuffer(s.dense_act_bf16, 0, 0);
-        enc.setBuffer(s.dense_act_bf16, 0, 1);
-        enc.setValue(sh_cnt, 2);
-        enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
+        if (shared_fast) {
+            exl3_dense.encodeFusedUpRelu2DnRot(K.exl3_dense_up_relu2_dn_rot, enc, l.ffn_up.exl3, l.ffn_down.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, sh_w);
+        } else {
+            enc.setPipeline(K.relu2);
+            enc.setBuffer(s.dense_act_bf16, 0, 0);
+            enc.setBuffer(s.dense_act_bf16, 0, 1);
+            enc.setValue(sh_cnt, 2);
+            enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
+        }
         enc.barrier();
         try exl3.encodeRotateIndexed(&K.exl3_pipes, enc, dn_exp, .{ .buffer = s.moe_act_bf16 }, .{ .buffer = s.router_local_ids }, sc, pairs, 1, inter);
         enc.barrier();
@@ -442,9 +469,13 @@ fn encodeExl3Pair(
     enc.setBuffer(s.exl3_scratch, dn_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = inter, .n = H }, 4);
     enc.dispatchIndirect(s.moe_group, dn_ind_off, .{ .width = sel_dn.tg });
-    K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.shared_f32, 0, s.dense_exl3_scratch, rows, sh_w, H, true, is_prefill);
+    if (shared_fast) {
+        _ = exl3_dense.encodeMatmulFast(&K.exl3_dense_fast, enc, l.ffn_down.exl3, s.dense_exl3_scratch, sh_dn_sums_off, rows, sh_w, H);
+    } else {
+        K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.shared_f32, 0, s.dense_exl3_scratch, rows, sh_w, H, true, is_prefill);
+    }
     enc.barrier();
-    return dn_sums_off;
+    return .{ .dn_sums_off = dn_sums_off, .sh_dn_sums_off = if (shared_fast) sh_dn_sums_off else null };
 }
 
 fn encodeExl3RotateOut(
