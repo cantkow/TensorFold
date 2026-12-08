@@ -80,7 +80,7 @@ pub fn encodeAttn(
     const cs_off: usize = @as(usize, row_off) * (hd / 2) * 8;
     const ti_off: usize = @as(usize, row_off) * 16;
 
-    K.denseLinearMode(enc, s.normed_bf16, norm_off, l.wqkv, s.qkv_bf16, 0, rows, H, qkv_stride, false, is_prefill);
+    K.denseLinearMode(enc, s.normed_bf16, norm_off, l.wqkv, s.qkv_bf16, 0, s.dense_exl3_scratch, rows, H, qkv_stride, false, is_prefill);
     enc.barrier();
 
     const k_buf = if (l.is_local) kv.local_k else kv.global_k;
@@ -158,7 +158,7 @@ pub fn encodeAttn(
     enc.barrier();
 
     const row_bytes = if (is_prefill) kn.packedRowBytesI8(H) else kn.packedRowBytes(H);
-    K.denseLinearMode(enc, s.attn_out_bf16, 0, l.wo, s.delta_f32, 0, rows, qh * hd, H, true, is_prefill);
+    K.denseLinearMode(enc, s.attn_out_bf16, 0, l.wo, s.delta_f32, 0, s.dense_exl3_scratch, rows, qh * hd, H, true, is_prefill);
     enc.barrier();
     if (pair) |p| {
         const dst = p.part();
@@ -198,7 +198,7 @@ pub fn encodeFfn(
     const row_bytes = if (is_prefill) kn.packedRowBytesI8(H) else kn.packedRowBytes(H);
     if (!l.is_moe) {
         const dense_w = c.denseCols(world, rank).len();
-        K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, rows, H, dense_w, false, is_prefill);
+        K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, s.dense_exl3_scratch, rows, H, dense_w, false, is_prefill);
         enc.barrier();
         const cnt: u32 = rows * dense_w;
         enc.setPipeline(K.relu2);
@@ -207,7 +207,7 @@ pub fn encodeFfn(
         enc.setValue(cnt, 2);
         enc.dispatchThreads(.{ .width = cnt }, .{ .width = 256 });
         enc.barrier();
-        K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.delta_f32, 0, rows, dense_w, H, true, is_prefill);
+        K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.delta_f32, 0, s.dense_exl3_scratch, rows, dense_w, H, true, is_prefill);
         enc.barrier();
         if (pair) |p| {
             const dst = p.part();
@@ -253,7 +253,7 @@ pub fn encodeFfn(
             enc.barrier();
         },
         .mxfp4 => |*mm| {
-            K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
+            K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, s.dense_exl3_scratch, rows, H, sh_w, false, is_prefill);
             enc.setPipeline(K.mxfp4_routed);
             enc.setBuffer(s.normed_bf16, norm_off, 0);
             enc.setBuffer(mm.up_blocks, 0, 1);
@@ -271,7 +271,7 @@ pub fn encodeFfn(
             enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
             enc.barrier();
 
-            K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.shared_f32, 0, rows, sh_w, H, true, is_prefill);
+            K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.shared_f32, 0, s.dense_exl3_scratch, rows, sh_w, H, true, is_prefill);
             enc.setPipeline(K.mxfp4_routed);
             enc.setBuffer(s.moe_act_bf16, 0, 0);
             enc.setBuffer(mm.down_blocks, 0, 1);
@@ -397,7 +397,7 @@ fn encodeExl3Pair(
     enc.setBuffer(s.exl3_scratch, up_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = H, .n = inter }, 4);
     enc.dispatchIndirect(s.moe_group, up_ind_off, .{ .width = sel_up.tg });
-    K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, rows, H, sh_w, false, is_prefill);
+    K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, s.dense_exl3_scratch, rows, H, sh_w, false, is_prefill);
     enc.barrier();
 
     if (inter <= H) {
@@ -442,7 +442,7 @@ fn encodeExl3Pair(
     enc.setBuffer(s.exl3_scratch, dn_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = inter, .n = H }, 4);
     enc.dispatchIndirect(s.moe_group, dn_ind_off, .{ .width = sel_dn.tg });
-    K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.shared_f32, 0, rows, sh_w, H, true, is_prefill);
+    K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.shared_f32, 0, s.dense_exl3_scratch, rows, sh_w, H, true, is_prefill);
     enc.barrier();
     return dn_sums_off;
 }

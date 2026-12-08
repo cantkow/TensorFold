@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const sources = @import("kernel_sources");
 const exl3 = @import("../../core/exl3_projection.zig");
 const pr = @import("../../core/pair.zig");
+const exl3_dense = @import("exl3_dense.zig");
 const q4 = @import("q4.zig");
 const q8 = @import("q8.zig");
 const wt = @import("weights.zig");
@@ -360,12 +361,13 @@ pub const Kernels = struct {
         w: q8.DenseWeight,
         y: mtl.Buffer,
         y_off: usize,
+        scratch: mtl.Buffer,
         rows: u32,
         in_k: u32,
         out_n: u32,
         out_f32: bool,
     ) void {
-        k.denseLinearMode(e, x, x_off, w, y, y_off, rows, in_k, out_n, out_f32, false);
+        k.denseLinearMode(e, x, x_off, w, y, y_off, scratch, rows, in_k, out_n, out_f32, false);
     }
 
     pub fn denseLinearMode(
@@ -376,6 +378,7 @@ pub const Kernels = struct {
         w: q8.DenseWeight,
         y: mtl.Buffer,
         y_off: usize,
+        scratch: mtl.Buffer,
         rows: u32,
         in_k: u32,
         out_n: u32,
@@ -386,6 +389,7 @@ pub const Kernels = struct {
             .bf16 => |buf| k.bf16LinearMode(e, x, x_off, buf, 0, y, y_off, rows, in_k, out_n, out_f32, force_gemm),
             .q8 => |m| k.affineLinearMode(e, x, x_off, m.buf, 0, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, false),
             .q4 => |m| k.affineLinearMode(e, x, x_off, m.buf, m.w_off, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true),
+            .exl3 => |m| exl3_dense.encode(&k.exl3_pipes, e, m, x, x_off, y, y_off, scratch, rows, in_k, out_n, out_f32),
         }
     }
 

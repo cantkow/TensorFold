@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const exl3 = @import("../../core/exl3_projection.zig");
 const cfg = @import("config.zig");
+const exl3_dense = @import("exl3_dense.zig");
 
 pub const max_rows: u32 = 16;
 pub const work_rows: u32 = 4096;
@@ -96,12 +97,13 @@ pub const Scratch = struct {
     moe_act_bf16: mtl.Buffer,
     moe_out_f32: mtl.Buffer,
     exl3_scratch: mtl.Buffer,
+    dense_exl3_scratch: mtl.Buffer,
     moe_group: mtl.Buffer,
     logits_f32: mtl.Buffer,
     picks_u32: mtl.Buffer,
     taps_bf16: mtl.Buffer,
 
-    pub fn init(device: mtl.Device, c: *const cfg.Config, world: u32, rank: u32, max_r: u32) !Scratch {
+    pub fn init(device: mtl.Device, c: *const cfg.Config, world: u32, rank: u32, max_r: u32, need_dense_exl3: bool) !Scratch {
         const opts = mtl.ResourceOptions.shared;
         const H: usize = c.hidden_size;
         const qh: usize = c.qHeads(world, rank).len();
@@ -160,6 +162,9 @@ pub const Scratch = struct {
         errdefer moe_out_f32.deinit();
         const exl3_scratch = try device.buffer(@max(exl3_up, exl3_dn), opts);
         errdefer exl3_scratch.deinit();
+        const dense_exl3_bytes: usize = if (need_dense_exl3) try exl3_dense.maxScratchBytes(c, world, rank, w_r) else 64;
+        const dense_exl3_scratch = try device.buffer(dense_exl3_bytes, opts);
+        errdefer dense_exl3_scratch.deinit();
         const moe_group = try device.buffer(@max(@as(usize, 16384), ((2832 + pairs) * 4 + 63) & ~@as(usize, 63)), opts);
         errdefer moe_group.deinit();
         const logits_f32 = try device.buffer(@as(usize, @max(max_rows, 16)) * vocab_part * 4, opts);
@@ -193,6 +198,7 @@ pub const Scratch = struct {
             .moe_act_bf16 = moe_act_bf16,
             .moe_out_f32 = moe_out_f32,
             .exl3_scratch = exl3_scratch,
+            .dense_exl3_scratch = dense_exl3_scratch,
             .moe_group = moe_group,
             .logits_f32 = logits_f32,
             .picks_u32 = picks_u32,
@@ -223,6 +229,7 @@ pub const Scratch = struct {
         s.moe_act_bf16.deinit();
         s.moe_out_f32.deinit();
         s.exl3_scratch.deinit();
+        s.dense_exl3_scratch.deinit();
         s.moe_group.deinit();
         s.logits_f32.deinit();
         s.picks_u32.deinit();

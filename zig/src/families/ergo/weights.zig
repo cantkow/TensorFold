@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const exl3 = @import("../../core/exl3_projection.zig");
 const cfg = @import("config.zig");
+const exl3_dense = @import("exl3_dense.zig");
 const q4 = @import("q4.zig");
 const q8 = @import("q8.zig");
 const ref = @import("ref.zig");
@@ -231,14 +232,13 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
     const post_ffn_norm_off = try putLayerF32(gpa, ck, nbuf, &off, &kbuf, prefix, li, "post_ffn_norm.weight", H);
     const post_ffn_scale_off = try putLayerF32(gpa, ck, nbuf, &off, &kbuf, prefix, li, "post_ffn_residual.scale", H);
 
-    // TP=2 sliced wqkv [local_q + local_k + local_v, H] BF16 or Q8/64
+    // TP=2 sliced wqkv [local_q + local_k + local_v, H] EXL3, BF16, or Q8/Q4
     const qh = c.qHeads(world, rank);
     const kvh = c.kvHeads(world, rank);
     const q_rows = @as(usize, qh.len()) * hd;
     const kv_rows = @as(usize, kvh.len()) * hd;
     const qkv_rows = q_rows + 2 * kv_rows;
-    var wqkv_w: q8.DenseWeight = undefined;
-    {
+    var wqkv_w: q8.DenseWeight = if (try exl3_dense.tryLoadWqkv(gpa, device, ck, c, prefix, li, qh, kvh)) |xw| .{ .exl3 = xw } else blk: {
         const raw = try gpa.alloc(u16, qkv_rows * H);
         defer gpa.free(raw);
         const loc = try getLayer(ck, &kbuf, prefix, li, "attention.wqkv.weight");
@@ -250,18 +250,15 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
         try ck.readSlice(loc, q_src, dst[0 .. q_rows * row_b]);
         try ck.readSlice(loc, (k_base + @as(u64, kvh.lo) * hd) * row_b, dst[q_rows * row_b ..][0 .. kv_rows * row_b]);
         try ck.readSlice(loc, (v_base + @as(u64, kvh.lo) * hd) * row_b, dst[(q_rows + kv_rows) * row_b ..][0 .. kv_rows * row_b]);
-        wqkv_w = try packDense(device, c.dense_quant, raw, @intCast(qkv_rows), @intCast(H));
-    }
+        break :blk try packDense(device, c.dense_quant, raw, @intCast(qkv_rows), @intCast(H));
+    };
     errdefer wqkv_w.deinit();
-
-    // TP=2 row-sharded wo [H, q_rows] BF16 or Q8/64
-    var wo_w: q8.DenseWeight = undefined;
-    {
+    var wo_w: q8.DenseWeight = if (try exl3_dense.tryLoadWo(gpa, device, ck, c, prefix, li, qh)) |xw| .{ .exl3 = xw } else blk: {
         const raw = try gpa.alloc(u16, H * q_rows);
         defer gpa.free(raw);
         try readColsBf16(gpa, ck, try getLayer(ck, &kbuf, prefix, li, "attention.wo.weight"), H, @as(usize, c.num_attention_heads) * hd, @as(usize, qh.lo) * hd, q_rows, std.mem.sliceAsBytes(raw).ptr);
-        wo_w = try packDense(device, c.dense_quant, raw, @intCast(H), @intCast(q_rows));
-    }
+        break :blk try packDense(device, c.dense_quant, raw, @intCast(H), @intCast(q_rows));
+    };
     errdefer wo_w.deinit();
 
     var router_bias_off: usize = 0;
@@ -274,21 +271,21 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
 
     if (!is_moe) {
         const dp = c.denseCols(world, rank);
-        const up_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.up.weight") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.up_proj.weight");
-        const dn_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.down.weight") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.down_proj.weight");
-        {
+        ffn_up = if (try exl3_dense.tryLoadDenseUp(gpa, device, ck, c, prefix, li, dp)) |xw| .{ .exl3 = xw } else blk: {
+            const up_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.up.weight") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.up_proj.weight");
             const raw = try gpa.alloc(u16, @as(usize, dp.len()) * H);
             defer gpa.free(raw);
             try ck.readSlice(up_loc, @as(u64, dp.lo) * H * 2, std.mem.sliceAsBytes(raw));
-            ffn_up = try packDense(device, c.dense_quant, raw, dp.len(), @intCast(H));
-        }
+            break :blk try packDense(device, c.dense_quant, raw, dp.len(), @intCast(H));
+        };
         errdefer ffn_up.deinit();
-        {
+        ffn_down = if (try exl3_dense.tryLoadDenseDown(gpa, device, ck, c, prefix, li, dp)) |xw| .{ .exl3 = xw } else blk: {
+            const dn_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.down.weight") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.down_proj.weight");
             const raw = try gpa.alloc(u16, H * dp.len());
             defer gpa.free(raw);
             try readColsBf16(gpa, ck, dn_loc, H, c.first_dense_intermediate_size, dp.lo, dp.len(), std.mem.sliceAsBytes(raw).ptr);
-            ffn_down = try packDense(device, c.dense_quant, raw, @intCast(H), dp.len());
-        }
+            break :blk try packDense(device, c.dense_quant, raw, @intCast(H), dp.len());
+        };
         errdefer ffn_down.deinit();
     } else {
         router_bias_off = try putLayerF32(gpa, ck, nbuf, &off, &kbuf, prefix, li, "feed_forward.router_bias", c.num_experts);
@@ -310,23 +307,22 @@ pub fn loadLayer(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.Shard
             try readTransposedSliceBf16(gpa, ck, loc, H, c.num_experts, 0, c.num_experts, dst[0 .. @as(usize, c.num_experts) * H]);
             off += align64(@as(usize, c.num_experts) * H * 2);
         }
-        // Shared expert TP=2: checkpoint stores shared_up_proj [H, S] and shared_down_proj [S, H]
         const sp = c.sharedCols(world, rank);
-        const sup_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.shared_up_proj") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.shared_up_proj.weight");
-        const sdn_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.shared_down_proj") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.shared_down_proj.weight");
-        {
+        ffn_up = if (try exl3_dense.tryLoadSharedUp(gpa, device, ck, c, prefix, li, sp)) |xw| .{ .exl3 = xw } else blk: {
+            const sup_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.shared_up_proj") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.shared_up_proj.weight");
             const raw = try gpa.alloc(u16, @as(usize, sp.len()) * H);
             defer gpa.free(raw);
             try readTransposedSliceBf16(gpa, ck, sup_loc, H, c.shared_intermediate_size, sp.lo, sp.len(), raw);
-            ffn_up = try packDense(device, c.dense_quant, raw, sp.len(), @intCast(H));
-        }
+            break :blk try packDense(device, c.dense_quant, raw, sp.len(), @intCast(H));
+        };
         errdefer ffn_up.deinit();
-        {
+        ffn_down = if (try exl3_dense.tryLoadSharedDown(gpa, device, ck, c, prefix, li, sp)) |xw| .{ .exl3 = xw } else blk: {
+            const sdn_loc = getLayerOpt(ck, &kbuf, prefix, li, "feed_forward.shared_down_proj") orelse try getLayer(ck, &kbuf, prefix, li, "feed_forward.shared_down_proj.weight");
             const raw = try gpa.alloc(u16, H * sp.len());
             defer gpa.free(raw);
             try readTransposedRowsBf16(gpa, ck, sdn_loc, c.shared_intermediate_size, H, sp.lo, sp.len(), raw);
-            ffn_down = try packDense(device, c.dense_quant, raw, @intCast(H), sp.len());
-        }
+            break :blk try packDense(device, c.dense_quant, raw, @intCast(H), sp.len());
+        };
         errdefer ffn_down.deinit();
 
         routed = switch (c.quant) {

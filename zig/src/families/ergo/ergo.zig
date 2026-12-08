@@ -16,10 +16,12 @@ pub const residency = @import("residency.zig");
 pub const snap = @import("snap.zig");
 pub const draw = @import("draw.zig");
 pub const q8 = @import("q8.zig");
+pub const exl3_dense = @import("exl3_dense.zig");
 
 test {
     _ = config;
     _ = ref;
     _ = draw;
     _ = q8;
+    _ = exl3_dense;
 }

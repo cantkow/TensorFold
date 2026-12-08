@@ -1,6 +1,7 @@
 //! Parallel 8-bit/64 MLX affine quantizer and Metal buffer layout for Amazon-FMR/Ergo dense weights.
 const std = @import("std");
 const mtl = @import("metal");
+const exl3_dense = @import("exl3_dense.zig");
 const q4 = @import("q4.zig");
 const ref = @import("ref.zig");
 const sr = @import("shard_reader.zig");
@@ -29,12 +30,14 @@ pub const DenseWeight = union(enum) {
     bf16: mtl.Buffer,
     q8: Q8Matrix,
     q4: q4.Q4Matrix,
+    exl3: exl3_dense.Exl3Dense,
 
     pub fn buffer(w: *const DenseWeight) mtl.Buffer {
         return switch (w.*) {
             .bf16 => |b| b,
             .q8 => |m| m.buf,
             .q4 => |m| m.buf,
+            .exl3 => |m| m.buf,
         };
     }
 
@@ -43,6 +46,7 @@ pub const DenseWeight = union(enum) {
             .bf16 => |b| b.length(),
             .q8 => |*m| m.bytes(),
             .q4 => |*m| m.bytes(),
+            .exl3 => |*m| m.bytes(),
         };
     }
 
@@ -51,6 +55,7 @@ pub const DenseWeight = union(enum) {
             .bf16 => |b| b.deinit(),
             .q8 => |*m| m.deinit(),
             .q4 => |*m| m.deinit(),
+            .exl3 => |*m| m.deinit(),
         }
     }
 };

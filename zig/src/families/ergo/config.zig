@@ -37,6 +37,7 @@ pub const Config = struct {
     eos_token_id: u32 = 1,
     quant: QuantFormat = .bf16,
     dense_quant: DenseQuant = .bf16,
+    dense_exl3: bool = false,
 
     pub fn isLocalLayer(c: *const Config, li: usize) bool {
         return ((li + 1) % @max(@as(usize, 1), c.global_attention_every_n_layers)) != 0;
@@ -186,6 +187,9 @@ pub const Config = struct {
                 if (strField(qv.object, "dense_quant")) |dq| {
                     c.dense_quant = parseDenseQuant(dq) orelse return error.UnsupportedQuantization;
                 }
+                if (qv.object.get("dense_exl3")) |de| {
+                    if (de == .bool) c.dense_exl3 = de.bool;
+                }
             }
         }
         try c.validate();
@@ -253,11 +257,12 @@ test "parse published Ergo config with null global_attention_scale and EXL3/MXFP
         \\  "moe_routed_scaling_factor": 2.8284271247461903,
         \\  "rms_norm_eps": 1e-12,
         \\  "rope_theta": 1000000.0,
-        \\  "quantization_config": {"quant_method": "exl3", "codebook": "mul1", "bits": 5.0}
+        \\  "quantization_config": {"quant_method": "exl3", "codebook": "mul1", "bits": 2.5, "dense_bits": 5.0, "dense_exl3": true}
         \\}
     ;
     const c = try Config.parseJson(std.testing.allocator, sample);
     try std.testing.expectEqual(QuantFormat.exl3, c.quant);
+    try std.testing.expect(c.dense_exl3);
     try std.testing.expectEqual(@as(u32, 48), c.localLayerCount());
     try std.testing.expectEqual(@as(u32, 16), c.globalLayerCount());
     try std.testing.expect(c.isLocalLayer(0) and c.isLocalLayer(2) and !c.isLocalLayer(3));

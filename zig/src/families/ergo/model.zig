@@ -119,6 +119,7 @@ pub const Model = struct {
         if (queue.isMetal4()) std.log.info("ergo rank {d}/{d}: Metal 4 command queue", .{ rank, world });
         var K = try kn.Kernels.load(device);
         errdefer K.deinit();
+        K.exl3_pipes.gpu_cores = platform.machine.detect(gpa, io).gpu_cores;
         var ck = try sr.ShardReader.open(gpa, io, dir);
         defer ck.deinit();
 
@@ -133,12 +134,14 @@ pub const Model = struct {
             gpa.free(layers);
         }
         var fast_mask: u32 = 0;
+        var has_dense_exl3 = c.dense_exl3;
         var total_bytes: u64 = vocab.bytes();
         for (0..c.num_hidden_layers) |li| {
             layers[li] = try wt.loadLayer(gpa, device, &ck, &c, li, world, rank);
             ck.releaseTouched();
             loaded += 1;
             total_bytes += layers[li].bytes();
+            if (layers[li].wqkv == .exl3 or layers[li].wo == .exl3 or layers[li].ffn_up == .exl3 or layers[li].ffn_down == .exl3) has_dense_exl3 = true;
             switch (layers[li].routed) {
                 .exl3 => |x| {
                     if (x.up_fast != .none) fast_mask |= @as(u32, 1) << @intCast(@backingInt(x.up_fast) - 1);
@@ -158,7 +161,7 @@ pub const Model = struct {
         errdefer kv.deinit();
         total_bytes += kv.bytes();
 
-        var scratch = try gpu.Scratch.init(device, &c, world, rank, gpu.prompt_rows);
+        var scratch = try gpu.Scratch.init(device, &c, world, rank, gpu.prompt_rows, has_dense_exl3);
         errdefer scratch.deinit();
 
         const gpu_hold: ?*GpuHold = if (pair != null) GpuHold.start(gpa, device, K.gpu_hold) else null;
@@ -368,14 +371,14 @@ pub const Model = struct {
                 const p = m.pair.?;
                 const logit_bytes: usize = @as(usize, logit_rows) * vlen * 4;
                 const dst = p.part();
-                m.K.denseLinear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, dst.buf, dst.off, logit_rows, m.c.hidden_size, vlen, true);
+                m.K.denseLinear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, dst.buf, dst.off, m.scratch.dense_exl3_scratch, logit_rows, m.c.hidden_size, vlen, true);
                 enc.end();
                 const ex = try p.finishExchange(cb, logit_bytes);
                 m.last_local_logits_off = ex.send_off;
                 m.last_peer_logits_off = ex.recv_off;
                 gathered_pair = true;
             } else {
-                m.K.denseLinear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, m.scratch.logits_f32, 0, logit_rows, m.c.hidden_size, vlen, true);
+                m.K.denseLinear(enc, m.scratch.normed_bf16, in_off, m.vocab.lm_head, m.scratch.logits_f32, 0, m.scratch.dense_exl3_scratch, logit_rows, m.c.hidden_size, vlen, true);
                 enc.barrier();
                 if (!gather_logits) {
                     if (m.pair) |p| {
