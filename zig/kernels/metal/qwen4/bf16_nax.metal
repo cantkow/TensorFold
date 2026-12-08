@@ -259,7 +259,7 @@ inline void q4_bnax_load8(threadgroup bfloat* dst, const device bfloat* src, boo
     }
 }
 
-// Prefill fused HC down + inject on NAX: reads pre_normed once across both projections (eliminates 80 ksplit passes + 2.56 GB reads/chunk).
+// Prefill fused HC down + inject on NAX: zero extra TG SRAM or registers; extra tg.x block runs inject on L2-hot pre_normed.
 [[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_hc_down_inject_nax(
     const device bfloat* X [[buffer(0)]],
     const device bfloat* W_down [[buffer(1)]],
@@ -273,13 +273,19 @@ inline void q4_bnax_load8(threadgroup bfloat* dst, const device bfloat* src, boo
     uint tid [[thread_index_in_threadgroup]]
 ) {
     constexpr uint BM = 32u, BN = 64u, BK = 64u, LD = 68u;
+    const uint n_down_blocks = (a.n_down + BN - 1u) / BN;
+    const bool is_inj = (tg.x >= n_down_blocks);
     const uint m0 = tg.y * BM;
-    const uint n0 = tg.x * BN;
-    if (m0 >= a.rows || n0 >= a.n_down) return;
+    const uint n0 = is_inj ? 0u : (tg.x * BN);
+    const uint n_lim = is_inj ? a.n_inj : a.n_down;
+    if (m0 >= a.rows || n0 >= n_lim) return;
+    const device bfloat* W = is_inj ? W_inj : W_down;
+    device bfloat* Y = is_inj ? Y_inj : Y_down;
+    const uint ldy = is_inj ? a.ldy_inj : a.ldy_down;
+    const uint act_mode = is_inj ? 2u : 1u;
 
     threadgroup bfloat As[BM * LD];
     threadgroup bfloat Bs[BN * LD];
-    threadgroup bfloat Bi[32u * LD];
 
     using namespace mpp::tensor_ops;
     constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -287,9 +293,8 @@ inline void q4_bnax_load8(threadgroup bfloat* dst, const device bfloat* src, boo
     auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
     auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
-    auto ci = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     #pragma clang loop unroll(full)
-    for (short e = 0; e < 16; ++e) { cc[e] = 0.0f; ci[e] = 0.0f; }
+    for (short e = 0; e < 16; ++e) cc[e] = 0.0f;
 
     const uint sg_m = (sg >> 1) * 16u;
     const uint sg_n = (sg & 1u) * 32u;
@@ -297,9 +302,7 @@ inline void q4_bnax_load8(threadgroup bfloat* dst, const device bfloat* src, boo
     const uint lr = tid >> 3;
     const uint lc = (tid & 7u) << 3;
     const bool full_m = (m0 + BM <= a.rows);
-    const bool full_n = (n0 + BN <= a.n_down);
-    const bool tg_inj = (tg.x == 0u);
-    const bool sg_inj = tg_inj && ((sg & 1u) == 0u);
+    const bool full_n = (n0 + BN <= n_lim);
 
     for (uint k0 = 0u; k0 < a.k; k0 += BK) {
         #pragma unroll
@@ -312,14 +315,7 @@ inline void q4_bnax_load8(threadgroup bfloat* dst, const device bfloat* src, boo
         for (uint i = 0u; i < 4u; ++i) {
             const uint r = lr + i * 16u;
             const uint gn = n0 + r;
-            q4_bnax_load8(Bs + r * LD + lc, W_down + ulong(gn) * a.k + k0 + lc, full_n || gn < a.n_down, k0, lc, a.k);
-        }
-        if (tg_inj) {
-            #pragma unroll
-            for (uint i = 0u; i < 2u; ++i) {
-                const uint r = lr + i * 16u;
-                q4_bnax_load8(Bi + r * LD + lc, W_inj + ulong(r) * a.k + k0 + lc, r < a.n_inj, k0, lc, a.k);
-            }
+            q4_bnax_load8(Bs + r * LD + lc, W + ulong(gn) * a.k + k0 + lc, full_n || gn < n_lim, k0, lc, a.k);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -328,43 +324,24 @@ inline void q4_bnax_load8(threadgroup bfloat* dst, const device bfloat* src, boo
             q4_bnax_load_a(left, As + sg_m * LD + bk, LD, h);
             q4_bnax_load_b(right, Bs + sg_n * LD + bk, LD, h);
             op.run(left, right, cc);
-            if (sg_inj) {
-                q4_bnax_load_b(right, Bi + bk, LD, h);
-                op.run(left, right, ci);
-            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const bool vec_down = ((a.ldy_down & 3u) == 0u);
+    const bool vec_ok = ((ldy & 3u) == 0u);
     const uint r0 = m0 + sg_m + uint(h.y);
     const uint r1 = r0 + 8u;
     const uint c_lo = n0 + sg_n + uint(h.x);
     const uint c_hi = c_lo + 16u;
     if (r0 < a.rows) {
-        device bfloat* y0 = Y_down + ulong(r0) * a.ldy_down;
-        q4_bnax_store4(y0, cc[0], cc[1], cc[2], cc[3], c_lo, a.n_down, vec_down, 1u, a.streams);
-        q4_bnax_store4(y0, cc[8], cc[9], cc[10], cc[11], c_hi, a.n_down, vec_down, 1u, a.streams);
+        device bfloat* y0 = Y + ulong(r0) * ldy;
+        q4_bnax_store4(y0, cc[0], cc[1], cc[2], cc[3], c_lo, n_lim, vec_ok, act_mode, a.streams);
+        q4_bnax_store4(y0, cc[8], cc[9], cc[10], cc[11], c_hi, n_lim, vec_ok, act_mode, a.streams);
     }
     if (r1 < a.rows) {
-        device bfloat* y1 = Y_down + ulong(r1) * a.ldy_down;
-        q4_bnax_store4(y1, cc[4], cc[5], cc[6], cc[7], c_lo, a.n_down, vec_down, 1u, a.streams);
-        q4_bnax_store4(y1, cc[12], cc[13], cc[14], cc[15], c_hi, a.n_down, vec_down, 1u, a.streams);
-    }
-    if (sg_inj) {
-        const bool vec_inj = ((a.ldy_inj & 3u) == 0u);
-        const uint ic_lo = uint(h.x);
-        const uint ic_hi = ic_lo + 16u;
-        if (r0 < a.rows) {
-            device bfloat* yi0 = Y_inj + ulong(r0) * a.ldy_inj;
-            q4_bnax_store4(yi0, ci[0], ci[1], ci[2], ci[3], ic_lo, a.n_inj, vec_inj, 2u, a.streams);
-            q4_bnax_store4(yi0, ci[8], ci[9], ci[10], ci[11], ic_hi, a.n_inj, vec_inj, 2u, a.streams);
-        }
-        if (r1 < a.rows) {
-            device bfloat* yi1 = Y_inj + ulong(r1) * a.ldy_inj;
-            q4_bnax_store4(yi1, ci[4], ci[5], ci[6], ci[7], ic_lo, a.n_inj, vec_inj, 2u, a.streams);
-            q4_bnax_store4(yi1, ci[12], ci[13], ci[14], ci[15], ic_hi, a.n_inj, vec_inj, 2u, a.streams);
-        }
+        device bfloat* y1 = Y + ulong(r1) * ldy;
+        q4_bnax_store4(y1, cc[4], cc[5], cc[6], cc[7], c_lo, n_lim, vec_ok, act_mode, a.streams);
+        q4_bnax_store4(y1, cc[12], cc[13], cc[14], cc[15], c_hi, n_lim, vec_ok, act_mode, a.streams);
     }
 }
 

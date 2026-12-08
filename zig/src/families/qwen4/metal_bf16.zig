@@ -258,7 +258,7 @@ pub fn Kernels(comptime M: type) type {
                 .ldy_inj = @intCast(ldy_inj),
                 .streams = streams,
             };
-            if (rows >= 32 and n_down >= 32 and n_inj <= 32 and (y_down_off & 7) == 0 and (y_inj_off & 7) == 0) if (k.nax) |nax| {
+            if (rows >= 32 and n_down >= 32 and n_inj <= 64 and (y_down_off & 7) == 0 and (y_inj_off & 7) == 0) if (k.nax) |nax| {
                 enc.setPipeline(nax.hc_down_inject);
                 enc.setBuffer(x_buf, x_off, 0);
                 enc.setBuffer(w_down, 0, 1);
@@ -266,7 +266,7 @@ pub fn Kernels(comptime M: type) type {
                 enc.setBuffer(y_down, y_down_off, 3);
                 enc.setBuffer(y_inj, y_inj_off, 4);
                 enc.setBytes(std.mem.asBytes(&args), 5);
-                enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 63) / 64, (@as(usize, rows) + 31) / 32, 1), M.Size.of(128, 1, 1));
+                enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 63) / 64 + 1, (@as(usize, rows) + 31) / 32, 1), M.Size.of(128, 1, 1));
                 enc.barrier();
                 return;
             };
