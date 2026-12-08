@@ -301,6 +301,18 @@ def _configure_library(lib: ctypes.CDLL) -> ctypes.CDLL:
             ctypes.POINTER(ctypes.c_float),
         ]
         lib.tf_exl3_quantize_layer_ex.restype = ctypes.c_int32
+    if hasattr(lib, "tf_exl3_quantize_layer_f32"):
+        lib.tf_exl3_quantize_layer_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(TfExl3Options),
+            ctypes.POINTER(TfExl3Result),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.tf_exl3_quantize_layer_f32.restype = ctypes.c_int32
     lib.tf_exl3_free_result.argtypes = [ctypes.POINTER(TfExl3Result)]
     lib.tf_exl3_free_result.restype = None
     if hasattr(lib, "tf_exl3_dequantize_f32"):
@@ -468,10 +480,16 @@ class Exl3MetalQuantizer:
             n_orig, k_orig = w_shape
         else:
             k_orig, n_orig = w_shape
-        h_ptr: Any = ctypes.POINTER(ctypes.c_double)()
+        use_f32_h = False
+        if hessian is not None and hasattr(self._lib, "tf_exl3_quantize_layer_f32"):
+            if _np is not None and isinstance(hessian, _np.ndarray) and hessian.dtype == _np.float32:
+                use_f32_h = True
+            elif type(hessian).__module__.startswith("torch") and str(getattr(hessian, "dtype", "")).endswith("float32"):
+                use_f32_h = True
+        h_ptr: Any = ctypes.POINTER(ctypes.c_float)() if use_f32_h else ctypes.POINTER(ctypes.c_double)()
         _h_keep: Any = None
         if hessian is not None:
-            h_ptr, h_shape, _h_keep = _extract_array_2d(hessian, "d", (k_orig, k_orig))
+            h_ptr, h_shape, _h_keep = _extract_array_2d(hessian, "f" if use_f32_h else "d", (k_orig, k_orig))
             if h_shape != (k_orig, k_orig):
                 raise ValueError(f"Hessian shape {h_shape} does not match ({k_orig}, {k_orig})")
         opts = TfExl3Options(
@@ -488,7 +506,8 @@ class Exl3MetalQuantizer:
         )
         res = TfExl3Result()
         weight_q_out: Any = None
-        if return_weight_q and hasattr(self._lib, "tf_exl3_quantize_layer_ex"):
+        w_hat_ptr: Any = ctypes.POINTER(ctypes.c_float)()
+        if return_weight_q and (use_f32_h or hasattr(self._lib, "tf_exl3_quantize_layer_ex")):
             out_shape = (n_orig, k_orig) if transpose_nk else (k_orig, n_orig)
             if _np is not None:
                 weight_q_out = _np.empty(out_shape, dtype=_np.float32)
@@ -497,26 +516,21 @@ class Exl3MetalQuantizer:
                 weight_q_out = array.array("f", [0.0]) * (k_orig * n_orig)
                 addr, _ = weight_q_out.buffer_info()
                 w_hat_ptr = ctypes.cast(addr, ctypes.POINTER(ctypes.c_float))
-            rc = self._lib.tf_exl3_quantize_layer_ex(
-                ctypes.c_void_p(self._ctx),
-                w_ptr,
-                ctypes.c_uint64(k_orig),
-                ctypes.c_uint64(n_orig),
-                h_ptr,
-                ctypes.byref(opts),
-                ctypes.byref(res),
-                w_hat_ptr,
-            )
+        base_args = (
+            ctypes.c_void_p(self._ctx),
+            w_ptr,
+            ctypes.c_uint64(k_orig),
+            ctypes.c_uint64(n_orig),
+            h_ptr,
+            ctypes.byref(opts),
+            ctypes.byref(res),
+        )
+        if use_f32_h:
+            rc = self._lib.tf_exl3_quantize_layer_f32(*base_args, w_hat_ptr)
+        elif return_weight_q and hasattr(self._lib, "tf_exl3_quantize_layer_ex"):
+            rc = self._lib.tf_exl3_quantize_layer_ex(*base_args, w_hat_ptr)
         else:
-            rc = self._lib.tf_exl3_quantize_layer(
-                ctypes.c_void_p(self._ctx),
-                w_ptr,
-                ctypes.c_uint64(k_orig),
-                ctypes.c_uint64(n_orig),
-                h_ptr,
-                ctypes.byref(opts),
-                ctypes.byref(res),
-            )
+            rc = self._lib.tf_exl3_quantize_layer(*base_args)
         if rc != 0:
             raise RuntimeError(f"tf_exl3_quantize_layer failed (code {rc}): {self._last_error(self._ctx)}")
         try:

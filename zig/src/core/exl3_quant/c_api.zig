@@ -171,6 +171,20 @@ pub export fn tf_exl3_quantize_layer(
     return tf_exl3_quantize_layer_ex(ctx_opt, w_ptr_opt, k_orig_u64, n_orig_u64, h_ptr_opt, opts_opt, out_opt, null);
 }
 
+/// Quantizes one matrix from an FP32 Hessian (`h_ptr_opt`) using GPU FWHT rotation (zero FP64 upcast).
+pub export fn tf_exl3_quantize_layer_f32(
+    ctx_opt: ?*TfExl3Ctx,
+    w_ptr_opt: ?[*]const f32,
+    k_orig_u64: u64,
+    n_orig_u64: u64,
+    h_ptr_opt: ?[*]const f32,
+    opts_opt: ?*const TfExl3Options,
+    out_opt: ?*TfExl3Result,
+    w_hat_out_opt: ?[*]f32,
+) callconv(.c) i32 {
+    return quantizeLayerDispatch(ctx_opt, w_ptr_opt, k_orig_u64, n_orig_u64, null, h_ptr_opt, opts_opt, out_opt, w_hat_out_opt);
+}
+
 /// Quantizes one matrix and optionally writes the refitted FP32 weight (`[K, N]` or `[N, K]`) to `w_hat_out`.
 pub export fn tf_exl3_quantize_layer_ex(
     ctx_opt: ?*TfExl3Ctx,
@@ -182,6 +196,20 @@ pub export fn tf_exl3_quantize_layer_ex(
     out_opt: ?*TfExl3Result,
     w_hat_out_opt: ?[*]f32,
 ) callconv(.c) i32 {
+    return quantizeLayerDispatch(ctx_opt, w_ptr_opt, k_orig_u64, n_orig_u64, h_ptr_opt, null, opts_opt, out_opt, w_hat_out_opt);
+}
+
+fn quantizeLayerDispatch(
+    ctx_opt: ?*TfExl3Ctx,
+    w_ptr_opt: ?[*]const f32,
+    k_orig_u64: u64,
+    n_orig_u64: u64,
+    h_f64_opt: ?[*]const f64,
+    h_f32_opt: ?[*]const f32,
+    opts_opt: ?*const TfExl3Options,
+    out_opt: ?*TfExl3Result,
+    w_hat_out_opt: ?[*]f32,
+) i32 {
     const ctx = ctx_opt orelse {
         setGlobalError("ctx is null", .{});
         return -1;
@@ -248,13 +276,12 @@ pub export fn tf_exl3_quantize_layer_ex(
         break :blk tmp;
     } else w_ptr[0..w_elems];
 
-    const h_kk: ?[]const f64 = if (h_ptr_opt) |hp| blk: {
-        const h_elems = std.math.mul(usize, k_orig, k_orig) catch {
-            ctx.setError("hessian element count overflow", .{});
-            return -3;
-        };
-        break :blk hp[0..h_elems];
-    } else null;
+    const h_elems = if (h_f64_opt != null or h_f32_opt != null) std.math.mul(usize, k_orig, k_orig) catch {
+        ctx.setError("hessian element count overflow", .{});
+        return -3;
+    } else 0;
+    const h_kk_f64: ?[]const f64 = if (h_f64_opt) |hp| hp[0..h_elems] else null;
+    const h_kk_f32: ?[]const f32 = if (h_f32_opt) |hp| hp[0..h_elems] else null;
 
     var owned_hat: ?[]f32 = null;
     defer if (owned_hat) |buf| gpa.free(buf);
@@ -268,7 +295,10 @@ pub export fn tf_exl3_quantize_layer_ex(
         break :blk tmp;
     } else null;
 
-    var layer = ctx.quantizer.quantizeLayerWithDeq(gpa, w_kn, k_orig, n_orig, h_kk, opts, hat_kn) catch |err| {
+    var layer = (if (h_kk_f32 != null)
+        ctx.quantizer.quantizeLayerWithDeqF32(gpa, w_kn, k_orig, n_orig, h_kk_f32, opts, hat_kn)
+    else
+        ctx.quantizer.quantizeLayerWithDeq(gpa, w_kn, k_orig, n_orig, h_kk_f64, opts, hat_kn)) catch |err| {
         ctx.setError("quantizeLayer failed: {s}", .{@errorName(err)});
         return switch (err) {
             error.OutOfMemory => -4,

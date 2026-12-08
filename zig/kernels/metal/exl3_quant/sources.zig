@@ -10,7 +10,9 @@ pub const viterbi_fast = @embedFile("viterbi_fast.metal");
 pub const viterbi_sram = @embedFile("viterbi_sram.metal");
 /// Specialized 12-bit SRAM DDFSE Viterbi kernels for k >= 4 (3 TGs/core, k4/k5 mul1 fast paths).
 pub const viterbi_fast_ge4 = @embedFile("viterbi_fast_ge4.metal");
+/// Specialized 12-bit SRAM DDFSE Viterbi kernels for 2.0-3.5 bpw (512 threads/TG, simd_shuffle SRAM sharing).
+pub const viterbi_fast_lt4 = @embedFile("viterbi_fast_lt4.metal");
 /// Rank-16 LDLQ error propagation and column dot-product accumulation for svh refit.
 pub const ldlq_update = @embedFile("ldlq_update.metal");
-/// Combined EXL3 quantizer shader library containing all six modules.
-pub const all = fwht ++ "\n" ++ viterbi ++ "\n" ++ viterbi_fast ++ "\n" ++ viterbi_sram ++ "\n" ++ viterbi_fast_ge4 ++ "\n" ++ ldlq_update;
+/// Combined EXL3 quantizer shader library containing all seven modules.
+pub const all = fwht ++ "\n" ++ viterbi ++ "\n" ++ viterbi_fast ++ "\n" ++ viterbi_sram ++ "\n" ++ viterbi_fast_ge4 ++ "\n" ++ viterbi_fast_lt4 ++ "\n" ++ ldlq_update;

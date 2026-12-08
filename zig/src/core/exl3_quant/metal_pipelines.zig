@@ -11,6 +11,8 @@ pub const Pipelines = struct {
     viterbi_tiles_f32: mtl.Pipeline,
     viterbi_sram: [5]mtl.Pipeline,
     viterbi_fast: mtl.Pipeline,
+    viterbi_fast_lt4_256: [4]mtl.Pipeline,
+    viterbi_fast_lt4_512: [4]mtl.Pipeline,
     viterbi_fast_ge4: mtl.Pipeline,
     viterbi_fast_k4_256: mtl.Pipeline,
     viterbi_fast_k4_512: mtl.Pipeline,
@@ -46,6 +48,28 @@ pub const Pipelines = struct {
         }
         const viterbi_fast = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast", false);
         errdefer viterbi_fast.deinit();
+        const lt4_names_256 = [_][:0]const u8{
+            "tf_exl3q_viterbi_tiles_fast_h4_256", "tf_exl3q_viterbi_tiles_fast_h5_256",
+            "tf_exl3q_viterbi_tiles_fast_h6_256", "tf_exl3q_viterbi_tiles_fast_h7_256",
+        };
+        var viterbi_fast_lt4_256: [4]mtl.Pipeline = undefined;
+        var built_lt4_256: usize = 0;
+        errdefer for (viterbi_fast_lt4_256[0..built_lt4_256]) |p| p.deinit();
+        for (lt4_names_256, 0..) |nm, i| {
+            viterbi_fast_lt4_256[i] = try mtl.Pipeline.init(device, lib, nm, false);
+            built_lt4_256 += 1;
+        }
+        const lt4_names_512 = [_][:0]const u8{
+            "tf_exl3q_viterbi_tiles_fast_h4_512", "tf_exl3q_viterbi_tiles_fast_h5_512",
+            "tf_exl3q_viterbi_tiles_fast_h6_512", "tf_exl3q_viterbi_tiles_fast_h7_512",
+        };
+        var viterbi_fast_lt4_512: [4]mtl.Pipeline = undefined;
+        var built_lt4_512: usize = 0;
+        errdefer for (viterbi_fast_lt4_512[0..built_lt4_512]) |p| p.deinit();
+        for (lt4_names_512, 0..) |nm, i| {
+            viterbi_fast_lt4_512[i] = try mtl.Pipeline.init(device, lib, nm, false);
+            built_lt4_512 += 1;
+        }
         const viterbi_fast_ge4 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_ge4", false);
         errdefer viterbi_fast_ge4.deinit();
         const viterbi_fast_k4_256 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_k4_256", false);
@@ -72,6 +96,8 @@ pub const Pipelines = struct {
             .viterbi_tiles_f32 = viterbi_tiles_f32,
             .viterbi_sram = viterbi_sram,
             .viterbi_fast = viterbi_fast,
+            .viterbi_fast_lt4_256 = viterbi_fast_lt4_256,
+            .viterbi_fast_lt4_512 = viterbi_fast_lt4_512,
             .viterbi_fast_ge4 = viterbi_fast_ge4,
             .viterbi_fast_k4_256 = viterbi_fast_k4_256,
             .viterbi_fast_k4_512 = viterbi_fast_k4_512,
@@ -94,6 +120,8 @@ pub const Pipelines = struct {
         self.viterbi_fast_k4_512.deinit();
         self.viterbi_fast_k4_256.deinit();
         self.viterbi_fast_ge4.deinit();
+        for (self.viterbi_fast_lt4_512) |p| p.deinit();
+        for (self.viterbi_fast_lt4_256) |p| p.deinit();
         self.viterbi_fast.deinit();
         for (self.viterbi_sram) |p| p.deinit();
         self.viterbi_tiles_f32.deinit();
