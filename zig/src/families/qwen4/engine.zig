@@ -258,6 +258,11 @@ pub fn Engine(comptime G: type) type {
                 .tap_buf = e.tap_scratch,
                 .embed_patches = patches[0..patch_count],
             };
+            const last_only = (selection == .none or selection == .last) and e.trace == null and items.len == 1;
+            if (comptime @hasField(G, "last_state_only")) e.gpu.last_state_only = last_only;
+            defer if (comptime @hasField(G, "last_state_only")) {
+                e.gpu.last_state_only = false;
+            };
             const logits = try graph.forward(&ops, geometry, &batch, tokens);
             try ops.at(.draw);
             try after.encode(&e.gpu, logits, items);

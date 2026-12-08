@@ -15,7 +15,7 @@ const FastArgs = extern struct {
     norm_round: u32,
     conv_round: u32,
     eps: f32,
-    pad0: u32 = 0,
+    last_only: u32 = 0,
     state_stride: u64,
 };
 pub fn Kernels(comptime metal: type) type {
@@ -82,9 +82,15 @@ pub fn Kernels(comptime metal: type) type {
             self.* = undefined;
         }
         pub fn encode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View) !void {
-            return self.testEncode(encoder, p, views, 0);
+            return self.encodeMode(encoder, p, views, 0, false);
+        }
+        pub fn encodeLastOnly(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View, last_only: bool) !void {
+            return self.encodeMode(encoder, p, views, 0, last_only);
         }
         pub fn testEncode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View, repeat: u32) !void {
+            return self.encodeMode(encoder, p, views, repeat, false);
+        }
+        fn encodeMode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View, repeat: u32, last_only: bool) !void {
             if (p.rows > 16 or p.weight_flags & 3 != 3 or p.keys != self.keys or p.values != self.values or p.gate != self.gate) return error.Qwen4GdnShape;
             const sizes = try gdn.sizes(p);
             if (encoder.deviceId() != self.device.id) return error.Qwen4GdnContext;
@@ -123,6 +129,7 @@ pub fn Kernels(comptime metal: type) type {
                     .norm_round = if (p.weight_flags & 4 == 0) 1 else 0,
                     .conv_round = @intFromBool(p.weight_flags & 8 != 0),
                     .eps = p.eps,
+                    .last_only = @intFromBool(last_only),
                     .state_stride = @intCast(p.row_stride),
                 };
                 encoder.setPipeline(fr1);
@@ -141,7 +148,7 @@ pub fn Kernels(comptime metal: type) type {
                 encoder.barrier();
                 return;
             };
-            if (self.control == .production and p.rows > 1 and p.rows <= 8) if (self.fast_step) |fs| if (self.fast_norm) |fn_p| {
+            if (self.control == .production and p.rows > 1 and p.rows <= 16) if (self.fast_step) |fs| if (self.fast_norm) |fn_p| {
                 const args: FastArgs = .{
                     .nk = @intCast(self.keys),
                     .nv = @intCast(self.values),
@@ -150,6 +157,7 @@ pub fn Kernels(comptime metal: type) type {
                     .norm_round = if (p.weight_flags & 4 == 0) 1 else 0,
                     .conv_round = @intFromBool(p.weight_flags & 8 != 0),
                     .eps = p.eps,
+                    .last_only = @intFromBool(last_only),
                     .state_stride = @intCast(p.row_stride),
                 };
                 encoder.setPipeline(fs);

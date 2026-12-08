@@ -10,7 +10,7 @@ struct Qwen4GdnFastArgs {
     uint norm_round;
     uint conv_round;
     float eps;
-    uint pad0;
+    uint last_only;
     ulong state_stride;
 };
 
@@ -62,7 +62,7 @@ inline float q4_gdn_softplus(float x) {
 ) {
     constexpr uint DK = 128u, DV = 128u, TAPS = 4u, RPS = 4u, RPT = 32u;
     const uint hv = tg.x, sub = tg.y;
-    if (hv >= a.nv || sub >= 4u || a.rows == 0u || a.rows > 8u) return;
+    if (hv >= a.nv || sub >= 4u || a.rows == 0u || a.rows > 16u) return;
     const uint NK = a.nk, NV = a.nv, R = a.rows;
     const uint ratio = NV / NK;
     const uint hk = hv / ratio;
@@ -82,11 +82,11 @@ inline float q4_gdn_softplus(float x) {
         state[j][0] = v.x; state[j][1] = v.y; state[j][2] = v.z; state[j][3] = v.w;
     }
 
-    threadgroup bfloat xq[8][DK];
-    threadgroup bfloat xk[8][DK];
-    threadgroup bfloat xv[8][RPT];
-    threadgroup float inv[8][2];
-    threadgroup float gates[8][2];
+    threadgroup bfloat xq[16][DK];
+    threadgroup bfloat xk[16][DK];
+    threadgroup bfloat xv[16][RPT];
+    threadgroup float inv[16][2];
+    threadgroup float gates[16][2];
 
     if (tid < R) {
         const float b = float(P[ulong(tid) * PW + C + NV * DV + hv]);
@@ -111,7 +111,7 @@ inline float q4_gdn_softplus(float x) {
             const bfloat act = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
             if (tid < DK) xq[r][tid] = act;
             else xk[r][tid - DK] = act;
-            if (writes_qk) {
+            if (writes_qk && (a.last_only == 0u || r + 1u == R)) {
                 CSO[ulong(r) * cso_stride + 0u * C + c] = (r + 1u < 3u) ? CS[ulong(r + 1u) * C + c] : P[ulong(r - 2u) * PW + c];
                 CSO[ulong(r) * cso_stride + 1u * C + c] = (r + 2u < 3u) ? CS[ulong(r + 2u) * C + c] : P[ulong(r - 1u) * PW + c];
                 CSO[ulong(r) * cso_stride + 2u * C + c] = P[ulong(r) * PW + c];
@@ -133,9 +133,11 @@ inline float q4_gdn_softplus(float x) {
             conv = fma(cw.z, x2, conv);
             conv = fma(cw.w, x3, conv);
             xv[r][tid] = bfloat(q4_gdn_bsilu(a.conv_round != 0u ? float(bfloat(conv)) : conv));
-            CSO[ulong(r) * cso_stride + 0u * C + c] = (r + 1u < 3u) ? CS[ulong(r + 1u) * C + c] : P[ulong(r - 2u) * PW + c];
-            CSO[ulong(r) * cso_stride + 1u * C + c] = (r + 2u < 3u) ? CS[ulong(r + 2u) * C + c] : P[ulong(r - 1u) * PW + c];
-            CSO[ulong(r) * cso_stride + 2u * C + c] = P[ulong(r) * PW + c];
+            if (a.last_only == 0u || r + 1u == R) {
+                CSO[ulong(r) * cso_stride + 0u * C + c] = (r + 1u < 3u) ? CS[ulong(r + 1u) * C + c] : P[ulong(r - 2u) * PW + c];
+                CSO[ulong(r) * cso_stride + 1u * C + c] = (r + 2u < 3u) ? CS[ulong(r + 2u) * C + c] : P[ulong(r - 1u) * PW + c];
+                CSO[ulong(r) * cso_stride + 2u * C + c] = P[ulong(r) * PW + c];
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -193,11 +195,13 @@ inline float q4_gdn_softplus(float x) {
                 OUT[(ulong(r) * NV + hv) * DV + row_base + j] = bfloat(out[j]);
             }
         }
-        const ulong dst_r = ulong(r) * so4_stride;
-        #pragma unroll
-        for (uint j = 0u; j < RPS; ++j) {
-            SO4[dst_r + ((ulong(hv) * DV + row_base + j) * DK) / 4u + lane] =
-                float4(state[j][0], state[j][1], state[j][2], state[j][3]);
+        if (a.last_only == 0u || r + 1u == R) {
+            const ulong dst_r = ulong(r) * so4_stride;
+            #pragma unroll
+            for (uint j = 0u; j < RPS; ++j) {
+                SO4[dst_r + ((ulong(hv) * DV + row_base + j) * DK) / 4u + lane] =
+                    float4(state[j][0], state[j][1], state[j][2], state[j][3]);
+            }
         }
     }
 }

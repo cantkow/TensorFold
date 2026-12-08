@@ -177,7 +177,7 @@ fn runBench(a: std.mem.Allocator, io: std.Io, dir: []const u8, tok_path: []const
     var pos: usize = 0;
     while (pos < tokens.len) {
         const n = @min(window, tokens.len - pos);
-        try s.engine.forward(&.{.{ .state = &slot.state, .tokens = tokens[pos .. pos + n] }}, E.NoDraw{}, &p);
+        try s.engine.forwardRows(&.{.{ .state = &slot.state, .tokens = tokens[pos .. pos + n] }}, if (pos + n == tokens.len) .last else .none, E.NoDraw{}, &p);
         try s.engine.keep(slot, n);
         pos += n;
     }

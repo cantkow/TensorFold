@@ -52,18 +52,20 @@ inline void q4_bf16_gemv_chunk(
     #pragma unroll
     for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0f;
     uint i = 8u * lane;
-    for (; i + 256u < a.k; i += 512u) {
-        const float4 wa0 = float4(*(const device bfloat4*)(w + i)), wb0 = float4(*(const device bfloat4*)(w + i + 4u));
-        const float4 wa1 = float4(*(const device bfloat4*)(w + i + 256u)), wb1 = float4(*(const device bfloat4*)(w + i + 260u));
-        #pragma unroll
-        for (uint r = 0u; r < ROWS; ++r) {
-            const device bfloat* xr = X + ulong(base + (FULL ? r : min(r, active - 1u))) * a.k + i;
-            acc[r] += dot(wa0, float4(*(const device bfloat4*)xr)) + dot(wb0, float4(*(const device bfloat4*)(xr + 4u)));
-        }
-        #pragma unroll
-        for (uint r = 0u; r < ROWS; ++r) {
-            const device bfloat* xr = X + ulong(base + (FULL ? r : min(r, active - 1u))) * a.k + i + 256u;
-            acc[r] += dot(wa1, float4(*(const device bfloat4*)xr)) + dot(wb1, float4(*(const device bfloat4*)(xr + 4u)));
+    if constexpr (ROWS <= 8u) {
+        for (; i + 256u < a.k; i += 512u) {
+            const float4 wa0 = float4(*(const device bfloat4*)(w + i)), wb0 = float4(*(const device bfloat4*)(w + i + 4u));
+            const float4 wa1 = float4(*(const device bfloat4*)(w + i + 256u)), wb1 = float4(*(const device bfloat4*)(w + i + 260u));
+            #pragma unroll
+            for (uint r = 0u; r < ROWS; ++r) {
+                const device bfloat* xr = X + ulong(base + (FULL ? r : min(r, active - 1u))) * a.k + i;
+                acc[r] += dot(wa0, float4(*(const device bfloat4*)xr)) + dot(wb0, float4(*(const device bfloat4*)(xr + 4u)));
+            }
+            #pragma unroll
+            for (uint r = 0u; r < ROWS; ++r) {
+                const device bfloat* xr = X + ulong(base + (FULL ? r : min(r, active - 1u))) * a.k + i + 256u;
+                acc[r] += dot(wa1, float4(*(const device bfloat4*)xr)) + dot(wb1, float4(*(const device bfloat4*)(xr + 4u)));
+            }
         }
     }
     for (; i < a.k; i += 256u) {
@@ -106,6 +108,7 @@ inline void q4_bf16_gemv_multi(
 }
 Q4_BF16_GEMV_KERNEL(qwen4_bf16_gemv_r4, 4u)
 Q4_BF16_GEMV_KERNEL(qwen4_bf16_gemv_r8, 8u)
+Q4_BF16_GEMV_KERNEL(qwen4_bf16_gemv_r16, 16u)
 
 // K-split GEMV for small-N / large-K projections (HC down/inject, router, shared gate/up): 1 col/TG, 4 SGs split K.
 template <uint ROWS, bool FULL>
@@ -165,6 +168,7 @@ inline void q4_bf16_ksplit_multi(
 Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r1, 1u)
 Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r4, 4u)
 Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r8, 8u)
+Q4_BF16_KSPLIT_KERNEL(qwen4_bf16_ksplit_r16, 16u)
 
 // Single-pass register-cached HC stream RMS norm: reads H once when hidden==2048.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_hc_norm_fused(
@@ -332,6 +336,7 @@ inline void q4_hc_up_mix_multi(
 
 Q4_HC_UP_MIX_KERNEL(qwen4_hc_up_mix_r4, 4u)
 Q4_HC_UP_MIX_KERNEL(qwen4_hc_up_mix_r8, 8u)
+Q4_HC_UP_MIX_KERNEL(qwen4_hc_up_mix_r16, 16u)
 
 inline bool q4_argmax_better(float a, uint ia, float b, uint ib) {
     if (isnan(a)) return !isnan(b) || ia < ib;
@@ -476,6 +481,7 @@ inline void q4_bf16_gu_swiglu_multi(
 Q4_BF16_GU_SWIGLU_KERNEL(qwen4_bf16_gu_swiglu_r1, 1u)
 Q4_BF16_GU_SWIGLU_KERNEL(qwen4_bf16_gu_swiglu_r4, 4u)
 Q4_BF16_GU_SWIGLU_KERNEL(qwen4_bf16_gu_swiglu_r8, 8u)
+Q4_BF16_GU_SWIGLU_KERNEL(qwen4_bf16_gu_swiglu_r16, 16u)
 
 // GPU-resident MTP routed down-proj + weighted top-k sum + sigmoid-gated shared expert add.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_mtp_moe_down_combine(

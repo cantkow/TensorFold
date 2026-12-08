@@ -152,21 +152,21 @@ pub fn Experts(comptime M: type) type {
         const NaxPipes = struct {
             bucket: M.Pipeline,
             route_bucket: M.Pipeline,
-            gu: [3][2]M.Pipeline,
-            down: [3][2]M.Pipeline,
+            gu: [3][3]M.Pipeline,
+            down: [3][3]M.Pipeline,
             fn load(device: M.Device) ?NaxPipes {
                 if (!device.tensorUnits()) return null;
                 const lib = M.Library.fromSourceNoLog(device, nax_source, M.CompileOptions.mlx()) catch return null;
                 defer lib.deinit();
-                const gu_names = [3][2][]const u8{
-                    .{ "qwen4_moe_exl3_nax_gu_m1_mcg", "qwen4_moe_exl3_nax_gu_m8_mcg" },
-                    .{ "qwen4_moe_exl3_nax_gu_m1_mul1", "qwen4_moe_exl3_nax_gu_m8_mul1" },
-                    .{ "qwen4_moe_exl3_nax_gu_m1_mul1_8bpw", "qwen4_moe_exl3_nax_gu_m8_mul1_8bpw" },
+                const gu_names = [3][3][]const u8{
+                    .{ "qwen4_moe_exl3_nax_gu_m1_mcg", "qwen4_moe_exl3_nax_gu_m8_mcg", "qwen4_moe_exl3_nax_gu_m16_mcg" },
+                    .{ "qwen4_moe_exl3_nax_gu_m1_mul1", "qwen4_moe_exl3_nax_gu_m8_mul1", "qwen4_moe_exl3_nax_gu_m16_mul1" },
+                    .{ "qwen4_moe_exl3_nax_gu_m1_mul1_8bpw", "qwen4_moe_exl3_nax_gu_m8_mul1_8bpw", "qwen4_moe_exl3_nax_gu_m16_mul1_8bpw" },
                 };
-                const dn_names = [3][2][]const u8{
-                    .{ "qwen4_moe_exl3_nax_down_m1_mcg", "qwen4_moe_exl3_nax_down_m8_mcg" },
-                    .{ "qwen4_moe_exl3_nax_down_m1_mul1", "qwen4_moe_exl3_nax_down_m8_mul1" },
-                    .{ "qwen4_moe_exl3_nax_down_m1_mul1_8bpw", "qwen4_moe_exl3_nax_down_m8_mul1_8bpw" },
+                const dn_names = [3][3][]const u8{
+                    .{ "qwen4_moe_exl3_nax_down_m1_mcg", "qwen4_moe_exl3_nax_down_m8_mcg", "qwen4_moe_exl3_nax_down_m16_mcg" },
+                    .{ "qwen4_moe_exl3_nax_down_m1_mul1", "qwen4_moe_exl3_nax_down_m8_mul1", "qwen4_moe_exl3_nax_down_m16_mul1" },
+                    .{ "qwen4_moe_exl3_nax_down_m1_mul1_8bpw", "qwen4_moe_exl3_nax_down_m8_mul1_8bpw", "qwen4_moe_exl3_nax_down_m16_mul1_8bpw" },
                 };
                 var out: NaxPipes = undefined;
                 out.bucket = M.Pipeline.initOptional(device, lib, "qwen4_moe_exl3_bucket", false) catch return null;
@@ -175,19 +175,19 @@ pub fn Experts(comptime M: type) type {
                 var loaded_gu: usize = 0;
                 var loaded_dn: usize = 0;
                 errdefer {
-                    for (0..loaded_dn) |i| out.down[i / 2][i % 2].deinit();
-                    for (0..loaded_gu) |i| out.gu[i / 2][i % 2].deinit();
+                    for (0..loaded_dn) |i| out.down[i / 3][i % 3].deinit();
+                    for (0..loaded_gu) |i| out.gu[i / 3][i % 3].deinit();
                     out.route_bucket.deinit();
                 }
-                for (0..6) |i| {
-                    const p = M.Pipeline.initOptional(device, lib, gu_names[i / 2][i % 2], false) catch return null;
-                    out.gu[i / 2][i % 2] = p;
+                for (0..9) |i| {
+                    const p = M.Pipeline.initOptional(device, lib, gu_names[i / 3][i % 3], false) catch return null;
+                    out.gu[i / 3][i % 3] = p;
                     loaded_gu += 1;
                     if (p.maxThreads() < 256) return null;
                 }
-                for (0..6) |i| {
-                    const p = M.Pipeline.initOptional(device, lib, dn_names[i / 2][i % 2], false) catch return null;
-                    out.down[i / 2][i % 2] = p;
+                for (0..9) |i| {
+                    const p = M.Pipeline.initOptional(device, lib, dn_names[i / 3][i % 3], false) catch return null;
+                    out.down[i / 3][i % 3] = p;
                     loaded_dn += 1;
                     if (p.maxThreads() < 128) return null;
                 }
@@ -195,7 +195,7 @@ pub fn Experts(comptime M: type) type {
                 return out;
             }
             fn deinit(n: *NaxPipes) void {
-                for (0..3) |c| for (0..2) |m| {
+                for (0..3) |c| for (0..3) |m| {
                     n.down[c][m].deinit();
                     n.gu[c][m].deinit();
                 };
@@ -412,7 +412,7 @@ pub fn Experts(comptime M: type) type {
         }
 
         pub fn canRouteBucket(s: *const Self, g: anytype, layer: usize, rows: usize) bool {
-            return s.nax != null and s.layers.items[layer].nax_cb != 0 and rows > 1 and rows <= 8 and g.c.experts <= 256 and g.c.top_k > 0 and g.c.top_k <= 8 and g.c.experts >= g.c.top_k;
+            return s.nax != null and s.layers.items[layer].nax_cb != 0 and rows > 1 and rows <= 16 and g.c.experts <= 256 and g.c.top_k > 0 and g.c.top_k <= 8 and g.c.experts >= g.c.top_k;
         }
 
         pub fn encodeRouteRotGuR1(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, x: anytype, logits: anytype, picks: anytype, weights: anytype, with_barrier: bool) void {
@@ -496,7 +496,8 @@ pub fn Experts(comptime M: type) type {
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .use_buckets = @intFromBool(rows > 1) };
             if (s.nax != null and l.nax_cb != 0) {
-                enc.setPipeline(s.nax.?.gu[@as(usize, l.nax_cb - 1)][@intFromBool(rows > 1)]);
+                const mi: usize = if (rows == 1) 0 else if (rows <= 8) 1 else 2;
+                enc.setPipeline(s.nax.?.gu[@as(usize, l.nax_cb - 1)][mi]);
                 inline for (.{ .{ s.scratch, off.xrg }, .{ s.scratch, off.xru }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.buckets }, .{ s.scratch, off.bpairs }, .{ s.scratch, off.bcount }, .{ s.scratch, off.sg }, .{ s.scratch, off.su } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
                 enc.setBytes(std.mem.asBytes(&nargs), 10);
             } else {
@@ -527,7 +528,8 @@ pub fn Experts(comptime M: type) type {
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .use_buckets = @intFromBool(rows > 1) };
             if (s.nax != null and l.nax_cb != 0) {
-                enc.setPipeline(s.nax.?.down[@as(usize, l.nax_cb - 1)][@intFromBool(rows > 1)]);
+                const mi: usize = if (rows == 1) 0 else if (rows <= 8) 1 else 2;
+                enc.setPipeline(s.nax.?.down[@as(usize, l.nax_cb - 1)][mi]);
                 inline for (.{ .{ s.scratch, off.act }, .{ l.down, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.buckets }, .{ s.scratch, off.bpairs }, .{ s.scratch, off.bcount }, .{ s.scratch, off.sd } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
                 enc.setBytes(std.mem.asBytes(&nargs), 7);
             } else {

@@ -27,13 +27,16 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_bf16_gemv_r1",
             "qwen4_bf16_gemv_r4",
             "qwen4_bf16_gemv_r8",
+            "qwen4_bf16_gemv_r16",
             "qwen4_bf16_ksplit_r1",
             "qwen4_bf16_ksplit_r4",
             "qwen4_bf16_ksplit_r8",
+            "qwen4_bf16_ksplit_r16",
             "qwen4_hc_norm_fused",
             "qwen4_hc_up_mix_r1",
             "qwen4_hc_up_mix_r4",
             "qwen4_hc_up_mix_r8",
+            "qwen4_hc_up_mix_r16",
             "qwen4_bf16_argmax",
             "qwen4_mtp_route",
             "qwen4_mtp_moe_gu_swiglu",
@@ -44,8 +47,9 @@ pub fn Kernels(comptime M: type) type {
             "qwen4_bf16_gu_swiglu_r1",
             "qwen4_bf16_gu_swiglu_r4",
             "qwen4_bf16_gu_swiglu_r8",
+            "qwen4_bf16_gu_swiglu_r16",
         };
-        const min_threads = [_]usize{ 128, 64, 64, 128, 128, 128, 256, 128, 64, 64, 1024, 32, 256, 256, 256, 256, 256, 128, 128, 128 };
+        const min_threads = [_]usize{ 128, 64, 64, 64, 128, 128, 128, 128, 256, 128, 64, 64, 64, 1024, 32, 256, 256, 256, 256, 256, 128, 128, 128, 128 };
         pipes: [names.len]M.Pipeline = undefined,
         count: usize = 0,
 
@@ -118,8 +122,8 @@ pub fn Kernels(comptime M: type) type {
                 .streams = streams,
             };
             const use_ksplit = n <= 640 and kdim >= 1024;
-            const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else 2;
-            const pipe_idx: usize = (if (use_ksplit) @as(usize, 3) else 0) + row_idx;
+            const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3;
+            const pipe_idx: usize = (if (use_ksplit) @as(usize, 4) else 0) + row_idx;
             const tg_threads: usize = if (use_ksplit or rows == 1) 128 else 64;
             const grid_x: usize = if (use_ksplit) @as(usize, n) else if (rows == 1) (@as(usize, n) + 7) / 8 else (@as(usize, n) + 1) / 2;
             enc.setPipeline(k.pipes[pipe_idx]);
@@ -146,7 +150,7 @@ pub fn Kernels(comptime M: type) type {
             const rows: u32 = @intCast(p.rows);
             const n: u32 = @intCast(p.n);
             const args: Args = .{ .rows = rows, .n = n, .k = @intCast(p.k), .ldy = n, .col_off = 0 };
-            const pipe_idx: usize = 17 + @as(usize, if (rows == 1) 0 else if (rows <= 4) 1 else 2);
+            const pipe_idx: usize = 20 + @as(usize, if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3);
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(x_buf, x_off, 0);
             enc.setBuffer(wg_buf, 0, 1);
@@ -159,7 +163,7 @@ pub fn Kernels(comptime M: type) type {
 
         pub fn hcNormFused(k: *const Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, streams: usize, eps: f32, h_buf: M.Buffer, h_off: usize, nw_buf: M.Buffer, y_buf: M.Buffer, y_off: usize) void {
             const args: HcNormArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .streams = @intCast(streams), .eps = eps };
-            enc.setPipeline(k.pipes[6]);
+            enc.setPipeline(k.pipes[8]);
             enc.setBuffer(h_buf, h_off, 0);
             enc.setBuffer(nw_buf, 0, 1);
             enc.setBuffer(y_buf, y_off, 2);
@@ -170,7 +174,7 @@ pub fn Kernels(comptime M: type) type {
 
         pub fn hcUpMix(k: *const Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, kdim: usize, streams: usize, low_buf: M.Buffer, low_off: usize, w_buf: M.Buffer, normed_buf: M.Buffer, normed_off: usize, y_buf: M.Buffer, y_off: usize) void {
             const args: HcUpMixArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .k = @intCast(kdim), .streams = @intCast(streams) };
-            const pipe_idx: usize = if (rows == 1) 7 else if (rows <= 4) 8 else 9;
+            const pipe_idx: usize = if (rows == 1) 9 else if (rows <= 4) 10 else if (rows <= 8) 11 else 12;
             const tg_threads: usize = if (rows == 1) 128 else 64;
             const grid_x: usize = if (rows == 1) (hidden + 7) / 8 else (hidden + 1) / 2;
             enc.setPipeline(k.pipes[pipe_idx]);
@@ -185,7 +189,7 @@ pub fn Kernels(comptime M: type) type {
 
         pub fn argmax(k: *const Self, enc: M.ComputeEncoder, logits_buf: M.Buffer, logits_off: usize, out_buf: M.Buffer, vocab: usize) void {
             const v: u32 = @intCast(vocab);
-            enc.setPipeline(k.pipes[10]);
+            enc.setPipeline(k.pipes[13]);
             enc.setBuffer(logits_buf, logits_off, 0);
             enc.setBuffer(out_buf, 0, 1);
             enc.setBytes(std.mem.asBytes(&v), 2);
@@ -194,11 +198,11 @@ pub fn Kernels(comptime M: type) type {
         }
 
         pub fn qsaCachePipe(k: *const Self) M.Pipeline {
-            return k.pipes[14];
+            return k.pipes[17];
         }
 
         pub fn qsaMergePipe(k: *const Self) M.Pipeline {
-            return k.pipes[16];
+            return k.pipes[19];
         }
 
         pub fn hcWritebackNorm(
@@ -225,7 +229,7 @@ pub fn Kernels(comptime M: type) type {
                 .round_mid = round_mid,
                 .eps = eps,
             };
-            enc.setPipeline(k.pipes[15]);
+            enc.setPipeline(k.pipes[18]);
             enc.setBuffer(h_buf, h_off, 0);
             enc.setBuffer(br_buf, br_off, 1);
             enc.setBuffer(inj_buf, inj_off, 2);
@@ -268,7 +272,7 @@ pub fn Kernels(comptime M: type) type {
                 .num_experts = @intCast(num_experts),
                 .top_k = @intCast(top_k),
             };
-            enc.setPipeline(k.pipes[11]);
+            enc.setPipeline(k.pipes[14]);
             enc.setBuffer(logits_buf, logits_off, 0);
             enc.setBuffer(picks_buf, picks_off, 1);
             enc.setBuffer(weights_buf, weights_off, 2);
@@ -277,7 +281,7 @@ pub fn Kernels(comptime M: type) type {
             enc.barrier();
 
             enc.useResources(buf_ids, M.ResourceUsage.read);
-            enc.setPipeline(k.pipes[12]);
+            enc.setPipeline(k.pipes[15]);
             enc.setBuffer(x_buf, x_off, 0);
             enc.setBuffer(descs, 0, 1);
             enc.setBuffer(picks_buf, picks_off, 2);
@@ -286,7 +290,7 @@ pub fn Kernels(comptime M: type) type {
             enc.dispatchGroups(M.Size.of((inter + 7) / 8, top_k, 1), M.Size.of(256, 1, 1));
             enc.barrier();
 
-            enc.setPipeline(k.pipes[13]);
+            enc.setPipeline(k.pipes[16]);
             enc.setBuffer(acts_buf, acts_off, 0);
             enc.setBuffer(descs, 0, 1);
             enc.setBuffer(picks_buf, picks_off, 2);

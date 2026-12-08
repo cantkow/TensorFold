@@ -154,7 +154,12 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 break;
             };
             var problem: cfg.Problem = .{};
-            const head_rows: @import("arena.zig").HeadRows = if ((E.Gpu.kind == .cuda or E.Gpu.kind == .metal) and l.e.trace == null) .last else .all;
+            var need_logits = end == s.prompt_len;
+            if (!need_logits and s.images.len == 0) for (s.reuse.marks) |cut| if (cut == end) {
+                need_logits = true;
+                break;
+            };
+            const head_rows: @import("arena.zig").HeadRows = if ((E.Gpu.kind == .cuda or E.Gpu.kind == .metal) and l.e.trace == null) (if (need_logits) .last else .none) else .all;
             try l.e.forwardRows(&.{.{ .state = &lane.slot.?.state, .tokens = s.prompt()[lane.filled..end] }}, head_rows, E.NoDraw{}, &problem);
             try l.e.keep(lane.slot.?, end - lane.filled);
             l.e.backend.drain() catch |err| {

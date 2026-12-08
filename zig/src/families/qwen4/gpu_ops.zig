@@ -375,6 +375,7 @@ pub fn Ops(comptime G: type) type {
         pub fn head(o: *Self, x: Tensor) !Tensor {
             try o.at(.head);
             const rows = try o.head_rows.range(x.rows);
+            if (rows.count == 0) return .{ .buffer = x.buffer, .offset = x.offset, .rows = 0, .width = o.model.c.vocab, .kind = .bf16 };
             const y = try o.project(o.model.head, try x.subRows(rows.start, rows.count));
             try o.note(null, "", "head", y);
             return y;

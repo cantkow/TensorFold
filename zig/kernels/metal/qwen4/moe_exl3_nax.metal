@@ -66,7 +66,9 @@ struct Qwen4Exl3Bucket {
     const uint c0 = e0 < ne ? atomic_load_explicit(&counts[e0], memory_order_relaxed) : 0u;
     const uint c1 = e1 < ne ? atomic_load_explicit(&counts[e1], memory_order_relaxed) : 0u;
     const uint c_sum = c0 + c1;
-    const uint nb0 = (c0 + 7u) >> 3, nb1 = (c1 + 7u) >> 3;
+    const uint bmax = (a.rows > 8u) ? 16u : 8u;
+    const uint bsh = (a.rows > 8u) ? 4u : 3u;
+    const uint nb0 = (c0 + bmax - 1u) >> bsh, nb1 = (c1 + bmax - 1u) >> bsh;
     const uint nb_sum = nb0 + nb1;
     const uint pc = simd_prefix_exclusive_sum(c_sum);
     const uint pb = simd_prefix_exclusive_sum(nb_sum);
@@ -85,13 +87,13 @@ struct Qwen4Exl3Bucket {
     if (e0 < ne) {
         atomic_store_explicit(&cursors[e0], off0, memory_order_relaxed);
         uint rem = c0, cur = off0, bi = bo0;
-        while (rem > 0u) { const uint take = min(rem, 8u); buckets[bi++] = { e0, cur, take, 0u }; cur += take; rem -= take; }
+        while (rem > 0u) { const uint take = min(rem, bmax); buckets[bi++] = { e0, cur, take, 0u }; cur += take; rem -= take; }
     }
     if (e1 < ne) {
         const uint off1 = off0 + c0;
         atomic_store_explicit(&cursors[e1], off1, memory_order_relaxed);
         uint rem = c1, cur = off1, bi = bo0 + nb0;
-        while (rem > 0u) { const uint take = min(rem, 8u); buckets[bi++] = { e1, cur, take, 0u }; cur += take; rem -= take; }
+        while (rem > 0u) { const uint take = min(rem, bmax); buckets[bi++] = { e1, cur, take, 0u }; cur += take; rem -= take; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint p = tid; p < pairs; p += 256u) {
@@ -111,7 +113,7 @@ inline bool q4_nax_route_better(float v, int id, float best_v, int best_id) {
     return v > best_v || (v == best_v && id < best_id);
 }
 
-// Fused 1-TG 256-thread router + NAX expert bucketer for rows<=8, num_experts<=256, top_k<=8 (0-ULP softmax parity).
+// Fused 1-TG 256-thread router + NAX expert bucketer for rows<=16, num_experts<=256, top_k<=8 (0-ULP softmax parity).
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_moe_exl3_route_bucket(
     const device bfloat* logits [[buffer(0)]],
     device int* picks [[buffer(1)]],
@@ -126,59 +128,63 @@ inline bool q4_nax_route_better(float v, int id, float best_v, int best_id) {
 ) {
     threadgroup atomic_uint counts[256];
     threadgroup atomic_uint cursors[256];
-    threadgroup int tg_picks[64];
+    threadgroup int tg_picks[128];
     threadgroup uint sg_cnt[8], sg_bkt[8];
     const uint ne = min(a.num_experts, 256u);
     if (tid < ne) atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg < a.rows && a.top_k > 0u && a.top_k <= 8u && ne >= a.top_k) {
-        const device bfloat* row_logits = logits + ulong(sg) * a.num_experts;
-        float lv[8];
-        bool alive[8];
-        #pragma unroll
-        for (uint j = 0u; j < 8u; ++j) {
-            const uint idx = lane + j * 32u;
-            alive[j] = idx < ne;
-            lv[j] = alive[j] ? float(row_logits[idx]) : -INFINITY;
-        }
-        int out_ids[8];
-        float out_vals[8];
-        for (uint k = 0u; k < a.top_k; ++k) {
-            float best_v = -INFINITY;
-            int best_id = -1;
+    if (a.top_k > 0u && a.top_k <= 8u && ne >= a.top_k) {
+        for (uint row = sg; row < a.rows; row += 8u) {
+            const device bfloat* row_logits = logits + ulong(row) * a.num_experts;
+            float lv[8];
+            bool alive[8];
             #pragma unroll
             for (uint j = 0u; j < 8u; ++j) {
-                if (!alive[j]) continue;
-                const int id = int(lane + j * 32u);
-                if (q4_nax_route_better(lv[j], id, best_v, best_id)) { best_v = lv[j]; best_id = id; }
+                const uint idx = lane + j * 32u;
+                alive[j] = idx < ne;
+                lv[j] = alive[j] ? float(row_logits[idx]) : -INFINITY;
             }
-            #pragma unroll
-            for (ushort off = 16u; off > 0u; off >>= 1) {
-                const float ov = simd_shuffle_xor(best_v, off);
-                const int oid = simd_shuffle_xor(best_id, off);
-                if (q4_nax_route_better(ov, oid, best_v, best_id)) { best_v = ov; best_id = oid; }
-            }
-            out_ids[k] = best_id;
-            out_vals[k] = best_v;
-            if (best_id >= 0 && (uint(best_id) & 31u) == lane) alive[uint(best_id) >> 5] = false;
-        }
-        if (lane == 0u) {
-            const float hi = out_vals[0];
-            float sum = 0.0f;
-            for (uint k = 0u; k < a.top_k; ++k) { out_vals[k] = precise::exp(out_vals[k] - hi); sum += out_vals[k]; }
-            const uint base = sg * a.top_k;
+            int out_ids[8];
+            float out_vals[8];
             for (uint k = 0u; k < a.top_k; ++k) {
-                const int id = out_ids[k];
-                picks[base + k] = id;
-                weights[base + k] = bfloat(out_vals[k] / sum);
-                tg_picks[base + k] = id;
-                if (id >= 0 && uint(id) < ne) atomic_fetch_add_explicit(&counts[uint(id)], 1u, memory_order_relaxed);
+                float best_v = -INFINITY;
+                int best_id = -1;
+                #pragma unroll
+                for (uint j = 0u; j < 8u; ++j) {
+                    if (!alive[j]) continue;
+                    const int id = int(lane + j * 32u);
+                    if (q4_nax_route_better(lv[j], id, best_v, best_id)) { best_v = lv[j]; best_id = id; }
+                }
+                #pragma unroll
+                for (ushort off = 16u; off > 0u; off >>= 1) {
+                    const float ov = simd_shuffle_xor(best_v, off);
+                    const int oid = simd_shuffle_xor(best_id, off);
+                    if (q4_nax_route_better(ov, oid, best_v, best_id)) { best_v = ov; best_id = oid; }
+                }
+                out_ids[k] = best_id;
+                out_vals[k] = best_v;
+                if (best_id >= 0 && (uint(best_id) & 31u) == lane) alive[uint(best_id) >> 5] = false;
+            }
+            if (lane == 0u) {
+                const float hi = out_vals[0];
+                float sum = 0.0f;
+                for (uint k = 0u; k < a.top_k; ++k) { out_vals[k] = precise::exp(out_vals[k] - hi); sum += out_vals[k]; }
+                const uint base = row * a.top_k;
+                for (uint k = 0u; k < a.top_k; ++k) {
+                    const int id = out_ids[k];
+                    picks[base + k] = id;
+                    weights[base + k] = bfloat(out_vals[k] / sum);
+                    tg_picks[base + k] = id;
+                    if (id >= 0 && uint(id) < ne) atomic_fetch_add_explicit(&counts[uint(id)], 1u, memory_order_relaxed);
+                }
             }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint bmax = (a.rows > 8u) ? 16u : 8u;
+    const uint bsh = (a.rows > 8u) ? 4u : 3u;
     const uint c0 = tid < ne ? atomic_load_explicit(&counts[tid], memory_order_relaxed) : 0u;
-    const uint nb0 = (c0 + 7u) >> 3;
+    const uint nb0 = (c0 + bmax - 1u) >> bsh;
     const uint pc = simd_prefix_exclusive_sum(c0);
     const uint pb = simd_prefix_exclusive_sum(nb0);
     if (lane == 31u) { sg_cnt[sg] = pc + c0; sg_bkt[sg] = pb + nb0; }
@@ -195,7 +201,7 @@ inline bool q4_nax_route_better(float v, int id, float best_v, int best_id) {
         const uint off0 = sg_cnt[sg] + pc;
         atomic_store_explicit(&cursors[tid], off0, memory_order_relaxed);
         uint rem = c0, cur = off0, bi = sg_bkt[sg] + pb;
-        while (rem > 0u) { const uint take = min(rem, 8u); buckets[bi++] = { tid, cur, take, 0u }; cur += take; rem -= take; }
+        while (rem > 0u) { const uint take = min(rem, bmax); buckets[bi++] = { tid, cur, take, 0u }; cur += take; rem -= take; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint pairs = a.rows * a.top_k;
@@ -350,9 +356,13 @@ inline void q4_nax_moe_impl(
     const uint w0_8 = 8u * hy + 4u * (uint(lane) & 1u);
     const bool hi_8 = (sl != 0u);
     const device uchar* r0 = d->trellis + ulong(tg_x) * d->tile_n_stride + ulong(kt0) * ulong(TILE_B);
+    constexpr bool HAS_HI = (MAX_M > 8u);
     const bool live0 = BUCKETED ? (hy < count) : (hy == 0u);
+    const bool live1 = HAS_HI && ((hy + 8u) < count);
     const uint pair_id = BUCKETED ? bucket_pairs[b_off + (live0 ? hy : 0u)] : tg_y;
+    const uint pair_id1 = HAS_HI ? bucket_pairs[b_off + (live1 ? (hy + 8u) : 0u)] : 0u;
     const device half* x0 = X + ulong(pair_id) * k_dim + hx + 16u * kt0;
+    const device half* x1 = X + ulong(pair_id1) * k_dim + hx + 16u * kt0;
     using namespace mpp::tensor_ops;
     constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<shape, execution_simdgroup> op;
@@ -362,10 +372,15 @@ inline void q4_nax_moe_impl(
         metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     #pragma clang loop unroll(full)
     for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
-    left[4] = half(0.0); left[5] = half(0.0); left[6] = half(0.0); left[7] = half(0.0);
+    if constexpr (!HAS_HI) { left[4] = half(0.0); left[5] = half(0.0); left[6] = half(0.0); left[7] = half(0.0); }
     for (uint step = 0u; step < steps; ++step) {
         const half4 lx0 = live0 ? *(const device half4*)x0 : half4(half(0.0));
         x0 += 16u;
+        if constexpr (HAS_HI) {
+            const half4 lx1 = live1 ? *(const device half4*)x1 : half4(half(0.0));
+            x1 += 16u;
+            left[4] = lx1[0]; left[5] = lx1[1]; left[6] = lx1[2]; left[7] = lx1[3];
+        }
         if constexpr (IS_8BPW) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, right);
         else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
         r0 += TILE_B;
@@ -377,6 +392,13 @@ inline void q4_nax_moe_impl(
         for (short e = 0; e < 4; ++e) {
             part[b + uint(e)] = acc[e];
             part[b + 16u + uint(e)] = acc[8 + e];
+        }
+    }
+    if constexpr (HAS_HI) if (live1) {
+        const uint b1 = (uint(sg) * MAX_M + hy + 8u) * 32u + hx;
+        for (short e = 0; e < 4; ++e) {
+            part[b1 + uint(e)] = acc[4 + e];
+            part[b1 + 16u + uint(e)] = acc[12 + e];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -422,14 +444,20 @@ inline void q4_nax_moe_impl(
 
 Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mcg, true, false, 1u, 256u)
 Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mcg, true, false, 8u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mcg, true, false, 16u, 4096u)
 Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mcg, true, false, 1u, 128u)
 Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mcg, true, false, 8u, 1024u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mcg, true, false, 16u, 2048u)
 Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mul1, false, false, 1u, 256u)
 Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mul1, false, false, 8u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mul1, false, false, 16u, 4096u)
 Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mul1, false, false, 1u, 128u)
 Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mul1, false, false, 8u, 1024u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mul1, false, false, 16u, 2048u)
 Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mul1_8bpw, false, true, 1u, 256u)
 Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mul1_8bpw, false, true, 8u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mul1_8bpw, false, true, 16u, 4096u)
 Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mul1_8bpw, false, true, 1u, 128u)
 Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mul1_8bpw, false, true, 8u, 1024u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mul1_8bpw, false, true, 16u, 2048u)
 #endif
