@@ -13,6 +13,7 @@ pub const Pipelines = struct {
     viterbi_fast: mtl.Pipeline,
     viterbi_fast_lt4_256: [4]mtl.Pipeline,
     viterbi_fast_lt4_512: [4]mtl.Pipeline,
+    viterbi_beam: [7]mtl.Pipeline,
     viterbi_fast_ge4: mtl.Pipeline,
     viterbi_fast_k4_256: mtl.Pipeline,
     viterbi_fast_k4_512: mtl.Pipeline,
@@ -22,6 +23,7 @@ pub const Pipelines = struct {
     ldlq_update: mtl.Pipeline,
     ldlq_update_128: mtl.Pipeline,
     sgemm_nn: mtl.Pipeline,
+    sgemm_nn_pair: mtl.Pipeline,
 
     pub fn init(device: mtl.Device) !Pipelines {
         const lib = try mtl.Library.fromSource(device, sources.exl3_quant.all, mtl.CompileOptions.mlx());
@@ -70,6 +72,18 @@ pub const Pipelines = struct {
             viterbi_fast_lt4_512[i] = try mtl.Pipeline.init(device, lib, nm, false);
             built_lt4_512 += 1;
         }
+        const beam_names = [_][:0]const u8{
+            "tf_exl3q_viterbi_beam_h4_256",  "tf_exl3q_viterbi_beam_h5_256", "tf_exl3q_viterbi_beam_h6_256",
+            "tf_exl3q_viterbi_beam_h7_256",  "tf_exl3q_viterbi_beam_h8_256", "tf_exl3q_viterbi_beam_h9_256",
+            "tf_exl3q_viterbi_beam_h10_256",
+        };
+        var viterbi_beam: [7]mtl.Pipeline = undefined;
+        var built_beam: usize = 0;
+        errdefer for (viterbi_beam[0..built_beam]) |p| p.deinit();
+        for (beam_names, 0..) |nm, i| {
+            viterbi_beam[i] = try mtl.Pipeline.init(device, lib, nm, false);
+            built_beam += 1;
+        }
         const viterbi_fast_ge4 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_ge4", false);
         errdefer viterbi_fast_ge4.deinit();
         const viterbi_fast_k4_256 = try mtl.Pipeline.init(device, lib, "tf_exl3q_viterbi_tiles_fast_k4_256", false);
@@ -88,6 +102,8 @@ pub const Pipelines = struct {
         errdefer ldlq_update_128.deinit();
         const sgemm_nn = try mtl.Pipeline.init(device, lib, "tf_exl3q_sgemm_nn", false);
         errdefer sgemm_nn.deinit();
+        const sgemm_nn_pair = try mtl.Pipeline.init(device, lib, "tf_exl3q_sgemm_nn_pair", false);
+        errdefer sgemm_nn_pair.deinit();
 
         return .{
             .fwht_rows = fwht_rows,
@@ -98,6 +114,7 @@ pub const Pipelines = struct {
             .viterbi_fast = viterbi_fast,
             .viterbi_fast_lt4_256 = viterbi_fast_lt4_256,
             .viterbi_fast_lt4_512 = viterbi_fast_lt4_512,
+            .viterbi_beam = viterbi_beam,
             .viterbi_fast_ge4 = viterbi_fast_ge4,
             .viterbi_fast_k4_256 = viterbi_fast_k4_256,
             .viterbi_fast_k4_512 = viterbi_fast_k4_512,
@@ -107,10 +124,12 @@ pub const Pipelines = struct {
             .ldlq_update = ldlq_update,
             .ldlq_update_128 = ldlq_update_128,
             .sgemm_nn = sgemm_nn,
+            .sgemm_nn_pair = sgemm_nn_pair,
         };
     }
 
     pub fn deinit(self: *Pipelines) void {
+        self.sgemm_nn_pair.deinit();
         self.sgemm_nn.deinit();
         self.ldlq_update_128.deinit();
         self.ldlq_update.deinit();
@@ -120,6 +139,7 @@ pub const Pipelines = struct {
         self.viterbi_fast_k4_512.deinit();
         self.viterbi_fast_k4_256.deinit();
         self.viterbi_fast_ge4.deinit();
+        for (self.viterbi_beam) |p| p.deinit();
         for (self.viterbi_fast_lt4_512) |p| p.deinit();
         for (self.viterbi_fast_lt4_256) |p| p.deinit();
         self.viterbi_fast.deinit();

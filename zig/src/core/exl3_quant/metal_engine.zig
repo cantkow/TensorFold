@@ -251,13 +251,21 @@ pub const Quantizer = struct {
     ) !params.QuantizedLayer {
         try params.validateOptions(opts);
         if (w_hat_out) |dst| if (dst.len != try std.math.mul(usize, k_orig, n_orig)) return error.InvalidShape;
-        const padded = try params.padMatrix(gpa, w_kn, k_orig, n_orig);
-        defer gpa.free(padded.data);
-        const k_pad = padded.k_pad;
-        const n_pad = padded.n_pad;
+        const k_pad = try params.pad128(k_orig);
+        const n_pad = try params.pad128(n_orig);
+        var padded_owned: ?[]f32 = null;
+        defer if (padded_owned) |p| gpa.free(p);
+        const w_src: []const f32 = if (k_orig == k_pad and n_orig == n_pad) blk: {
+            if (w_kn.len != try std.math.mul(usize, k_orig, n_orig)) return error.InvalidShape;
+            break :blk w_kn;
+        } else blk: {
+            const p = try params.padMatrix(gpa, w_kn, k_orig, n_orig);
+            padded_owned = p.data;
+            break :blk p.data;
+        };
         const total = k_pad * n_pad;
 
-        var sc = try scales.computeScales(gpa, padded.data, k_pad, n_pad, opts.codebook, opts.out_scales, opts.seed);
+        var sc = try blas_metrics.computeScalesParallel(gpa, w_src, k_pad, n_pad, opts.codebook, opts.out_scales, opts.seed);
         errdefer sc.deinit(gpa);
 
         const outer_pool = mtl.objc.Pool.push();
@@ -267,7 +275,7 @@ pub const Quantizer = struct {
         const svh_buf = try self.ensureBuf(&self.svh_buf, n_pad * @sizeOf(f32), mtl.ResourceOptions.shared);
         for (svh_buf.slice(f32, n_pad), sc.svh) |*d, s| d.* = @floatCast(s);
         const w_rot_buf = try self.ensureBuf(&self.w_rot_buf, total * @sizeOf(f32), mtl.ResourceOptions.shared);
-        @memcpy(w_rot_buf.slice(f32, total), padded.data);
+        blas_metrics.memcpyF32Parallel(w_rot_buf.slice(f32, total), w_src);
 
         var h_pad_owned: ?[]f64 = null;
         defer if (h_pad_owned) |hp| gpa.free(hp);
@@ -285,7 +293,7 @@ pub const Quantizer = struct {
             const hf = try self.ensureBuf(&self.h_f32_buf, kk * @sizeOf(f32), mtl.ResourceOptions.shared);
             const h_dst = hf.slice(f32, kk);
             if (k_orig == k_pad) {
-                @memcpy(h_dst, h_raw);
+                blas_metrics.memcpyF32Parallel(h_dst, h_raw);
             } else {
                 @memset(h_dst, 0.0);
                 for (0..k_orig) |r| @memcpy(h_dst[r * k_pad ..][0..k_orig], h_raw[r * k_orig ..][0..k_orig]);
@@ -361,7 +369,8 @@ pub const Quantizer = struct {
         }
 
         const q_stride: usize = if (opts.fast_sram) 4096 else @as(usize, 1) << @intCast(16 - @as(u6, params.minStepBits(opts.width)));
-        const q_stride_bytes = q_stride >> @intCast(md.predPackShift(opts.width));
+        const raw_q_bytes = q_stride >> @intCast(md.predPackShift(opts.width));
+        const q_stride_bytes: usize = if (opts.fast_sram and opts.width.halves >= 4 and opts.width.halves <= 10) @max(raw_q_bytes, 2048) else raw_q_bytes;
         const cost_elem = md.costElemBytes(opts.width);
         const tiles_k = k_pad / params.tile_dim;
         const tiles_n = n_pad / params.tile_dim;
@@ -371,14 +380,14 @@ pub const Quantizer = struct {
         const no_dram_cost = opts.fast_sram or md.sramExactIndex(opts.width.halves) != null;
         try self.ensureWorkspace(batch, cost_elem, q_stride_bytes, no_dram_cost);
 
-        if (scales.guardRotatedClip(w_rot_buf.slice(f32, total), sc.svh, k_pad, n_pad, opts.codebook) > 1.0) {
+        if (blas_metrics.guardRotatedClipParallel(w_rot_buf.slice(f32, total), sc.svh, k_pad, n_pad, opts.codebook) > 1.0) {
             for (svh_buf.slice(f32, n_pad), sc.svh) |*d, s| d.* = @floatCast(s);
         }
 
         var t_buf_opt: ?mtl.Buffer = null;
         if (ldlq_active) {
             const tb = try self.ensureBuf(&self.t_buf, total * @sizeOf(f32), mtl.ResourceOptions.shared);
-            @memcpy(tb.slice(f32, total), w_rot_buf.slice(f32, total));
+            blas_metrics.memcpyF32Parallel(tb.slice(f32, total), w_rot_buf.slice(f32, total));
             t_buf_opt = tb;
         }
 
@@ -470,7 +479,7 @@ pub const Quantizer = struct {
                 const h_f32_buf = try self.ensureBuf(&self.h_f32_buf, k_pad * k_pad * @sizeOf(f32), mtl.ResourceOptions.shared);
                 blas_metrics.convertF64ToF32Parallel(h_pad_slice.?, h_f32_buf.slice(f32, k_pad * k_pad));
             }
-            @memcpy(w_rot_buf.slice(f32, total), padded.data);
+            blas_metrics.memcpyF32Parallel(w_rot_buf.slice(f32, total), w_src);
             hw_hat_buf_opt = try self.ensureBuf(&self.t_buf, total * @sizeOf(f32), mtl.ResourceOptions.shared);
             hw_buf_opt = try self.ensureBuf(&self.hw_buf, total * @sizeOf(f32), mtl.ResourceOptions.shared);
         }
@@ -484,15 +493,14 @@ pub const Quantizer = struct {
             self.encodeFwhtRows(enc, w_hat_buf, w_hat_buf, svh_buf, k_pad, n_pad, 3);
             if (use_gpu_refit) {
                 const gemm_args = md.LdlqArgs{ .k = @intCast(k_pad), .n = @intCast(n_pad), .block_k = 0, .hat_row = 0 };
-                enc.setPipeline(self.pipes.sgemm_nn);
+                enc.setPipeline(self.pipes.sgemm_nn_pair);
                 enc.setBuffer(self.h_f32_buf.?, 0, 0);
                 enc.setBuffer(w_hat_buf, 0, 1);
-                enc.setBuffer(hw_hat_buf_opt.?, 0, 2);
-                enc.setValue(gemm_args, 3);
-                enc.dispatchGroups(.{ .width = n_pad / 64, .height = k_pad / 64 }, .{ .width = 256 });
-                enc.setBuffer(w_rot_buf, 0, 1);
-                enc.setBuffer(hw_buf_opt.?, 0, 2);
-                enc.dispatchGroups(.{ .width = n_pad / 64, .height = k_pad / 64 }, .{ .width = 256 });
+                enc.setBuffer(w_rot_buf, 0, 2);
+                enc.setBuffer(hw_hat_buf_opt.?, 0, 3);
+                enc.setBuffer(hw_buf_opt.?, 0, 4);
+                enc.setValue(gemm_args, 5);
+                enc.dispatchGroups(.{ .width = n_pad / 32, .height = k_pad / 64 }, .{ .width = 256 });
             }
             enc.end();
             try finishCommandBuffer(cmd);
@@ -501,7 +509,7 @@ pub const Quantizer = struct {
         const metrics = if (use_gpu_refit)
             try blas_metrics.refitAndMetricsFromHw(
                 gpa,
-                padded.data,
+                w_src,
                 w_hat_slice,
                 hw_hat_buf_opt.?.slice(f32, total),
                 hw_buf_opt.?.slice(f32, total),
@@ -513,14 +521,14 @@ pub const Quantizer = struct {
                 opts.refit_svh,
             )
         else if (h_pad_slice == null and total >= 65536)
-            try blas_metrics.refitAndMetricsDataFreeParallel(gpa, padded.data, w_hat_slice, sc.svh, k_pad, n_pad, k_orig, n_orig, opts.refit_svh)
+            try blas_metrics.refitAndMetricsDataFreeParallel(gpa, w_src, w_hat_slice, sc.svh, k_pad, n_pad, k_orig, n_orig, opts.refit_svh)
         else blk: {
-            if (opts.refit_svh) scales.refitSvh(padded.data, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice);
-            break :blk scales.computeErrorMetrics(padded.data, w_hat_slice, k_pad, n_pad, k_orig, n_orig, h_pad_slice);
+            if (opts.refit_svh) scales.refitSvh(w_src, w_hat_slice, sc.svh, k_pad, n_pad, h_pad_slice);
+            break :blk scales.computeErrorMetrics(w_src, w_hat_slice, k_pad, n_pad, k_orig, n_orig, h_pad_slice);
         };
         if (w_hat_out) |dst| {
             if (n_orig == n_pad) {
-                @memcpy(dst, w_hat_slice[0 .. k_orig * n_orig]);
+                blas_metrics.memcpyF32Parallel(dst, w_hat_slice[0 .. k_orig * n_orig]);
             } else {
                 for (0..k_orig) |r| @memcpy(dst[r * n_orig ..][0..n_orig], w_hat_slice[r * n_pad ..][0..n_orig]);
             }

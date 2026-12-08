@@ -12,7 +12,9 @@ pub const viterbi_sram = @embedFile("viterbi_sram.metal");
 pub const viterbi_fast_ge4 = @embedFile("viterbi_fast_ge4.metal");
 /// Specialized 12-bit SRAM DDFSE Viterbi kernels for 2.0-3.5 bpw (512 threads/TG, simd_shuffle SRAM sharing).
 pub const viterbi_fast_lt4 = @embedFile("viterbi_fast_lt4.metal");
+/// 1-barrier 32-bit Bitonic Island Beam-Viterbi (M=1024, full 16-bit states, 2.0-5.0 bpw, all codebooks).
+pub const viterbi_beam = @embedFile("viterbi_beam.metal");
 /// Rank-16 LDLQ error propagation and column dot-product accumulation for svh refit.
 pub const ldlq_update = @embedFile("ldlq_update.metal");
-/// Combined EXL3 quantizer shader library containing all seven modules.
-pub const all = fwht ++ "\n" ++ viterbi ++ "\n" ++ viterbi_fast ++ "\n" ++ viterbi_sram ++ "\n" ++ viterbi_fast_ge4 ++ "\n" ++ viterbi_fast_lt4 ++ "\n" ++ ldlq_update;
+/// Combined EXL3 quantizer shader library containing all eight modules.
+pub const all = fwht ++ "\n" ++ viterbi ++ "\n" ++ viterbi_fast ++ "\n" ++ viterbi_sram ++ "\n" ++ viterbi_fast_ge4 ++ "\n" ++ viterbi_fast_lt4 ++ "\n" ++ viterbi_beam ++ "\n" ++ ldlq_update;

@@ -82,13 +82,9 @@ pub fn dispatchViterbi(
 ) void {
     if (fast_sram) {
         var tg_w: usize = 256;
-        const pipe = if (args.halves >= 4 and args.halves <= 7 and args.codebook == 2) blk: {
-            if (args.batch_tiles <= 160) {
-                tg_w = 512;
-                break :blk pipes.viterbi_fast_lt4_512[args.halves - 4];
-            }
-            break :blk pipes.viterbi_fast_lt4_256[args.halves - 4];
-        } else if (args.halves == 8) blk: {
+        const pipe = if (args.halves >= 4 and args.halves <= 7)
+            pipes.viterbi_beam[args.halves - 4]
+        else if (args.halves == 8) blk: {
             if (args.batch_tiles <= 64) {
                 tg_w = 1024;
                 break :blk pipes.viterbi_fast_k4_1024;
