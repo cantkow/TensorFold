@@ -120,26 +120,19 @@ pub const Layer = struct {
     post_norm_off: usize,
     q_norm_off: usize,
     k_norm_off: usize,
-    q_proj: q4.Q4Matrix,
-    k_proj: q4.Q4Matrix,
-    v_proj: q4.Q4Matrix,
+    qkv_proj: q4.Q4Matrix,
     o_proj: q4.Q4Matrix,
-    gate_proj: q4.Q4Matrix,
-    up_proj: q4.Q4Matrix,
+    gate_up_proj: q4.Q4Matrix,
     down_proj: q4.Q4Matrix,
 
     pub fn bytes(l: *const Layer) u64 {
-        return l.norms_buf.length() + l.q_proj.bytes() + l.k_proj.bytes() + l.v_proj.bytes() +
-            l.o_proj.bytes() + l.gate_proj.bytes() + l.up_proj.bytes() + l.down_proj.bytes();
+        return l.norms_buf.length() + l.qkv_proj.bytes() + l.o_proj.bytes() + l.gate_up_proj.bytes() + l.down_proj.bytes();
     }
     pub fn deinit(l: *Layer) void {
         l.norms_buf.deinit();
-        l.q_proj.deinit();
-        l.k_proj.deinit();
-        l.v_proj.deinit();
+        l.qkv_proj.deinit();
         l.o_proj.deinit();
-        l.gate_proj.deinit();
-        l.up_proj.deinit();
+        l.gate_up_proj.deinit();
         l.down_proj.deinit();
     }
 };
@@ -235,18 +228,24 @@ pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, targe
         const q_norm_off = try putF32(gpa, &ck, nbuf, &off, try fmt(&kbuf, "layers.{d}.self_attn.q_norm.weight", .{li}), hd);
         const k_norm_off = try putF32(gpa, &ck, nbuf, &off, try fmt(&kbuf, "layers.{d}.self_attn.k_norm.weight", .{li}), hd);
 
-        var q_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.q_proj.weight", .{li}), qw, H);
-        errdefer q_proj.deinit();
-        var k_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.k_proj.weight", .{li}), kvw, H);
-        errdefer k_proj.deinit();
-        var v_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.v_proj.weight", .{li}), kvw, H);
-        errdefer v_proj.deinit();
+        var kq: [160]u8 = undefined;
+        var kk: [160]u8 = undefined;
+        var kv: [160]u8 = undefined;
+        const qkv_names = [3][]const u8{
+            try fmt(&kq, "layers.{d}.self_attn.q_proj.weight", .{li}),
+            try fmt(&kk, "layers.{d}.self_attn.k_proj.weight", .{li}),
+            try fmt(&kv, "layers.{d}.self_attn.v_proj.weight", .{li}),
+        };
+        var qkv_proj = try q4.loadConcatBf16AsQ4(gpa, device, &ck, &qkv_names, &.{ qw, kvw, kvw }, H);
+        errdefer qkv_proj.deinit();
         var o_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.self_attn.o_proj.weight", .{li}), H, qw);
         errdefer o_proj.deinit();
-        var gate_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.mlp.gate_proj.weight", .{li}), mp, H);
-        errdefer gate_proj.deinit();
-        var up_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.mlp.up_proj.weight", .{li}), mp, H);
-        errdefer up_proj.deinit();
+        const gu_names = [2][]const u8{
+            try fmt(&kq, "layers.{d}.mlp.gate_proj.weight", .{li}),
+            try fmt(&kk, "layers.{d}.mlp.up_proj.weight", .{li}),
+        };
+        var gate_up_proj = try q4.loadConcatBf16AsQ4(gpa, device, &ck, &gu_names, &.{ mp, mp }, H);
+        errdefer gate_up_proj.deinit();
         var down_proj = try q4.loadBf16AsQ4(gpa, device, &ck, try fmt(&kbuf, "layers.{d}.mlp.down_proj.weight", .{li}), H, mp);
         errdefer down_proj.deinit();
 
@@ -256,12 +255,9 @@ pub fn loadWeights(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, targe
             .post_norm_off = post_norm_off,
             .q_norm_off = q_norm_off,
             .k_norm_off = k_norm_off,
-            .q_proj = q_proj,
-            .k_proj = k_proj,
-            .v_proj = v_proj,
+            .qkv_proj = qkv_proj,
             .o_proj = o_proj,
-            .gate_proj = gate_proj,
-            .up_proj = up_proj,
+            .gate_up_proj = gate_up_proj,
             .down_proj = down_proj,
         };
         loaded += 1;

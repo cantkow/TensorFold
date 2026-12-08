@@ -10,6 +10,7 @@ const max_strip_bytes: usize = 256 << 20;
 
 pub const Q4Matrix = struct {
     buf: mtl.Buffer,
+    w_off: usize = 0,
     scales_off: usize,
     biases_off: usize,
     rows: u32,
@@ -17,6 +18,18 @@ pub const Q4Matrix = struct {
 
     pub fn bytes(m: *const Q4Matrix) u64 {
         return m.buf.length();
+    }
+
+    pub fn rowSlice(m: *const Q4Matrix, row_lo: u32, sub_rows: u32) Q4Matrix {
+        const gpr: usize = @as(usize, m.cols) / group_size;
+        return .{
+            .buf = m.buf,
+            .w_off = m.w_off + @as(usize, row_lo) * (@as(usize, m.cols) / 8) * @sizeOf(u32),
+            .scales_off = m.scales_off + @as(usize, row_lo) * gpr * @sizeOf(u16),
+            .biases_off = m.biases_off + @as(usize, row_lo) * gpr * @sizeOf(u16),
+            .rows = sub_rows,
+            .cols = m.cols,
+        };
     }
 
     pub fn deinit(m: *Q4Matrix) void {
@@ -100,6 +113,39 @@ pub fn loadLocBf16AsQ4(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr
         done += take;
     }
     return .{ .buf = buf, .scales_off = l.scales_off, .biases_off = l.biases_off, .rows = rows, .cols = cols };
+}
+
+/// Stream and vertically concatenate multiple `[row_counts[i], cols]` BF16 tensors into one packed Q4/64 matrix.
+pub fn loadConcatBf16AsQ4(gpa: std.mem.Allocator, device: mtl.Device, ck: *const sr.ShardReader, names: []const []const u8, row_counts: []const u32, cols: u32) !Q4Matrix {
+    var total_rows: u32 = 0;
+    for (row_counts) |rc| total_rows += rc;
+    const l = try layout(total_rows, cols);
+    const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+    const buf = try device.buffer(l.total_bytes, opts);
+    errdefer buf.deinit();
+    const row_bytes = @as(usize, cols) * 2;
+    const gpr: usize = @as(usize, cols) / group_size;
+    const dst_w: [*]u32 = @ptrCast(@alignCast(buf.contents()));
+    const dst_s: [*]u16 = @ptrCast(@alignCast(buf.contents() + l.scales_off));
+    const dst_b: [*]u16 = @ptrCast(@alignCast(buf.contents() + l.biases_off));
+    const strip_rows: usize = @min(@as(usize, total_rows), @max(@as(usize, 1), max_strip_bytes / row_bytes));
+    const tmp = try gpa.alloc(u16, strip_rows * @as(usize, cols));
+    defer gpa.free(tmp);
+    var row_base: usize = 0;
+    for (names, row_counts) |name, rc| {
+        const loc = try ck.get(name);
+        if (loc.dtype != .bf16 or loc.len < @as(usize, rc) * row_bytes) return error.BadQ4Geometry;
+        var done: usize = 0;
+        while (done < rc) {
+            const take = @min(strip_rows, @as(usize, rc) - done);
+            try ck.readSlice(loc, @as(u64, done) * row_bytes, std.mem.sliceAsBytes(tmp[0 .. take * @as(usize, cols)]));
+            const g_off = (row_base + done) * gpr;
+            try quantizeParallel(tmp.ptr, dst_w + g_off * 8, dst_s + g_off, dst_b + g_off, take * gpr);
+            done += take;
+        }
+        row_base += rc;
+    }
+    return .{ .buf = buf, .scales_off = l.scales_off, .biases_off = l.biases_off, .rows = total_rows, .cols = cols };
 }
 
 pub fn quantizeParallel(src_bf16: [*]const u16, dst_w: [*]u32, dst_s: [*]u16, dst_b: [*]u16, groups: usize) !void {

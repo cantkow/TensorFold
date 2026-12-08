@@ -65,13 +65,11 @@ pub const Drafter = struct {
     seq_u32: mtl.Buffer,
     res_f32: mtl.Buffer,
     x_bf16: mtl.Buffer,
-    q_bf16: mtl.Buffer,
-    k_bf16: mtl.Buffer,
-    v_bf16: mtl.Buffer,
+    qkv_bf16: mtl.Buffer,
     q_rot_bf16: mtl.Buffer,
     attn_bf16: mtl.Buffer,
-    gate_bf16: mtl.Buffer,
-    up_bf16: mtl.Buffer,
+    gate_up_bf16: mtl.Buffer,
+    mlp_act_bf16: mtl.Buffer,
     delta_f32: mtl.Buffer,
     logits_f32: mtl.Buffer,
     part_val: mtl.Buffer,
@@ -170,13 +168,11 @@ pub const Drafter = struct {
             .seq_u32 = try device.buffer(@as(usize, batch_cap) * (blk + 2) * 4, opts),
             .res_f32 = try device.buffer(bblk * H * 4, opts),
             .x_bf16 = try device.buffer(bblk * H * 2, opts),
-            .q_bf16 = try device.buffer(bblk * qh * c.head_dim * 2, opts),
-            .k_bf16 = try device.buffer(pr_rows * kvh * c.head_dim * 2, opts),
-            .v_bf16 = try device.buffer(pr_rows * kvh * c.head_dim * 2, opts),
+            .qkv_bf16 = try device.buffer(@max(bblk * (qh + 2 * kvh), pr_rows * 2 * kvh) * c.head_dim * 2, opts),
             .q_rot_bf16 = try device.buffer(bblk * qh * c.head_dim * 2, opts),
             .attn_bf16 = try device.buffer(bblk * qh * c.head_dim * 2, opts),
-            .gate_bf16 = try device.buffer(bblk * mp * 2, opts),
-            .up_bf16 = try device.buffer(bblk * mp * 2, opts),
+            .gate_up_bf16 = try device.buffer(bblk * 2 * mp * 2, opts),
+            .mlp_act_bf16 = try device.buffer(bblk * mp * 2, opts),
             .delta_f32 = try device.buffer(bblk * H * 4, opts),
             .logits_f32 = try device.buffer(bblk * vlen * 4, opts),
             .part_val = try device.buffer(@as(usize, @max(batch_cap, 3)) * markov_parts * 4, opts),
@@ -202,11 +198,11 @@ pub const Drafter = struct {
             d.markov_top3, d.markov_reduce_top3,
         }) |p| p.deinit();
         for ([_]mtl.Buffer{
-            d.fc_bf16,   d.hctx_bf16,    d.ids_u32,      d.seq_u32,   d.res_f32,
-            d.x_bf16,    d.q_bf16,       d.k_bf16,       d.v_bf16,    d.q_rot_bf16,
-            d.attn_bf16, d.gate_bf16,    d.up_bf16,      d.delta_f32, d.logits_f32,
-            d.part_val,  d.part_id,      d.part_lse,     d.sib_seq,   d.sib_out,
-            d.sib_conf,  d.conf_hid_f32, d.conf_out_f32,
+            d.fc_bf16,      d.hctx_bf16, d.ids_u32,    d.seq_u32,   d.res_f32,
+            d.x_bf16,       d.qkv_bf16,  d.q_rot_bf16, d.attn_bf16, d.gate_up_bf16,
+            d.mlp_act_bf16, d.delta_f32, d.logits_f32, d.part_val,  d.part_id,
+            d.part_lse,     d.sib_seq,   d.sib_out,    d.sib_conf,  d.conf_hid_f32,
+            d.conf_out_f32,
         }) |b| b.deinit();
         for (0..d.c.num_layers) |i| {
             d.k_rings[i].deinit();
@@ -233,7 +229,7 @@ pub const Drafter = struct {
         try list.appendSlice(a, &.{ d.w.fc.buf, d.w.hidden_norm, d.w.final_norm, d.w.lm_head.buf, d.w.markov_w1, d.w.markov_w2.buf });
         if (d.w.conf_w) |cw| try list.append(a, cw);
         for (d.w.layers) |*l| {
-            try list.appendSlice(a, &.{ l.norms_buf, l.q_proj.buf, l.k_proj.buf, l.v_proj.buf, l.o_proj.buf, l.gate_proj.buf, l.up_proj.buf, l.down_proj.buf });
+            try list.appendSlice(a, &.{ l.norms_buf, l.qkv_proj.buf, l.o_proj.buf, l.gate_up_proj.buf, l.down_proj.buf });
         }
         try list.appendSlice(a, d.k_rings);
         try list.appendSlice(a, d.v_rings);
@@ -277,19 +273,19 @@ pub const Drafter = struct {
         enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
         enc.barrier();
 
+        const qw = d.c.num_heads * d.c.head_dim;
+        const kvw = kvh * d.c.head_dim;
         for (d.w.layers, 0..) |*l, li| {
-            q4Linear(m, enc, d.hctx_bf16, 0, &l.k_proj, d.k_bf16, 0, rows, false);
-            q4Linear(m, enc, d.hctx_bf16, 0, &l.v_proj, d.v_bf16, 0, rows, false);
+            const kv_mat = l.qkv_proj.rowSlice(qw, 2 * kvw);
+            q4Linear(m, enc, d.hctx_bf16, 0, &kv_mat, d.qkv_bf16, 0, rows, false);
             enc.barrier();
             enc.setPipeline(d.qk_rope);
-            enc.setBuffer(d.q_bf16, 0, 0);
-            enc.setBuffer(d.k_bf16, 0, 1);
-            enc.setBuffer(d.v_bf16, 0, 2);
-            enc.setBuffer(l.norms_buf, l.q_norm_off, 3);
-            enc.setBuffer(l.norms_buf, l.k_norm_off, 4);
-            enc.setBuffer(d.q_rot_bf16, 0, 5);
-            enc.setBuffer(d.k_rings[li], 0, 6);
-            enc.setBuffer(d.v_rings[li], 0, 7);
+            enc.setBuffer(d.qkv_bf16, 0, 0);
+            enc.setBuffer(l.norms_buf, l.q_norm_off, 1);
+            enc.setBuffer(l.norms_buf, l.k_norm_off, 2);
+            enc.setBuffer(d.q_rot_bf16, 0, 3);
+            enc.setBuffer(d.k_rings[li], 0, 4);
+            enc.setBuffer(d.v_rings[li], 0, 5);
             enc.setValue(QkArgs{
                 .rows = rows,
                 .num_heads = 0,
@@ -302,7 +298,7 @@ pub const Drafter = struct {
                 .theta = d.c.rope_theta,
                 .slots = .{ slot, 0, 0, 0 },
                 .pos0 = .{ start_pos, 0, 0, 0 },
-            }, 8);
+            }, 6);
             enc.dispatchGroups(.{ .width = kvh, .height = rows }, .{ .width = 32 });
             enc.barrier();
         }
@@ -370,23 +366,19 @@ pub const Drafter = struct {
         enc.dispatchGroups(.{ .width = 1, .height = total_rows }, .{ .width = 256 });
         enc.barrier();
 
-        // 2. Five unsharded Qwen3 sliding-window Q4 layers (single weight pass for all batched streams!)
+        // 2. Five unsharded Qwen3 sliding-window Q4 layers (fused QKV and gate+up projections!)
         for (d.w.layers, 0..) |*l, li| {
-            q4Linear(m, enc, d.x_bf16, 0, &l.q_proj, d.q_bf16, 0, total_rows, false);
-            q4Linear(m, enc, d.x_bf16, 0, &l.k_proj, d.k_bf16, 0, total_rows, false);
-            q4Linear(m, enc, d.x_bf16, 0, &l.v_proj, d.v_bf16, 0, total_rows, false);
+            q4Linear(m, enc, d.x_bf16, 0, &l.qkv_proj, d.qkv_bf16, 0, total_rows, false);
             enc.barrier();
 
             enc.setPipeline(d.qk_rope);
-            enc.setBuffer(d.q_bf16, 0, 0);
-            enc.setBuffer(d.k_bf16, 0, 1);
-            enc.setBuffer(d.v_bf16, 0, 2);
-            enc.setBuffer(l.norms_buf, l.q_norm_off, 3);
-            enc.setBuffer(l.norms_buf, l.k_norm_off, 4);
-            enc.setBuffer(d.q_rot_bf16, 0, 5);
-            enc.setBuffer(d.k_rings[li], 0, 6);
-            enc.setBuffer(d.v_rings[li], 0, 7);
-            enc.setValue(QkArgs{ .rows = total_rows, .num_heads = qh, .num_kv_heads = kvh, .ring_size = d.ring_size, .kv_only = 0, .blk_size = blk, .n_streams = n_st, .eps = d.c.rms_norm_eps, .theta = d.c.rope_theta, .slots = slots_a, .pos0 = pos0_a }, 8);
+            enc.setBuffer(d.qkv_bf16, 0, 0);
+            enc.setBuffer(l.norms_buf, l.q_norm_off, 1);
+            enc.setBuffer(l.norms_buf, l.k_norm_off, 2);
+            enc.setBuffer(d.q_rot_bf16, 0, 3);
+            enc.setBuffer(d.k_rings[li], 0, 4);
+            enc.setBuffer(d.v_rings[li], 0, 5);
+            enc.setValue(QkArgs{ .rows = total_rows, .num_heads = qh, .num_kv_heads = kvh, .ring_size = d.ring_size, .kv_only = 0, .blk_size = blk, .n_streams = n_st, .eps = d.c.rms_norm_eps, .theta = d.c.rope_theta, .slots = slots_a, .pos0 = pos0_a }, 6);
             enc.dispatchGroups(.{ .width = qh + kvh, .height = total_rows }, .{ .width = 32 });
             enc.barrier();
 
@@ -404,19 +396,17 @@ pub const Drafter = struct {
             d.encodeAddNorm(enc, l.norms_buf, l.post_norm_off, total_rows, H);
             enc.barrier();
 
-            q4Linear(m, enc, d.x_bf16, 0, &l.gate_proj, d.gate_bf16, 0, total_rows, false);
-            q4Linear(m, enc, d.x_bf16, 0, &l.up_proj, d.up_bf16, 0, total_rows, false);
+            q4Linear(m, enc, d.x_bf16, 0, &l.gate_up_proj, d.gate_up_bf16, 0, total_rows, false);
             enc.barrier();
-            const act_cnt: u32 = total_rows * mp;
+            const act_cnt4: u32 = total_rows * (mp / 4);
             enc.setPipeline(d.swiglu);
-            enc.setBuffer(d.gate_bf16, 0, 0);
-            enc.setBuffer(d.up_bf16, 0, 1);
-            enc.setBuffer(d.gate_bf16, 0, 2);
-            enc.setValue(act_cnt, 3);
-            enc.dispatchThreads(.{ .width = act_cnt }, .{ .width = 256 });
+            enc.setBuffer(d.gate_up_bf16, 0, 0);
+            enc.setBuffer(d.mlp_act_bf16, 0, 1);
+            enc.setValue([2]u32{ total_rows, mp }, 2);
+            enc.dispatchThreads(.{ .width = act_cnt4 }, .{ .width = 256 });
             enc.barrier();
 
-            q4Linear(m, enc, d.gate_bf16, 0, &l.down_proj, d.delta_f32, 0, total_rows, true);
+            q4Linear(m, enc, d.mlp_act_bf16, 0, &l.down_proj, d.delta_f32, 0, total_rows, true);
             enc.barrier();
             const next_buf = if (li + 1 < d.w.layers.len) d.w.layers[li + 1].norms_buf else d.w.final_norm;
             const next_off = if (li + 1 < d.w.layers.len) d.w.layers[li + 1].in_norm_off else 0;

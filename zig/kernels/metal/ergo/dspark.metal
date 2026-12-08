@@ -87,12 +87,11 @@ struct DsQkArgs {
   uint pos0[4];
 };
 
-// Qwen3 QK-norm + split-half RoPE (d, d+64); stores K/V into per-slot sliding ring (supports batched streams).
-kernel void ergo_dspark_qk_rope(const device bfloat* q_in [[buffer(0)]], const device bfloat* k_in [[buffer(1)]],
-                                const device bfloat* v_in [[buffer(2)]], const device float* q_norm [[buffer(3)]],
-                                const device float* k_norm [[buffer(4)]], device bfloat* q_out [[buffer(5)]],
-                                device bfloat* k_ring [[buffer(6)]], device bfloat* v_ring [[buffer(7)]],
-                                constant DsQkArgs& a [[buffer(8)]], uint2 gid [[threadgroup_position_in_grid]],
+// Qwen3 QK-norm + split-half RoPE from packed QKV (or packed KV when kv_only != 0); stores K/V into sliding ring.
+kernel void ergo_dspark_qk_rope(const device bfloat* qkv_in [[buffer(0)]], const device float* q_norm [[buffer(1)]],
+                                const device float* k_norm [[buffer(2)]], device bfloat* q_out [[buffer(3)]],
+                                device bfloat* k_ring [[buffer(4)]], device bfloat* v_ring [[buffer(5)]],
+                                constant DsQkArgs& a [[buffer(6)]], uint2 gid [[threadgroup_position_in_grid]],
                                 ushort lane [[thread_index_in_simdgroup]]) {
   constexpr uint D = 128u;
   const uint unit = gid.x, row = gid.y;
@@ -103,8 +102,9 @@ kernel void ergo_dspark_qk_rope(const device bfloat* q_in [[buffer(0)]], const d
   const uint st = (a.n_streams > 1u) ? (row / a.blk_size) : 0u;
   const uint lr = (a.n_streams > 1u) ? (row - st * a.blk_size) : row;
   const uint slot = a.slots[st], p_abs = a.pos0[st] + lr;
-  const device bfloat* src = is_q ? (q_in + (ulong(row) * a.num_heads + h) * D)
-                                  : (k_in + (ulong(row) * a.num_kv_heads + h) * D);
+  const ulong stride = ulong(qh + 2u * a.num_kv_heads) * D;
+  const device bfloat* row_p = qkv_in + ulong(row) * stride;
+  const device bfloat* src = is_q ? (row_p + ulong(h) * D) : (row_p + ulong(qh + h) * D);
   const device float* nw = is_q ? q_norm : k_norm;
 
   float v0 = float(src[lane]), v1 = float(src[32 + lane]), v2 = float(src[64 + lane]), v3 = float(src[96 + lane]);
@@ -129,7 +129,7 @@ kernel void ergo_dspark_qk_rope(const device bfloat* q_in [[buffer(0)]], const d
     const ulong kv_off = ((ulong(slot) * a.ring_size + rpos) * a.num_kv_heads + h) * D;
     device bfloat* kd = k_ring + kv_off;
     kd[lane] = bfloat(r0); kd[32 + lane] = bfloat(r1); kd[64 + lane] = bfloat(r2); kd[96 + lane] = bfloat(r3);
-    const device bfloat* vs = v_in + (ulong(row) * a.num_kv_heads + h) * D;
+    const device bfloat* vs = row_p + ulong(qh + a.num_kv_heads + h) * D;
     device bfloat* vd = v_ring + kv_off;
     vd[lane] = vs[lane]; vd[32 + lane] = vs[32 + lane]; vd[64 + lane] = vs[64 + lane]; vd[96 + lane] = vs[96 + lane];
   }
@@ -195,13 +195,17 @@ kernel void ergo_dspark_attn(const device bfloat* q_in [[buffer(0)]], const devi
   ((device bfloat4*)(out + (ulong(row) * a.num_heads + head) * D))[lane] = bfloat4(ov * inv_l);
 }
 
-kernel void ergo_dspark_swiglu(const device bfloat* gate [[buffer(0)]], const device bfloat* up [[buffer(1)]],
-                               device bfloat* out [[buffer(2)]], constant uint& count [[buffer(3)]],
-                               uint tid [[thread_position_in_grid]]) {
-  if (tid >= count) return;
-  float g = float(gate[tid]);
-  float silu = g / (1.0f + exp(-g));
-  out[tid] = bfloat(silu * float(up[tid]));
+// Vectorized bfloat4 SwiGLU over packed gate_up [rows, 2*mp] -> out [rows, mp] (mp % 4 == 0).
+kernel void ergo_dspark_swiglu(const device bfloat4* gate_up [[buffer(0)]], device bfloat4* out [[buffer(1)]],
+                               constant uint2& rm [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+  const uint mp4 = rm.y >> 2u, total4 = rm.x * mp4;
+  if (tid >= total4) return;
+  const uint row = tid / mp4, col = tid - row * mp4;
+  const ulong row_base = ulong(row) * (mp4 << 1);
+  const float4 g = float4(gate_up[row_base + col]);
+  const float4 u = float4(gate_up[row_base + mp4 + col]);
+  const float4 silu = g / (1.0f + exp(-g));
+  out[tid] = bfloat4(silu * u);
 }
 
 struct DsConfHidArgs {

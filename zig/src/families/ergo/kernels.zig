@@ -381,23 +381,23 @@ pub const Kernels = struct {
     ) void {
         switch (w) {
             .bf16 => |buf| k.bf16LinearMode(e, x, x_off, buf, 0, y, y_off, rows, in_k, out_n, out_f32, force_gemm),
-            .q8 => |m| k.affineLinearMode(e, x, x_off, m.buf, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, false),
-            .q4 => |m| k.affineLinearMode(e, x, x_off, m.buf, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true),
+            .q8 => |m| k.affineLinearMode(e, x, x_off, m.buf, 0, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, false),
+            .q4 => |m| k.affineLinearMode(e, x, x_off, m.buf, m.w_off, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true),
         }
     }
 
     pub fn q4LinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, m: q4.Q4Matrix, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool) void {
-        k.affineLinearMode(e, x, x_off, m.buf, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true);
+        k.affineLinearMode(e, x, x_off, m.buf, m.w_off, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true);
     }
 
-    fn affineLinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, wbuf: mtl.Buffer, s_off: usize, b_off: usize, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool, is_q4: bool) void {
+    fn affineLinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, wbuf: mtl.Buffer, w_off: usize, s_off: usize, b_off: usize, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool, is_q4: bool) void {
         const args: LinearArgs = .{ .rows = rows, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
         const p_m4 = if (is_q4) k.q4_gemm_m4 else k.q8_gemm_m4;
         const p_gm = if (is_q4) k.q4_gemm else k.q8_gemm;
         const p_hi = if (is_q4) k.q4_linear_hi else k.q8_linear_hi;
         const p_2c = if (is_q4) k.q4_linear_2c else k.q8_linear_2c;
         e.setBuffer(x, x_off, 0);
-        e.setBuffer(wbuf, 0, 1);
+        e.setBuffer(wbuf, w_off, 1);
         e.setBuffer(wbuf, s_off, 2);
         e.setBuffer(wbuf, b_off, 3);
         e.setBuffer(y, y_off, 4);
