@@ -1,4 +1,4 @@
-// 1-barrier 32-bit uint Bitonic Island Beam-Viterbi (M=1024, 16-bit full states, 2.0-5.0 bpw, all codebooks).
+// 1-barrier 32-bit uint Bitonic Island Beam-Viterbi (M=1024, 16-bit full states, 2.0-3.5 bpw, all codebooks).
 
 template <uint Cb>
 inline half4 tf_exl3q_beam_diff4(uint base_x, uint4 e_mul4, half4 h_scale4, half4 h_off4, half target_h) {
@@ -469,11 +469,8 @@ inline void tf_exl3q_viterbi_beam1024_impl(
     } \
   }
 
-TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h4_256,  256u,  4u)
-TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h5_256,  256u,  5u)
-TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h6_256,  256u,  6u)
-TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h7_256,  256u,  7u)
-TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h8_256,  256u,  8u)
-TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h9_256,  256u,  9u)
-TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h10_256, 256u, 10u)
+TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h4_256, 256u, 4u)
+TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h5_256, 256u, 5u)
+TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h6_256, 256u, 6u)
+TF_EXL3Q_BEAM_KERNEL(tf_exl3q_viterbi_beam_h7_256, 256u, 7u)
 #undef TF_EXL3Q_BEAM_KERNEL
