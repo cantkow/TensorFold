@@ -47,14 +47,10 @@ pub const CombResArgs = extern struct {
 };
 
 pub const CoopRoutedSet = struct {
-    pf32: ?mtl.Pipeline = null,
     pf64: ?mtl.Pipeline = null,
-    pf128: ?mtl.Pipeline = null,
 
     pub fn deinit(s: *CoopRoutedSet) void {
-        if (s.pf32) |p| p.deinit();
         if (s.pf64) |p| p.deinit();
-        if (s.pf128) |p| p.deinit();
     }
 };
 
@@ -117,11 +113,9 @@ pub const Pipelines = struct {
         const lib = p.lib orelse return;
         inline for (fast_names, 0..) |nm, i| {
             const bit = @as(u32, 1) << @intCast(i);
-            if ((routed_mask & bit) != 0 and p.routed[i].pf32 == null) {
+            if ((routed_mask & bit) != 0 and p.routed[i].pf64 == null) {
                 p.routed[i] = .{
-                    .pf32 = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_pf32", false) catch null,
                     .pf64 = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_pf64", false) catch null,
-                    .pf128 = mtl.Pipeline.init(device, lib, "ergo_exl3_" ++ nm ++ "_pf128", false) catch null,
                 };
             }
             if ((dense_mask & bit) != 0 and p.dense[i].pf64 == null) {
@@ -147,7 +141,7 @@ pub const Pipelines = struct {
     }
 
     pub fn selectRoutedPrefill(p: *const Pipelines, kind: Exl3FastKind, rows: u32, k: u32, n: u32) ?RoutedSelection {
-        if (kind == .none or rows <= 800 or (k % 64) != 0 or (n % 64) != 0) return null;
+        if (kind == .none or rows <= 800 or (k % 128) != 0 or (n % 64) != 0) return null;
         const set = p.routed[@backingInt(kind) - 1];
         if (set.pf64) |pipe| return .{ .pipe = pipe, .tg = 128, .bm = 64, .bn = 64 };
         return null;
@@ -189,7 +183,7 @@ pub const Pipelines = struct {
         in_k: u32,
         out_n: u32,
     ) bool {
-        if (m.fast_kind == .none or rows <= 16 or (in_k % 64) != 0 or (out_n % 64) != 0) return false;
+        if (m.fast_kind == .none or rows <= 16 or (in_k % 128) != 0 or (out_n % 64) != 0) return false;
         const set = p.dense[@backingInt(m.fast_kind) - 1];
         if (w_fp16 != null and rows >= 256 and (in_k % 128) == 0 and (out_n % 128) == 0 and set.deq != null and p.dense_nax_64x128 != null) {
             const max_n: u32 = @intCast(@min(@as(usize, 4096), (64 * 1024 * 1024) / (@as(usize, in_k) * 2)) & ~@as(usize, 127));

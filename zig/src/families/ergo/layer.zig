@@ -240,11 +240,21 @@ fn encodeAttnEx(
     };
     const use_prefill_attn = is_prefill and K.flash_attn_prefill_m4 != null;
     const use_split_attn = !use_prefill_attn and !l.is_local and rows <= gpu.max_rows and (qh / kvh) <= 8 and K.flash_attn_split != null and K.flash_attn_reduce != null;
-    const can_wo_rot = !use_prefill_attn and !use_global_i8 and l.wo == .exl3 and l.wo.exl3.fast_kind != .none and
+    const can_wo_rot = !use_prefill_attn and l.wo == .exl3 and l.wo.exl3.fast_kind != .none and
         l.wo.exl3.matrix.bias == null and K.exl3_dense_fast.select(l.wo.exl3.fast_kind, rows) != null;
     var wo_pre_rot = false;
     if (use_global_i8) {
-        K.kv_i8_pipes.encodeAttn(enc, K.flash_attn_reduce, s.q_bf16, kv, l.global_idx, s.seq_lens, s.slots, u32_off, s.attn_split_f32, s.attn_out_bf16, s.tree_info, ti_off, .{
+        const wr = if (can_wo_rot and K.flash_attn_reduce_wo_rot != null) blk: {
+            const su = l.wo.exl3.matrix.suh;
+            break :blk @import("kv_i8.zig").Pipelines.WoRot{
+                .pipe = K.flash_attn_reduce_wo_rot.?,
+                .su_buf = su.buffer,
+                .su_off = su.offset,
+                .su_signs = @intFromBool(l.wo.exl3.matrix.suh_format == .packed_signs),
+                .dst = s.dense_exl3_scratch,
+            };
+        } else null;
+        wo_pre_rot = K.kv_i8_pipes.encodeAttn(enc, K.flash_attn_reduce, wr, s.q_bf16, kv, l.global_idx, s.seq_lens, s.slots, u32_off, s.attn_split_f32, s.attn_out_bf16, s.tree_info, ti_off, .{
             .rows = rows,
             .num_heads = qh,
             .num_kv_heads = kvh,

@@ -412,13 +412,15 @@ inline void ergo_cp_dec(uint a0, uint a1, uint a2, uint a3, uint a4, uint b0, ui
   p = ergo_cp_pair<6u*H, O1, IS_MCG>(w0b, w1b, w2b, w3b); right[14] = p.x; right[15] = p.y;
 }
 
-// Double-buffered cooperative Metal 4 NAX EXL3 prefill (BM x BN x 32): 2D-swizzled dense or CSR-sorted routed MoE.
+// Double-buffered cooperative Metal 4 NAX EXL3 prefill (BM x 64 x 64): direct half4 TG staging for dense or routed MoE.
 template <uint HALVES, bool IS_MCG, uint BM, uint BN, uint NSG, bool IS_DENSE, typename TW>
 inline void ergo_exl3_coop_impl(const device half* X, const device ErgoCoopDesc* descs, const device uint* gbuf,
                                 const device uchar* dense_t, device float* sums, constant ErgoCoopMatArgs& a,
-                                uint2 tg, ushort sg, ushort lane, thread TW& tW0, thread TW& tW1, threadgroup uint* raw_sm) {
+                                uint2 tg, ushort sg, ushort lane, thread TW& tW0, thread TW& tW1,
+                                threadgroup half* w_mem, threadgroup uint* raw_sm) {
   using namespace mpp::tensor_ops;
-  constexpr uint BK = 32u, W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1, TILE_B = 32u * HALVES, U4P = 2u * HALVES;
+  constexpr uint BK = 64u, W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1, TILE_B = 32u * HALVES, U4P = 2u * HALVES;
+  constexpr uint K_SUBS = BK / 16u, TILES_PER_SG = ((BN / 32u) * K_SUBS) / NSG;
   const uint K = a.k, N = a.n;
   uint m0, n0, m_rem, off = 0u, le = 0u;
   if constexpr (IS_DENSE) {
@@ -437,7 +439,6 @@ inline void ergo_exl3_coop_impl(const device half* X, const device ErgoCoopDesc*
     if (m0 >= count || n0 >= N) return;
     m_rem = min(BM, count - m0);
   }
-  const uint n_sub = uint(sg) >> 1, k_sub = uint(sg) & 1u, n_tile_idx = (n0 >> 5) + n_sub;
   const short2 home = ergo_cp_home(lane);
   const uint hx = uint(home.x), hy = uint(home.y);
   const uint p0 = (4u * hy + ((hx & 4u) >> 1)) * 8u + 2u * (hx >> 3);
@@ -447,16 +448,10 @@ inline void ergo_exl3_coop_impl(const device half* X, const device ErgoCoopDesc*
   const uint s4 = (HALVES >= 13u) ? ((s3 + 1u == W32) ? 0u : (s3 + 1u)) : 0u;
   const ulong n_stride = IS_DENSE ? (ulong(K >> 4) * ulong(TILE_B)) : descs[le].tile_n_stride;
   const device uchar* base_t = IS_DENSE ? dense_t : descs[le].trellis;
-  const device uchar* r_ptr = base_t + ulong(n_tile_idx) * n_stride + ulong(k_sub) * TILE_B;
   threadgroup uint* st = raw_sm + uint(sg) * (2u * W32);
 
-  constexpr auto dec_shape = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<dec_shape, execution_simdgroup> dec_op;
-  auto right = dec_op.template get_right_input_cooperative_tensor<half, half, float>();
   tensor<device half, dextents<int32_t, 2>, tensor_inline> tX((device half*)(X + ulong(off + m0) * K), dextents<int32_t, 2>(K, m_rem));
   tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(sums + ulong(off + m0) * N + n0, dextents<int32_t, 2>(N, m_rem));
-  auto sW0_sg = tW0.slice(int(k_sub * 16u), int(n_sub * 32u));
-  auto sW1_sg = tW1.slice(int(k_sub * 16u), int(n_sub * 32u));
 
   constexpr auto coop_shape = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<coop_shape, execution_simdgroups<NSG>> op;
@@ -465,36 +460,47 @@ inline void ergo_exl3_coop_impl(const device half* X, const device ErgoCoopDesc*
   #pragma clang loop unroll(full)
   for (ushort i = 0; i < C_ACC; ++i) acc[i] = 0.0f;
 
-  auto decode_into = [&](thread auto& sW_dst) {
-    uint a0, a1, a2, a3 = 0u, a4 = 0u, b0, b1, b2, b3 = 0u, b4 = 0u;
-    if constexpr (HALVES <= 7u) {
-      const device uint* rpu = reinterpret_cast<const device uint*>(r_ptr);
-      a0 = rpu[s0]; a1 = rpu[s1]; a2 = rpu[s2]; a3 = (HALVES >= 7u) ? rpu[s3] : 0u;
-      b0 = rpu[W32 + s0]; b1 = rpu[W32 + s1]; b2 = rpu[W32 + s2]; b3 = (HALVES >= 7u) ? rpu[W32 + s3] : 0u;
-    } else {
-      const device uint4* rp4 = reinterpret_cast<const device uint4*>(r_ptr);
-      threadgroup uint4* sp4 = reinterpret_cast<threadgroup uint4*>(st);
-      if (U4P >= 32u || lane < U4P) sp4[lane] = rp4[lane];
-      if (U4P > 32u && lane < (U4P - 32u)) sp4[32u + lane] = rp4[32u + lane];
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      a0 = st[s0]; a1 = st[s1]; a2 = st[s2]; a3 = st[s3]; a4 = (HALVES >= 13u) ? st[s4] : 0u;
-      b0 = st[W32 + s0]; b1 = st[W32 + s1]; b2 = st[W32 + s2]; b3 = st[W32 + s3]; b4 = (HALVES >= 13u) ? st[W32 + s4] : 0u;
+  auto decode_into = [&](uint k_tile_base, uint w_off) {
+    #pragma clang loop unroll(full)
+    for (uint ti = 0u; ti < TILES_PER_SG; ++ti) {
+      const uint idx = uint(sg) * TILES_PER_SG + ti;
+      const uint n_sub = idx / K_SUBS, k_sub = idx % K_SUBS;
+      const device uchar* rp = base_t + ulong((n0 >> 5) + n_sub) * n_stride + ulong(k_tile_base + k_sub) * TILE_B;
+      uint a0, a1, a2, a3 = 0u, a4 = 0u, b0, b1, b2, b3 = 0u, b4 = 0u;
+      if constexpr (HALVES <= 7u) {
+        const device uint* rpu = reinterpret_cast<const device uint*>(rp);
+        a0 = rpu[s0]; a1 = rpu[s1]; a2 = rpu[s2]; a3 = (HALVES >= 7u) ? rpu[s3] : 0u;
+        b0 = rpu[W32 + s0]; b1 = rpu[W32 + s1]; b2 = rpu[W32 + s2]; b3 = (HALVES >= 7u) ? rpu[W32 + s3] : 0u;
+      } else {
+        const device uint4* rp4 = reinterpret_cast<const device uint4*>(rp);
+        threadgroup uint4* sp4 = reinterpret_cast<threadgroup uint4*>(st);
+        if (U4P >= 32u || lane < U4P) sp4[lane] = rp4[lane];
+        if (U4P > 32u && lane < (U4P - 32u)) sp4[32u + lane] = rp4[32u + lane];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        a0 = st[s0]; a1 = st[s1]; a2 = st[s2]; a3 = st[s3]; a4 = (HALVES >= 13u) ? st[s4] : 0u;
+        b0 = st[W32 + s0]; b1 = st[W32 + s1]; b2 = st[W32 + s2]; b3 = st[W32 + s3]; b4 = (HALVES >= 13u) ? st[W32 + s4] : 0u;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      half r[16];
+      ergo_cp_dec<HALVES, IS_MCG>(a0, a1, a2, a3, a4, b0, b1, b2, b3, b4, sl, sr, cmask, r);
+      const uint doff = w_off + (n_sub * 32u + hy) * BK + k_sub * 16u + hx;
+      *(threadgroup half4*)(w_mem + doff) = half4(r[0], r[1], r[2], r[3]);
+      *(threadgroup half4*)(w_mem + doff + 8u * BK) = half4(r[4], r[5], r[6], r[7]);
+      *(threadgroup half4*)(w_mem + doff + 16u * BK) = half4(r[8], r[9], r[10], r[11]);
+      *(threadgroup half4*)(w_mem + doff + 24u * BK) = half4(r[12], r[13], r[14], r[15]);
     }
-    r_ptr += 2u * TILE_B;
-    ergo_cp_dec<HALVES, IS_MCG>(a0, a1, a2, a3, a4, b0, b1, b2, b3, b4, sl, sr, cmask, right);
-    right.store(sW_dst);
   };
 
-  decode_into(sW0_sg);
+  decode_into(0u, 0u);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint k = 0u; k < K; k += 2u * BK) {
     auto sX0 = tX.slice(int(k), 0);
     op.run(sX0, tW0, acc);
-    decode_into(sW1_sg);
+    decode_into((k + BK) >> 4, BN * BK);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto sX1 = tX.slice(int(k + BK), 0);
     op.run(sX1, tW1, acc);
-    if (k + 2u * BK < K) { decode_into(sW0_sg); threadgroup_barrier(mem_flags::mem_threadgroup); }
+    if (k + 2u * BK < K) { decode_into((k + 2u * BK) >> 4, 0u); threadgroup_barrier(mem_flags::mem_threadgroup); }
   }
   auto sY = tY.slice(0, 0);
   acc.store(sY);
@@ -558,11 +564,9 @@ void ergo_exl3_dense_nax_64x128(const device half* A [[buffer(0)]], const device
 
 #define ERGO_COOP_SET(NAME, H, MCG) \
   [[kernel, max_total_threads_per_threadgroup(256)]] void ergo_exl3_dense_##NAME##_deq(const device uchar* t [[buffer(0)]], device half* W [[buffer(1)]], constant ErgoDeqArgs& a [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { ergo_exl3_dense_deq_impl<(H),(MCG)>(t,W,a,tg,sg,ln); } \
-  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_pf64(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoCoopMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*32]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(32, 64)), t1(w + 64*32, dextents<int32_t, 2>(32, 64)); ergo_exl3_coop_impl<(H),(MCG),64u,64u,4u,true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,t0,t1,sm); } \
-  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_pf128(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoCoopMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*32]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(32, 64)), t1(w + 64*32, dextents<int32_t, 2>(32, 64)); ergo_exl3_coop_impl<(H),(MCG),128u,64u,4u,true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,t0,t1,sm); } \
-  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_##NAME##_pf32(const device half* X [[buffer(0)]], const device ErgoCoopDesc* d [[buffer(1)]], const device uint* g [[buffer(2)]], device float* s [[buffer(3)]], constant ErgoCoopMatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*32]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(32, 64)), t1(w + 64*32, dextents<int32_t, 2>(32, 64)); ergo_exl3_coop_impl<(H),(MCG),32u,64u,4u,false>(X,d,g,nullptr,s,a,tg,sg,ln,t0,t1,sm); } \
-  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_##NAME##_pf64(const device half* X [[buffer(0)]], const device ErgoCoopDesc* d [[buffer(1)]], const device uint* g [[buffer(2)]], device float* s [[buffer(3)]], constant ErgoCoopMatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*32]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(32, 64)), t1(w + 64*32, dextents<int32_t, 2>(32, 64)); ergo_exl3_coop_impl<(H),(MCG),64u,64u,4u,false>(X,d,g,nullptr,s,a,tg,sg,ln,t0,t1,sm); } \
-  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_##NAME##_pf128(const device half* X [[buffer(0)]], const device ErgoCoopDesc* d [[buffer(1)]], const device uint* g [[buffer(2)]], device float* s [[buffer(3)]], constant ErgoCoopMatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*32]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(32, 64)), t1(w + 64*32, dextents<int32_t, 2>(32, 64)); ergo_exl3_coop_impl<(H),(MCG),128u,64u,4u,false>(X,d,g,nullptr,s,a,tg,sg,ln,t0,t1,sm); }
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_pf64(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoCoopMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(64, 64)), t1(w + 64*64, dextents<int32_t, 2>(64, 64)); ergo_exl3_coop_impl<(H),(MCG),64u,64u,4u,true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,t0,t1,w,sm); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_pf128(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoCoopMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(64, 64)), t1(w + 64*64, dextents<int32_t, 2>(64, 64)); ergo_exl3_coop_impl<(H),(MCG),128u,64u,4u,true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,t0,t1,w,sm); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_##NAME##_pf64(const device half* X [[buffer(0)]], const device ErgoCoopDesc* d [[buffer(1)]], const device uint* g [[buffer(2)]], device float* s [[buffer(3)]], constant ErgoCoopMatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(64, 64)), t1(w + 64*64, dextents<int32_t, 2>(64, 64)); ergo_exl3_coop_impl<(H),(MCG),64u,64u,4u,false>(X,d,g,nullptr,s,a,tg,sg,ln,t0,t1,w,sm); }
 
 ERGO_COOP_SET(mul1_4,   4u, false)
 ERGO_COOP_SET(mul1_5,   5u, false)

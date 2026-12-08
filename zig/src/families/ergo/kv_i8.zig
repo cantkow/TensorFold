@@ -113,10 +113,19 @@ pub const Pipelines = struct {
         enc.dispatchGroups(.{ .width = args.num_heads + args.num_kv_heads, .height = args.rows }, .{ .width = 32 });
     }
 
+    pub const WoRot = struct {
+        pipe: mtl.Pipeline,
+        su_buf: mtl.Buffer,
+        su_off: usize,
+        su_signs: u32,
+        dst: mtl.Buffer,
+    };
+
     pub fn encodeAttn(
         p: *const Pipelines,
         enc: mtl.ComputeEncoder,
         reduce_pipe: ?mtl.Pipeline,
+        wo_rot: ?WoRot,
         q_in: mtl.Buffer,
         kv: *const gpu.KvCache,
         global_idx: u32,
@@ -129,11 +138,11 @@ pub const Pipelines = struct {
         ti_off: usize,
         args: AttnArgs,
         is_prefill: bool,
-    ) void {
+    ) bool {
         const kv_off = @as(usize, global_idx) * kv.global_layer_stride;
         const sc_off = @as(usize, global_idx) * kv.global_sc_layer_stride;
         const use_prefill = is_prefill and p.attn_prefill_i8_m4 != null;
-        const use_split = !use_prefill and args.rows <= gpu.max_rows and (args.num_heads / args.num_kv_heads) <= 8 and reduce_pipe != null;
+        const use_split = !use_prefill and args.rows <= gpu.max_rows and (args.num_heads / args.num_kv_heads) <= 8 and (reduce_pipe != null or wo_rot != null);
         if (use_split) {
             enc.setPipeline(p.attn_split_i8);
             enc.setBuffer(q_in, 0, 0);
@@ -148,6 +157,16 @@ pub const Pipelines = struct {
             enc.setBuffer(kv.global_v_sc.?, sc_off, 9);
             enc.dispatchGroups(.{ .width = args.num_kv_heads, .height = (args.rows + 3) / 4, .depth = gpu.attn_splits }, .{ .width = 256 });
             enc.barrier();
+            if (wo_rot) |wr| {
+                enc.setPipeline(wr.pipe);
+                enc.setBuffer(attn_split_f32, 0, 0);
+                enc.setBuffer(wr.dst, 0, 1);
+                enc.setValue(args, 2);
+                enc.setBuffer(wr.su_buf, wr.su_off, 3);
+                enc.setValue(wr.su_signs, 4);
+                enc.dispatchGroups(.{ .width = args.num_heads, .height = args.rows }, .{ .width = 32 });
+                return true;
+            }
             enc.setPipeline(reduce_pipe.?);
             enc.setBuffer(attn_split_f32, 0, 0);
             enc.setBuffer(attn_out, 0, 1);
@@ -179,6 +198,7 @@ pub const Pipelines = struct {
             enc.setBuffer(kv.global_v_sc.?, sc_off, 9);
             enc.dispatchGroups(.{ .width = args.num_heads, .height = args.rows }, .{ .width = 128 });
         }
+        return false;
     }
 
     pub fn encodeCompact(
