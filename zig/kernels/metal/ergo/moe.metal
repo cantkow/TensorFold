@@ -172,6 +172,12 @@ kernel void ergo_expert_rmsnorm_combine_f32(const device float* expert_out [[buf
     }
     if (a.pack_i16 == 0u) {
       dst[i] = acc;
+    } else if (a.pack_i16 == 2u) {
+      device uchar* rd8 = dst_buf + ulong(row) * (ulong(sb) + ulong(H));
+      const float am = simd_max(max(max(abs(acc.x), abs(acc.y)), max(abs(acc.z), abs(acc.w))));
+      const float iv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+      if (lane == 0u) reinterpret_cast<device float*>(rd8)[b] = am * (1.0f / 127.0f);
+      reinterpret_cast<device char4*>(rd8 + sb)[i] = char4(clamp(rint(acc * iv), -127.0f, 127.0f));
     } else {
       const float am = simd_max(max(max(abs(acc.x), abs(acc.y)), max(abs(acc.z), abs(acc.w))));
       const float iv = (am > 0.0f) ? (32767.0f / am) : 0.0f;
@@ -350,6 +356,23 @@ kernel void ergo_exl3_combine(const device float* dn_sums [[buffer(0)]], const d
     device float* df = reinterpret_cast<device float*>(dst_buf) + ulong(row) * H;
     if (has0) for (uint j = 0u; j < 4u; ++j) df[b0 * 128u + lane + 32u * j] = acc0[j];
     if (has1) for (uint j = 0u; j < 4u; ++j) df[b1 * 128u + lane + 32u * j] = acc1[j];
+  } else if (a.pack_i16 == 2u) {
+    const uint sb = (((H >> 7) * 4u + 15u) & ~15u);
+    device uchar* rd = dst_buf + ulong(row) * (ulong(sb) + ulong(H));
+    device float* scales = reinterpret_cast<device float*>(rd);
+    device char* quants = reinterpret_cast<device char*>(rd + sb);
+    if (has0) {
+      const float am = simd_max(max(max(abs(acc0[0]), abs(acc0[1])), max(abs(acc0[2]), abs(acc0[3]))));
+      const float iv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+      if (lane == 0u) scales[b0] = am * (1.0f / 127.0f);
+      for (uint j = 0u; j < 4u; ++j) quants[b0 * 128u + lane + 32u * j] = char(clamp(rint(acc0[j] * iv), -127.0f, 127.0f));
+    }
+    if (has1) {
+      const float am = simd_max(max(max(abs(acc1[0]), abs(acc1[1])), max(abs(acc1[2]), abs(acc1[3]))));
+      const float iv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+      if (lane == 0u) scales[b1] = am * (1.0f / 127.0f);
+      for (uint j = 0u; j < 4u; ++j) quants[b1 * 128u + lane + 32u * j] = char(clamp(rint(acc1[j] * iv), -127.0f, 127.0f));
+    }
   } else {
     const uint sb = (((H >> 7) * 4u + 15u) & ~15u);
     device uchar* rd = dst_buf + ulong(row) * (ulong(sb) + ulong(H) * 2ul);

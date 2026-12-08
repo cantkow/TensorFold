@@ -6,7 +6,7 @@ const snap = @import("snap.zig");
 const Engine = eng.Engine;
 const R = gpu.max_rows;
 
-pub const Kind = enum(u32) { begin = 1, chunk, window, keep, draft, release, save, restore, drop };
+pub const Kind = enum(u32) { begin = 1, chunk, window, keep, draft, release, save, restore, drop, begin_more };
 
 fn send(e: *Engine, kind: Kind) !void {
     if (e.pair) |p| try p.send(@backingInt(kind), e.words.items);
@@ -18,10 +18,21 @@ fn put(e: *Engine, w: []const u32) !void {
 
 pub fn begin(e: *Engine, i: u32, prompt: []const u32) !void {
     if (e.pair != null) {
+        const cap: usize = 262000;
+        const first = @min(prompt.len, cap);
         e.words.clearRetainingCapacity();
         try put(e, &.{i});
-        try put(e, prompt);
+        try put(e, prompt[0..first]);
         try send(e, .begin);
+        var at: usize = first;
+        while (at < prompt.len) {
+            const n = @min(prompt.len - at, cap);
+            e.words.clearRetainingCapacity();
+            try put(e, &.{i});
+            try put(e, prompt[at .. at + n]);
+            try send(e, .begin_more);
+            at += n;
+        }
     }
     try e.begin(i, prompt);
 }
@@ -147,6 +158,11 @@ pub fn follow(e: *Engine, io: std.Io) !void {
         const kind = std.enums.fromInt(Kind, k) orelse return error.CommandOutOfStep;
         const res: anyerror!void = switch (kind) {
             .begin => e.begin(try r.one(), r.w[1..]),
+            .begin_more => blk: {
+                const slot = try r.one();
+                if (slot >= e.slots.len) break :blk error.BadSlot;
+                break :blk e.slots[slot].prompt.appendSlice(e.gpa, r.w[1..]);
+            },
             .chunk => blk: {
                 const slot = try r.one();
                 const at = try r.one();

@@ -243,3 +243,117 @@ void ergo_q4_gemm_m4(device bfloat* x [[buffer(0)]], const device uint4* w [[buf
   }
 }
 #endif
+
+struct ErgoPackI8Args { uint rows, hidden, rank, pad1; };
+struct ErgoResI8Args { uint rows, hidden, has_shared, has_next_norm, rank, x_seq; float eps, pad; };
+
+inline uint ergo_i8_sb(uint H) { return (((H >> 7) * 4u + 15u) & ~15u); }
+inline float ergo_i8_tg_sum32(float v, threadgroup float* sh, ushort sg, ushort lane) {
+  v = simd_sum(v);
+  if (lane == 0u) sh[sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) { float tot = simd_sum(sh[lane]); if (lane == 0u) sh[0] = tot; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float res = sh[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return res;
+}
+inline float2 ergo_i8_sph2(float s) {
+  float sig = (s >= 0.0f) ? (1.0f / (1.0f + exp(-s))) : (exp(s) / (1.0f + exp(s)));
+  if (s < 1.0f) return float2(sig, sqrt(max(1.0f - sig * sig, 0.0f)));
+  float es = exp(-s);
+  return float2(sig, sig * sqrt(fma(2.0f, es, es * es)));
+}
+
+// Block-128 scaled INT8 RDMA packer for prefill (7-bit mantissa matches BF16, 1.97x less TB5 traffic).
+kernel void ergo_pack_i8(const device float* src [[buffer(0)]], device uchar* dst [[buffer(1)]],
+                         constant ErgoPackI8Args& a [[buffer(2)]], uint2 gid [[threadgroup_position_in_grid]],
+                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  const uint row = gid.y;
+  if (row >= a.rows) return;
+  const uint H = a.hidden, blocks = H >> 7, sb = ergo_i8_sb(H);
+  device uchar* row_dst = dst + ulong(row) * (ulong(sb) + ulong(H));
+  device float* scales = reinterpret_cast<device float*>(row_dst);
+  device char4* quants = reinterpret_cast<device char4*>(row_dst + sb);
+  const device float4* src4 = reinterpret_cast<const device float4*>(src + ulong(row) * H);
+  for (uint b = uint(sg); b < blocks; b += 32u) {
+    const uint i = b * 32u + uint(lane);
+    const float4 v = src4[i];
+    const float amax = simd_max(max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0u) scales[b] = amax * (1.0f / 127.0f);
+    quants[i] = char4(clamp(rint(v * inv), -127.0f, 127.0f));
+  }
+}
+
+// Fused 2-Mac 1024-thread Block-128 INT8 atomic peer read + optional shared RMSNorm + spherical residual + next norm.
+kernel void ergo_pair_residual_norm_i8(const device uchar* mine [[buffer(0)]], device atomic_uint* peer [[buffer(1)]],
+                                       const device float* shared_scale [[buffer(2)]], const device float* post_w [[buffer(3)]],
+                                       const device float* res_scale [[buffer(4)]], const device float* next_w [[buffer(5)]],
+                                       device float* residual [[buffer(6)]], device bfloat* next_in [[buffer(7)]],
+                                       constant ErgoResI8Args& a [[buffer(8)]],
+                                       uint2 gid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  const uint row = gid.y;
+  if (row >= a.rows) return;
+  const uint H = a.hidden, h4 = H >> 2, blocks = H >> 7, sb = ergo_i8_sb(H);
+  const ulong rb = ulong(sb) + ulong(H), row_off = ulong(row) * rb, sh_off = ulong(a.rows) * rb;
+  const ulong off4 = (ulong(row) * H) >> 2;
+  threadgroup float sh[32];
+  const device float4 *ss4 = (const device float4*)shared_scale, *pw4 = (const device float4*)post_w;
+  const device float4 *rs4 = (const device float4*)res_scale, *nw4 = (const device float4*)next_w;
+  device float4* res4 = (device float4*)residual;
+  device bfloat4* out4 = (device bfloat4*)next_in;
+  float4 bv[2], sv[2];
+  float sq_s = 0.0f;
+  for (uint j = 0u; j < 2u; ++j) {
+    const uint b = uint(sg) + j * 32u, i = tid + j * 1024u;
+    if (b < blocks) {
+      const float msc = ((const device float*)(mine + row_off))[b];
+      const float psc = simd_broadcast_first(as_type<float>(atomic_load_explicit(&peer[(row_off >> 2) + b], memory_order_relaxed)));
+      const float4 mv = float4(((const device char4*)(mine + row_off + sb))[i]) * msc;
+      const char4 pc = as_type<char4>(atomic_load_explicit(&peer[((row_off + sb) >> 2) + ulong(i)], memory_order_relaxed));
+      const float4 pv = float4(pc) * psc;
+      bv[j] = float4(bfloat4(a.rank == 0u ? (mv + pv) : (pv + mv)));
+      if (a.has_shared != 0u) {
+        const ulong sr = row_off + sh_off;
+        const float smsc = ((const device float*)(mine + sr))[b];
+        const float spsc = simd_broadcast_first(as_type<float>(atomic_load_explicit(&peer[(sr >> 2) + b], memory_order_relaxed)));
+        const float4 smv = float4(((const device char4*)(mine + sr + sb))[i]) * smsc;
+        const char4 spc = as_type<char4>(atomic_load_explicit(&peer[((sr + sb) >> 2) + ulong(i)], memory_order_relaxed));
+        const float4 spv = float4(spc) * spsc;
+        sv[j] = float4(bfloat4(a.rank == 0u ? (smv + spv) : (spv + smv)));
+        sq_s = ergo_q4_fma4(sv[j], sv[j], sq_s);
+      }
+    }
+  }
+  float inv_s = (a.has_shared != 0u) ? rsqrt(ergo_i8_tg_sum32(sq_s, sh, sg, lane) / float(H) + a.eps) : 0.0f;
+  float sq_b = 0.0f;
+  for (uint j = 0u; j < 2u; ++j) {
+    uint i = tid + j * 1024u;
+    if (i < h4) {
+      if (a.has_shared != 0u) bv[j] = float4(bfloat4(bv[j] + float4(bfloat4(sv[j] * inv_s * ss4[i]))));
+      sq_b = ergo_q4_fma4(bv[j], bv[j], sq_b);
+    }
+  }
+  float inv_b = rsqrt(ergo_i8_tg_sum32(sq_b, sh, sg, lane) / float(H) + a.eps);
+  float4 rn[2];
+  float sq_r = 0.0f;
+  for (uint j = 0u; j < 2u; ++j) {
+    uint i = tid + j * 1024u;
+    if (i < h4) {
+      float4 s = rs4[i];
+      float2 c0 = ergo_i8_sph2(s.x), c1 = ergo_i8_sph2(s.y), c2 = ergo_i8_sph2(s.z), c3 = ergo_i8_sph2(s.w);
+      rn[j] = fma(float4(c0.x, c1.x, c2.x, c3.x), bv[j] * inv_b * pw4[i], float4(c0.y, c1.y, c2.y, c3.y) * res4[off4 + i]);
+      res4[off4 + i] = rn[j];
+      sq_r = ergo_q4_fma4(rn[j], rn[j], sq_r);
+    }
+  }
+  if (a.has_next_norm != 0u) {
+    float inv_r = rsqrt(ergo_i8_tg_sum32(sq_r, sh, sg, lane) / float(H) + a.eps);
+    for (uint j = 0u; j < 2u; ++j) {
+      uint i = tid + j * 1024u;
+      if (i < h4) out4[off4 + i] = bfloat4(rn[j] * inv_r * nw4[i]);
+    }
+  }
+}

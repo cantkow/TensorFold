@@ -82,6 +82,7 @@ pub fn encode(
         .scale = attn_scale,
     };
     const use_prefill_attn = is_prefill and K.flash_attn_prefill_m4 != null;
+    const use_global_m4 = use_prefill_attn and !l.is_local and K.flash_attn_global_m4 != null and @as(u64, kv.context) * @as(u64, kvh) * @as(u64, hd) <= std.math.maxInt(i32);
     const use_split_attn = !use_prefill_attn and !l.is_local and rows <= gpu.max_rows and (qh / kvh) <= 8 and K.flash_attn_split != null and K.flash_attn_reduce != null;
     if (use_split_attn) {
         enc.setPipeline(K.flash_attn_split.?);
@@ -101,7 +102,7 @@ pub fn encode(
         enc.setValue(attn_args, 2);
         enc.dispatchGroups(.{ .width = qh, .height = rows }, .{ .width = 32 });
     } else {
-        enc.setPipeline(if (use_prefill_attn) K.flash_attn_prefill_m4.? else K.flash_attn);
+        enc.setPipeline(if (use_global_m4) K.flash_attn_global_m4.? else if (use_prefill_attn) K.flash_attn_prefill_m4.? else K.flash_attn);
         enc.setBuffer(s.q_bf16, 0, 0);
         enc.setBuffer(k_buf, kv_off, 1);
         enc.setBuffer(v_buf, kv_off, 2);
@@ -114,14 +115,15 @@ pub fn encode(
     }
     enc.barrier();
 
-    // 2. Output projection wo -> s.delta_f32 (+ INT16 pack on 2-Mac) + Spherical Residual Boundary 1 -> ffn_norm
-    const row_bytes = kn.packedRowBytes(H);
+    // 2. Output projection wo -> s.delta_f32 (+ INT8/INT16 pack on 2-Mac) + Spherical Residual Boundary 1 -> ffn_norm
+    const use_i8 = is_prefill;
+    const row_bytes = if (use_i8) kn.packedRowBytesI8(H) else kn.packedRowBytes(H);
     K.denseLinearMode(enc, s.attn_out_bf16, 0, l.wo, s.delta_f32, 0, rows, qh * hd, H, true, is_prefill);
     enc.barrier();
 
     if (pair) |p| {
         const dst = p.part();
-        K.packI16(enc, s.delta_f32, 0, dst.buf, dst.off, rows, H);
+        K.packMode(enc, s.delta_f32, 0, dst.buf, dst.off, rows, H, use_i8);
         enc.end();
         const ex = p.asyncExchange(queue, cb_ptr, @as(usize, rows) * row_bytes);
         enc = cb_ptr.compute(if (l.is_moe) .concurrent else .serial);
@@ -143,6 +145,7 @@ pub fn encode(
             false,
             true,
             c.rms_norm_eps,
+            use_i8,
         );
     } else {
         encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_scale_off, l.norms_buf, l.ffn_norm_off, s.res_f32, s.normed_bf16, rows, H, false, true, c.rms_norm_eps);
@@ -167,11 +170,11 @@ pub fn encode(
 
         if (pair) |p| {
             const dst = p.part();
-            K.packI16(enc, s.delta_f32, 0, dst.buf, dst.off, rows, H);
+            K.packMode(enc, s.delta_f32, 0, dst.buf, dst.off, rows, H, use_i8);
             enc.end();
             const ex = p.asyncExchange(queue, cb_ptr, @as(usize, rows) * row_bytes);
             enc = cb_ptr.compute(.serial);
-            K.residualPair(enc, ex, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, false, has_next_norm, c.rms_norm_eps);
+            K.residualPair(enc, ex, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, false, has_next_norm, c.rms_norm_eps, use_i8);
         } else {
             encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, false, has_next_norm, c.rms_norm_eps);
         }
@@ -207,7 +210,7 @@ pub fn encode(
     const inter: u32 = c.moe_intermediate_size;
     const moe_dst_buf = if (pair) |p| p.part().buf else s.delta_f32;
     const moe_dst_off = if (pair) |p| p.part().off else 0;
-    const pack_i16: u32 = @intFromBool(pair != null);
+    const pack_i16: u32 = if (pair == null) 0 else if (use_i8) 2 else 1;
     switch (l.routed) {
         .exl3 => |*xm| {
             xm.useResources(enc);
@@ -222,7 +225,7 @@ pub fn encode(
             enc.setBuffer(moe_dst_buf, moe_dst_off, 5);
             enc.setValue(kn.CombineArgs{ .rows = rows, .hidden = H, .top_k = c.num_experts_per_tok, .e_lo = ep.lo, .e_hi = ep.hi, .pack_i16 = pack_i16, .eps = c.rms_norm_eps }, 6);
             enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 1024 });
-            if (pair) |p| K.packI16(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H);
+            if (pair) |p| K.packMode(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H, use_i8);
             enc.barrier();
         },
         .mxfp4 => |*mm| {
@@ -263,18 +266,18 @@ pub fn encode(
             enc.setBuffer(moe_dst_buf, moe_dst_off, 4);
             enc.setValue(kn.CombineArgs{ .rows = rows, .hidden = H, .top_k = c.num_experts_per_tok, .e_lo = ep.lo, .e_hi = ep.hi, .pack_i16 = pack_i16, .eps = c.rms_norm_eps }, 5);
             enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 1024 });
-            if (pair) |p| K.packI16(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H);
+            if (pair) |p| K.packMode(enc, s.shared_f32, 0, p.part().buf, p.part().off + @as(usize, rows) * row_bytes, rows, H, use_i8);
             enc.barrier();
         },
         .none => return error.MissingRoutedWeights,
     }
 
-    // 3d. Batched RDMA exchange of [routed_i16, shared_i16] + Spherical Residual Boundary 2
+    // 3d. Batched RDMA exchange of [routed, shared] + Spherical Residual Boundary 2
     if (pair) |p| {
         enc.end();
         const ex = p.asyncExchange(queue, cb_ptr, 2 * @as(usize, rows) * row_bytes);
         enc = cb_ptr.compute(.serial);
-        K.residualPair(enc, ex, l.norms_buf, l.shared_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, true, has_next_norm, c.rms_norm_eps);
+        K.residualPair(enc, ex, l.norms_buf, l.shared_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, true, has_next_norm, c.rms_norm_eps, use_i8);
     } else {
         encodeResidualSingle(enc, K, s.delta_f32, s.shared_f32, l.norms_buf, l.shared_norm_off, l.norms_buf, l.post_ffn_norm_off, l.norms_buf, l.post_ffn_scale_off, next_norm_buf, next_norm_off, s.res_f32, s.normed_bf16, rows, H, true, has_next_norm, c.rms_norm_eps);
     }

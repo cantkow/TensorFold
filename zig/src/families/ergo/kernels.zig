@@ -86,6 +86,10 @@ pub fn packedRowBytes(hidden: u32) usize {
     const scale_bytes: usize = ((@as(usize, hidden >> 7) * 4) + 15) & ~@as(usize, 15);
     return scale_bytes + @as(usize, hidden) * 2;
 }
+pub fn packedRowBytesI8(hidden: u32) usize {
+    const scale_bytes: usize = ((@as(usize, hidden >> 7) * 4) + 15) & ~@as(usize, 15);
+    return scale_bytes + @as(usize, hidden);
+}
 pub const Exl3GroupArgs = extern struct { pairs: u32, local_count: u32, up_n: u32, dn_n: u32 };
 pub const Exl3FuseArgs = extern struct { pairs: u32, local_count: u32, inter: u32, pad: u32 = 0 };
 pub const Exl3MatArgs = extern struct { k: u32, n: u32, pad0: u32 = 0, pad1: u32 = 0 };
@@ -108,6 +112,7 @@ pub const Kernels = struct {
     flash_attn_split: ?mtl.Pipeline,
     flash_attn_reduce: ?mtl.Pipeline,
     flash_attn_prefill_m4: ?mtl.Pipeline,
+    flash_attn_global_m4: ?mtl.Pipeline,
     bf16_linear: mtl.Pipeline,
     bf16_linear_1c_tg: ?mtl.Pipeline,
     bf16_linear_2c: ?mtl.Pipeline,
@@ -117,7 +122,9 @@ pub const Kernels = struct {
     bf16_gemm_m4: ?mtl.Pipeline,
     residual_single: mtl.Pipeline,
     residual_pair: mtl.Pipeline,
+    residual_pair_i8: mtl.Pipeline,
     pack_i16: mtl.Pipeline,
+    pack_i8: mtl.Pipeline,
     f32_to_bf16: mtl.Pipeline,
     argmax_single: mtl.Pipeline,
     pair_argmax: mtl.Pipeline,
@@ -170,6 +177,8 @@ pub const Kernels = struct {
         errdefer if (flash_attn_reduce) |p| p.deinit();
         const flash_attn_prefill_m4 = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_prefill_m4", false) catch null else null;
         errdefer if (flash_attn_prefill_m4) |p| p.deinit();
+        const flash_attn_global_m4 = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_global_m4", false) catch null else null;
+        errdefer if (flash_attn_global_m4) |p| p.deinit();
         const bf16_linear = try mtl.Pipeline.init(device, core_lib, "ergo_bf16_linear", false);
         errdefer bf16_linear.deinit();
         const bf16_linear_1c_tg = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_bf16_linear_1c_tg", false) catch null else null;
@@ -231,6 +240,10 @@ pub const Kernels = struct {
         errdefer q4_gemm.deinit();
         const q4_gemm_m4 = mtl.Pipeline.init(device, q4_lib, "ergo_q4_gemm_m4", false) catch null;
         errdefer if (q4_gemm_m4) |p| p.deinit();
+        const pack_i8 = try mtl.Pipeline.init(device, q4_lib, "ergo_pack_i8", false);
+        errdefer pack_i8.deinit();
+        const residual_pair_i8 = try mtl.Pipeline.init(device, q4_lib, "ergo_pair_residual_norm_i8", false);
+        errdefer residual_pair_i8.deinit();
         const gpu_hold = try mtl.Pipeline.init(device, fast_lib, "ergo_gpu_hold", false);
         errdefer gpu_hold.deinit();
         const exl3_fast: [fast_names.len]Exl3FastSet = @splat(.{});
@@ -247,6 +260,7 @@ pub const Kernels = struct {
             .flash_attn_split = flash_attn_split,
             .flash_attn_reduce = flash_attn_reduce,
             .flash_attn_prefill_m4 = flash_attn_prefill_m4,
+            .flash_attn_global_m4 = flash_attn_global_m4,
             .bf16_linear = bf16_linear,
             .bf16_linear_1c_tg = bf16_linear_1c_tg,
             .bf16_linear_2c = bf16_linear_2c,
@@ -256,7 +270,9 @@ pub const Kernels = struct {
             .bf16_gemm_m4 = bf16_gemm_m4,
             .residual_single = residual_single,
             .residual_pair = residual_pair,
+            .residual_pair_i8 = residual_pair_i8,
             .pack_i16 = pack_i16,
+            .pack_i8 = pack_i8,
             .f32_to_bf16 = f32_to_bf16,
             .argmax_single = argmax_single,
             .pair_argmax = pair_argmax,
@@ -286,46 +302,23 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(k: *Kernels) void {
-        k.embed_norm.deinit();
-        k.qk_norm_rope.deinit();
-        k.flash_attn.deinit();
-        if (k.flash_attn_split) |p| p.deinit();
-        if (k.flash_attn_reduce) |p| p.deinit();
-        if (k.flash_attn_prefill_m4) |p| p.deinit();
-        k.bf16_linear.deinit();
-        if (k.bf16_linear_1c_tg) |p| p.deinit();
-        if (k.bf16_linear_2c) |p| p.deinit();
-        if (k.bf16_linear_hi) |p| p.deinit();
-        if (k.bf16_small_m4) |p| p.deinit();
-        k.bf16_gemm.deinit();
-        if (k.bf16_gemm_m4) |p| p.deinit();
-        k.residual_single.deinit();
-        k.residual_pair.deinit();
-        k.pack_i16.deinit();
-        k.f32_to_bf16.deinit();
-        k.argmax_single.deinit();
-        k.pair_argmax.deinit();
-        k.pair_pick.deinit();
-        k.router.deinit();
-        k.relu2.deinit();
-        k.mxfp4_routed.deinit();
-        k.combine.deinit();
-        k.exl3_combine.deinit();
-        k.exl3_group.deinit();
-        k.exl3_up_relu2_down_rot.deinit();
-        k.exl3_mul1_grouped.deinit();
+        for ([_]mtl.Pipeline{
+            k.embed_norm,             k.qk_norm_rope,      k.flash_attn,    k.bf16_linear,
+            k.bf16_gemm,              k.residual_single,   k.residual_pair, k.residual_pair_i8,
+            k.pack_i16,               k.pack_i8,           k.f32_to_bf16,   k.argmax_single,
+            k.pair_argmax,            k.pair_pick,         k.router,        k.relu2,
+            k.mxfp4_routed,           k.combine,           k.exl3_combine,  k.exl3_group,
+            k.exl3_up_relu2_down_rot, k.exl3_mul1_grouped, k.q8_linear_2c,  k.q8_linear_hi,
+            k.q8_gemm,                k.q4_linear_2c,      k.q4_linear_hi,  k.q4_gemm,
+            k.gpu_hold,               k.kv_compact,
+        }) |p| p.deinit();
+        for ([_]?mtl.Pipeline{
+            k.flash_attn_split,  k.flash_attn_reduce, k.flash_attn_prefill_m4, k.flash_attn_global_m4,
+            k.bf16_linear_1c_tg, k.bf16_linear_2c,    k.bf16_linear_hi,        k.bf16_small_m4,
+            k.bf16_gemm_m4,      k.q8_gemm_m4,        k.q4_gemm_m4,
+        }) |opt| if (opt) |p| p.deinit();
         for (&k.exl3_fast) |*s| s.deinit();
         if (k.fast_lib) |lib| lib.deinit();
-        k.q8_linear_2c.deinit();
-        k.q8_linear_hi.deinit();
-        k.q8_gemm.deinit();
-        if (k.q8_gemm_m4) |p| p.deinit();
-        k.q4_linear_2c.deinit();
-        k.q4_linear_hi.deinit();
-        k.q4_gemm.deinit();
-        if (k.q4_gemm_m4) |p| p.deinit();
-        k.gpu_hold.deinit();
-        k.kv_compact.deinit();
         k.exl3_pipes.deinit();
     }
 
@@ -432,7 +425,11 @@ pub const Kernels = struct {
     }
 
     pub fn packI16(k: *const Kernels, e: mtl.ComputeEncoder, src: mtl.Buffer, src_off: usize, dst: mtl.Buffer, dst_off: usize, rows: u32, hidden: u32) void {
-        e.setPipeline(k.pack_i16);
+        k.packMode(e, src, src_off, dst, dst_off, rows, hidden, false);
+    }
+
+    pub fn packMode(k: *const Kernels, e: mtl.ComputeEncoder, src: mtl.Buffer, src_off: usize, dst: mtl.Buffer, dst_off: usize, rows: u32, hidden: u32, use_i8: bool) void {
+        e.setPipeline(if (use_i8) k.pack_i8 else k.pack_i16);
         e.setBuffer(src, src_off, 0);
         e.setBuffer(dst, dst_off, 1);
         e.setValue(PackI16Args{ .rows = rows, .hidden = hidden }, 2);
@@ -569,8 +566,9 @@ pub const Kernels = struct {
         has_shared: bool,
         has_next: bool,
         eps: f32,
+        use_i8: bool,
     ) void {
-        e.setPipeline(k.residual_pair);
+        e.setPipeline(if (use_i8) k.residual_pair_i8 else k.residual_pair);
         e.setBuffer(ex.wbuf, ex.send_off, 0);
         e.setBuffer(ex.wbuf, ex.recv_off, 1);
         e.setBuffer(shared_scale, shared_scale_off, 2);

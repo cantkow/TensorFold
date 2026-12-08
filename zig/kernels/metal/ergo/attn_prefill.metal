@@ -1,6 +1,7 @@
 // Metal 4 NA tiled FlashAttention-2 prefill + 0-ULP GQA-8 FlashDecoding split-K for global decode.
 #include <metal_stdlib>
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
+#include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #endif
 using namespace metal;
@@ -140,6 +141,114 @@ void ergo_flash_attn_prefill_m4(const device bfloat* q_in [[buffer(0)]], const d
   for (ushort e = 0; e < C_OUT; ++e) {
     uint gr = uint(orow[e]);
     if (gr < nr) out[(ulong(r0 + gr) * a.num_heads + head) * D + uint(ocol[e])] = bfloat(o_acc[e] * inv_tg[gr]);
+  }
+}
+
+// Direct-device K/V Metal 4 NAX FlashAttention-2 (Br=32, Bc=64, 16 KB TG mem, exp2) for global prefill (ring_size==0).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void ergo_flash_attn_global_m4(const device bfloat* q_in [[buffer(0)]], device bfloat* k_cache [[buffer(1)]],
+                               device bfloat* v_cache [[buffer(2)]], const device uint* seq_lens [[buffer(3)]],
+                               const device uint* slots [[buffer(4)]], device bfloat* out [[buffer(5)]],
+                               constant ErgoPrefillAttnArgs& a [[buffer(6)]], uint2 gid [[threadgroup_position_in_grid]],
+                               ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  using namespace mpp::tensor_ops;
+  constexpr uint D = 128u, Br = 32u, Bc = 64u;
+  const uint head = gid.x, r0 = gid.y * Br;
+  if (head >= a.num_heads || r0 >= a.rows) return;
+  const uint nr = min(Br, a.rows - r0), kv_head = head / (a.num_heads / a.num_kv_heads);
+  const uint slot = slots[r0], seq0 = seq_lens[r0], seq_max = seq0 + nr - 1u, full_hi = seq0 & ~(Bc - 1u);
+  const ulong slot_base = ulong(slot) * a.kv_slot_stride, kv_stride = ulong(a.num_kv_heads) * D, kh_off = ulong(kv_head) * D;
+  const uint tid = uint(sg) * 32u + uint(lane), sg_r = uint(sg) * 8u;
+  const float q_scale = a.scale * 1.4426950408889634f;
+  threadgroup bfloat q_smem[Br][D];
+  threadgroup float sp_smem[Br][Bc];
+  threadgroup bfloat* p_smem = reinterpret_cast<threadgroup bfloat*>(&sp_smem[0][0]);
+  threadgroup float* al_tg = reinterpret_cast<threadgroup float*>(p_smem + Br * Bc);
+  for (uint i = tid; i < Br * 32u; i += 128u) {
+    uint r = i >> 5, c4 = i & 31u;
+    bfloat4 qv = (r < nr)
+        ? bfloat4(float4(((const device bfloat4*)(q_in + (ulong(r0 + r) * a.num_heads + head) * D))[c4]) * q_scale)
+        : bfloat4(bfloat(0.0f));
+    *(threadgroup bfloat4*)(&q_smem[r][c4 * 4u]) = qv;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device bfloat* k_base = k_cache + slot_base * kv_stride + kh_off;
+  device bfloat* v_base = v_cache + slot_base * kv_stride + kh_off;
+  auto Kdev = tensor<device bfloat, dextents<int, 2>, tensor_inline>(k_base, dextents<int, 2>(int(kv_stride), int(seq_max)));
+  auto Vdev = tensor<device bfloat, dextents<int, 2>, tensor_inline>(v_base, dextents<int, 2>(int(kv_stride), int(seq_max)));
+  constexpr auto qk_desc = matmul2d_descriptor(32, 64, 128, false, true, false);
+  matmul2d<qk_desc, execution_simdgroups<4>> qk_op;
+  constexpr auto pv_desc = matmul2d_descriptor(32, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<pv_desc, execution_simdgroups<4>> pv_op;
+  auto tQ = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(&q_smem[0][0], dextents<int, 2>(128, 32));
+  auto tS = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(&sp_smem[0][0], dextents<int, 2>(64, 32));
+  auto tP = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(p_smem, dextents<int, 2>(64, 32));
+  auto sV0 = Vdev.slice(0, 0);
+  auto o_acc = pv_op.template get_destination_cooperative_tensor<decltype(tP), decltype(sV0), float>();
+  constexpr ushort C_OUT = (Br * D) / 128u;
+  short orow[C_OUT], ocol[C_OUT];
+  #pragma clang loop unroll(full)
+  for (ushort e = 0; e < C_OUT; ++e) { auto idx = o_acc.get_multidimensional_index(e); ocol[e] = short(idx[0]); orow[e] = short(idx[1]); o_acc[e] = 0.0f; }
+  float m_val[8], l_val[8];
+  for (uint r = 0u; r < 8u; ++r) { m_val[r] = -INFINITY; l_val[r] = 0.0f; }
+  for (uint t0 = 0u; t0 < seq_max; t0 += Bc) {
+    const uint bc_n = min(Bc, seq_max - t0);
+    const bool interior = (t0 + Bc <= full_hi);
+    auto sK = Kdev.slice(0, int(t0));
+    qk_op.run(tQ, sK, tS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bfloat p0[8], p1[8];
+    float al_reg[8];
+    const uint kv0 = t0 + uint(lane), kv1 = kv0 + 32u;
+    if (interior) {
+      #pragma clang loop unroll(full)
+      for (uint r = 0u; r < 8u; ++r) {
+        const uint gr = sg_r + r;
+        const float s0 = sp_smem[gr][lane], s1 = sp_smem[gr][lane + 32u];
+        const float nm = max(m_val[r], simd_max(max(s0, s1)));
+        const float al = (m_val[r] == -INFINITY) ? 0.0f : exp2(m_val[r] - nm);
+        const float e0 = exp2(s0 - nm), e1 = exp2(s1 - nm);
+        l_val[r] = fma(l_val[r], al, simd_sum(e0 + e1)); m_val[r] = nm;
+        p0[r] = bfloat(e0); p1[r] = bfloat(e1); al_reg[r] = al;
+      }
+    } else {
+      for (uint r = 0u; r < 8u; ++r) {
+        const uint gr = sg_r + r;
+        float al = 1.0f;
+        if (gr < nr) {
+          const uint q_seq = seq0 + gr;
+          const bool v0 = (uint(lane) < bc_n) && (kv0 < q_seq), v1 = (uint(lane) + 32u < bc_n) && (kv1 < q_seq);
+          const float s0 = v0 ? sp_smem[gr][lane] : -INFINITY, s1 = v1 ? sp_smem[gr][lane + 32u] : -INFINITY;
+          const float rm = simd_max(max(s0, s1));
+          if (rm != -INFINITY) {
+            const float nm = max(m_val[r], rm);
+            al = (m_val[r] == -INFINITY) ? 0.0f : exp2(m_val[r] - nm);
+            const float e0 = v0 ? exp2(s0 - nm) : 0.0f, e1 = v1 ? exp2(s1 - nm) : 0.0f;
+            l_val[r] = fma(l_val[r], al, simd_sum(e0 + e1)); m_val[r] = nm;
+            p0[r] = bfloat(e0); p1[r] = bfloat(e1);
+          } else { p0[r] = bfloat(0.0f); p1[r] = bfloat(0.0f); }
+        } else { p0[r] = bfloat(0.0f); p1[r] = bfloat(0.0f); }
+        al_reg[r] = al;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0u; r < 8u; ++r) {
+      p_smem[(sg_r + r) * Bc + lane] = p0[r]; p_smem[(sg_r + r) * Bc + lane + 32u] = p1[r];
+      if (lane == 0u) al_tg[sg_r + r] = al_reg[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (ushort e = 0; e < C_OUT; ++e) o_acc[e] *= al_tg[orow[e]];
+    auto sV = Vdev.slice(0, int(t0));
+    pv_op.run(tP, sV, o_acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (uint r = 0u; r < 8u; ++r) if (lane == 0u) al_tg[sg_r + r] = (l_val[r] > 0.0f) ? (1.0f / l_val[r]) : 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma clang loop unroll(full)
+  for (ushort e = 0; e < C_OUT; ++e) {
+    uint gr = uint(orow[e]);
+    if (gr < nr) out[(ulong(r0 + gr) * a.num_heads + head) * D + uint(ocol[e])] = bfloat(o_acc[e] * al_tg[gr]);
   }
 }
 
