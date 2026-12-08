@@ -169,10 +169,10 @@ fn runBench(a: std.mem.Allocator, io: std.Io, dir: []const u8, tok_path: []const
     const prefill_window: usize = blk: {
         if (std.c.getenv("TF_QWEN4_PREFILL_ROWS")) |raw| {
             if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
-                if (v >= 1 and v <= 1024) break :blk v;
+                if (v >= 1 and v <= 2048) break :blk v;
             } else |_| {}
         }
-        break :blk 1024;
+        break :blk 2048;
     };
     const s = try Session.initOpts(a, io, dir, @max(tokens.len + steps + 16, 64), window, prefill_window, 1);
     defer s.deinit(a);

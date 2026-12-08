@@ -6,11 +6,11 @@ pub const Plan = struct {
     start: usize,
     first_pool: usize,
     pool_count: usize,
-    positions: [1024]i32 = undefined,
-    complete: [1024]i32 = undefined,
-    ends: [1024]i32 = undefined,
-    keys: [1024]i32 = undefined,
-    sparse: [1024]i32 = undefined,
+    positions: [2048]i32 = undefined,
+    complete: [2048]i32 = undefined,
+    ends: [2048]i32 = undefined,
+    keys: [2048]i32 = undefined,
+    sparse: [2048]i32 = undefined,
     pub fn init(g: qsa.Geometry, p: qsa.Call) !Plan {
         _ = try qsa.sizes(g, p);
         var out: Plan = .{ .rows = p.rows, .start = p.start, .first_pool = p.start / g.ratio, .pool_count = (p.start + p.rows) / g.ratio - p.start / g.ratio };

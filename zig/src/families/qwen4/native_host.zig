@@ -137,7 +137,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 }
                 const pinned: u64 = if (mode == .host) if (@hasDecl(P, "pinnedRoom")) platform.pinnedRoom(a, io) catch return p.reject("--embedding-residency host: available host memory cannot be measured") else 0 else 0;
                 const shared_pool = if (mode == .host) if (@hasDecl(P, "sharedPool")) try platform.sharedPool() else false else false;
-                const prefill_candidates: []const usize = if (comptime E.Gpu.kind == .metal) &.{ 1024, 512, 256, 0 } else &.{0};
+                const prefill_candidates: []const usize = if (comptime E.Gpu.kind == .metal) &.{ 2048, 1024, 512, 256, 0 } else &.{0};
                 var opened = false;
                 for (prefill_candidates) |pw| {
                     const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = 16, .prefill_window = pw, .streams = streams, .budget = room - cache - draw - vis_bytes, .config_digest = digest, .embedding_residency = mode, .pinned_budget = pinned, .shared_pool = shared_pool };

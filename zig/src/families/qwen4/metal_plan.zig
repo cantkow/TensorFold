@@ -41,7 +41,7 @@ pub fn inventory(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cf
     const experts = if (uses_tfp6)
         try @import("metal_tfq6_layout.zig").bytes(a, io, dir, c, p)
     else if (uses_exl3)
-        try @import("metal_exl3.zig").bytes(&reader, c, 1024, p)
+        try @import("metal_exl3.zig").bytes(&reader, c, 2048, p)
     else
         try @import("moe_quant.zig").bytes(a, io, dir, c, p);
     const weights = try @import("device_weights.zig").Placed(Storage).measure(a, &reader, c, p);
@@ -73,7 +73,7 @@ pub fn fit(c: *const cfg.Config, i: Inventory, o: Options, available: u64, p: *c
             if (o.lanes_fixed) return error.Qwen4PathDoesNotFit;
             continue;
         }
-        const prefill_try = [_]usize{ 1024, 512, 256, 16 };
+        const prefill_try = [_]usize{ 2048, 1024, 512, 256, 16 };
         for (prefill_try) |pw| {
             const plan = admission.Plan.make(c, .metal, try i.at(@max(pw, rows)), .{ .capacity = capacity, .window = 16, .prefill_window = pw, .streams = streams, .budget = available - cache - draw, .embedding = i.embedding }, p) catch |err| {
                 if (err == error.Qwen4PathDoesNotFit) continue;

@@ -42,7 +42,7 @@ fn mul(values: []const usize) !usize {
 }
 pub fn sizes(g: Geometry, p: Call) !Sizes {
     try g.validate();
-    if (p.rows == 0 or p.rows > 1024 or p.capacity == 0 or p.start > p.capacity or p.rows > p.capacity - p.start or p.capacity > std.math.maxInt(c_int) or !std.math.isFinite(p.eps) or p.eps <= 0) return error.Qwen4AttentionShape;
+    if (p.rows == 0 or p.rows > 2048 or p.capacity == 0 or p.start > p.capacity or p.rows > p.capacity - p.start or p.capacity > std.math.maxInt(c_int) or !std.math.isFinite(p.eps) or p.eps <= 0) return error.Qwen4AttentionShape;
     const stride = @max(@as(usize, 1), p.capacity / g.ratio);
     if (try mul(&.{ p.rows, g.projectionWidth() }) > std.math.maxInt(c_int)) return error.Qwen4AttentionShape;
     if (try mul(&.{ p.rows, g.heads, 256 }) > std.math.maxInt(c_int)) return error.Qwen4AttentionShape;

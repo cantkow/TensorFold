@@ -26,7 +26,7 @@ pub fn Gpu(comptime M: type) type {
         pub const Metal = M;
         pub const Storage = B;
         pub const kind: @import("native_admission.zig").Backend = .metal;
-        pub const projection_rows = 1024; // Bf16 handles arbitrary rows; weight_only slices at core.weight_only.max_rows
+        pub const projection_rows = 2048; // Bf16 handles arbitrary rows; weight_only slices at core.weight_only.max_rows
         pub const MtpExperts = struct {
             descs: M.Buffer,
             ids: []M.objc.Id,
@@ -71,7 +71,7 @@ pub fn Gpu(comptime M: type) type {
             out.projection = try Projection.Kernels.load(b.device, projection_text, false);
             out.bf16 = try Bf16.load(b.device);
             out.argmax_out = try b.allocate(4);
-            out.pre_normed = try b.allocate(1024 * c.wide() * 2);
+            out.pre_normed = try b.allocate(2048 * c.wide() * 2);
             const activation_text = try Activation.source(a, body, hc_body, @embedFile("../../../kernels/metal/core/hc_activation.metal"), false);
             defer a.free(activation_text);
             out.activation = try Activation.Kernels.load(b.device, activation_text, false);
@@ -334,7 +334,7 @@ pub fn Gpu(comptime M: type) type {
         pub fn hcWritebackNorm(g: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_norm: Model.Norm, eps: f32) !bool {
             const fast = if (g.bf16) |*f| f else return false;
             const pn = g.pre_normed orelse return false;
-            if (!next_norm.prepared or h.rows == 0 or h.rows > 1024) return false;
+            if (!next_norm.prepared or h.rows == 0 or h.rows > 2048) return false;
             if ((h.offset & 7) != 0 or (branch.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
             fast.hcWritebackNorm(
                 try g.encoder(),
@@ -357,7 +357,7 @@ pub fn Gpu(comptime M: type) type {
         pub fn hcFusedPreNormed(g: *Self, hc: Model.Hc, rows: usize, low: Tensor, mixed: Tensor, inject_out: ?Tensor) !bool {
             const fast = if (g.bf16) |*f| f else return false;
             const pn = g.pre_normed orelse return false;
-            if (rows == 0 or rows > 1024 or rows > projection_rows or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
+            if (rows == 0 or rows > 2048 or rows > projection_rows or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
             var down_p = hc.down.params;
             down_p.rows = @intCast(rows);
             var up_p = hc.up.params;

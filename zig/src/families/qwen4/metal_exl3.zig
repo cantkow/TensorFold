@@ -152,21 +152,21 @@ pub fn Experts(comptime M: type) type {
         const NaxPipes = struct {
             bucket: M.Pipeline,
             route_bucket: M.Pipeline,
-            gu: [3][4]M.Pipeline,
-            down: [3][4]M.Pipeline,
+            gu: [3][5]M.Pipeline,
+            down: [3][5]M.Pipeline,
             fn load(device: M.Device) ?NaxPipes {
                 if (!device.tensorUnits()) return null;
                 const lib = M.Library.fromSourceNoLog(device, nax_source, M.CompileOptions.mlx()) catch return null;
                 defer lib.deinit();
-                const gu_names = [3][4][]const u8{
-                    .{ "qwen4_moe_exl3_nax_gu_m1_mcg", "qwen4_moe_exl3_nax_gu_m8_mcg", "qwen4_moe_exl3_nax_gu_m16_mcg", "qwen4_moe_exl3_nax_gu_p32_mcg" },
-                    .{ "qwen4_moe_exl3_nax_gu_m1_mul1", "qwen4_moe_exl3_nax_gu_m8_mul1", "qwen4_moe_exl3_nax_gu_m16_mul1", "qwen4_moe_exl3_nax_gu_p32_mul1" },
-                    .{ "qwen4_moe_exl3_nax_gu_m1_mul1_8bpw", "qwen4_moe_exl3_nax_gu_m8_mul1_8bpw", "qwen4_moe_exl3_nax_gu_m16_mul1_8bpw", "qwen4_moe_exl3_nax_gu_p32_mul1_8bpw" },
+                const gu_names = [3][5][]const u8{
+                    .{ "qwen4_moe_exl3_nax_gu_m1_mcg", "qwen4_moe_exl3_nax_gu_m8_mcg", "qwen4_moe_exl3_nax_gu_m16_mcg", "qwen4_moe_exl3_nax_gu_p32_mcg", "qwen4_moe_exl3_nax_gu_p64_mcg" },
+                    .{ "qwen4_moe_exl3_nax_gu_m1_mul1", "qwen4_moe_exl3_nax_gu_m8_mul1", "qwen4_moe_exl3_nax_gu_m16_mul1", "qwen4_moe_exl3_nax_gu_p32_mul1", "qwen4_moe_exl3_nax_gu_p64_mul1" },
+                    .{ "qwen4_moe_exl3_nax_gu_m1_mul1_8bpw", "qwen4_moe_exl3_nax_gu_m8_mul1_8bpw", "qwen4_moe_exl3_nax_gu_m16_mul1_8bpw", "qwen4_moe_exl3_nax_gu_p32_mul1_8bpw", "qwen4_moe_exl3_nax_gu_p64_mul1_8bpw" },
                 };
-                const dn_names = [3][4][]const u8{
-                    .{ "qwen4_moe_exl3_nax_down_m1_mcg", "qwen4_moe_exl3_nax_down_m8_mcg", "qwen4_moe_exl3_nax_down_m16_mcg", "qwen4_moe_exl3_nax_down_p32_mcg" },
-                    .{ "qwen4_moe_exl3_nax_down_m1_mul1", "qwen4_moe_exl3_nax_down_m8_mul1", "qwen4_moe_exl3_nax_down_m16_mul1", "qwen4_moe_exl3_nax_down_p32_mul1" },
-                    .{ "qwen4_moe_exl3_nax_down_m1_mul1_8bpw", "qwen4_moe_exl3_nax_down_m8_mul1_8bpw", "qwen4_moe_exl3_nax_down_m16_mul1_8bpw", "qwen4_moe_exl3_nax_down_p32_mul1_8bpw" },
+                const dn_names = [3][5][]const u8{
+                    .{ "qwen4_moe_exl3_nax_down_m1_mcg", "qwen4_moe_exl3_nax_down_m8_mcg", "qwen4_moe_exl3_nax_down_m16_mcg", "qwen4_moe_exl3_nax_down_p32_mcg", "qwen4_moe_exl3_nax_down_p64_mcg" },
+                    .{ "qwen4_moe_exl3_nax_down_m1_mul1", "qwen4_moe_exl3_nax_down_m8_mul1", "qwen4_moe_exl3_nax_down_m16_mul1", "qwen4_moe_exl3_nax_down_p32_mul1", "qwen4_moe_exl3_nax_down_p64_mul1" },
+                    .{ "qwen4_moe_exl3_nax_down_m1_mul1_8bpw", "qwen4_moe_exl3_nax_down_m8_mul1_8bpw", "qwen4_moe_exl3_nax_down_m16_mul1_8bpw", "qwen4_moe_exl3_nax_down_p32_mul1_8bpw", "qwen4_moe_exl3_nax_down_p64_mul1_8bpw" },
                 };
                 var out: NaxPipes = undefined;
                 out.bucket = M.Pipeline.initOptional(device, lib, "qwen4_moe_exl3_bucket", false) catch return null;
@@ -175,19 +175,19 @@ pub fn Experts(comptime M: type) type {
                 var loaded_gu: usize = 0;
                 var loaded_dn: usize = 0;
                 errdefer {
-                    for (0..loaded_dn) |i| out.down[i / 4][i % 4].deinit();
-                    for (0..loaded_gu) |i| out.gu[i / 4][i % 4].deinit();
+                    for (0..loaded_dn) |i| out.down[i / 5][i % 5].deinit();
+                    for (0..loaded_gu) |i| out.gu[i / 5][i % 5].deinit();
                     out.route_bucket.deinit();
                 }
-                for (0..12) |i| {
-                    const p = M.Pipeline.initOptional(device, lib, gu_names[i / 4][i % 4], false) catch return null;
-                    out.gu[i / 4][i % 4] = p;
+                for (0..15) |i| {
+                    const p = M.Pipeline.initOptional(device, lib, gu_names[i / 5][i % 5], false) catch return null;
+                    out.gu[i / 5][i % 5] = p;
                     loaded_gu += 1;
-                    if (p.maxThreads() < (if (i % 4 == 3) @as(usize, 128) else 256)) return null;
+                    if (p.maxThreads() < (if (i % 5 >= 3) @as(usize, 128) else 256)) return null;
                 }
-                for (0..12) |i| {
-                    const p = M.Pipeline.initOptional(device, lib, dn_names[i / 4][i % 4], false) catch return null;
-                    out.down[i / 4][i % 4] = p;
+                for (0..15) |i| {
+                    const p = M.Pipeline.initOptional(device, lib, dn_names[i / 5][i % 5], false) catch return null;
+                    out.down[i / 5][i % 5] = p;
                     loaded_dn += 1;
                     if (p.maxThreads() < 128) return null;
                 }
@@ -195,7 +195,7 @@ pub fn Experts(comptime M: type) type {
                 return out;
             }
             fn deinit(n: *NaxPipes) void {
-                for (0..3) |c| for (0..4) |m| {
+                for (0..3) |c| for (0..5) |m| {
                     n.down[c][m].deinit();
                     n.gu[c][m].deinit();
                 };
@@ -496,12 +496,13 @@ pub fn Experts(comptime M: type) type {
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .use_buckets = @intFromBool(rows > 1) };
             if (s.nax != null and l.nax_cb != 0) {
-                const mi: usize = if (rows == 1) 0 else if (rows <= 8) 1 else if (rows < 32) 2 else 3;
+                const mi: usize = if (rows == 1) 0 else if (rows <= 8) 1 else if (rows < 32) 2 else if (rows < 1024) 3 else 4;
                 enc.setPipeline(s.nax.?.gu[@as(usize, l.nax_cb - 1)][mi]);
                 inline for (.{ .{ s.scratch, off.xrg }, .{ s.scratch, off.xru }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.buckets }, .{ s.scratch, off.bpairs }, .{ s.scratch, off.bcount }, .{ s.scratch, off.sg }, .{ s.scratch, off.su } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
                 enc.setBytes(std.mem.asBytes(&nargs), 10);
-                if (mi == 3) {
-                    const max_b = @min(pairs, g.c.experts + pairs / 32);
+                if (mi >= 3) {
+                    const bmax: usize = if (mi == 4) 64 else 32;
+                    const max_b = @min(pairs, g.c.experts + pairs / bmax);
                     enc.dispatchGroups(.{ .width = (inter + 127) / 128, .height = max_b, .depth = 2 }, .{ .width = 128, .height = 1, .depth = 1 });
                 } else {
                     enc.dispatchGroups(.{ .width = inter / 32, .height = pairs, .depth = 2 }, .{ .width = 256, .height = 1, .depth = 1 });
@@ -534,12 +535,13 @@ pub fn Experts(comptime M: type) type {
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .use_buckets = @intFromBool(rows > 1) };
             if (s.nax != null and l.nax_cb != 0) {
-                const mi: usize = if (rows == 1) 0 else if (rows <= 8) 1 else if (rows < 32) 2 else 3;
+                const mi: usize = if (rows == 1) 0 else if (rows <= 8) 1 else if (rows < 32) 2 else if (rows < 1024) 3 else 4;
                 enc.setPipeline(s.nax.?.down[@as(usize, l.nax_cb - 1)][mi]);
                 inline for (.{ .{ s.scratch, off.act }, .{ l.down, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.buckets }, .{ s.scratch, off.bpairs }, .{ s.scratch, off.bcount }, .{ s.scratch, off.sd } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
                 enc.setBytes(std.mem.asBytes(&nargs), 7);
-                if (mi == 3) {
-                    const max_b = @min(pairs, g.c.experts + pairs / 32);
+                if (mi >= 3) {
+                    const bmax: usize = if (mi == 4) 64 else 32;
+                    const max_b = @min(pairs, g.c.experts + pairs / bmax);
                     enc.dispatchGroups(.{ .width = (hidden + 127) / 128, .height = max_b, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
                 } else {
                     enc.dispatchGroups(.{ .width = hidden / 32, .height = pairs, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });

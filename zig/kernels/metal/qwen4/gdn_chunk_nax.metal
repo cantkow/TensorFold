@@ -52,8 +52,9 @@ inline float q4_gc_softplus(float x) {
     return x > 20.0f ? x : q4_gc_log1p(metal::exp(x));
 }
 
-// Kernel 1A: Parallel Conv1d + SiLU + L2-norm + gates + final conv tail write across all (hv, r_pad).
-// Grid: (NV, NC * 64, 1), TG: 128 threads (1 thread per D=128 channel).
+// Kernel 1A: 8-row sliding-window Conv1d + SiLU + L2-norm + gates + final conv tail write.
+// Grid: (NV, (NC * 64) / 8, 1), TG: 128 threads (1 thread per D=128 channel).
+// Loads CW once per 8 rows, shifts P in registers (3x fewer P reads), and computes Q/K only once per hk.
 [[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_gdn_chunk_qkv(
     const device bfloat* P [[buffer(0)]],
     const device bfloat* CS [[buffer(1)]],
@@ -68,10 +69,18 @@ inline float q4_gc_softplus(float x) {
     uint lane [[thread_index_in_simdgroup]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    constexpr uint DK = 128u, DV = 128u, TAPS = 4u;
-    const uint hv = tg.x, r = tg.y;
+    constexpr uint DK = 128u, DV = 128u, TAPS = 4u, RB = 8u;
+    const uint hv = tg.x;
+    const uint r_base = tg.y * RB;
     const uint r_pad = a.nc * 64u;
-    if (hv >= a.nv || r >= r_pad) return;
+    if (hv >= a.nv || r_base >= r_pad) return;
+
+    const uint NK = a.nk, NV = a.nv;
+    const uint ratio = NV / NK;
+    const uint hk = hv / ratio;
+    const bool owns_qk = (hv % ratio) == 0u;
+    const uint C = (2u * NK + NV) * DK;
+    const uint PW = C + NV * DV + 2u * NV;
 
     device bfloat* Q_buf = reinterpret_cast<device bfloat*>(SCR + a.off_q);
     device bfloat* K_buf = reinterpret_cast<device bfloat*>(SCR + a.off_k);
@@ -79,68 +88,100 @@ inline float q4_gc_softplus(float x) {
     device float* LG_buf = reinterpret_cast<device float*>(SCR + a.off_lg);
     device float* BT_buf = reinterpret_cast<device float*>(SCR + a.off_beta);
 
-    const ulong dst = (ulong(hv) * r_pad + r) * DK + tid;
-    if (r >= a.rows) {
-        Q_buf[dst] = bfloat(0.0f);
-        K_buf[dst] = bfloat(0.0f);
-        V_buf[dst] = bfloat(0.0f);
-        if (tid == 0u) {
-            LG_buf[ulong(hv) * r_pad + r] = 0.0f;
-            BT_buf[ulong(hv) * r_pad + r] = 0.0f;
+    if (r_base >= a.rows) {
+        for (uint ri = 0u; ri < RB; ++ri) {
+            const uint r = r_base + ri;
+            const ulong dst_v = (ulong(hv) * r_pad + r) * DK + tid;
+            V_buf[dst_v] = bfloat(0.0f);
+            if (owns_qk) {
+                K_buf[(ulong(hk) * r_pad + r) * DK + tid] = bfloat(0.0f);
+                for (uint s = 0u; s < ratio; ++s) Q_buf[(ulong(hv + s) * r_pad + r) * DK + tid] = bfloat(0.0f);
+            }
+            if (tid == 0u) {
+                LG_buf[ulong(hv) * r_pad + r] = 0.0f;
+                BT_buf[ulong(hv) * r_pad + r] = 0.0f;
+            }
         }
         return;
     }
 
-    const uint NK = a.nk, NV = a.nv;
-    const uint ratio = NV / NK;
-    const uint hk = hv / ratio;
-    const uint C = (2u * NK + NV) * DK;
-    const uint PW = C + NV * DV + 2u * NV;
-    const bool writes_qk = ((hv % ratio) == 0u) && (r + 1u == a.rows);
-    const bool writes_v = (r + 1u == a.rows);
+    const uint cq = hk * DK + tid;
+    const uint ck = NK * DK + hk * DK + tid;
+    const uint cv_c = 2u * NK * DK + hv * DV + tid;
+    const float4 cw_v = *(const device float4*)(CW + ulong(cv_c) * TAPS);
+    const float4 cw_q = owns_qk ? *(const device float4*)(CW + ulong(cq) * TAPS) : float4(0.0f);
+    const float4 cw_k = owns_qk ? *(const device float4*)(CW + ulong(ck) * TAPS) : float4(0.0f);
 
-    auto conv_ch = [&](uint c, bool save_tail) -> float {
-        const float4 cw = *(const device float4*)(CW + ulong(c) * TAPS);
-        const float x0 = (r + 0u < 3u) ? float(CS[ulong(r) * C + c]) : float(P[ulong(r - 3u) * PW + c]);
-        const float x1 = (r + 1u < 3u) ? float(CS[ulong(r + 1u) * C + c]) : float(P[ulong(r - 2u) * PW + c]);
-        const float x2 = (r + 2u < 3u) ? float(CS[ulong(r + 2u) * C + c]) : float(P[ulong(r - 1u) * PW + c]);
-        const float x3 = float(P[ulong(r) * PW + c]);
-        float cv = fma(cw.x, x0, 0.0f);
-        cv = fma(cw.y, x1, cv);
-        cv = fma(cw.z, x2, cv);
-        cv = fma(cw.w, x3, cv);
-        if (save_tail) {
-            CSO[0u * C + c] = (r + 1u < 3u) ? CS[ulong(r + 1u) * C + c] : P[ulong(r - 2u) * PW + c];
-            CSO[1u * C + c] = (r + 2u < 3u) ? CS[ulong(r + 2u) * C + c] : P[ulong(r - 1u) * PW + c];
-            CSO[2u * C + c] = P[ulong(r) * PW + c];
-        }
-        return q4_gc_bsilu(a.conv_round != 0u ? float(bfloat(cv)) : cv);
+    auto load_hist = [&](uint c, uint row_m3) -> bfloat {
+        return (row_m3 < 3u) ? CS[ulong(row_m3) * C + c] : P[ulong(row_m3 - 3u) * PW + c];
     };
+    bfloat v0 = load_hist(cv_c, r_base + 0u), v1 = load_hist(cv_c, r_base + 1u), v2 = load_hist(cv_c, r_base + 2u);
+    bfloat q0 = bfloat(0.0f), q1 = bfloat(0.0f), q2 = bfloat(0.0f);
+    bfloat k0 = bfloat(0.0f), k1 = bfloat(0.0f), k2 = bfloat(0.0f);
+    if (owns_qk) {
+        q0 = load_hist(cq, r_base + 0u); q1 = load_hist(cq, r_base + 1u); q2 = load_hist(cq, r_base + 2u);
+        k0 = load_hist(ck, r_base + 0u); k1 = load_hist(ck, r_base + 1u); k2 = load_hist(ck, r_base + 2u);
+    }
 
-    const float qv = conv_ch(hk * DK + tid, writes_qk);
-    const float kv = conv_ch(NK * DK + hk * DK + tid, writes_qk);
-    const float vv = conv_ch(2u * NK * DK + hv * DV + tid, writes_v);
-
+    const float neg_exp_a = -metal::exp(ALOG[hv]);
+    const float dt_h = DT[hv];
     threadgroup float sq_sg[4], sk_sg[4];
-    const float q_ss = simd_sum(qv * qv);
-    const float k_ss = simd_sum(kv * kv);
-    if (lane == 0u) { sq_sg[sg] = q_ss; sk_sg[sg] = k_ss; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float q_tot = sq_sg[0] + sq_sg[1] + sq_sg[2] + sq_sg[3];
-    const float k_tot = sk_sg[0] + sk_sg[1] + sk_sg[2] + sk_sg[3];
-    const float iq = metal::rsqrt(q_tot + 1e-6f) * metal::rsqrt(float(DK));
-    const float ik = metal::rsqrt(k_tot + 1e-6f);
+    for (uint ri = 0u; ri < RB; ++ri) {
+        const uint r = r_base + ri;
+        const ulong dst_v = (ulong(hv) * r_pad + r) * DK + tid;
+        if (r >= a.rows) {
+            V_buf[dst_v] = bfloat(0.0f);
+            if (owns_qk) {
+                K_buf[(ulong(hk) * r_pad + r) * DK + tid] = bfloat(0.0f);
+                for (uint s = 0u; s < ratio; ++s) Q_buf[(ulong(hv + s) * r_pad + r) * DK + tid] = bfloat(0.0f);
+            }
+            if (tid == 0u) {
+                LG_buf[ulong(hv) * r_pad + r] = 0.0f;
+                BT_buf[ulong(hv) * r_pad + r] = 0.0f;
+            }
+            continue;
+        }
+        const bool is_last = (r + 1u == a.rows);
+        const bfloat v3 = P[ulong(r) * PW + cv_c];
+        float v_sum = fma(cw_v.w, float(v3), fma(cw_v.z, float(v2), fma(cw_v.y, float(v1), cw_v.x * float(v0))));
+        if (is_last) {
+            CSO[0u * C + cv_c] = v1; CSO[1u * C + cv_c] = v2; CSO[2u * C + cv_c] = v3;
+        }
+        V_buf[dst_v] = bfloat(q4_gc_bsilu(a.conv_round != 0u ? float(bfloat(v_sum)) : v_sum));
+        v0 = v1; v1 = v2; v2 = v3;
 
-    Q_buf[dst] = bfloat(qv * iq);
-    K_buf[dst] = bfloat(kv * ik);
-    V_buf[dst] = bfloat(vv);
+        if (owns_qk) {
+            const bfloat q3 = P[ulong(r) * PW + cq];
+            const bfloat k3 = P[ulong(r) * PW + ck];
+            float q_sum = fma(cw_q.w, float(q3), fma(cw_q.z, float(q2), fma(cw_q.y, float(q1), cw_q.x * float(q0))));
+            float k_sum = fma(cw_k.w, float(k3), fma(cw_k.z, float(k2), fma(cw_k.y, float(k1), cw_k.x * float(k0))));
+            if (is_last) {
+                CSO[0u * C + cq] = q1; CSO[1u * C + cq] = q2; CSO[2u * C + cq] = q3;
+                CSO[0u * C + ck] = k1; CSO[1u * C + ck] = k2; CSO[2u * C + ck] = k3;
+            }
+            const float qv = q4_gc_bsilu(a.conv_round != 0u ? float(bfloat(q_sum)) : q_sum);
+            const float kv = q4_gc_bsilu(a.conv_round != 0u ? float(bfloat(k_sum)) : k_sum);
+            const float q_ss = simd_sum(qv * qv);
+            const float k_ss = simd_sum(kv * kv);
+            if (lane == 0u) { sq_sg[sg] = q_ss; sk_sg[sg] = k_ss; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float iq = metal::rsqrt(sq_sg[0] + sq_sg[1] + sq_sg[2] + sq_sg[3] + 1e-6f) * metal::rsqrt(float(DK));
+            const float ik = metal::rsqrt(sk_sg[0] + sk_sg[1] + sk_sg[2] + sk_sg[3] + 1e-6f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bfloat qn = bfloat(qv * iq);
+            K_buf[(ulong(hk) * r_pad + r) * DK + tid] = bfloat(kv * ik);
+            for (uint s = 0u; s < ratio; ++s) Q_buf[(ulong(hv + s) * r_pad + r) * DK + tid] = qn;
+            q0 = q1; q1 = q2; q2 = q3;
+            k0 = k1; k1 = k2; k2 = k3;
+        }
 
-    if (tid == 0u) {
-        const float b = float(P[ulong(r) * PW + C + NV * DV + hv]);
-        const float av = float(P[ulong(r) * PW + C + NV * DV + NV + hv]);
-        LG_buf[ulong(hv) * r_pad + r] = -metal::exp(ALOG[hv]) * q4_gc_softplus(av + DT[hv]);
-        BT_buf[ulong(hv) * r_pad + r] = q4_gc_bsig(b);
+        if (tid == 0u) {
+            const float b = float(P[ulong(r) * PW + C + NV * DV + hv]);
+            const float av = float(P[ulong(r) * PW + C + NV * DV + NV + hv]);
+            LG_buf[ulong(hv) * r_pad + r] = neg_exp_a * q4_gc_softplus(av + dt_h);
+            BT_buf[ulong(hv) * r_pad + r] = q4_gc_bsig(b);
+        }
     }
 }
 
@@ -161,8 +202,10 @@ inline float q4_gc_softplus(float x) {
     const uint r_pad = a.nc * C;
     const ulong row_base = ulong(hv) * r_pad + ulong(ch) * C;
 
+    const uint hk = hv / (a.nv / a.nk);
+    const ulong k_row_base = ulong(hk) * r_pad + ulong(ch) * C;
     device bfloat* Q_c = reinterpret_cast<device bfloat*>(SCR + a.off_q) + row_base * DK;
-    const device bfloat* K_c = reinterpret_cast<const device bfloat*>(SCR + a.off_k) + row_base * DK;
+    const device bfloat* K_c = reinterpret_cast<const device bfloat*>(SCR + a.off_k) + k_row_base * DK;
     const device bfloat* V_c = reinterpret_cast<const device bfloat*>(SCR + a.off_v) + row_base * DV;
     device bfloat* W_c = reinterpret_cast<device bfloat*>(SCR + a.off_w) + row_base * DK;
     device bfloat* U_c = reinterpret_cast<device bfloat*>(SCR + a.off_u) + row_base * DV;
@@ -459,7 +502,7 @@ inline float q4_gc_softplus(float x) {
 }
 
 // Kernel 2: Inter-chunk state recurrence + chunk output on Metal 4 NAX.
-// Grid: (NV, 4, 1) = 128 TGs (each TG owns 32 DV columns), TG: 128 threads (4 SGs). TG SRAM: 13.8 KB.
+// Grid: (4, NV, 1) = 128 TGs (4 sub-TGs of same hv co-scheduled for L2 sharing), TG: 128 threads (4 SGs).
 [[kernel, max_total_threads_per_threadgroup(128)]] void qwen4_gdn_chunk_recur_nax(
     const device float* S [[buffer(0)]],
     const device uchar* SCR [[buffer(1)]],
@@ -471,7 +514,7 @@ inline float q4_gc_softplus(float x) {
     uint lane [[thread_index_in_simdgroup]]
 ) {
     constexpr uint C = 64u, DK = 128u, DV = 128u, LD = 36u;
-    const uint hv = tg.x, sub = tg.y;
+    const uint sub = tg.x, hv = tg.y;
     if (hv >= a.nv || sub >= 4u) return;
     const uint v0 = sub * 32u;
     const uint r_pad = a.nc * C;

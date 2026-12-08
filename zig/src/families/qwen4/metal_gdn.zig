@@ -59,7 +59,7 @@ pub fn Kernels(comptime metal: type) type {
                 const recur = metal.Pipeline.initOptional(device, lib, "qwen4_gdn_chunk_recur_nax", false) catch return null;
                 errdefer recur.deinit();
                 if (qkv.maxThreads() < 128 or wy.maxThreads() < 128 or recur.maxThreads() < 128) return null;
-                const max_r: usize = 1024;
+                const max_r: usize = 2048;
                 const max_nc: usize = max_r / 64;
                 const mat_b = values * max_r * 128 * 2;
                 const m_b = values * max_nc * 64 * 64 * 2;
@@ -148,7 +148,7 @@ pub fn Kernels(comptime metal: type) type {
             return self.encodeMode(encoder, p, views, repeat, false);
         }
         fn encodeMode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View, repeat: u32, last_only: bool) !void {
-            const max_rows: usize = if (last_only and self.control == .production) 1024 else 16;
+            const max_rows: usize = if (last_only and self.control == .production) 2048 else 16;
             if (p.rows > max_rows or p.weight_flags & 3 != 3 or p.keys != self.keys or p.values != self.values or p.gate != self.gate) return error.Qwen4GdnShape;
             const sizes = try gdn.sizes(p);
             if (encoder.deviceId() != self.device.id) return error.Qwen4GdnContext;
@@ -208,7 +208,7 @@ pub fn Kernels(comptime metal: type) type {
                 encoder.barrier();
                 return;
             };
-            if (self.control == .production and last_only and p.rows >= 32 and p.rows <= 1024) if (self.chunk_nax) |cn| if (self.fast_norm) |fn_p| {
+            if (self.control == .production and last_only and p.rows >= 32 and p.rows <= 2048) if (self.chunk_nax) |cn| if (self.fast_norm) |fn_p| {
                 const nc: usize = (p.rows + 63) / 64;
                 const r_pad: usize = nc * 64;
                 const mat_b: u64 = @intCast(self.values * r_pad * 128 * 2);
@@ -238,7 +238,7 @@ pub fn Kernels(comptime metal: type) type {
                 for ([_]usize{ 0, 1, 3, 4, 5, 8 }, 0..) |vi, bi| encoder.setBuffer(views[vi].buffer, views[vi].offset, bi);
                 encoder.setBuffer(cn.scratch, 0, 6);
                 encoder.setBytes(std.mem.asBytes(&cargs), 7);
-                encoder.dispatchGroups(metal.Size.of(self.values, r_pad, 1), metal.Size.of(128, 1, 1));
+                encoder.dispatchGroups(metal.Size.of(self.values, r_pad / 8, 1), metal.Size.of(128, 1, 1));
                 encoder.barrier();
 
                 encoder.setPipeline(cn.wy);
@@ -253,7 +253,7 @@ pub fn Kernels(comptime metal: type) type {
                 encoder.setBuffer(views[7].buffer, views[7].offset, 2);
                 encoder.setBuffer(views[9].buffer, views[9].offset, 3);
                 encoder.setBytes(std.mem.asBytes(&cargs), 4);
-                encoder.dispatchGroups(metal.Size.of(self.values, 4, 1), metal.Size.of(128, 1, 1));
+                encoder.dispatchGroups(metal.Size.of(4, self.values, 1), metal.Size.of(128, 1, 1));
                 encoder.barrier();
 
                 const args: FastArgs = .{
