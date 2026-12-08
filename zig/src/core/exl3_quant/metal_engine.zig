@@ -266,12 +266,15 @@ pub const Quantizer = struct {
         };
         const total = k_pad * n_pad;
 
-        var sc = try blas_metrics.computeScalesParallel(gpa, w_src, k_pad, n_pad, opts.codebook, opts.out_scales, opts.seed);
-        errdefer sc.deinit(gpa);
+        const sc = try scale_opt.computeDoublyBalancedScales(gpa, w_src, k_pad, n_pad, opts.codebook, opts.out_scales, opts.seed);
+        errdefer {
+            gpa.free(sc.suh);
+            gpa.free(sc.svh);
+        }
         if (opts.suh_alpha > 0.0) if (h_in) |hin| {
             const h_diag = try scale_opt.extractDiagF64(gpa, if (hin == .f64) hin.f64 else null, if (hin == .f32) hin.f32 else null, k_orig);
             defer gpa.free(h_diag);
-            try scale_opt.applySuhSalience(gpa, w_src, sc.suh, sc.svh, k_pad, n_pad, k_orig, h_diag, opts.codebook, opts.out_scales, opts.suh_alpha);
+            try scale_opt.applySuhSalience(gpa, sc.suh, k_orig, h_diag, opts.suh_alpha);
         };
 
         const outer_pool = mtl.objc.Pool.push();
@@ -403,6 +406,7 @@ pub const Quantizer = struct {
             suh_buf: mtl.Buffer,
             svh_buf: mtl.Buffer,
             u_buf_opt: ?mtl.Buffer,
+            suh: []f16,
             svh: []f16,
             k_pad: usize,
             n_pad: usize,
@@ -423,6 +427,7 @@ pub const Quantizer = struct {
             .suh_buf = suh_buf,
             .svh_buf = svh_buf,
             .u_buf_opt = u_buf_opt,
+            .suh = sc.suh,
             .svh = sc.svh,
             .k_pad = k_pad,
             .n_pad = n_pad,
@@ -442,12 +447,15 @@ pub const Quantizer = struct {
 
         // Optional monotonic 2nd pass: re-rotate W with refitted svh, re-run LDLQ reusing U, keep lower proxy_err.
         if (opts.refine_pass and opts.refit_svh and metrics.proxy_err > 1.0e-12) {
+            const suh_best = try gpa.dupe(f16, sc.suh);
+            defer gpa.free(suh_best);
             const svh_best = try gpa.dupe(f16, sc.svh);
             defer gpa.free(svh_best);
             var hat_best: ?[]f32 = null;
             defer if (hat_best) |hb| gpa.free(hb);
             if (w_hat_out != null) hat_best = try gpa.dupe(f32, w_hat_buf.slice(f32, total));
 
+            for (sc.suh, suh_buf.slice(f32, k_pad)) |*d, s| d.* = @floatCast(s);
             for (svh_buf.slice(f32, n_pad), sc.svh) |*d, s| d.* = @floatCast(s);
             blas_metrics.memcpyF32Parallel(w_rot_buf.slice(f32, total), w_src);
             const rcmd = self.queue.commandBuffer();
@@ -462,6 +470,7 @@ pub const Quantizer = struct {
                 metrics = m2;
                 @memcpy(trellis, trellis_buf.slice(i16, trellis_len));
             } else {
+                @memcpy(sc.suh, suh_best);
                 @memcpy(sc.svh, svh_best);
                 if (hat_best) |hb| blas_metrics.memcpyF32Parallel(w_hat_buf.slice(f32, total), hb);
             }
@@ -502,6 +511,9 @@ pub const Quantizer = struct {
         const total = p.k_pad * p.n_pad;
         const tiles_k = p.k_pad / params.tile_dim;
         const total_tiles = tiles_k * (p.n_pad / params.tile_dim);
+        // GPU global scale search tunes W_rot to exact codebook/width MSE sweet spot (applied to svh).
+        const g_best = try md.searchOptimalGScale(self.device, self.queue, &self.pipes, self.lut_buf, self.cost_a_buf, self.cost_b_buf, self.pred_buf.?, p.w_rot_buf.slice(f32, total), p.k_pad, p.n_pad, p.batch, p.q_stride, p.opts, p.ldlq_active);
+        scale_opt.applyGlobalScale(p.w_rot_buf.slice(f32, total), p.svh, p.svh_buf.slice(f32, p.n_pad), g_best);
         if (scale_opt.guardRotatedClipGroups(p.w_rot_buf.slice(f32, total), p.svh, p.k_pad, p.n_pad, p.opts.codebook)) {
             for (p.svh_buf.slice(f32, p.n_pad), p.svh) |*d, s| d.* = @floatCast(s);
         }
@@ -530,27 +542,7 @@ pub const Quantizer = struct {
                 var chunk: usize = 0;
                 while (sb > 0 and chunk < 16) : (chunk += 1) {
                     sb -= 1;
-                    md.encodeLdlqSuperblock(
-                        &self.pipes,
-                        self.lut_buf,
-                        self.cost_a_buf,
-                        self.cost_b_buf,
-                        self.pred_buf.?,
-                        enc,
-                        t_buf_opt.?,
-                        p.u_buf_opt.?,
-                        p.w_rot_buf,
-                        p.w_hat_buf,
-                        p.trellis_buf,
-                        p.k_pad,
-                        p.n_pad,
-                        sb,
-                        p.batch,
-                        p.opts.width,
-                        p.opts.codebook,
-                        p.q_stride,
-                        p.opts.fast_sram,
-                    );
+                    md.encodeLdlqSuperblock(&self.pipes, self.lut_buf, self.cost_a_buf, self.cost_b_buf, self.pred_buf.?, enc, t_buf_opt.?, p.u_buf_opt.?, p.w_rot_buf, p.w_hat_buf, p.trellis_buf, p.k_pad, p.n_pad, sb, p.batch, p.opts.width, p.opts.codebook, p.q_stride, p.opts.fast_sram);
                 }
                 enc.end();
                 if (sb == 0) try finishCommandBuffer(cmd) else cmd.commit();

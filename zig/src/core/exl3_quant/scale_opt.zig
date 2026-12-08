@@ -1,4 +1,4 @@
-//! Advanced stock-EXL3 scale optimization: per-128-col clip guard and Hessian-salience suh balancing.
+//! Advanced stock-EXL3 scale optimization: doubly-balanced suh/svh, per-128-col clip guard, coupled suh refit.
 const std = @import("std");
 const builtin = @import("builtin");
 const params = @import("params.zig");
@@ -6,6 +6,25 @@ const params = @import("params.zig");
 const hadamard_dim: usize = params.hadamard_dim;
 const min_f16_scale: f64 = 1.0e-4;
 const max_f16_scale: f64 = 65000.0;
+/// EXL3 Gaussian trellis operating-point scale matching upstream exllamav3 codebook_scale.
+pub const exl3_codebook_scale: f64 = 1.24371088;
+
+extern "c" fn @"cblas_ssyrk$NEWLAPACK"(
+    order: c_int,
+    uplo: c_int,
+    trans: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f32,
+    a: [*]const f32,
+    lda: c_int,
+    beta: f32,
+    c: [*]f32,
+    ldc: c_int,
+) void;
+
+extern "c" fn @"spotrf$NEWLAPACK"(uplo: *const u8, n: *const c_int, a: [*]f32, lda: *const c_int, info: *c_int) void;
+extern "c" fn @"spotrs$NEWLAPACK"(uplo: *const u8, n: *const c_int, nrhs: *const c_int, a: [*]const f32, lda: *const c_int, b: [*]f32, ldb: *const c_int, info: *c_int) void;
 
 fn clampScaleF16(sign: f32, mag: f64) f16 {
     const clamped = std.math.clamp(mag, min_f16_scale, max_f16_scale);
@@ -37,14 +56,138 @@ fn runParallel(n_threads: usize, ctx: anytype, comptime func: fn (@TypeOf(ctx), 
     for (threads[0..spawned]) |t| t.join();
 }
 
-/// Guards rotated weights per 128-column Hadamard group so localized outliers never crush normal columns.
-pub fn guardRotatedClipGroups(
-    w_rot: []f32,
-    svh: []f16,
+/// Doubly-balanced pre-quant scales: column RMS into svh (unit mean), then post-svh row RMS into suh.
+pub fn computeDoublyBalancedScales(
+    gpa: std.mem.Allocator,
+    w_kn: []const f32,
     k: usize,
     n: usize,
     codebook: params.Codebook,
-) bool {
+    out_scales: bool,
+    seed: u64,
+) !struct { suh: []f16, svh: []f16 } {
+    const scales = @import("scales.zig");
+    if (k == 0 or n == 0 or k % hadamard_dim != 0 or n % hadamard_dim != 0) return error.InvalidShape;
+    if (w_kn.len != try std.math.mul(usize, k, n)) return error.InvalidShape;
+
+    const suh = try gpa.alloc(f16, k);
+    errdefer gpa.free(suh);
+    const svh = try gpa.alloc(f16, n);
+    errdefer gpa.free(svh);
+    const su_sign = try gpa.alloc(f32, k);
+    defer gpa.free(su_sign);
+    const sv_sign = try gpa.alloc(f32, n);
+    defer gpa.free(sv_sign);
+    scales.rademacherSigns(seed, 1, su_sign);
+    scales.rademacherSigns(seed, 2, sv_sign);
+
+    const col_sq = try gpa.alloc(f64, n);
+    defer gpa.free(col_sq);
+    var bad = std.atomic.Value(bool).init(false);
+    const ColCtx = struct { w: []const f32, col_sq: []f64, k: usize, n: usize, bad: *std.atomic.Value(bool) };
+    runParallel(if (k * n >= 262144) workerCount(n / 64) else 1, ColCtx{ .w = w_kn, .col_sq = col_sq, .k = k, .n = n, .bad = &bad }, struct {
+        fn run(c: ColCtx, tid: usize, n_t: usize) void {
+            const c0 = (tid * c.n) / n_t;
+            const c1 = ((tid + 1) * c.n) / n_t;
+            @memset(c.col_sq[c0..c1], 0.0);
+            for (0..c.k) |r| {
+                if (c.bad.load(.monotonic)) return;
+                for (c.w[r * c.n + c0 .. r * c.n + c1], c.col_sq[c0..c1]) |v, *acc| {
+                    if (!std.math.isFinite(v)) {
+                        c.bad.store(true, .monotonic);
+                        return;
+                    }
+                    const d: f64 = v;
+                    acc.* += d * d;
+                }
+            }
+        }
+    }.run);
+    if (bad.load(.monotonic)) return error.NonFiniteWeight;
+
+    const inv_k = 1.0 / @as(f64, @floatFromInt(k));
+    var sum_crms: f64 = 0.0;
+    const c_rms = try gpa.alloc(f64, n);
+    defer gpa.free(c_rms);
+    for (0..n) |c| {
+        c_rms[c] = @sqrt(col_sq[c] * inv_k);
+        sum_crms += c_rms[c];
+    }
+    const mean_crms = sum_crms / @as(f64, @floatFromInt(n));
+    if (!std.math.isFinite(mean_crms) or mean_crms <= 1.0e-15) {
+        for (suh, su_sign) |*d, s| d.* = clampScaleF16(s, min_f16_scale);
+        for (svh, sv_sign) |*d, s| d.* = @floatCast(s);
+        return .{ .suh = suh, .svh = svh };
+    }
+
+    // Step 1: Normalized output column scales in svh (mean ~ 1.0, or +/-1 if !out_scales).
+    const inv_sv_sq = try gpa.alloc(f64, n);
+    defer gpa.free(inv_sv_sq);
+    for (0..n) |c| {
+        if (!out_scales) {
+            svh[c] = @floatCast(sv_sign[c]);
+            inv_sv_sq[c] = 1.0;
+        } else if (c_rms[c] > 1.0e-12) {
+            const norm_s = c_rms[c] / mean_crms;
+            svh[c] = clampScaleF16(sv_sign[c], norm_s);
+            const actual: f64 = @floatCast(svh[c]);
+            inv_sv_sq[c] = 1.0 / (actual * actual);
+        } else {
+            svh[c] = clampScaleF16(sv_sign[c], 0.1);
+            inv_sv_sq[c] = 0.0;
+        }
+    }
+
+    // Step 2: Row RMS of W @ diag(svh)^-1 folded into suh / target_scale (doubly-balanced!).
+    const row_sq = try gpa.alloc(f64, k);
+    defer gpa.free(row_sq);
+    const RowCtx = struct { w: []const f32, inv_sv_sq: []const f64, row_sq: []f64, k: usize, n: usize };
+    runParallel(if (k * n >= 262144) workerCount(k / 64) else 1, RowCtx{ .w = w_kn, .inv_sv_sq = inv_sv_sq, .row_sq = row_sq, .k = k, .n = n }, struct {
+        fn run(c: RowCtx, tid: usize, n_t: usize) void {
+            const r0 = (tid * c.k) / n_t;
+            const r1 = ((tid + 1) * c.k) / n_t;
+            for (r0..r1) |r| {
+                var acc: f64 = 0.0;
+                const row = c.w[r * c.n ..][0..c.n];
+                for (row, c.inv_sv_sq) |v, isv| {
+                    const d: f64 = v;
+                    acc += d * d * isv;
+                }
+                c.row_sq[r] = acc;
+            }
+        }
+    }.run);
+
+    const inv_n = 1.0 / @as(f64, @floatFromInt(n));
+    const target_scale = if (codebook == .inst3) params.codebookRms(codebook) else exl3_codebook_scale;
+    var sum_rrms: f64 = 0.0;
+    var active_r: usize = 0;
+    for (0..k) |r| {
+        const rr = @sqrt(row_sq[r] * inv_n);
+        if (rr > 1.0e-12) {
+            sum_rrms += rr;
+            active_r += 1;
+        }
+    }
+    const mean_rrms = if (active_r > 0) sum_rrms / @as(f64, @floatFromInt(active_r)) else mean_crms;
+    // Keep |suh| centered near 1.0 so runtime half(FWHT(x * suh)) never hits FP16 subnormals; put global RMS in svh.
+    const row_floor = @max(0.1 * mean_rrms, 1.0e-12);
+    const inv_mean_rrms = 1.0 / @max(mean_rrms, 1.0e-12);
+    const global_sv = mean_rrms / target_scale;
+    for (0..k) |r| {
+        const rr = @sqrt(row_sq[r] * inv_n);
+        const eff_rr = if (rr > row_floor) rr else row_floor;
+        suh[r] = clampScaleF16(su_sign[r], eff_rr * inv_mean_rrms);
+    }
+    for (0..n) |c| {
+        const cur: f64 = @floatCast(svh[c]);
+        svh[c] = clampScaleF16(sv_sign[c], @abs(cur) * global_sv);
+    }
+    return .{ .suh = suh, .svh = svh };
+}
+
+/// Guards rotated weights per 128-column Hadamard group so localized outliers never crush normal columns.
+pub fn guardRotatedClipGroups(w_rot: []f32, svh: []f16, k: usize, n: usize, codebook: params.Codebook) bool {
     std.debug.assert(k % hadamard_dim == 0 and n % hadamard_dim == 0);
     std.debug.assert(w_rot.len == k * n and svh.len == n);
     const n_groups = n / hadamard_dim;
@@ -52,74 +195,49 @@ pub fn guardRotatedClipGroups(
     const cb_rms = params.codebookRms(codebook);
     const cb_max = params.codebookMax(codebook);
     const inv_tile = 1.0 / @as(f64, @floatFromInt(hadamard_dim * hadamard_dim));
+    // Allow normal exl3_codebook_scale (~1.25x) operating point without false-triggering clip guard.
+    const max_peak = 1.65 * cb_max;
+    const max_rms = 1.45 * cb_rms;
 
     var any_changed = std.atomic.Value(bool).init(false);
-    const Ctx = struct {
-        w: []f32,
-        svh: []f16,
-        k: usize,
-        n: usize,
-        k_blocks: usize,
-        n_groups: usize,
-        cb_rms: f64,
-        cb_max: f64,
-        inv_tile: f64,
-        changed: *std.atomic.Value(bool),
-    };
-    const ctx = Ctx{
-        .w = w_rot,
-        .svh = svh,
-        .k = k,
-        .n = n,
-        .k_blocks = k_blocks,
-        .n_groups = n_groups,
-        .cb_rms = cb_rms,
-        .cb_max = cb_max,
-        .inv_tile = inv_tile,
-        .changed = &any_changed,
-    };
-    const nt = if (k * n >= 262144) workerCount(n_groups) else 1;
-    runParallel(nt, ctx, struct {
+    const Ctx = struct { w: []f32, svh: []f16, k: usize, n: usize, kb: usize, ng: usize, mp: f64, mr: f64, it: f64, ch: *std.atomic.Value(bool) };
+    const ctx = Ctx{ .w = w_rot, .svh = svh, .k = k, .n = n, .kb = k_blocks, .ng = n_groups, .mp = max_peak, .mr = max_rms, .it = inv_tile, .ch = &any_changed };
+    runParallel(if (k * n >= 262144) workerCount(n_groups) else 1, ctx, struct {
         fn run(c: Ctx, tid: usize, n_t: usize) void {
             var g: usize = tid;
-            while (g < c.n_groups) : (g += n_t) {
+            while (g < c.ng) : (g += n_t) {
                 const c0 = g * hadamard_dim;
                 var max_abs: f64 = 0.0;
                 var max_tile_rms: f64 = 0.0;
-                for (0..c.k_blocks) |kb| {
+                for (0..c.kb) |kb| {
                     const r0 = kb * hadamard_dim;
                     var sum_sq: f64 = 0.0;
                     for (0..hadamard_dim) |dr| {
-                        const row = c.w[(r0 + dr) * c.n + c0 ..][0..hadamard_dim];
-                        for (row) |v| {
+                        for (c.w[(r0 + dr) * c.n + c0 ..][0..hadamard_dim]) |v| {
                             const av: f64 = @abs(v);
                             if (av > max_abs) max_abs = av;
                             sum_sq += av * av;
                         }
                     }
-                    const rms = @sqrt(sum_sq * c.inv_tile);
+                    const rms = @sqrt(sum_sq * c.it);
                     if (rms > max_tile_rms) max_tile_rms = rms;
                 }
-                const guard = @max(1.0, @max(max_abs / (1.5 * c.cb_max), max_tile_rms / (1.10 * c.cb_rms)));
+                const guard = @max(1.0, @max(max_abs / c.mp, max_tile_rms / c.mr));
                 if (guard <= 1.05 or !std.math.isFinite(guard)) continue;
-
                 const sv_grp = c.svh[c0 .. c0 + hadamard_dim];
                 var max_svh: f64 = 0.0;
                 for (sv_grp) |s| max_svh = @max(max_svh, @abs(@as(f64, @floatCast(s))));
                 const eff_g = if (max_svh > 0.0) @min(guard, max_f16_scale / max_svh) else 1.0;
                 if (eff_g <= 1.05) continue;
-
                 for (sv_grp) |*s| {
                     const cur: f64 = @floatCast(s.*);
-                    const sign: f32 = if (cur < 0.0) -1.0 else 1.0;
-                    s.* = clampScaleF16(sign, @abs(cur) * eff_g);
+                    s.* = clampScaleF16(if (cur < 0.0) -1.0 else 1.0, @abs(cur) * eff_g);
                 }
                 const inv_g: f32 = @floatCast(1.0 / eff_g);
                 for (0..c.k) |r| {
-                    const row = c.w[r * c.n + c0 ..][0..hadamard_dim];
-                    for (row) |*v| v.* *= inv_g;
+                    for (c.w[r * c.n + c0 ..][0..hadamard_dim]) |*v| v.* *= inv_g;
                 }
-                c.changed.store(true, .monotonic);
+                c.ch.store(true, .monotonic);
             }
         }
     }.run);
@@ -141,135 +259,128 @@ fn positiveMedian(gpa: std.mem.Allocator, vals: []const f64) !f64 {
     return tmp[cnt / 2];
 }
 
-/// Folds Cauchy-Schwarz Hessian input salience into suh[0..k] and rebalances svh[0..n] to codebookRms.
-pub fn applySuhSalience(
-    gpa: std.mem.Allocator,
-    w_kn: []const f32,
-    suh: []f16,
-    svh: []f16,
-    k: usize,
-    n: usize,
-    k_orig: usize,
-    h_diag: []const f64,
-    codebook: params.Codebook,
-    out_scales: bool,
-    alpha: f32,
-) !void {
+/// Optional Hessian-salience tilt on suh[0..k_orig]: shrinks |suh[r]| on high-Hessian rows.
+pub fn applySuhSalience(gpa: std.mem.Allocator, suh: []f16, k_orig: usize, h_diag: []const f64, alpha: f32) !void {
     if (alpha <= 0.0 or k_orig == 0) return;
-    std.debug.assert(k % hadamard_dim == 0 and n % hadamard_dim == 0);
-    std.debug.assert(w_kn.len == k * n and suh.len == k and svh.len == n and h_diag.len == k_orig);
-
-    const row_rms = try gpa.alloc(f64, k_orig);
-    defer gpa.free(row_rms);
-    const inv_n = 1.0 / @as(f64, @floatFromInt(n));
-    for (0..k_orig) |r| {
-        var sq: f64 = 0.0;
-        for (w_kn[r * n ..][0..n]) |v| {
-            const d: f64 = v;
-            sq += d * d;
-        }
-        row_rms[r] = @sqrt(sq * inv_n);
-    }
-
     const med_h = try positiveMedian(gpa, h_diag);
-    const med_w = try positiveMedian(gpa, row_rms);
-    if (med_h <= 1.0e-12 or med_w <= 1.0e-12) return;
-
+    if (med_h <= 1.0e-12) return;
     const a_f64: f64 = alpha;
     const scales_r = try gpa.alloc(f64, k_orig);
     defer gpa.free(scales_r);
     var log_sum: f64 = 0.0;
     for (0..k_orig) |r| {
-        const h_ratio = @max(h_diag[r], 1.0e-12) / med_h;
-        const w_ratio = @max(row_rms[r], 1.0e-12) / med_w;
-        // Smaller |suh[r]| gives high-Hessian input row r finer trellis resolution and lowers H_rot cond.
-        const raw = std.math.pow(f64, w_ratio / h_ratio, a_f64);
-        const clamped = std.math.clamp(raw, 0.35, 2.85);
+        const clamped = std.math.clamp(std.math.pow(f64, @max(h_diag[r], 1.0e-12) / med_h, -a_f64), 0.5, 2.0);
         scales_r[r] = clamped;
         log_sum += @log(clamped);
     }
     const geo_mean = @exp(log_sum / @as(f64, @floatFromInt(k_orig)));
     for (0..k_orig) |r| {
         const cur: f64 = @floatCast(suh[r]);
-        const sign: f32 = if (cur < 0.0) -1.0 else 1.0;
-        const mag = @abs(cur) * (scales_r[r] / geo_mean);
-        suh[r] = clampScaleF16(sign, mag);
+        suh[r] = clampScaleF16(if (cur < 0.0) -1.0 else 1.0, @abs(cur) * (scales_r[r] / geo_mean));
     }
+}
 
-    // Recompute column RMS of diag(suh)^-1 @ W so svh keeps rotated W_rot at target codebookRms.
-    const inv_su_sq = try gpa.alloc(f64, k);
-    defer gpa.free(inv_su_sq);
-    for (0..k) |r| {
-        const su: f64 = @floatCast(suh[r]);
-        inv_su_sq[r] = if (su != 0.0) 1.0 / (su * su) else 0.0;
-    }
+/// Post-quant coupled input-side suh refit solving ((Q Q^T) o H) r = rowsum(Q o (H W)) (exact upstream exl3).
+pub fn refitSuhCoupled(
+    gpa: std.mem.Allocator,
+    w_hat: []f32,
+    hw_orig: []const f32,
+    h_f32: []const f32,
+    suh: []f16,
+    k: usize,
+    n: usize,
+) !bool {
+    if (builtin.os.tag != .macos or k > std.math.maxInt(c_int)) return false;
+    const kk = k * k;
+    const a_mat = try gpa.alloc(f32, kk);
+    defer gpa.free(a_mat);
+    const ki: c_int = @intCast(k);
+    const ni: c_int = @intCast(n);
+    // Compute lower triangle of Q @ Q^T via Accelerate ssyrk (row-major 'L' == col-major 'U').
+    @"cblas_ssyrk$NEWLAPACK"(101, 122, 111, ki, ni, 1.0, w_hat.ptr, ni, 0.0, a_mat.ptr, ki);
 
-    const col_sq = try gpa.alloc(f64, n);
-    defer gpa.free(col_sq);
-    const ColCtx = struct { w: []const f32, inv_su_sq: []const f64, col_sq: []f64, k: usize, n: usize };
-    const nt = if (k * n >= 262144) workerCount(n / 64) else 1;
-    runParallel(nt, ColCtx{ .w = w_kn, .inv_su_sq = inv_su_sq, .col_sq = col_sq, .k = k, .n = n }, struct {
-        fn run(c: ColCtx, tid: usize, n_t: usize) void {
-            const c0 = (tid * c.n) / n_t;
-            const c1 = ((tid + 1) * c.n) / n_t;
-            @memset(c.col_sq[c0..c1], 0.0);
-            for (0..c.k) |r| {
-                const isq = c.inv_su_sq[r];
-                const row = c.w[r * c.n + c0 .. r * c.n + c1];
-                for (row, c.col_sq[c0..c1]) |v, *acc| {
-                    const d: f64 = v;
-                    acc.* += d * d * isq;
-                }
+    // Form symmetric A = (Q Q^T) o H in lower triangle + tiny diagonal ridge; also compute b = rowsum(Q o HW).
+    const b_vec = try gpa.alloc(f32, k);
+    defer gpa.free(b_vec);
+    const RowCtx = struct { a: []f32, h: []const f32, q: []const f32, hw: []const f32, b: []f32, k: usize, n: usize };
+    runParallel(workerCount(k / 32), RowCtx{ .a = a_mat, .h = h_f32, .q = w_hat, .hw = hw_orig, .b = b_vec, .k = k, .n = n }, struct {
+        fn run(c: RowCtx, tid: usize, n_t: usize) void {
+            var r: usize = tid;
+            while (r < c.k) : (r += n_t) {
+                const ar = c.a[r * c.k ..][0 .. r + 1];
+                const hr = c.h[r * c.k ..][0 .. r + 1];
+                for (ar, hr) |*av, hv| av.* *= hv;
+                var sum: f64 = 0.0;
+                const qr = c.q[r * c.n ..][0..c.n];
+                const hwr = c.hw[r * c.n ..][0..c.n];
+                for (qr, hwr) |qv, hwv| sum += @as(f64, qv) * @as(f64, hwv);
+                c.b[r] = @floatCast(sum);
             }
         }
     }.run);
 
-    const target_rms = params.codebookRms(codebook);
-    const inv_k = 1.0 / @as(f64, @floatFromInt(k));
-    const inv_kn = 1.0 / @as(f64, @floatFromInt(k * n));
-    if (!out_scales) {
-        var total_sq: f64 = 0.0;
-        for (col_sq) |s| total_sq += s;
-        const g_rms = @sqrt(total_sq * inv_kn);
-        if (g_rms > 1.0e-12 and std.math.isFinite(g_rms)) {
-            const v_mag = g_rms / target_rms;
-            for (svh) |*s| {
-                const sign: f32 = if (@as(f64, @floatCast(s.*)) < 0.0) -1.0 else 1.0;
-                s.* = clampScaleF16(sign, v_mag);
-            }
-        }
-        return;
+    var diag_sum: f64 = 0.0;
+    for (0..k) |i| diag_sum += a_mat[i * k + i];
+    const mean_d = diag_sum / @as(f64, @floatFromInt(k));
+    if (!std.math.isFinite(mean_d) or mean_d <= 1.0e-18) return false;
+    const ridge: f32 = @floatCast(1.0e-5 * mean_d);
+    for (0..k) |i| {
+        a_mat[i * k + i] += ridge;
+        b_vec[i] += ridge;
     }
 
-    const sv_mag = try gpa.alloc(f64, n);
-    defer gpa.free(sv_mag);
-    var active_cols: usize = 0;
-    for (0..n) |c| {
-        const c_rms = @sqrt(col_sq[c] * inv_k);
-        if (c_rms > 1.0e-12) {
-            sv_mag[c] = c_rms / target_rms;
-            active_cols += 1;
-        } else {
-            sv_mag[c] = min_f16_scale;
-        }
+    // Row-major lower triangle is col-major upper triangle ('U').
+    const uplo: u8 = 'U';
+    const nrhs: c_int = 1;
+    var info: c_int = 0;
+    @"spotrf$NEWLAPACK"(&uplo, &ki, a_mat.ptr, &ki, &info);
+    if (info != 0) return false;
+    @"spotrs$NEWLAPACK"(&uplo, &ki, &nrhs, a_mat.ptr, &ki, b_vec.ptr, &ki, &info);
+    if (info != 0) return false;
+
+    const ratios = try gpa.alloc(f32, k);
+    defer gpa.free(ratios);
+    var changed = false;
+    for (0..k) |r| {
+        ratios[r] = 1.0;
+        const rv: f64 = b_vec[r];
+        if (!std.math.isFinite(rv) or rv <= 0.25 or rv > 4.0) continue;
+        const old_f64: f64 = @floatCast(suh[r]);
+        if (old_f64 == 0.0) continue;
+        const raw_new = old_f64 * rv;
+        const new_f16 = clampScaleF16(if (raw_new < 0.0) -1.0 else 1.0, @abs(raw_new));
+        const act_r: f32 = @floatCast(@as(f64, @floatCast(new_f16)) / old_f64);
+        suh[r] = new_f16;
+        ratios[r] = act_r;
+        if (act_r != 1.0) changed = true;
     }
-    if (active_cols > 0) {
-        var scaled_sq: f64 = 0.0;
-        for (0..n) |c| {
-            const s = std.math.clamp(sv_mag[c], min_f16_scale, max_f16_scale);
-            scaled_sq += col_sq[c] / (s * s);
-        }
-        const cur_rms = @sqrt(scaled_sq * inv_kn);
-        if (cur_rms > 1.0e-12 and std.math.isFinite(cur_rms)) {
-            const adj = cur_rms / target_rms;
-            for (0..n) |c| if (col_sq[c] > 0.0) {
-                sv_mag[c] *= adj;
-            };
-        }
+    if (changed) {
+        const ScCtx = struct { q: []f32, r: []const f32, k: usize, n: usize };
+        runParallel(workerCount(k / 32), ScCtx{ .q = w_hat, .r = ratios, .k = k, .n = n }, struct {
+            fn run(c: ScCtx, tid: usize, n_t: usize) void {
+                const r0 = (tid * c.k) / n_t;
+                const r1 = ((tid + 1) * c.k) / n_t;
+                for (r0..r1) |r| {
+                    const sc = c.r[r];
+                    if (sc == 1.0) continue;
+                    for (c.q[r * c.n ..][0..c.n]) |*v| v.* *= sc;
+                }
+            }
+        }.run);
     }
-    for (svh, sv_mag) |*s, m| {
-        const sign: f32 = if (@as(f64, @floatCast(s.*)) < 0.0) -1.0 else 1.0;
-        s.* = clampScaleF16(sign, m);
+    return changed;
+}
+
+/// Scales rotated weights by g_best and applies 1/g_best to svh (leaves suh and H_rot unchanged).
+pub fn applyGlobalScale(w_rot: []f32, svh: []f16, svh_f32: []f32, g_best: f32) void {
+    if (@abs(g_best - 1.0) <= 0.005) return;
+    const inv_g: f64 = 1.0 / @as(f64, g_best);
+    for (w_rot) |*v| v.* *= g_best;
+    for (svh, svh_f32) |*s, *sf| {
+        const cur: f64 = @floatCast(s.*);
+        const mag = std.math.clamp(@abs(cur) * inv_g, min_f16_scale, max_f16_scale);
+        s.* = @floatCast(if (cur < 0.0) -mag else mag);
+        sf.* = @floatCast(s.*);
     }
 }
 
@@ -300,20 +411,18 @@ test "guardRotatedClipGroups isolates outlier 128-col group without shrinking no
     defer gpa.free(svh);
     for (0..n) |c| svh[c] = @floatCast(if ((c & 1) == 0) @as(f32, 1.0) else @as(f32, -1.0));
     for (0..k) |r| {
-        for (0..128) |c| w_rot[r * n + c] = 0.8; // Normal group 0.
-        for (128..256) |c| w_rot[r * n + c] = if (r == 0 and c == 128) 10.0 else 0.8; // Outlier group 1.
+        for (0..128) |c| w_rot[r * n + c] = 0.8;
+        for (128..256) |c| w_rot[r * n + c] = if (r == 0 and c == 128) 10.0 else 0.8;
     }
     try std.testing.expect(guardRotatedClipGroups(w_rot, svh, k, n, .mul1));
-    // Normal group 0 must remain completely untouched.
     try std.testing.expectApproxEqAbs(@as(f32, 0.8), w_rot[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), @abs(@as(f32, @floatCast(svh[0]))), 1e-6);
-    // Outlier group 1 must be guarded down and svh[128..256] scaled up reciprocally.
     const sv1 = @abs(@as(f32, @floatCast(svh[128])));
     try std.testing.expect(sv1 > 1.5);
     try std.testing.expectApproxEqRel(@as(f32, 10.0), w_rot[128] * sv1, 0.01);
 }
 
-test "applySuhSalience shrinks suh on high-Hessian rows and preserves rotated target RMS" {
+test "computeDoublyBalancedScales normalizes both row and column variance to exl3_codebook_scale" {
     const gpa = std.testing.allocator;
     const scales = @import("scales.zig");
     const k: usize = 128;
@@ -321,22 +430,23 @@ test "applySuhSalience shrinks suh on high-Hessian rows and preserves rotated ta
     const w = try gpa.alloc(f32, k * n);
     defer gpa.free(w);
     for (0..k) |r| {
-        for (0..n) |c| w[r * n + c] = if (((r + c) & 1) == 0) 0.25 else -0.25;
+        const row_s: f32 = if (r < 32) 4.0 else 0.5;
+        for (0..n) |c| {
+            const col_s: f32 = if (c < 32) 3.0 else 0.5;
+            w[r * n + c] = row_s * col_s * (if (((r + c) & 1) == 0) @as(f32, 0.1) else @as(f32, -0.1));
+        }
     }
-    var sc = try scales.computeScales(gpa, w, k, n, .mul1, true, 42);
-    defer sc.deinit(gpa);
-    var h_diag: [k]f64 = @splat(1.0);
-    for (0..16) |r| h_diag[r] = 64.0;
-    try applySuhSalience(gpa, w, sc.suh, sc.svh, k, n, k, &h_diag, .mul1, true, 0.20);
-    // High-salience rows (0..16) must receive smaller |suh| than low-salience rows (16..128).
-    const hi_su = @abs(@as(f64, @floatCast(sc.suh[0])));
-    const lo_su = @abs(@as(f64, @floatCast(sc.suh[64])));
-    try std.testing.expect(hi_su < lo_su * 0.6);
+    const sc = try computeDoublyBalancedScales(gpa, w, k, n, .mul1, true, 42);
+    defer {
+        gpa.free(sc.suh);
+        gpa.free(sc.svh);
+    }
+    try std.testing.expect(@abs(@as(f64, @floatCast(sc.suh[0]))) > @abs(@as(f64, @floatCast(sc.suh[64]))) * 6.0);
     const w_rot = try gpa.alloc(f32, k * n);
     defer gpa.free(w_rot);
     scales.rotateWeights(w, sc.suh, sc.svh, k, n, w_rot);
     var sq: f64 = 0.0;
     for (w_rot) |v| sq += @as(f64, v) * @as(f64, v);
     const rms = @sqrt(sq / @as(f64, k * n));
-    try std.testing.expectApproxEqRel(params.codebookRms(.mul1), rms, 0.02);
+    try std.testing.expectApproxEqRel(exl3_codebook_scale, rms, 0.03);
 }

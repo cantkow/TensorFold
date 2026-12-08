@@ -1,4 +1,5 @@
 //! Metal compute encoder dispatch helpers and shader ABI argument structs for EXL3 quantization.
+const std = @import("std");
 const mtl = @import("metal");
 const params = @import("params.zig");
 const metal_pipelines = @import("metal_pipelines.zig");
@@ -289,4 +290,132 @@ pub fn encodeDataFreeWaves(
         }, opts.fast_sram);
         t0.* += cnt;
     }
+}
+
+fn ldlqDrift(w: params.Width) f32 {
+    return switch (w.halves) {
+        2 => 1.08,
+        3 => 1.035,
+        4 => 1.018,
+        5 => 1.009,
+        6 => 1.004,
+        else => 1.0,
+    };
+}
+
+/// Fast GPU global trellis scale search (coarse 7-pt + fine 5-pt on <=96 sampled tiles, 2 command buffers).
+pub fn searchOptimalGScale(
+    device: mtl.Device,
+    queue: mtl.Queue,
+    pipes: *const metal_pipelines.Pipelines,
+    lut_buf: mtl.Buffer,
+    cost_a_buf: ?mtl.Buffer,
+    cost_b_buf: ?mtl.Buffer,
+    pred_buf: mtl.Buffer,
+    w_rot: []const f32,
+    k_pad: usize,
+    n_pad: usize,
+    batch_max: usize,
+    q_stride: usize,
+    opts: params.Options,
+    ldlq_active: bool,
+) !f32 {
+    const tiles_k = k_pad / params.tile_dim;
+    const tiles_n = n_pad / params.tile_dim;
+    const m = @min(@min(tiles_k * tiles_n, 96), @max(batch_max, 1));
+    if (m == 0) return 1.0;
+    const n_samp = m * params.tile_dim;
+    const strip_elems = params.tile_dim * n_samp;
+
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    const max_cands: usize = 7;
+    const in_buf = try device.buffer(max_cands * strip_elems * @sizeOf(f32), mtl.ResourceOptions.shared);
+    defer in_buf.deinit();
+    const out_buf = try device.buffer(max_cands * strip_elems * @sizeOf(f32), mtl.ResourceOptions.shared);
+    defer out_buf.deinit();
+    const trel_buf = try device.buffer(max_cands * m * opts.width.tileWords() * @sizeOf(i16), mtl.ResourceOptions.private);
+    defer trel_buf.deinit();
+
+    // Pack m wrapped-diagonal 16x16 tiles into one [16, n_samp] sample strip in out_buf[0..strip_elems].
+    const drift: f32 = if (ldlq_active) ldlqDrift(opts.width) else 1.0;
+    const base_strip = in_buf.slice(f32, max_cands * strip_elems);
+    // Build canonical base strip in out_buf first, then replicate scaled into in_buf per candidate.
+    const base_tmp = out_buf.slice(f32, strip_elems);
+    const k_step = @max(@as(usize, 1), tiles_k / m);
+    const n_step = @max(@as(usize, 1), tiles_n / m);
+    for (0..m) |ti| {
+        const tk = (ti * k_step + ti) % tiles_k;
+        const tn = (ti * n_step + ti * 3) % tiles_n;
+        const r0 = tk * params.tile_dim;
+        const c0 = tn * params.tile_dim;
+        for (0..params.tile_dim) |dr| {
+            const src = w_rot[(r0 + dr) * n_pad + c0 ..][0..params.tile_dim];
+            const dst = base_tmp[dr * n_samp + ti * params.tile_dim ..][0..params.tile_dim];
+            for (dst, src) |*d, s| d.* = s * drift;
+        }
+    }
+    var orig_copy: [16 * 96 * 16]f32 = undefined;
+    @memcpy(orig_copy[0..strip_elems], base_tmp);
+
+    const evalGrid = struct {
+        fn run(
+            q_ref: mtl.Queue,
+            p_ref: *const metal_pipelines.Pipelines,
+            lut: mtl.Buffer,
+            ca: ?mtl.Buffer,
+            cb: ?mtl.Buffer,
+            pr: mtl.Buffer,
+            in_b: mtl.Buffer,
+            out_b: mtl.Buffer,
+            tr_b: mtl.Buffer,
+            orig: []const f32,
+            n_s: usize,
+            m_t: usize,
+            qs: usize,
+            o: params.Options,
+            scales: []const f32,
+        ) !f32 {
+            const se = params.tile_dim * n_s;
+            const in_s = in_b.slice(f32, scales.len * se);
+            for (scales, 0..) |g, idx| {
+                const dst = in_s[idx * se ..][0..se];
+                for (dst, orig) |*d, v| d.* = v * g;
+            }
+            const cmd = q_ref.commandBuffer();
+            const enc = cmd.compute(.serial);
+            for (0..scales.len) |idx| {
+                const row_off: u32 = @intCast(idx * params.tile_dim);
+                encodeViterbiStrip(p_ref, lut, ca, cb, pr, enc, in_b, out_b, tr_b, n_s, row_off, row_off, idx * m_t, m_t, o.width, o.codebook, qs, true, o.fast_sram);
+            }
+            enc.end();
+            cmd.commit();
+            cmd.wait();
+            if (cmd.failure() != null) return 1.0;
+
+            const out_s = out_b.slice(f32, scales.len * se);
+            var best_g: f32 = scales[0];
+            var best_mse: f64 = std.math.inf(f64);
+            for (scales, 0..) |g, idx| {
+                const inv_g: f64 = 1.0 / @as(f64, g);
+                const q_s = out_s[idx * se ..][0..se];
+                var mse: f64 = 0.0;
+                for (orig, q_s) |ov, qv| {
+                    const diff = @as(f64, ov) - @as(f64, qv) * inv_g;
+                    mse += diff * diff;
+                }
+                if (mse < best_mse) {
+                    best_mse = mse;
+                    best_g = g;
+                }
+            }
+            return best_g;
+        }
+    }.run;
+
+    _ = base_strip;
+    const coarse = [_]f32{ 0.72, 0.84, 0.96, 1.08, 1.20, 1.32, 1.44 };
+    const g1 = try evalGrid(queue, pipes, lut_buf, cost_a_buf, cost_b_buf, pred_buf, in_buf, out_buf, trel_buf, orig_copy[0..strip_elems], n_samp, m, q_stride, opts, &coarse);
+    const fine = [_]f32{ @max(0.55, g1 - 0.06), @max(0.55, g1 - 0.03), g1, g1 + 0.03, g1 + 0.06 };
+    return evalGrid(queue, pipes, lut_buf, cost_a_buf, cost_b_buf, pred_buf, in_buf, out_buf, trel_buf, orig_copy[0..strip_elems], n_samp, m, q_stride, opts, &fine);
 }

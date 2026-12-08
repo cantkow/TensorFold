@@ -269,10 +269,10 @@ def main() -> None:
     ap.add_argument("--mtp-bits", type=float, default=4.0)
     ap.add_argument("--codebook", choices=("mul1", "mcg"), default="mul1")
     ap.add_argument("--auto-codebook", action="store_true")
-    ap.add_argument("--qep-alpha", type=float, default=0.5, help="QEP/GPTAQ error cancellation strength (0 = off).")
+    ap.add_argument("--qep-alpha", type=float, default=0.0, help="QEP/GPTAQ error cancellation strength (0 = off).")
     ap.add_argument("--qep-damp", type=float, default=0.05)
     ap.add_argument("--suh-alpha", type=float, default=0.0, help="Salience suh exponent for RMSNorm inputs.")
-    ap.add_argument("--post-suh-alpha", type=float, default=0.10, help="Salience suh for down_proj/out_proj/o_proj.")
+    ap.add_argument("--post-suh-alpha", type=float, default=0.0, help="Salience suh for down_proj/out_proj/o_proj.")
     ap.add_argument("--exact", action="store_true", help="Use exact 16-bit Viterbi instead of 12-bit fast SRAM.")
     ap.add_argument("--refine-pass", action="store_true")
     ap.add_argument("--damp", type=float, default=0.01)
@@ -511,7 +511,7 @@ def main() -> None:
         H_head, dC_head = finalize_h_dc(H_head, dC_head, n_tok_h)
         misc_out: Dict[str, torch.Tensor] = {}
         lm_w = load_hf_tensor(args.bf16_dir, wm, "lm_head.weight")
-        _, snr_h, px_h = quant_store(quantizer, misc_out, "lm_head", lm_w, H_head, dC_head, args.head_bits, base_seed + 9999, need_dequant=False, **q_kw)
+        _, snr_h, px_h = quant_store(quantizer, misc_out, "lm_head", lm_w, H_head, None, args.head_bits, base_seed + 9999, need_dequant=False, **q_kw)
         print(f"[head] lm_head {args.head_bits}bpw: {time.monotonic()-t_h:.1f}s snr={snr_h:.2f}dB px={px_h:.5f}", flush=True)
 
         misc_out["model.language_model.embed_tokens.weight"] = load_hf_tensor(args.bf16_dir, wm, "model.language_model.embed_tokens.weight").contiguous()
