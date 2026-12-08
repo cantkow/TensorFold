@@ -266,7 +266,7 @@ pub const Quantizer = struct {
         };
         const total = k_pad * n_pad;
 
-        const sc = try scale_opt.computeDoublyBalancedScales(gpa, w_src, k_pad, n_pad, opts.codebook, opts.out_scales, opts.seed);
+        const sc = try scale_opt.computeDoublyBalancedScales(gpa, w_src, k_pad, n_pad, n_orig, opts.codebook, opts.out_scales, opts.out_sens, opts.svh_gamma, opts.seed);
         errdefer {
             gpa.free(sc.suh);
             gpa.free(sc.svh);

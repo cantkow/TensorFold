@@ -17,6 +17,7 @@ from tools.exl3_quant.quant_helpers import (
     adaptive_eb_shrink_hessians,
     compute_qep_target_weight,
     compute_swiglu_scales,
+    load_fisher_sensitivities,
 )
 
 
@@ -78,6 +79,30 @@ class TestQuantV3Helpers(unittest.TestCase):
         self.assertLessEqual(effective_bpw(specs, plan), 3.76)
         self.assertGreaterEqual(plan["model.layers.0.self_attn.o_proj"], plan["model.layers.8.mlp.gate_proj"])
         self.assertGreater(layer_sensitivity_weight("model.layers.0.mlp.down_proj", 16), layer_sensitivity_weight("model.layers.8.mlp.gate_proj", 16))
+
+    def test_fisher_mixed_bpw_respects_measured_sensitivities(self) -> None:
+        import json, tempfile
+
+        specs = [
+            LayerSpec("layers.0.v_proj", 1024, 256, "attn"),
+            LayerSpec("layers.8.gate_proj", 1024, 2048, "mlp"),
+            LayerSpec("layers.8.up_proj", 1024, 2048, "mlp"),
+            LayerSpec("layers.15.down_proj", 2048, 1024, "mlp"),
+        ]
+        summary = {
+            "layers.0.v_proj": {"shape": [256, 1024], "f_layer": 5.0e-5},
+            "layers.8.gate_proj": {"shape": [2048, 1024], "f_layer": 1.0e-6},
+            "layers.8.up_proj": {"shape": [2048, 1024], "f_layer": 1.0e-6},
+            "layers.15.down_proj": {"shape": [1024, 2048], "f_layer": 4.0e-5},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "fisher.json"
+            p.write_text(json.dumps(summary))
+            sens = load_fisher_sensitivities(p)
+        plan = plan_weighted_mixed_bpw(specs, target_bpw=4.0, sensitivities=sens, codebook="mul1", min_bpw=3.0, max_bpw=6.0)
+        self.assertLessEqual(effective_bpw(specs, plan), 4.01)
+        self.assertGreater(plan["layers.0.v_proj"], plan["layers.8.gate_proj"])
+        self.assertGreater(plan["layers.15.down_proj"], plan["layers.8.up_proj"])
 
 
 if __name__ == "__main__":

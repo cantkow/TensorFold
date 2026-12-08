@@ -394,8 +394,8 @@ def plan_weighted_mixed_bpw(
             weighted.append(spec)
             continue
         w_sens = float(sensitivities[spec.name]) if (sensitivities and spec.name in sensitivities) else layer_sensitivity_weight(spec.name, num_layers)
-        # Map scalar sensitivity into a synthetic proxy_error curve matching D(b) ~ w_sens * 2^(-1.85*b).
-        errs = {b: (max(w_sens, 1e-6) ** 0.5) * (2.0 ** (-0.925 * b)) for b in allowed}
+        # Map scalar sensitivity into a synthetic proxy_error curve matching D(b) ~ w_sens * 2^(-1.95*b).
+        errs = {b: (max(w_sens, 1e-12) ** 0.5) * (2.0 ** (-0.975 * b)) for b in allowed}
         weighted.append(LayerSpec(name=spec.name, k=spec.k, n=spec.n, role=spec.role, proxy_errors=errs, transpose_nk=spec.transpose_nk))
     rules = [(f"^{re.escape(k)}$", v) for k, v in (fixed_overrides or {}).items()]
     planner = BitBudgetPlanner(default_bpw=allowed[0], codebook=codebook, rules=rules, target_bpw=target_bpw)

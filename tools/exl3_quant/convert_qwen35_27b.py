@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Sequential QEP/GPTAQ-calibrated Metal EXL3 converter for Qwen3.8-27B (qwen3_5 dense).
-
-Upgrades over v1:
-  - Fixes sub-layer stale Hessians: quantizes qkv/z (or q/k/v) BEFORE accumulating H_out for out_proj/o_proj,
-    and quantizes gate_proj/up_proj BEFORE accumulating H_mlp_dn for down_proj.
-  - Closed-loop QEP / GPTAQ error cancellation (--qep-alpha): tracks both exact BF16 (X_bf) and quantized
-    (X_q) hidden streams and solves W_target = W + alpha * W @ ((X_bf - X_q)^T X_q) @ (H_q + lam*I)^-1.
-  - Sensitivity-weighted mixed-BPW allocation (--target-bpw), Hessian-salience suh (--suh-alpha),
-    2-pass monotonic svh+LDLQ refinement (--refine-pass), and per-tensor codebook auto-selection.
-"""
+"""Sequential Metal EXL3 converter for Qwen3.5/3.8 dense models with exact sub-layer Hessians and Fisher guidance."""
 from __future__ import annotations
 
 import argparse
@@ -37,15 +28,9 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 from tools.exl3_quant.bridge import CODEBOOK_MARKERS, Exl3MetalQuantizer
 from tools.exl3_quant.budget import LayerSpec, format_plan_summary, plan_weighted_mixed_bpw
-from tools.exl3_quant.quant_helpers import build_exl3_calibration_ids, compute_qep_target_weight, quantize_best
+from tools.exl3_quant.quant_helpers import build_exl3_calibration_ids, compute_qep_target_weight, load_fisher_sensitivities, quantize_best
 
-NORM_SHIFT_SUFFIXES = (
-    ".input_layernorm.weight",
-    ".post_attention_layernorm.weight",
-    "model.norm.weight",
-    ".q_norm.weight",
-    ".k_norm.weight",
-)
+NORM_SHIFT_SUFFIXES = (".input_layernorm.weight", ".post_attention_layernorm.weight", "model.norm.weight", ".q_norm.weight", ".k_norm.weight")
 
 
 def codebook_marker_tensor(codebook: str) -> Optional[Tuple[str, torch.Tensor]]:
@@ -168,6 +153,8 @@ def quant_store(
     qep_alpha: float = 0.0,
     qep_damp: float = 0.05,
     suh_alpha: float = 0.0,
+    svh_gamma: float = 0.0,
+    fisher_s_out: Optional[Dict[str, np.ndarray]] = None,
     refine_pass: bool = False,
     damp: float = 0.01,
     fast_sram: bool = True,
@@ -179,10 +166,12 @@ def quant_store(
     else:
         w_target = w_np
     h_pass = hessian.astype(np.float32) if (hessian is not None and hessian.shape[0] >= 4096) else hessian
+    s_out = fisher_s_out.get(name_base) if (fisher_s_out and svh_gamma > 0.0) else None
     qt = quantize_best(
         quantizer, w_target, h_pass, bits=bits, codebooks=codebooks, seeds=(seed,),
         transpose_nk=True, out_scales=True, refit_svh=True, fast_sram=fast_sram,
-        damp=damp, suh_alpha=suh_alpha, refine_pass=refine_pass, return_weight_q=need_dequant,
+        damp=damp, suh_alpha=suh_alpha, out_sens=s_out, svh_gamma=svh_gamma,
+        refine_pass=refine_pass, return_weight_q=need_dequant,
     )
     tensors_out[f"{name_base}.trellis"] = torch.from_numpy(np.ascontiguousarray(qt.trellis, dtype=np.int16))
     tensors_out[f"{name_base}.suh"] = torch.from_numpy(np.ascontiguousarray(qt.suh, dtype=np.float16))
@@ -220,7 +209,7 @@ def load_dequant_shard_into_mlx(layer: DecoderLayer, layer_idx: int, shard_path:
     mx.eval(layer.parameters())
 
 
-def build_bit_plan(tcfg: TextModelArgs, n_layers: int, bits: float, target_bpw: Optional[float], codebook: str, min_bpw: float, max_bpw: float) -> Dict[str, float]:
+def build_bit_plan(tcfg: TextModelArgs, n_layers: int, bits: float, target_bpw: Optional[float], codebook: str, min_bpw: float, max_bpw: float, sensitivities: Optional[Dict[str, float]] = None) -> Dict[str, float]:
     """Build uniform or sensitivity-weighted mixed-BPW bit assignment for all decoder linear projections."""
     specs: List[LayerSpec] = []
     h_sz, inter = int(tcfg.hidden_size), int(tcfg.intermediate_size)
@@ -247,7 +236,7 @@ def build_bit_plan(tcfg: TextModelArgs, n_layers: int, bits: float, target_bpw: 
         specs.append(LayerSpec(pfx + "mlp.down_proj", inter, h_sz, "mlp"))
     if target_bpw is None:
         return {s.name: bits for s in specs}
-    plan = plan_weighted_mixed_bpw(specs, target_bpw=target_bpw, codebook=codebook, min_bpw=min_bpw, max_bpw=max_bpw, num_layers=n_layers)
+    plan = plan_weighted_mixed_bpw(specs, target_bpw=target_bpw, sensitivities=sensitivities, codebook=codebook, min_bpw=min_bpw, max_bpw=max_bpw, num_layers=n_layers)
     print(f"[plan] {format_plan_summary(specs, plan)}", flush=True)
     return plan
 
@@ -273,6 +262,10 @@ def main() -> None:
     ap.add_argument("--qep-damp", type=float, default=0.05)
     ap.add_argument("--suh-alpha", type=float, default=0.0, help="Salience suh exponent for RMSNorm inputs.")
     ap.add_argument("--post-suh-alpha", type=float, default=0.0, help="Salience suh for down_proj/out_proj/o_proj.")
+    ap.add_argument("--fisher-safetensors", type=Path, default=None, help="Per-channel Fisher s_out safetensors.")
+    ap.add_argument("--fisher-json", type=Path, default=None, help="Per-layer Fisher sensitivity JSON for mixed-BPW.")
+    ap.add_argument("--fisher-power", type=float, default=0.65, help="Damping exponent on per-layer Fisher scores.")
+    ap.add_argument("--svh-gamma", type=float, default=0.0, help="Fisher output sensitivity svh exponent (0.05..0.35).")
     ap.add_argument("--exact", action="store_true", help="Use exact 16-bit Viterbi instead of 12-bit fast SRAM.")
     ap.add_argument("--refine-pass", action="store_true")
     ap.add_argument("--damp", type=float, default=0.01)
@@ -288,7 +281,13 @@ def main() -> None:
     tcfg = TextModelArgs.from_dict(cfg["text_config"])
     wm: Dict[str, str] = json.loads((args.bf16_dir / "model.safetensors.index.json").read_text())["weight_map"]
     n_layers = tcfg.num_hidden_layers if args.max_layers <= 0 else min(args.max_layers, tcfg.num_hidden_layers)
-    bit_plan = build_bit_plan(tcfg, n_layers, args.bits, args.target_bpw, args.codebook, args.min_bpw, args.max_bpw)
+    fisher_sens = load_fisher_sensitivities(args.fisher_json, power=args.fisher_power) if args.fisher_json else None
+    fisher_s_out: Optional[Dict[str, np.ndarray]] = None
+    if args.fisher_safetensors and args.svh_gamma > 0.0:
+        with safe_open(args.fisher_safetensors, framework="pt") as ff:
+            fisher_s_out = {k[: -len(".s_out")]: ff.get_tensor(k).float().numpy() for k in ff.keys() if k.endswith(".s_out")}
+        print(f"[fisher] loaded {len(fisher_s_out)} s_out vectors (svh_gamma={args.svh_gamma:g})", flush=True)
+    bit_plan = build_bit_plan(tcfg, n_layers, args.bits, args.target_bpw, args.codebook, args.min_bpw, args.max_bpw, fisher_sens)
     cbs = ("mul1", "mcg") if args.auto_codebook else (args.codebook,)
     use_qep = args.qep_alpha > 0.0
 
@@ -313,7 +312,7 @@ def main() -> None:
     fa_mask = create_attention_mask(mx.zeros((1, args.cols, 1), dtype=mx.bfloat16), None)
     ssm_mask = create_ssm_mask(mx.zeros((1, args.cols, 1), dtype=mx.bfloat16), None)
     base_seed = 0x5446_3338_3237_0001
-    q_kw = dict(codebooks=cbs, qep_alpha=args.qep_alpha, qep_damp=args.qep_damp, suh_alpha=args.suh_alpha, refine_pass=args.refine_pass, damp=args.damp, fast_sram=not args.exact)
+    q_kw = dict(codebooks=cbs, qep_alpha=args.qep_alpha, qep_damp=args.qep_damp, suh_alpha=args.suh_alpha, svh_gamma=args.svh_gamma, fisher_s_out=fisher_s_out, refine_pass=args.refine_pass, damp=args.damp, fast_sram=not args.exact)
     q_kw_post = dict(q_kw, suh_alpha=args.post_suh_alpha)
 
     for li in range(n_layers):
@@ -511,7 +510,8 @@ def main() -> None:
         H_head, dC_head = finalize_h_dc(H_head, dC_head, n_tok_h)
         misc_out: Dict[str, torch.Tensor] = {}
         lm_w = load_hf_tensor(args.bf16_dir, wm, "lm_head.weight")
-        _, snr_h, px_h = quant_store(quantizer, misc_out, "lm_head", lm_w, H_head, None, args.head_bits, base_seed + 9999, need_dequant=False, **q_kw)
+        q_kw_head = dict(q_kw, svh_gamma=0.0, fisher_s_out=None)
+        _, snr_h, px_h = quant_store(quantizer, misc_out, "lm_head", lm_w, H_head, None, args.head_bits, base_seed + 9999, need_dequant=False, **q_kw_head)
         print(f"[head] lm_head {args.head_bits}bpw: {time.monotonic()-t_h:.1f}s snr={snr_h:.2f}dB px={px_h:.5f}", flush=True)
 
         misc_out["model.language_model.embed_tokens.weight"] = load_hf_tensor(args.bf16_dir, wm, "model.language_model.embed_tokens.weight").contiguous()
@@ -585,11 +585,7 @@ def main() -> None:
         "out_scales": "always", "codebook": args.codebook, "mtp_bits": args.mtp_bits,
     }
     (args.out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
-    for aux in (
-        "chat_template.jinja", "generation_config.json", "LICENSE", "merges.txt", "preprocessor_config.json",
-        "tokenizer.json", "tokenizer_config.json", "video_preprocessor_config.json", "vocab.json",
-        "special_tokens_map.json", "added_tokens.json",
-    ):
+    for aux in ("chat_template.jinja", "generation_config.json", "LICENSE", "merges.txt", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json", "video_preprocessor_config.json", "vocab.json", "special_tokens_map.json", "added_tokens.json"):
         src = args.bf16_dir / aux
         if src.is_file():
             shutil.copy2(src, args.out_dir / aux)

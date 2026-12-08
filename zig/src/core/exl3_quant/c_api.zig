@@ -183,7 +183,23 @@ pub export fn tf_exl3_quantize_layer_f32(
     out_opt: ?*TfExl3Result,
     w_hat_out_opt: ?[*]f32,
 ) callconv(.c) i32 {
-    return quantizeLayerDispatch(ctx_opt, w_ptr_opt, k_orig_u64, n_orig_u64, null, h_ptr_opt, opts_opt, out_opt, w_hat_out_opt);
+    return quantizeLayerDispatch(ctx_opt, w_ptr_opt, k_orig_u64, n_orig_u64, null, h_ptr_opt, null, opts_opt, out_opt, w_hat_out_opt);
+}
+
+/// Quantizes one matrix with optional per-output-channel sensitivity vector (`out_sens_opt`, length `n_orig`).
+pub export fn tf_exl3_quantize_layer_sens(
+    ctx_opt: ?*TfExl3Ctx,
+    w_ptr_opt: ?[*]const f32,
+    k_orig_u64: u64,
+    n_orig_u64: u64,
+    h_f64_opt: ?[*]const f64,
+    h_f32_opt: ?[*]const f32,
+    out_sens_opt: ?[*]const f32,
+    opts_opt: ?*const TfExl3Options,
+    out_opt: ?*TfExl3Result,
+    w_hat_out_opt: ?[*]f32,
+) callconv(.c) i32 {
+    return quantizeLayerDispatch(ctx_opt, w_ptr_opt, k_orig_u64, n_orig_u64, h_f64_opt, h_f32_opt, out_sens_opt, opts_opt, out_opt, w_hat_out_opt);
 }
 
 /// Quantizes one matrix and optionally writes the refitted FP32 weight (`[K, N]` or `[N, K]`) to `w_hat_out`.
@@ -197,7 +213,7 @@ pub export fn tf_exl3_quantize_layer_ex(
     out_opt: ?*TfExl3Result,
     w_hat_out_opt: ?[*]f32,
 ) callconv(.c) i32 {
-    return quantizeLayerDispatch(ctx_opt, w_ptr_opt, k_orig_u64, n_orig_u64, h_ptr_opt, null, opts_opt, out_opt, w_hat_out_opt);
+    return quantizeLayerDispatch(ctx_opt, w_ptr_opt, k_orig_u64, n_orig_u64, h_ptr_opt, null, null, opts_opt, out_opt, w_hat_out_opt);
 }
 
 fn quantizeLayerDispatch(
@@ -207,6 +223,7 @@ fn quantizeLayerDispatch(
     n_orig_u64: u64,
     h_f64_opt: ?[*]const f64,
     h_f32_opt: ?[*]const f32,
+    out_sens_opt: ?[*]const f32,
     opts_opt: ?*const TfExl3Options,
     out_opt: ?*TfExl3Result,
     w_hat_out_opt: ?[*]f32,
@@ -258,6 +275,8 @@ fn quantizeLayerDispatch(
         .fast_sram = (c_opts.reserved & 1) != 0,
         .refine_pass = (c_opts.reserved & 2) != 0,
         .suh_alpha = @as(f32, @floatFromInt((c_opts.reserved >> 2) & 0x7)) * 0.05,
+        .svh_gamma = @as(f32, @floatFromInt((c_opts.reserved >> 5) & 0x7)) * 0.05,
+        .out_sens = if (out_sens_opt) |sp| sp[0..n_orig] else null,
     };
     params.validateOptions(opts) catch |err| {
         ctx.setError("invalid options: {s}", .{@errorName(err)});

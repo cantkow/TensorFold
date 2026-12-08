@@ -28,6 +28,10 @@ pub const Options = struct {
     fast_sram: bool = false,
     /// Input-channel Hessian salience exponent for suh balancing (0.0 = disabled, 0.05..0.35).
     suh_alpha: f32 = 0.0,
+    /// Output-channel Fisher sensitivity exponent for svh balancing (0.0 = disabled, 0.05..0.35).
+    svh_gamma: f32 = 0.0,
+    /// Optional per-output-channel sensitivity vector [n_orig] (e.g. diagonal Fisher H_out).
+    out_sens: ?[]const f32 = null,
     /// Run a 2nd LDLQ pass using refitted svh and monotonically keep the lower-proxy_err result.
     refine_pass: bool = false,
 };

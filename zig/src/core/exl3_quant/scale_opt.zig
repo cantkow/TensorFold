@@ -62,8 +62,11 @@ pub fn computeDoublyBalancedScales(
     w_kn: []const f32,
     k: usize,
     n: usize,
+    n_orig: usize,
     codebook: params.Codebook,
     out_scales: bool,
+    out_sens: ?[]const f32,
+    svh_gamma: f32,
     seed: u64,
 ) !struct { suh: []f16, svh: []f16 } {
     const scales = @import("scales.zig");
@@ -137,6 +140,34 @@ pub fn computeDoublyBalancedScales(
             inv_sv_sq[c] = 0.0;
         }
     }
+
+    // Optional Fisher output-channel sensitivity tilt on svh[0..n_orig]: shrinks |svh[c]| on high-Fisher cols.
+    if (out_scales and svh_gamma > 0.0) if (out_sens) |sens| {
+        if (sens.len != n_orig) return error.InvalidShape;
+        const s_f64 = try gpa.alloc(f64, n_orig);
+        defer gpa.free(s_f64);
+        for (s_f64, sens) |*d, v| d.* = @max(@as(f64, v), 0.0);
+        const med_s = try positiveMedian(gpa, s_f64);
+        if (med_s > 1.0e-30) {
+            const g_f64: f64 = svh_gamma;
+            const tilt = try gpa.alloc(f64, n_orig);
+            defer gpa.free(tilt);
+            var log_sum: f64 = 0.0;
+            for (0..n_orig) |c| {
+                const tv = std.math.clamp(std.math.pow(f64, @max(s_f64[c], 1.0e-30) / med_s, -g_f64), 0.5, 2.0);
+                tilt[c] = tv;
+                log_sum += @log(tv);
+            }
+            const geo_mean = @exp(log_sum / @as(f64, @floatFromInt(n_orig)));
+            for (0..n_orig) |c| {
+                if (c_rms[c] <= 1.0e-12) continue;
+                const cur: f64 = @floatCast(svh[c]);
+                svh[c] = clampScaleF16(sv_sign[c], @abs(cur) * (tilt[c] / geo_mean));
+                const actual: f64 = @floatCast(svh[c]);
+                inv_sv_sq[c] = 1.0 / (actual * actual);
+            }
+        }
+    };
 
     // Step 2: Row RMS of W @ diag(svh)^-1 folded into suh / target_scale (doubly-balanced!).
     const row_sq = try gpa.alloc(f64, k);
@@ -436,7 +467,7 @@ test "computeDoublyBalancedScales normalizes both row and column variance to exl
             w[r * n + c] = row_s * col_s * (if (((r + c) & 1) == 0) @as(f32, 0.1) else @as(f32, -0.1));
         }
     }
-    const sc = try computeDoublyBalancedScales(gpa, w, k, n, .mul1, true, 42);
+    const sc = try computeDoublyBalancedScales(gpa, w, k, n, n, .mul1, true, null, 0.0, 42);
     defer {
         gpa.free(sc.suh);
         gpa.free(sc.svh);
@@ -449,4 +480,17 @@ test "computeDoublyBalancedScales normalizes both row and column variance to exl
     for (w_rot) |v| sq += @as(f64, v) * @as(f64, v);
     const rms = @sqrt(sq / @as(f64, k * n));
     try std.testing.expectApproxEqRel(exl3_codebook_scale, rms, 0.03);
+
+    const sens = try gpa.alloc(f32, n);
+    defer gpa.free(sens);
+    for (0..n) |c| sens[c] = if (c < 32) 16.0 else 1.0;
+    const sc_f = try computeDoublyBalancedScales(gpa, w, k, n, n, .mul1, true, sens, 0.25, 42);
+    defer {
+        gpa.free(sc_f.suh);
+        gpa.free(sc_f.svh);
+    }
+    // High-Fisher cols (c < 32) must have strictly smaller |svh| relative to normal cols (c >= 32).
+    const r0 = @abs(@as(f64, @floatCast(sc.svh[0]))) / @abs(@as(f64, @floatCast(sc.svh[64])));
+    const rf = @abs(@as(f64, @floatCast(sc_f.svh[0]))) / @abs(@as(f64, @floatCast(sc_f.svh[64])));
+    try std.testing.expect(rf < r0 * 0.6);
 }

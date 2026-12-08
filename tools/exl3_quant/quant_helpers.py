@@ -191,6 +191,22 @@ def quantize_best(
     return best
 
 
+def load_fisher_sensitivities(fisher_json: Any, power: float = 1.0) -> Dict[str, float]:
+    """Load median-normalized per-parameter KL-Fisher sensitivity ((f_layer / params) ** power) from Fisher JSON."""
+    import json
+    from pathlib import Path
+
+    raw = json.loads(Path(fisher_json).read_text())
+    vals: Dict[str, float] = {}
+    for base, info in raw.items():
+        sh = info.get("shape") or [1, 1]
+        numel = max(int(sh[0]) * int(sh[1]), 1)
+        vals[base] = max(float(info.get("f_layer", 0.0)) / numel, 1e-30)
+    pos = sorted(v for k, v in vals.items() if k != "lm_head" and v > 0.0)
+    med = pos[len(pos) // 2] if pos else 1.0
+    return {k: (v / max(med, 1e-30)) ** float(power) for k, v in vals.items()}
+
+
 def hessian_energy(w_nk: np.ndarray, h_kk: Optional[np.ndarray]) -> float:
     """Compute tr(W H W^T) / N as a fast proxy for layer output signal energy."""
     w = np.asarray(w_nk, dtype=np.float32)
