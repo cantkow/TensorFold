@@ -167,7 +167,7 @@ pub const Model = struct {
         errdefer kv.deinit();
         total_bytes += kv.bytes();
 
-        var scratch = try gpu.Scratch.init(device, &c, world, rank, gpu.prompt_rows, has_dense_exl3);
+        var scratch = try gpu.Scratch.init(device, &c, world, rank, gpu.prompt_rows, context, has_dense_exl3);
         errdefer scratch.deinit();
 
         const gpu_hold: ?*GpuHold = if (pair != null) GpuHold.start(gpa, device, K.gpu_hold) else null;
