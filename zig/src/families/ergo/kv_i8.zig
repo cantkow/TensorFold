@@ -205,7 +205,7 @@ pub const Pipelines = struct {
             .row_c4 = (kv.kv_heads * kv.head_dim) / 4,
             .sc_row = kv.kv_heads,
             .layer_stride_c4 = @intCast(kv.global_layer_stride / 4),
-            .sc_layer_stride = @intCast(kv.global_sc_layer_stride / 2),
+            .sc_layer_stride = @intCast(kv.global_sc_layer_stride / 8),
             .path = path,
         }, 4);
         enc.dispatchGroups(.{ .width = global_layers }, .{ .width = 256 });

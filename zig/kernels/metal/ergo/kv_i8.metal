@@ -24,12 +24,12 @@ struct ErgoKvCompactI8Args {
   uint path[16];
 };
 
-// QK RMSNorm (NoPE global) writing BF16 Q and per-head symmetric INT8 K/V + half scales (32 th/head).
+// QK RMSNorm (NoPE global) writing BF16 Q and Group-32 symmetric INT8 K/V + half4 scales (32 th/head).
 kernel void ergo_qk_norm_global_i8(const device bfloat* qkv [[buffer(0)]], const device float* q_norm [[buffer(1)]],
                                    const device float* k_norm [[buffer(2)]], const device uint* positions [[buffer(3)]],
                                    const device uint* slots [[buffer(4)]], device bfloat* q_out [[buffer(5)]],
                                    device char* k_i8 [[buffer(6)]], device char* v_i8 [[buffer(7)]],
-                                   device half* k_sc [[buffer(8)]], device half* v_sc [[buffer(9)]],
+                                   device half4* k_sc [[buffer(8)]], device half4* v_sc [[buffer(9)]],
                                    constant ErgoQkI8Args& a [[buffer(10)]],
                                    uint2 gid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
   const uint h = gid.x, row = gid.y;
@@ -64,34 +64,32 @@ kernel void ergo_qk_norm_global_i8(const device bfloat* qkv [[buffer(0)]], const
   const ulong tok_idx = ulong(slots[row]) * a.kv_slot_stride + ulong(positions[row]);
   const ulong sc_idx = tok_idx * ulong(a.num_kv_heads) + ulong(kvh);
   const ulong kv_base = sc_idx * D;
-  const float kmax = simd_max(max(max(fabs(v0), fabs(v1)), max(fabs(v2), fabs(v3))));
-  const float kinv = (kmax > 0.0f) ? (127.0f / kmax) : 0.0f;
+  const float km0 = simd_max(fabs(v0)), km1 = simd_max(fabs(v1)), km2 = simd_max(fabs(v2)), km3 = simd_max(fabs(v3));
   device char* kdst = k_i8 + kv_base;
-  kdst[lane] = char(rint(clamp(v0 * kinv, -127.0f, 127.0f)));
-  kdst[32 + lane] = char(rint(clamp(v1 * kinv, -127.0f, 127.0f)));
-  kdst[64 + lane] = char(rint(clamp(v2 * kinv, -127.0f, 127.0f)));
-  kdst[96 + lane] = char(rint(clamp(v3 * kinv, -127.0f, 127.0f)));
-  if (lane == 0u) k_sc[sc_idx] = half(kmax * (1.0f / 127.0f));
+  kdst[lane] = char(rint(clamp(v0 * ((km0 > 0.0f) ? (127.0f / km0) : 0.0f), -127.0f, 127.0f)));
+  kdst[32 + lane] = char(rint(clamp(v1 * ((km1 > 0.0f) ? (127.0f / km1) : 0.0f), -127.0f, 127.0f)));
+  kdst[64 + lane] = char(rint(clamp(v2 * ((km2 > 0.0f) ? (127.0f / km2) : 0.0f), -127.0f, 127.0f)));
+  kdst[96 + lane] = char(rint(clamp(v3 * ((km3 > 0.0f) ? (127.0f / km3) : 0.0f), -127.0f, 127.0f)));
+  if (lane == 0u) k_sc[sc_idx] = half4(float4(km0, km1, km2, km3) * (1.0f / 127.0f));
 
   const device bfloat* vsrc = qkv + row_base + ulong(a.num_heads + a.num_kv_heads + kvh) * D;
   const float u0 = float(vsrc[lane]), u1 = float(vsrc[32 + lane]), u2 = float(vsrc[64 + lane]), u3 = float(vsrc[96 + lane]);
-  const float vmax = simd_max(max(max(fabs(u0), fabs(u1)), max(fabs(u2), fabs(u3))));
-  const float vinv = (vmax > 0.0f) ? (127.0f / vmax) : 0.0f;
+  const float vm0 = simd_max(fabs(u0)), vm1 = simd_max(fabs(u1)), vm2 = simd_max(fabs(u2)), vm3 = simd_max(fabs(u3));
   device char* vdst = v_i8 + kv_base;
-  vdst[lane] = char(rint(clamp(u0 * vinv, -127.0f, 127.0f)));
-  vdst[32 + lane] = char(rint(clamp(u1 * vinv, -127.0f, 127.0f)));
-  vdst[64 + lane] = char(rint(clamp(u2 * vinv, -127.0f, 127.0f)));
-  vdst[96 + lane] = char(rint(clamp(u3 * vinv, -127.0f, 127.0f)));
-  if (lane == 0u) v_sc[sc_idx] = half(vmax * (1.0f / 127.0f));
+  vdst[lane] = char(rint(clamp(u0 * ((vm0 > 0.0f) ? (127.0f / vm0) : 0.0f), -127.0f, 127.0f)));
+  vdst[32 + lane] = char(rint(clamp(u1 * ((vm1 > 0.0f) ? (127.0f / vm1) : 0.0f), -127.0f, 127.0f)));
+  vdst[64 + lane] = char(rint(clamp(u2 * ((vm2 > 0.0f) ? (127.0f / vm2) : 0.0f), -127.0f, 127.0f)));
+  vdst[96 + lane] = char(rint(clamp(u3 * ((vm3 > 0.0f) ? (127.0f / vm3) : 0.0f), -127.0f, 127.0f)));
+  if (lane == 0u) v_sc[sc_idx] = half4(float4(vm0, vm1, vm2, vm3) * (1.0f / 127.0f));
 }
 
-// GQA-8 FlashDecoding split-K over INT8 global KV (SPLITS=64, reuses ergo_flash_attn_reduce).
+// GQA-8 FlashDecoding split-K over Group-32 INT8 global KV (SPLITS=64, reuses ergo_flash_attn_reduce).
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void ergo_flash_attn_split_i8(const device bfloat* q_in [[buffer(0)]], const device char* k_i8 [[buffer(1)]],
                               const device char* v_i8 [[buffer(2)]], const device uint* seq_lens [[buffer(3)]],
                               const device uint* slots [[buffer(4)]], device float* partials [[buffer(5)]],
                               constant ErgoAttnI8Args& a [[buffer(6)]], const device uint4* tree_info [[buffer(7)]],
-                              const device half* k_sc [[buffer(8)]], const device half* v_sc [[buffer(9)]],
+                              const device half4* k_sc [[buffer(8)]], const device half4* v_sc [[buffer(9)]],
                               uint3 gid [[threadgroup_position_in_grid]],
                               ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   constexpr uint D = 128u, SPLITS = 64u, STRIDE = 132u, BLK = 64u;
@@ -135,8 +133,8 @@ void ergo_flash_attn_split_i8(const device bfloat* q_in [[buffer(0)]], const dev
       for (uint t = t0; t < t_lim; ++t) {
         const ulong sc_i = (slot_base + t) * n_kvh + ulong(kvh);
         const ulong kv_i = sc_i * D;
-        const float4 kv = float4(((const device char4*)(k_i8 + kv_i))[lane]) * float(k_sc[sc_i]);
-        const float4 vv = float4(((const device char4*)(v_i8 + kv_i))[lane]) * float(v_sc[sc_i]);
+        const float4 kv = float4(((const device char4*)(k_i8 + kv_i))[lane]) * float(k_sc[sc_i][lane >> 3]);
+        const float4 vv = float4(((const device char4*)(v_i8 + kv_i))[lane]) * float(v_sc[sc_i][lane >> 3]);
         if (t < p_end[0]) upd(0u, kv, vv);
         if (nr > 1u && t < p_end[1]) upd(1u, kv, vv);
         if (nr > 2u && t < p_end[2]) upd(2u, kv, vv);
@@ -148,8 +146,8 @@ void ergo_flash_attn_split_i8(const device bfloat* q_in [[buffer(0)]], const dev
         if (((lp >> 6u) & (SPLITS - 1u)) == sp) {
           const ulong sc_i = (slot_base + ti[j].y + ctz(m)) * n_kvh + ulong(kvh);
           const ulong kv_i = sc_i * D;
-          upd(j, float4(((const device char4*)(k_i8 + kv_i))[lane]) * float(k_sc[sc_i]),
-                 float4(((const device char4*)(v_i8 + kv_i))[lane]) * float(v_sc[sc_i]));
+          upd(j, float4(((const device char4*)(k_i8 + kv_i))[lane]) * float(k_sc[sc_i][lane >> 3]),
+                 float4(((const device char4*)(v_i8 + kv_i))[lane]) * float(v_sc[sc_i][lane >> 3]));
         }
       }
     }
@@ -161,16 +159,16 @@ void ergo_flash_attn_split_i8(const device bfloat* q_in [[buffer(0)]], const dev
         for (uint t = t0; t < t_lim; ++t) {
           const ulong sc_i = (slot_base + t) * n_kvh + ulong(kvh);
           const ulong kv_i = sc_i * D;
-          upd(j, float4(((const device char4*)(k_i8 + kv_i))[lane]) * float(k_sc[sc_i]),
-                 float4(((const device char4*)(v_i8 + kv_i))[lane]) * float(v_sc[sc_i]));
+          upd(j, float4(((const device char4*)(k_i8 + kv_i))[lane]) * float(k_sc[sc_i][lane >> 3]),
+                 float4(((const device char4*)(v_i8 + kv_i))[lane]) * float(v_sc[sc_i][lane >> 3]));
         }
       }
       for (uint m = ti[j].z, lp = ti[j].y; m != 0u; m &= m - 1u, ++lp) {
         if (((lp >> 6u) & (SPLITS - 1u)) == sp) {
           const ulong sc_i = (slot_base + ti[j].y + ctz(m)) * n_kvh + ulong(kvh);
           const ulong kv_i = sc_i * D;
-          upd(j, float4(((const device char4*)(k_i8 + kv_i))[lane]) * float(k_sc[sc_i]),
-                 float4(((const device char4*)(v_i8 + kv_i))[lane]) * float(v_sc[sc_i]));
+          upd(j, float4(((const device char4*)(k_i8 + kv_i))[lane]) * float(k_sc[sc_i][lane >> 3]),
+                 float4(((const device char4*)(v_i8 + kv_i))[lane]) * float(v_sc[sc_i][lane >> 3]));
         }
       }
     }
@@ -182,12 +180,12 @@ void ergo_flash_attn_split_i8(const device bfloat* q_in [[buffer(0)]], const dev
   }
 }
 
-// Fallback causal Flash Attention over INT8 global KV (4 simdgroups per (head, row)).
+// Fallback causal Flash Attention over Group-32 INT8 global KV (4 simdgroups per (head, row)).
 kernel void ergo_flash_attn_i8(const device bfloat* q_in [[buffer(0)]], const device char* k_i8 [[buffer(1)]],
                                const device char* v_i8 [[buffer(2)]], const device uint* seq_lens [[buffer(3)]],
                                const device uint* slots [[buffer(4)]], device bfloat* out [[buffer(5)]],
                                constant ErgoAttnI8Args& a [[buffer(6)]], const device uint4* tree_info [[buffer(7)]],
-                               const device half* k_sc [[buffer(8)]], const device half* v_sc [[buffer(9)]],
+                               const device half4* k_sc [[buffer(8)]], const device half4* v_sc [[buffer(9)]],
                                uint2 gid [[threadgroup_position_in_grid]],
                                ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   constexpr uint D = 128u;
@@ -203,14 +201,14 @@ kernel void ergo_flash_attn_i8(const device bfloat* q_in [[buffer(0)]], const de
   auto step = [&](uint phys_t) {
     const ulong sc_i = (slot_base + phys_t) * n_kvh + ulong(kvh);
     const ulong kv_i = sc_i * D;
-    const float4 kv = float4(((const device char4*)(k_i8 + kv_i))[lane]) * float(k_sc[sc_i]);
+    const float4 kv = float4(((const device char4*)(k_i8 + kv_i))[lane]) * float(k_sc[sc_i][lane >> 3]);
     const float s = simd_sum(fma(qv.x, kv.x, fma(qv.y, kv.y, fma(qv.z, kv.z, qv.w * kv.w))));
     const float nm = max(m_val, s);
     const float al = (m_val == -INFINITY) ? 0.0f : exp(m_val - nm);
     const float pr = exp(s - nm);
     l_val = fma(l_val, al, pr);
     m_val = nm;
-    const float4 vv = float4(((const device char4*)(v_i8 + kv_i))[lane]) * float(v_sc[sc_i]);
+    const float4 vv = float4(((const device char4*)(v_i8 + kv_i))[lane]) * float(v_sc[sc_i][lane >> 3]);
     av = fma(av, float4(al), float4(pr) * vv);
   };
   for (uint t = uint(sg); t < p_end; t += 4u) step(t);
@@ -234,9 +232,9 @@ kernel void ergo_flash_attn_i8(const device bfloat* q_in [[buffer(0)]], const de
   ((device bfloat4*)(out + (ulong(row) * a.num_heads + head) * D))[lane] = bfloat4(ov * inv_l);
 }
 
-// Compact accepted speculative tree positions in INT8 global KV + half scales (1 TG per global layer).
+// Compact accepted speculative tree positions in Group-32 INT8 global KV + half4 scales (1 TG per global layer).
 kernel void ergo_kv_compact_i8(device char4* k_i8 [[buffer(0)]], device char4* v_i8 [[buffer(1)]],
-                               device half* k_sc [[buffer(2)]], device half* v_sc [[buffer(3)]],
+                               device half4* k_sc [[buffer(2)]], device half4* v_sc [[buffer(3)]],
                                constant ErgoKvCompactI8Args& a [[buffer(4)]],
                                uint layer [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
   const ulong lbase = ulong(layer) * ulong(a.layer_stride_c4) + ulong(a.slot) * ulong(a.kv_slot_stride) * ulong(a.row_c4);
@@ -259,13 +257,13 @@ kernel void ergo_kv_compact_i8(device char4* k_i8 [[buffer(0)]], device char4* v
 }
 
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
-// Metal 4 NAX 32x32 FlashAttention-2 prefill over INT8 global KV + half scales (20 KB TG-SRAM).
+// Metal 4 NAX 32x32 FlashAttention-2 prefill over Group-32 INT8 global KV + half4 scales (20 KB TG-SRAM).
 [[kernel, max_total_threads_per_threadgroup(128)]]
 void ergo_flash_attn_prefill_i8_m4(const device bfloat* q_in [[buffer(0)]], const device char* k_i8 [[buffer(1)]],
                                    const device char* v_i8 [[buffer(2)]], const device uint* seq_lens [[buffer(3)]],
                                    const device uint* slots [[buffer(4)]], device bfloat* out [[buffer(5)]],
-                                   constant ErgoAttnI8Args& a [[buffer(6)]], const device half* k_sc [[buffer(7)]],
-                                   const device half* v_sc [[buffer(8)]], uint2 gid [[threadgroup_position_in_grid]],
+                                   constant ErgoAttnI8Args& a [[buffer(6)]], const device half4* k_sc [[buffer(7)]],
+                                   const device half4* v_sc [[buffer(8)]], uint2 gid [[threadgroup_position_in_grid]],
                                    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   using namespace mpp::tensor_ops;
   constexpr uint D = 128u, Br = 32u, Bc = 32u;
@@ -324,7 +322,7 @@ void ergo_flash_attn_prefill_i8_m4(const device bfloat* q_in [[buffer(0)]], cons
       bfloat4 kv = bfloat4(bfloat(0.0f));
       if (c < bc_n) {
         const ulong sc_i = (slot_base + t0 + c) * n_kvh + ulong(kvh);
-        kv = bfloat4(float4(((const device char4*)(k_i8 + sc_i * D))[d4]) * float(k_sc[sc_i]));
+        kv = bfloat4(float4(((const device char4*)(k_i8 + sc_i * D))[d4]) * float(k_sc[sc_i][d4 >> 3]));
       }
       *(threadgroup bfloat4*)(&kv_smem[c][d4 * 4u]) = kv;
     }
@@ -361,7 +359,7 @@ void ergo_flash_attn_prefill_i8_m4(const device bfloat* q_in [[buffer(0)]], cons
       bfloat4 vv = bfloat4(bfloat(0.0f));
       if (c < bc_n) {
         const ulong sc_i = (slot_base + t0 + c) * n_kvh + ulong(kvh);
-        vv = bfloat4(float4(((const device char4*)(v_i8 + sc_i * D))[d4]) * float(v_sc[sc_i]));
+        vv = bfloat4(float4(((const device char4*)(v_i8 + sc_i * D))[d4]) * float(v_sc[sc_i][d4 >> 3]));
       }
       *(threadgroup bfloat4*)(&kv_smem[c][d4 * 4u]) = vv;
     }

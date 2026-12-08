@@ -39,7 +39,7 @@ pub const KvCache = struct {
         const global_i8 = c.kv_quant == .i8;
         const local_layer_stride = @as(usize, slots) * ring * kvh * c.head_dim * 2;
         const global_layer_stride = @as(usize, slots) * context * kvh * c.head_dim * (if (global_i8) @as(usize, 1) else 2);
-        const global_sc_layer_stride: usize = if (global_i8) @as(usize, slots) * context * kvh * 2 else 0;
+        const global_sc_layer_stride: usize = if (global_i8) @as(usize, slots) * context * kvh * 8 else 0;
         const opts = mtl.ResourceOptions.private;
 
         const lk = try device.buffer(@max(@as(usize, 64), local_layer_stride * local_layers), opts);

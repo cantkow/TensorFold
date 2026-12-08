@@ -16,7 +16,7 @@ pub fn bytes(e: *const Engine, at: u32) u64 {
     const kv = &e.m.kv;
     const row_b: u64 = @as(u64, kv.kv_heads) * kv.head_dim * 2;
     const g_row_b: u64 = @as(u64, kv.kv_heads) * kv.head_dim * (if (kv.global_i8) @as(u64, 1) else 2);
-    const sc_row_b: u64 = if (kv.global_i8) @as(u64, kv.kv_heads) * 2 else 0;
+    const sc_row_b: u64 = if (kv.global_i8) @as(u64, kv.kv_heads) * 8 else 0;
     const local_rows: u64 = @min(at, kv.ring_size);
     const local_b: u64 = @as(u64, e.m.c.localLayerCount()) * 2 * local_rows * row_b;
     const global_b: u64 = @as(u64, e.m.c.globalLayerCount()) * 2 * @as(u64, at) * (g_row_b + sc_row_b);
@@ -38,7 +38,7 @@ fn copy(e: *Engine, slot: u32, at: u32, buf: mtl.Buffer, out: bool) !void {
     const kv = &e.m.kv;
     const row_b: usize = @as(usize, kv.kv_heads) * kv.head_dim * 2;
     const g_row_b: usize = @as(usize, kv.kv_heads) * kv.head_dim * (if (kv.global_i8) @as(usize, 1) else 2);
-    const sc_row_b: usize = if (kv.global_i8) @as(usize, kv.kv_heads) * 2 else 0;
+    const sc_row_b: usize = if (kv.global_i8) @as(usize, kv.kv_heads) * 8 else 0;
     const local_n: usize = @min(at, kv.ring_size);
     const local_bytes: usize = local_n * row_b;
     const global_bytes: usize = @as(usize, at) * g_row_b;
