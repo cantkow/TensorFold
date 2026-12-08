@@ -61,19 +61,15 @@ void ergo_q4_linear_2c(const device bfloat* x [[buffer(0)]], const device uint2*
   } else if (rows == 3u) {
     for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); }
   } else if (rows == 4u) {
-    for (uint c = lane; c < k16; c += 32u) {
-      Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); Q4_DOT(a3, c3, s3);
-    }
-  } else if (rows <= 6u) {
-    for (uint c = lane; c < k16; c += 32u) {
-      Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2);
-      Q4_DOT(a3, c3, s3); Q4_DOT(a4, c4, s4); Q4_DOT(a5, c5, s5);
-    }
+    for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); Q4_DOT(a3, c3, s3); }
+  } else if (rows == 5u) {
+    for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); Q4_DOT(a3, c3, s3); Q4_DOT(a4, c4, s4); }
+  } else if (rows == 6u) {
+    for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); Q4_DOT(a3, c3, s3); Q4_DOT(a4, c4, s4); Q4_DOT(a5, c5, s5); }
+  } else if (rows == 7u) {
+    for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); Q4_DOT(a3, c3, s3); Q4_DOT(a4, c4, s4); Q4_DOT(a5, c5, s5); Q4_DOT(a6, c6, s6); }
   } else {
-    for (uint c = lane; c < k16; c += 32u) {
-      Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); Q4_DOT(a3, c3, s3);
-      Q4_DOT(a4, c4, s4); Q4_DOT(a5, c5, s5); Q4_DOT(a6, c6, s6); Q4_DOT(a7, c7, s7);
-    }
+    for (uint c = lane; c < k16; c += 32u) { Q4_LOAD Q4_DOT(a0, c0, 0ul); Q4_DOT(a1, c1, s1); Q4_DOT(a2, c2, s2); Q4_DOT(a3, c3, s3); Q4_DOT(a4, c4, s4); Q4_DOT(a5, c5, s5); Q4_DOT(a6, c6, s6); Q4_DOT(a7, c7, s7); }
   }
   #undef Q4_LOAD
   #undef Q4_DOT

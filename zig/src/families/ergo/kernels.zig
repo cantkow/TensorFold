@@ -348,17 +348,17 @@ pub const Kernels = struct {
     pub fn denseLinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, w: q8.DenseWeight, y: mtl.Buffer, y_off: usize, scratch: mtl.Buffer, w_fp16: ?mtl.Buffer, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool) void {
         switch (w) {
             .bf16 => |buf| k.bf16LinearMode(e, x, x_off, buf, 0, y, y_off, rows, in_k, out_n, out_f32, force_gemm),
-            .q8 => |m| k.affineLinearMode(e, x, x_off, m.buf, 0, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, false),
-            .q4 => |m| k.affineLinearMode(e, x, x_off, m.buf, m.w_off, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true),
+            .q8 => |m| k.affineLinearMode(e, x, x_off, m.buf, 0, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, false, false),
+            .q4 => |m| k.affineLinearMode(e, x, x_off, m.buf, m.w_off, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true, false),
             .exl3 => |m| exl3_dense.encode(&k.exl3_pipes, &k.exl3_dense_fast, &k.exl3_coop, e, m, x, x_off, y, y_off, scratch, w_fp16, rows, in_k, out_n, out_f32),
         }
     }
 
     pub fn q4LinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, m: q4.Q4Matrix, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool) void {
-        k.affineLinearMode(e, x, x_off, m.buf, m.w_off, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true);
+        k.affineLinearMode(e, x, x_off, m.buf, m.w_off, m.scales_off, m.biases_off, y, y_off, rows, in_k, out_n, out_f32, force_gemm, true, true);
     }
 
-    fn affineLinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, wbuf: mtl.Buffer, w_off: usize, s_off: usize, b_off: usize, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool, is_q4: bool) void {
+    fn affineLinearMode(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, wbuf: mtl.Buffer, w_off: usize, s_off: usize, b_off: usize, y: mtl.Buffer, y_off: usize, rows: u32, in_k: u32, out_n: u32, out_f32: bool, force_gemm: bool, is_q4: bool, is_drafter: bool) void {
         const args: LinearArgs = .{ .rows = rows, .k = in_k, .n = out_n, .out_f32 = @intFromBool(out_f32) };
         const p_m4 = if (is_q4) k.q4_gemm_m4 else k.q8_gemm_m4;
         const p_sm4 = if (is_q4) k.q4_small_m4 else k.q8_small_m4;
@@ -371,11 +371,10 @@ pub const Kernels = struct {
         e.setBuffer(wbuf, b_off, 3);
         e.setBuffer(y, y_off, 4);
         e.setValue(args, 5);
-        const use_sm4 = if (is_q4)
-            (rows >= 5 and rows <= 16 and in_k >= 256 and (in_k & 255) == 0)
-        else
-            (rows <= 16 and in_k >= 512 and (in_k & 511) == 0 and (rows >= 9 or (rows >= 6 and out_n <= 65536)));
-        if (!force_gemm and use_sm4) {
+        // Keep target rows 1..8 on 0-ULP 2-col/SG for exact parity; drafter (5..16) and batched 9..16 use NAX.
+        const sm4_min: u32 = if (is_drafter and is_q4) 5 else 9;
+        const k_align: u32 = if (is_q4) 256 else 512;
+        if (!force_gemm and rows >= sm4_min and rows <= 16 and in_k >= k_align and (in_k & (k_align - 1)) == 0) {
             if (p_sm4) |p| {
                 e.setPipeline(p);
                 e.dispatchGroups(.{ .width = (out_n + 31) / 32, .height = 1 }, .{ .width = if (is_q4) 128 else 256 });

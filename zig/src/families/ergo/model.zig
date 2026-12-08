@@ -305,11 +305,6 @@ pub const Model = struct {
             for (1..rows) |i| if (slots[i] != s0 or seq_lens[i] != l0 + @as(u32, @intCast(i))) break :blk false;
             break :blk true;
         };
-        const split_global = blk: {
-            var max_seq: u32 = 0;
-            for (seq_lens[0..rows]) |sl| max_seq = @max(max_seq, sl);
-            break :blk max_seq > 512;
-        };
 
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
@@ -352,7 +347,7 @@ pub const Model = struct {
                         m.layers[li + 1].wqkv.exl3
                     else
                         null;
-                    wqkv_pre_rot = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, next_wqkv, wqkv_pre_rot, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rows, contiguous_prefill, split_global);
+                    wqkv_pre_rot = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, next_wqkv, wqkv_pre_rot, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rows, contiguous_prefill);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rows);
                         enc.barrier();
@@ -361,12 +356,12 @@ pub const Model = struct {
                     const rA: u32 = rows / 2;
                     const rB: u32 = rows - rA;
                     const H: usize = m.c.hidden_size;
-                    _ = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, null, false, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rA, contiguous_prefill, split_global);
+                    _ = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, null, false, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rA, contiguous_prefill);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rA);
                         enc.barrier();
                     }
-                    _ = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, null, false, &m.kv, &m.scratch, m.pair, m.world, m.rank, rA, rB, contiguous_prefill, split_global);
+                    _ = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, null, false, &m.kv, &m.scratch, m.pair, m.world, m.rank, rA, rB, contiguous_prefill);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, @as(usize, rA) * H * 4, m.scratch.taps_bf16, @as(usize, rA) * gpu.dspark_taps.len * H * 2, rB);
                         enc.barrier();
