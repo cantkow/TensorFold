@@ -43,10 +43,12 @@ inline bfloat q4_bf16_post(float x, uint act_mode, uint streams) {
         const uint4 w1b = has1 ? *(const device uint4*)(w1 + i + 256u) : uint4(0u);
         const float4 xa0 = float4(as_type<bfloat4>(xa.xy)), xa1 = float4(as_type<bfloat4>(xa.zw));
         const float4 xb0 = float4(as_type<bfloat4>(xb.xy)), xb1 = float4(as_type<bfloat4>(xb.zw));
-        acc0 += dot(float4(as_type<bfloat4>(w0a.xy)), xa0) + dot(float4(as_type<bfloat4>(w0a.zw)), xa1)
-              + dot(float4(as_type<bfloat4>(w0b.xy)), xb0) + dot(float4(as_type<bfloat4>(w0b.zw)), xb1);
-        if (has1) acc1 += dot(float4(as_type<bfloat4>(w1a.xy)), xa0) + dot(float4(as_type<bfloat4>(w1a.zw)), xa1)
-                        + dot(float4(as_type<bfloat4>(w1b.xy)), xb0) + dot(float4(as_type<bfloat4>(w1b.zw)), xb1);
+        acc0 += dot(float4(as_type<bfloat4>(w0a.xy)), xa0) + dot(float4(as_type<bfloat4>(w0a.zw)), xa1);
+        acc0 += dot(float4(as_type<bfloat4>(w0b.xy)), xb0) + dot(float4(as_type<bfloat4>(w0b.zw)), xb1);
+        if (has1) {
+            acc1 += dot(float4(as_type<bfloat4>(w1a.xy)), xa0) + dot(float4(as_type<bfloat4>(w1a.zw)), xa1);
+            acc1 += dot(float4(as_type<bfloat4>(w1b.xy)), xb0) + dot(float4(as_type<bfloat4>(w1b.zw)), xb1);
+        }
     }
     for (; i < a.k; i += 256u) {
         const uint4 xv = *(const device uint4*)(X + i);
@@ -147,8 +149,8 @@ inline void q4_bf16_ksplit_chunk(
             const uint4 xa = *(const device uint4*)(X + ulong(base) * a.k + i);
             const uint4 xb = *(const device uint4*)(X + ulong(base) * a.k + i + 1024u);
             acc[0] += dot(float4(as_type<bfloat4>(wa.xy)), float4(as_type<bfloat4>(xa.xy)))
-                    + dot(float4(as_type<bfloat4>(wa.zw)), float4(as_type<bfloat4>(xa.zw)))
-                    + dot(float4(as_type<bfloat4>(wb.xy)), float4(as_type<bfloat4>(xb.xy)))
+                    + dot(float4(as_type<bfloat4>(wa.zw)), float4(as_type<bfloat4>(xa.zw)));
+            acc[0] += dot(float4(as_type<bfloat4>(wb.xy)), float4(as_type<bfloat4>(xb.xy)))
                     + dot(float4(as_type<bfloat4>(wb.zw)), float4(as_type<bfloat4>(xb.zw)));
         }
     }
@@ -559,10 +561,10 @@ inline void q4_bf16_gu_swiglu_multi(
                 const uint4 xb = *(const device uint4*)(X + ulong(base) * a.k + i + 1024u);
                 const float4 xa0 = float4(as_type<bfloat4>(xa.xy)), xa1 = float4(as_type<bfloat4>(xa.zw));
                 const float4 xb0 = float4(as_type<bfloat4>(xb.xy)), xb1 = float4(as_type<bfloat4>(xb.zw));
-                ag[0] += dot(float4(as_type<bfloat4>(ga.xy)), xa0) + dot(float4(as_type<bfloat4>(ga.zw)), xa1)
-                       + dot(float4(as_type<bfloat4>(gb.xy)), xb0) + dot(float4(as_type<bfloat4>(gb.zw)), xb1);
-                au[0] += dot(float4(as_type<bfloat4>(ua.xy)), xa0) + dot(float4(as_type<bfloat4>(ua.zw)), xa1)
-                       + dot(float4(as_type<bfloat4>(ub.xy)), xb0) + dot(float4(as_type<bfloat4>(ub.zw)), xb1);
+                ag[0] += dot(float4(as_type<bfloat4>(ga.xy)), xa0) + dot(float4(as_type<bfloat4>(ga.zw)), xa1);
+                ag[0] += dot(float4(as_type<bfloat4>(gb.xy)), xb0) + dot(float4(as_type<bfloat4>(gb.zw)), xb1);
+                au[0] += dot(float4(as_type<bfloat4>(ua.xy)), xa0) + dot(float4(as_type<bfloat4>(ua.zw)), xa1);
+                au[0] += dot(float4(as_type<bfloat4>(ub.xy)), xb0) + dot(float4(as_type<bfloat4>(ub.zw)), xb1);
             }
         }
         for (; i < a.k; i += 1024u) {
