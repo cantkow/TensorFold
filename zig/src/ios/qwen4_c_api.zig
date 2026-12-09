@@ -40,6 +40,13 @@ extern "c" fn os_proc_available_memory() usize;
 extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *anyopaque) c_int;
 extern "c" fn getpid() c_int;
 extern "c" fn pread(fd: c_int, buf: *anyopaque, count: usize, offset: i64) isize;
+extern "c" fn malloc_zone_pressure_relief(zone: ?*anyopaque, goal: usize) usize;
+
+fn releaseHeapPressure() void {
+    if (comptime builtin.os.tag.isDarwin()) {
+        _ = malloc_zone_pressure_relief(null, 0);
+    }
+}
 
 fn procAvailableMemory() u64 {
     if (comptime builtin.os.tag == .ios) {
@@ -592,13 +599,16 @@ export fn tf_qwen4_open(
 
     emitProgress(progress_cb, progress_ctx, "weights", 0.30, "Loading Qwen4 Metal 4 weights and compiling kernels");
     const ctx_len: usize = if (params.context_len == 0) 2048 else @intCast(params.context_len);
-    const default_rows: usize = if (comptime builtin.os.tag == .ios) 64 else 128;
-    const max_rows: usize = if (params.max_batch_rows == 0) default_rows else @intCast(params.max_batch_rows);
     const avail = procAvailableMemory();
     const ws = h.device.maxWorkingSet();
     const ceiling: u64 = if (avail > 0 and ws > 0) @min(avail, ws) else if (ws > 0) ws else avail;
-    const reserve: u64 = if (comptime builtin.os.tag == .ios)
-        @as(u64, 512 << 20)
+    const tight_ios = (comptime builtin.os.tag == .ios) and ceiling > 0 and ceiling <= (4096 << 20);
+    const default_rows: usize = if (tight_ios) 32 else if (comptime builtin.os.tag == .ios) 64 else 128;
+    const max_rows: usize = if (params.max_batch_rows == 0) default_rows else @intCast(params.max_batch_rows);
+    const reserve: u64 = if (tight_ios)
+        @as(u64, 832 << 20)
+    else if (comptime builtin.os.tag == .ios)
+        @as(u64, 960 << 20)
     else
         sys.memory_policy.margin;
     const budget: u64 = ceiling -| h.device.allocated() -| reserve;
@@ -650,6 +660,7 @@ export fn tf_qwen4_open(
     };
     h.context_capacity = @intCast(ctx_len);
     h.vision_cfg = detectVisionConfig(a, io, dir, h.engine.c.hidden);
+    releaseHeapPressure();
 
     emitProgress(progress_cb, progress_ctx, "ready", 1.0, "Model ready");
     out_h.* = h;
@@ -668,6 +679,7 @@ export fn tf_qwen4_suspend_cache(handle_opt: ?*TfQwen4Handle) callconv(.c) void 
     h.storage.drain() catch {};
     h.engine.gpu.suspendExl3Lru();
     if (comptime M.metal4.enabled) M.metal4.purgeDropped();
+    releaseHeapPressure();
 }
 
 export fn tf_qwen4_resume_cache(handle_opt: ?*TfQwen4Handle) callconv(.c) c_int {
@@ -821,7 +833,6 @@ export fn tf_qwen4_generate_multimodal(
             for (preps[0..preps_made]) |pr| a.free(pr.pixels);
             a.free(preps);
         }
-        var largest_tokens: u32 = 0;
         var sum_tokens: u32 = 0;
         for (0..n_imgs) |ii| {
             const im = imgs_ptr[ii];
@@ -839,7 +850,6 @@ export fn tf_qwen4_generate_multimodal(
             };
             preps[ii] = prep;
             preps_made += 1;
-            largest_tokens = @max(largest_tokens, prep.tokens);
             sum_tokens += prep.tokens;
         }
 
@@ -859,50 +869,63 @@ export fn tf_qwen4_generate_multimodal(
             return -14;
         }
 
-        // On tight iOS Jetsam ceilings (< 1.6 GiB free), temporarily release LRU chunks while the 0.83 GiB vision tower runs.
+        // On iOS or tight ceilings, suspend mmap-backed LRU chunks while the streamed ~120 MiB vision pass runs.
         const avail_now = procAvailableMemory();
-        const yield_lru = (avail_now > 0 and avail_now < 1600 * 1024 * 1024);
+        const yield_lru = (comptime builtin.os.tag == .ios) or (avail_now > 0 and avail_now < 1600 * 1024 * 1024);
         if (yield_lru) {
             h.storage.drain() catch {};
             h.engine.gpu.suspendExl3Lru();
             if (comptime M.metal4.enabled) M.metal4.purgeDropped();
+            releaseHeapPressure();
         }
         defer {
             if (comptime M.metal4.enabled) M.metal4.purgeDropped();
+            releaseHeapPressure();
             h.engine.gpu.resumeExl3Lru() catch {};
         }
 
         const prefixes = [_][]const u8{ "model.visual.", vl.weights.prefix };
-        const tower = vl.Tower.loadWithPrefixes(a, io, h.device, h.model_dir, vc, largest_tokens, h.device, &prefixes) catch |err| {
-            writeErr(err_buf, err_cap, "vision tower load failed: {s}", .{@errorName(err)});
-            return -15;
-        };
-        defer tower.deinit();
-
-        const vq = h.device.queue() catch {
-            writeErr(err_buf, err_cap, "vision Metal queue failed", .{});
-            return -16;
-        };
-        defer vq.deinit();
-
         const img_rows = a.alloc(u32, n_imgs) catch {
             writeErr(err_buf, err_cap, "oom img_rows", .{});
             return -17;
         };
         defer a.free(img_rows);
         const hidden_bytes = h.engine.c.hidden * 2;
-        for (0..n_imgs) |ii| {
-            const row_start = h.vision_rows_used;
-            tower.image(vq, preps[ii].pixels, preps[ii].gh, preps[ii].gw, .{
-                .buf = h.vision_rows.?,
-                .off = @as(usize, row_start) * hidden_bytes,
-            }) catch |err| {
-                writeErr(err_buf, err_cap, "vision encode failed: {s}", .{@errorName(err)});
-                return -18;
+        {
+            const vpool = M.objc.Pool.push();
+            defer vpool.pop();
+            const vq = h.device.queue() catch {
+                writeErr(err_buf, err_cap, "vision Metal queue failed", .{});
+                return -16;
             };
-            img_rows[ii] = row_start;
-            h.vision_rows_used += preps[ii].tokens;
+            defer vq.deinit();
+
+            for (0..n_imgs) |ii| {
+                const row_start = h.vision_rows_used;
+                vl.Tower.encodeStreamed(
+                    a,
+                    io,
+                    h.device,
+                    vq,
+                    h.model_dir,
+                    &prefixes,
+                    vc,
+                    preps[ii].pixels,
+                    preps[ii].gh,
+                    preps[ii].gw,
+                    .{
+                        .buf = h.vision_rows.?,
+                        .off = @as(usize, row_start) * hidden_bytes,
+                    },
+                ) catch |err| {
+                    writeErr(err_buf, err_cap, "vision encode failed: {s}", .{@errorName(err)});
+                    return -18;
+                };
+                img_rows[ii] = row_start;
+                h.vision_rows_used += preps[ii].tokens;
+            }
         }
+        releaseHeapPressure();
 
         // Expand each <|image_pad|> marker into prep.tokens image tokens and record spans.
         var img_idx: usize = 0;

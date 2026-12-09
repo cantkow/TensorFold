@@ -317,6 +317,8 @@ pub fn forget(buffer: Id) void {
 /// Immediately wait for idle queues and remove all dropped allocations from their Metal 4 residency sets so OS/Jetsam reclaims the pages.
 pub fn purgeDropped() void {
     if (!any_queue or registered.load(.acquire) == 0) return;
+    const pool = objc.Pool.push();
+    defer pool.pop();
     for (&registry) |*r| if (r.load(.acquire)) |q| {
         if (q.tick > 0) _ = q.reach(q.tick, wait_ms);
         q.drain();

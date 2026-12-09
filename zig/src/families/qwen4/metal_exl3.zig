@@ -211,12 +211,16 @@ pub fn Experts(comptime M: type) type {
             chunk_off: usize = 0,
         };
         const LruCache = struct {
+            const page_bytes: usize = 16384;
+            const ChunkMap = []align(std.heap.page_size_min) u8;
             chunks: []M.Buffer,
+            chunk_maps: []ChunkMap,
             slots: []CacheSlot,
             entries: []ExpertEntry,
             tmp_trellis: []u8,
             slot_bytes: usize,
             chunk_bytes: usize,
+            chunk_alloc_bytes: usize,
             total_bytes: u64,
             suspended: bool = false,
             head: i32 = -1,
@@ -225,6 +229,13 @@ pub fn Experts(comptime M: type) type {
             hits: u64 = 0,
             misses: u64 = 0,
             io_ns: u64 = 0,
+
+            fn allocChunk(device: M.Device, alloc_bytes: usize) !struct { map: ChunkMap, buf: M.Buffer } {
+                const map = try std.posix.mmap(null, alloc_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+                errdefer std.posix.munmap(map);
+                const buf = try device.bufferNoCopy(map.ptr, map.len, M.ResourceOptions.shared);
+                return .{ .map = map, .buf = buf };
+            }
 
             fn moveToHead(c: *LruCache, id: i32) void {
                 if (c.head == id) return;
@@ -288,9 +299,12 @@ pub fn Experts(comptime M: type) type {
             fn suspendChunks(c: *LruCache, b: anytype) void {
                 if (c.suspended) return;
                 for (c.chunks) |buf| {
-                    // Mark backing pages empty so Darwin/Jetsam immediately reclaims physical footprint instead of Metal's buffer recycle pool holding them.
-                    _ = M.objc.msg(usize, buf.id, "setPurgeableState:", .{@as(usize, 4)});
                     b.release(buf);
+                }
+                // Wait for idle queue and remove from Metal 4 residency set BEFORE unmapping backing pages.
+                if (comptime M.metal4.enabled) M.metal4.purgeDropped();
+                for (c.chunk_maps) |map| {
+                    std.posix.munmap(map);
                 }
                 for (c.entries) |*e| e.slot = -1;
                 c.used_count = 0;
@@ -300,9 +314,15 @@ pub fn Experts(comptime M: type) type {
             fn resumeChunks(c: *LruCache, device: M.Device, b: anytype) !void {
                 if (!c.suspended) return;
                 var made: usize = 0;
-                errdefer for (c.chunks[0..made]) |buf| b.release(buf);
+                errdefer {
+                    for (c.chunks[0..made]) |buf| b.release(buf);
+                    if (comptime M.metal4.enabled) M.metal4.purgeDropped();
+                    for (c.chunk_maps[0..made]) |map| std.posix.munmap(map);
+                }
                 for (0..c.chunks.len) |ci| {
-                    c.chunks[ci] = try device.buffer(c.chunk_bytes, M.ResourceOptions.shared);
+                    const ch = try allocChunk(device, c.chunk_alloc_bytes);
+                    c.chunk_maps[ci] = ch.map;
+                    c.chunks[ci] = ch.buf;
                     made += 1;
                 }
                 for (c.slots, 0..) |*s, si| {
@@ -318,8 +338,9 @@ pub fn Experts(comptime M: type) type {
             }
 
             fn deinit(c: *LruCache, a: std.mem.Allocator, b: anytype) void {
-                if (!c.suspended) for (c.chunks) |buf| b.release(buf);
+                if (!c.suspended) c.suspendChunks(b);
                 a.free(c.chunks);
+                a.free(c.chunk_maps);
                 a.free(c.slots);
                 a.free(c.entries);
                 a.free(c.tmp_trellis);
@@ -568,14 +589,21 @@ pub fn Experts(comptime M: type) type {
                 const total_slots = num_chunks * slots_per_chunk;
 
                 const chunks = try a.alloc(M.Buffer, num_chunks);
+                errdefer a.free(chunks);
+                const chunk_maps = try a.alloc(LruCache.ChunkMap, num_chunks);
+                errdefer a.free(chunk_maps);
                 var chunks_made: usize = 0;
                 errdefer {
                     for (chunks[0..chunks_made]) |cb| g.backend.release(cb);
-                    a.free(chunks);
+                    if (comptime M.metal4.enabled) M.metal4.purgeDropped();
+                    for (chunk_maps[0..chunks_made]) |cm| std.posix.munmap(cm);
                 }
                 const chunk_bytes = slots_per_chunk * slot_bytes;
+                const chunk_alloc_bytes = std.mem.alignForward(usize, chunk_bytes, LruCache.page_bytes);
                 for (0..num_chunks) |ci| {
-                    chunks[ci] = try device.buffer(chunk_bytes, M.ResourceOptions.shared);
+                    const ch = try LruCache.allocChunk(device, chunk_alloc_bytes);
+                    chunk_maps[ci] = ch.map;
+                    chunks[ci] = ch.buf;
                     chunks_made += 1;
                 }
 
@@ -658,12 +686,14 @@ pub fn Experts(comptime M: type) type {
 
                 out.lru = .{
                     .chunks = chunks,
+                    .chunk_maps = chunk_maps,
                     .slots = slots,
                     .entries = entries,
                     .tmp_trellis = tmp_trellis,
                     .slot_bytes = slot_bytes,
                     .chunk_bytes = chunk_bytes,
-                    .total_bytes = @as(u64, num_chunks) * chunk_bytes,
+                    .chunk_alloc_bytes = chunk_alloc_bytes,
+                    .total_bytes = @as(u64, num_chunks) * chunk_alloc_bytes,
                     .head = 0,
                     .tail = @intCast(total_slots - 1),
                 };

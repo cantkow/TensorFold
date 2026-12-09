@@ -7,6 +7,7 @@ const bf16_round = @import("bf16_round");
 const Config = @import("config.zig").Config;
 const grid = @import("grid.zig");
 const wts = @import("weights.zig");
+const shards = @import("shards.zig");
 
 pub const Ref = wts.Ref;
 
@@ -209,6 +210,224 @@ pub const Tower = struct {
         if (cb.failure()) |msg| {
             std.log.err("qwen vision: an image's tower pass failed on the GPU: {s}", .{msg});
             return error.TowerGpuFailure;
+        }
+    }
+
+    /// Stream vision blocks one at a time through a single mmap-backed ~64 MiB staging buffer (saves ~800 MiB peak RAM on iOS).
+    pub fn encodeStreamed(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        device: mtl.Device,
+        queue: mtl.Queue,
+        dir: []const u8,
+        prefixes: []const []const u8,
+        c: Config,
+        pixels: []const f32,
+        gh: u32,
+        gw: u32,
+        out: Ref,
+    ) !void {
+        const M = c.merge;
+        const P: u32 = gh * gw;
+        if (P == 0 or gh % M != 0 or gw % M != 0 or pixels.len != @as(usize, P) * c.patchWidth()) return error.ImageGrid;
+
+        const outer_pool = mtl.objc.Pool.push();
+        defer outer_pool.pop();
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var used_prefix: []const u8 = wts.prefix;
+        var found: std.StringArrayHashMapUnmanaged(shards.Src) = .empty;
+        for (prefixes, 0..) |pfx, pi| {
+            found = shards.headersFor(arena, io, dir, pfx) catch |err| switch (err) {
+                error.NoVisionTower => if (pi + 1 < prefixes.len) continue else return err,
+                else => return err,
+            };
+            used_prefix = pfx;
+            break;
+        }
+
+        const h: usize = c.hidden;
+        const m_dim: usize = c.merged();
+        const inter: usize = c.intermediate;
+        const a256 = struct {
+            fn f(n: usize) usize {
+                return std.mem.alignForward(usize, n, 256);
+            }
+        }.f;
+        const embed_bytes = a256(2 * h * c.patchWidth()) + a256(2 * h) + a256(2 * @as(usize, c.positions) * h);
+        const block_bytes = a256(2 * h) * 6 + a256(2 * 3 * h * h) + a256(2 * 3 * h) + a256(2 * h * h) + a256(2 * inter * h) * 2 + a256(2 * inter);
+        const merger_bytes = a256(2 * h) * 2 + a256(2 * m_dim * m_dim) + a256(2 * m_dim) + a256(2 * @as(usize, c.out_hidden) * m_dim) + a256(2 * @as(usize, c.out_hidden));
+        const stage_alloc = std.mem.alignForward(usize, @max(embed_bytes, @max(block_bytes, merger_bytes)) + 4096, 16384);
+
+        const stage_mem = try std.posix.mmap(null, stage_alloc, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(stage_mem);
+        const stage_buf = try device.bufferNoCopy(stage_mem.ptr, stage_mem.len, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        defer stage_buf.deinit();
+
+        const plan = Scratch.of(c, P);
+        const scratch_alloc = std.mem.alignForward(usize, plan.bytes(), 16384);
+        const scratch_mem = try std.posix.mmap(null, scratch_alloc, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(scratch_mem);
+        const scratch_buf = try device.bufferNoCopy(scratch_mem.ptr, scratch_mem.len, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        defer scratch_buf.deinit();
+
+        const inv = try gpa.alloc(f32, c.headDim() / 4);
+        defer gpa.free(inv);
+        grid.invFreq(inv, c.headDim(), theta);
+
+        var t: Tower = undefined;
+        t.gpa = gpa;
+        t.c = c;
+        t.k = try Kernels.load(gpa, device);
+        defer t.k.deinit();
+        t.scratch = scratch_buf;
+        t.inv = inv;
+        t.max_patches = P;
+        t.chunk = plan.chunk;
+        t.bytes = stage_alloc + scratch_alloc;
+
+        var sat: usize = 0;
+        const views = [_]*Ref{ &t.patches, &t.taps, &t.tap_w, &t.cos, &t.sin, &t.x, &t.xn, &t.att, &t.qkv, &t.q, &t.k_, &t.v, &t.s, &t.o, &t.mid };
+        for (views, plan.parts) |view, n| {
+            view.* = .{ .buf = t.scratch, .off = sat };
+            sat += std.mem.alignForward(usize, n, 256);
+        }
+        t.tables(pixels, gh, gw);
+
+        const Reader = struct {
+            cur_path: ?[:0]const u8 = null,
+            cur_fd: std.c.fd_t = -1,
+            fn close(r: *@This()) void {
+                if (r.cur_fd >= 0) {
+                    _ = std.c.close(r.cur_fd);
+                    r.cur_fd = -1;
+                    r.cur_path = null;
+                }
+            }
+            fn load(r: *@This(), aa: std.mem.Allocator, map: std.StringArrayHashMapUnmanaged(shards.Src), pfx: []const u8, suffix: []const u8, shape: []const usize, allow_torch_patch: bool, cfg: Config, buf: mtl.Buffer, at: *usize) !struct { ref: Ref, src: shards.Src } {
+                const name = try std.fmt.allocPrint(aa, "{s}{s}", .{ pfx, suffix });
+                const s = map.get(name) orelse return error.MissingVisionTensor;
+                const torch_patch = allow_torch_patch and s.e.rank == 5 and std.mem.eql(usize, s.e.shape[0..5], &.{ cfg.hidden, 3, cfg.temporal, cfg.patch, cfg.patch });
+                if (s.e.dtype != .bf16 or !(torch_patch or (s.e.rank == shape.len and std.mem.eql(usize, s.e.shape[0..s.e.rank], shape)))) {
+                    return error.UnexpectedVisionTensor;
+                }
+                const len = s.e.end - s.e.begin;
+                const off = std.mem.alignForward(usize, at.*, 256);
+                if (off + len > buf.length()) return error.OutOfMemory;
+                const same_path = if (r.cur_path) |cp| std.mem.eql(u8, cp, s.path) else false;
+                if (!same_path) {
+                    r.close();
+                    const fd = std.c.open(s.path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+                    if (fd < 0) return error.OpenFailed;
+                    _ = std.c.fcntl(fd, 48, @as(c_int, 1)); // F_NOCACHE
+                    r.cur_fd = fd;
+                    r.cur_path = s.path;
+                }
+                try shards.readAll(r.cur_fd, buf.contents()[off..][0..len], s.off);
+                at.* = off + len;
+                return .{ .ref = .{ .buf = buf, .off = off }, .src = s };
+            }
+        };
+
+        var rdr: Reader = .{};
+        defer rdr.close();
+
+        // Pass 0: patch_embed + pos_embed -> t.x
+        {
+            const step_pool = mtl.objc.Pool.push();
+            defer step_pool.pop();
+            var at: usize = 0;
+            const pw = try rdr.load(arena, found, used_prefix, "patch_embed.proj.weight", &.{ h, c.temporal, c.patch, c.patch, 3 }, true, c, stage_buf, &at);
+            const pb = try rdr.load(arena, found, used_prefix, "patch_embed.proj.bias", &.{h}, false, c, stage_buf, &at);
+            const pos = try rdr.load(arena, found, used_prefix, "pos_embed.weight", &.{ c.positions, h }, false, c, stage_buf, &at);
+            if (pw.src.e.shape[4] == 3) try wts.turnPatch(gpa, pw.ref, c);
+
+            const cb = queue.commandBuffer();
+            const e = cb.compute(.serial);
+            t.linear(e, t.patches, pw.ref, t.xn, P, c.hidden, c.patchWidth());
+            e.setPipeline(t.k.embed);
+            for ([_]Ref{ t.xn, pb.ref, pos.ref, t.taps, t.tap_w }, 0..) |r, idx| e.setBuffer(r.buf, r.off, idx);
+            e.setValue(c.hidden, 5);
+            e.setBuffer(t.x.buf, t.x.off, 6);
+            e.dispatchThreads(mtl.Size.of(c.hidden, P, 1), mtl.Size.of(256, 1, 1));
+            e.end();
+            cb.commit();
+            cb.wait();
+            if (cb.failure()) |msg| {
+                std.log.err("qwen vision streamed embed failed: {s}", .{msg});
+                return error.TowerGpuFailure;
+            }
+        }
+
+        // Passes 1..depth: stream one transformer block (~30.5 MiB) at a time into stage_buf
+        for (0..c.depth) |bi| {
+            const step_pool = mtl.objc.Pool.push();
+            defer step_pool.pop();
+            var at: usize = 0;
+            var blk: wts.Block = undefined;
+            const fields = .{
+                .{ "norm1.weight", &blk.norm1_w, &[_]usize{h} },
+                .{ "norm1.bias", &blk.norm1_b, &[_]usize{h} },
+                .{ "attn.qkv.weight", &blk.qkv_w, &[_]usize{ 3 * h, h } },
+                .{ "attn.qkv.bias", &blk.qkv_b, &[_]usize{3 * h} },
+                .{ "attn.proj.weight", &blk.proj_w, &[_]usize{ h, h } },
+                .{ "attn.proj.bias", &blk.proj_b, &[_]usize{h} },
+                .{ "norm2.weight", &blk.norm2_w, &[_]usize{h} },
+                .{ "norm2.bias", &blk.norm2_b, &[_]usize{h} },
+                .{ "mlp.linear_fc1.weight", &blk.fc1_w, &[_]usize{ inter, h } },
+                .{ "mlp.linear_fc1.bias", &blk.fc1_b, &[_]usize{inter} },
+                .{ "mlp.linear_fc2.weight", &blk.fc2_w, &[_]usize{ h, inter } },
+                .{ "mlp.linear_fc2.bias", &blk.fc2_b, &[_]usize{h} },
+            };
+            var sbuf: [64]u8 = undefined;
+            inline for (fields) |f| {
+                const suffix = try std.fmt.bufPrint(&sbuf, "blocks.{d}.{s}", .{ bi, f[0] });
+                const loaded = try rdr.load(arena, found, used_prefix, suffix, f[2], false, c, stage_buf, &at);
+                f[1].* = loaded.ref;
+            }
+            const cb = queue.commandBuffer();
+            const e = cb.compute(.serial);
+            t.block(e, blk, P);
+            e.end();
+            cb.commit();
+            cb.wait();
+            if (cb.failure()) |msg| {
+                std.log.err("qwen vision streamed block {d} failed: {s}", .{ bi, msg });
+                return error.TowerGpuFailure;
+            }
+        }
+
+        // Final pass: merger (~61 MiB) -> out
+        {
+            const step_pool = mtl.objc.Pool.push();
+            defer step_pool.pop();
+            var at: usize = 0;
+            var m: wts.Merger = undefined;
+            const tail = .{
+                .{ "merger.norm.weight", &m.norm_w, &[_]usize{h} },
+                .{ "merger.norm.bias", &m.norm_b, &[_]usize{h} },
+                .{ "merger.linear_fc1.weight", &m.fc1_w, &[_]usize{ m_dim, m_dim } },
+                .{ "merger.linear_fc1.bias", &m.fc1_b, &[_]usize{m_dim} },
+                .{ "merger.linear_fc2.weight", &m.fc2_w, &[_]usize{ c.out_hidden, m_dim } },
+                .{ "merger.linear_fc2.bias", &m.fc2_b, &[_]usize{c.out_hidden} },
+            };
+            inline for (tail) |f| {
+                const loaded = try rdr.load(arena, found, used_prefix, f[0], f[2], false, c, stage_buf, &at);
+                f[1].* = loaded.ref;
+            }
+            const cb = queue.commandBuffer();
+            const e = cb.compute(.serial);
+            t.merger(e, m, out, P, false);
+            e.end();
+            cb.commit();
+            cb.wait();
+            if (cb.failure()) |msg| {
+                std.log.err("qwen vision streamed merger failed: {s}", .{msg});
+                return error.TowerGpuFailure;
+            }
         }
     }
 
