@@ -170,8 +170,10 @@ pub const Tower = struct {
     }
 
     pub fn deinit(t: *Tower) void {
+        _ = mtl.objc.msg(usize, t.scratch.id, "setPurgeableState:", .{@as(usize, 4)});
         t.scratch.deinit();
         t.gpa.free(t.inv);
+        _ = mtl.objc.msg(usize, t.w.buf.id, "setPurgeableState:", .{@as(usize, 4)});
         t.w.deinit(t.gpa);
         t.k.deinit();
         t.gpa.destroy(t);

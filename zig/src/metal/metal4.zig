@@ -314,6 +314,15 @@ pub fn forget(buffer: Id) void {
     for (&registry) |*r| if (r.load(.acquire)) |q| q.drop(buffer);
 }
 
+/// Immediately wait for idle queues and remove all dropped allocations from their Metal 4 residency sets so OS/Jetsam reclaims the pages.
+pub fn purgeDropped() void {
+    if (!any_queue or registered.load(.acquire) == 0) return;
+    for (&registry) |*r| if (r.load(.acquire)) |q| {
+        if (q.tick > 0) _ = q.reach(q.tick, wait_ms);
+        q.drain();
+    };
+}
+
 fn nap(ns: u64) void {
     const t: std.c.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
     _ = sys.c.nanosleep(&t, null);

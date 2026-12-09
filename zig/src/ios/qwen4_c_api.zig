@@ -667,6 +667,7 @@ export fn tf_qwen4_suspend_cache(handle_opt: ?*TfQwen4Handle) callconv(.c) void 
     defer pool.pop();
     h.storage.drain() catch {};
     h.engine.gpu.suspendExl3Lru();
+    if (comptime M.metal4.enabled) M.metal4.purgeDropped();
 }
 
 export fn tf_qwen4_resume_cache(handle_opt: ?*TfQwen4Handle) callconv(.c) c_int {
@@ -864,8 +865,10 @@ export fn tf_qwen4_generate_multimodal(
         if (yield_lru) {
             h.storage.drain() catch {};
             h.engine.gpu.suspendExl3Lru();
+            if (comptime M.metal4.enabled) M.metal4.purgeDropped();
         }
         defer {
+            if (comptime M.metal4.enabled) M.metal4.purgeDropped();
             h.engine.gpu.resumeExl3Lru() catch {};
         }
 

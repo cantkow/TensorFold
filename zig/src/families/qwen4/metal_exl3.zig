@@ -287,7 +287,11 @@ pub fn Experts(comptime M: type) type {
 
             fn suspendChunks(c: *LruCache, b: anytype) void {
                 if (c.suspended) return;
-                for (c.chunks) |buf| b.release(buf);
+                for (c.chunks) |buf| {
+                    // Mark backing pages empty so Darwin/Jetsam immediately reclaims physical footprint instead of Metal's buffer recycle pool holding them.
+                    _ = M.objc.msg(usize, buf.id, "setPurgeableState:", .{@as(usize, 4)});
+                    b.release(buf);
+                }
                 for (c.entries) |*e| e.slot = -1;
                 c.used_count = 0;
                 c.suspended = true;
