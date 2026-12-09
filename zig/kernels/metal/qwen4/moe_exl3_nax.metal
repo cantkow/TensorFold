@@ -636,6 +636,8 @@ static inline void q4_nax_moe_prefill_gu_fused_impl(
     const uint s0 = (4u * hy + 2u * (uint(lane) & 1u) + 31u) & 31u, s1 = (s0 + 1u) & 31u, s2 = (s0 + 2u) & 31u;
     const uint sl = uint(lane) & 8u, w0_8 = 8u * hy + 4u * (uint(lane) & 1u);
     const bool hi_8 = (sl != 0u);
+    const uint idx8_p = ((w0_8 >> 2) + 15u) & 15u;
+    const ushort wm8_src = ushort(((idx8_p & 8u) << 1) | (idx8_p & 7u));
     const device uchar* r0 = active_sg ? (d->trellis + ulong(tile_n) * d->tile_n_stride) : d->trellis;
     const bool has_m1 = count > 16u, has_m2 = IS_P64 && (count > 32u), has_m3 = IS_P64 && (count > 48u);
 
@@ -684,7 +686,7 @@ static inline void q4_nax_moe_prefill_gu_fused_impl(
         if (active_sg) {
             #pragma unroll
             for (uint sub = 0u; sub < 8u; ++sub) {
-                if constexpr (IS_8BPW) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, right);
+                if constexpr (IS_8BPW) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, wm8_src, right);
                 else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
                 r0 += TILE_B;
                 run_m(0u, sub * 16u, acc0);

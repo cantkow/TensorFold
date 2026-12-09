@@ -187,7 +187,7 @@ pub fn Gpu(comptime M: type) type {
                 fast.encode(enc, srp, x.buffer, x.offset, shared_router_w.weight, shared_gate.buffer, shared_gate.offset, shared_gate.width, 0, true);
                 ex.encodeRouteRotGuR1(enc, g, layer, x, logits, picks, weights, false);
                 fast.encodeGuSwiglu(enc, gp, x.buffer, x.offset, dense.gate.weight, dense.up.weight, shared_act.buffer, shared_act.offset, true);
-                ex.encodeGu(enc, g, layer, x.rows, picks, true);
+                ex.encodeGu(enc, g, layer, x, picks, true);
                 ex.encodeSwigluRot(enc, g, layer, x.rows, picks, false);
                 fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, true);
                 ex.encodeDown(enc, g, layer, x.rows, picks, true);
@@ -201,12 +201,12 @@ pub fn Gpu(comptime M: type) type {
                 ex.encodeRouteBucket(enc, g, x.rows, logits, picks, weights, false);
                 fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, true);
                 ex.encodeRotGuIn(enc, g, layer, x, picks, true);
-                ex.encodeGu(enc, g, layer, x.rows, picks, true);
+                ex.encodeGu(enc, g, layer, x, picks, true);
             } else {
                 ex.encodeRoute(enc, g, x.rows, logits, picks, weights, false);
                 fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, true);
                 ex.encodePreMatmul(enc, g, layer, x, picks, true);
-                ex.encodeGu(enc, g, layer, x.rows, picks, true);
+                ex.encodeGu(enc, g, layer, x, picks, true);
             }
             ex.encodeSwigluRot(enc, g, layer, x.rows, picks, true);
             ex.encodeDown(enc, g, layer, x.rows, picks, true);
@@ -230,6 +230,9 @@ pub fn Gpu(comptime M: type) type {
         }
         pub fn deinitDrained(g: *Self) void {
             g.drop();
+        }
+        pub fn enableQ8(g: *Self, a: std.mem.Allocator) void {
+            if (g.bf16) |*b| b.enableQ8(a, g.backend.device);
         }
         pub fn begin(g: *Self) !void {
             try g.backend.commands.?.begin();

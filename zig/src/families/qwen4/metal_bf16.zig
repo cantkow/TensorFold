@@ -1,6 +1,7 @@
 //! Fast Metal BF16 projections, fused HC boundary kernels, GPU argmax, and GPU-resident MTP MoE for Qwen4.
 const std = @import("std");
 const wo = @import("core").weight_only;
+const Q8 = @import("metal_q8.zig").Cache;
 
 pub const source: []const u8 = @embedFile("../../../kernels/metal/qwen4/bf16_proj.metal");
 pub const nax_source: []const u8 = @embedFile("../../../kernels/metal/qwen4/bf16_nax.metal");
@@ -90,6 +91,7 @@ pub fn Kernels(comptime M: type) type {
         };
         pipes: [names.len]M.Pipeline = undefined,
         nax: ?NaxPipes = null,
+        q8: ?Q8(M) = null,
         count: usize = 0,
 
         pub fn load(device: M.Device) !Self {
@@ -109,7 +111,12 @@ pub fn Kernels(comptime M: type) type {
             return out;
         }
 
+        pub fn enableQ8(k: *Self, a: std.mem.Allocator, device: M.Device) void {
+            if (k.q8 == null) k.q8 = Q8(M).load(a, device);
+        }
+
         pub fn deinit(k: *Self) void {
+            if (k.q8) |*q| q.deinit();
             if (k.nax) |*n| n.deinit();
             for (k.pipes[0..k.count]) |pipe| pipe.deinit();
             k.* = undefined;
@@ -120,7 +127,7 @@ pub fn Kernels(comptime M: type) type {
         }
 
         pub fn encode(
-            k: *const Self,
+            k: *Self,
             enc: M.ComputeEncoder,
             p: wo.Params,
             x_buf: M.Buffer,
@@ -136,7 +143,7 @@ pub fn Kernels(comptime M: type) type {
         }
 
         pub fn encodeAct(
-            k: *const Self,
+            k: *Self,
             enc: M.ComputeEncoder,
             p: wo.Params,
             x_buf: M.Buffer,
@@ -177,6 +184,7 @@ pub fn Kernels(comptime M: type) type {
                 if (with_barrier) enc.barrier();
                 return;
             };
+            if (k.q8) |*q8| if (q8.tryEncodeAct(enc, p, x_buf, x_off, w_buf, y_buf, y_off, ldy, col_off, act_mode, streams, with_barrier)) return;
             const use_ksplit = n <= 640 and kdim >= 1024;
             const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3;
             const pipe_idx: usize = (if (use_ksplit) @as(usize, 4) else 0) + row_idx;
@@ -193,7 +201,7 @@ pub fn Kernels(comptime M: type) type {
         }
 
         pub fn encodeGuSwiglu(
-            k: *const Self,
+            k: *Self,
             enc: M.ComputeEncoder,
             p: wo.Params,
             x_buf: M.Buffer,
@@ -218,6 +226,7 @@ pub fn Kernels(comptime M: type) type {
                 if (with_barrier) enc.barrier();
                 return;
             };
+            if (k.q8) |*q8| if (q8.tryGuSwiglu(enc, p, x_buf, x_off, wg_buf, wu_buf, act_buf, act_off, with_barrier)) return;
             const pipe_idx: usize = 20 + @as(usize, if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3);
             enc.setPipeline(k.pipes[pipe_idx]);
             enc.setBuffer(x_buf, x_off, 0);
@@ -230,7 +239,7 @@ pub fn Kernels(comptime M: type) type {
         }
 
         pub fn encodeHcDownInject(
-            k: *const Self,
+            k: *Self,
             enc: M.ComputeEncoder,
             down_p: wo.Params,
             inj_p: wo.Params,
@@ -271,6 +280,7 @@ pub fn Kernels(comptime M: type) type {
                 enc.barrier();
                 return;
             };
+            if (k.q8) |*q8| if (q8.tryHcDownInject(enc, down_p, inj_p, x_buf, x_off, w_down, w_inj, y_down, y_down_off, ldy_down, y_inj, y_inj_off, ldy_inj, streams)) return;
             if (n_down <= 640 and kdim >= 1024) {
                 const row_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3;
                 const grid_y: usize = if (row_idx == 3) (@as(usize, rows) + 15) / 16 else 1;
@@ -300,7 +310,7 @@ pub fn Kernels(comptime M: type) type {
             enc.barrier();
         }
 
-        pub fn hcUpMix(k: *const Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, kdim: usize, streams: usize, low_buf: M.Buffer, low_off: usize, w_buf: M.Buffer, normed_buf: M.Buffer, normed_off: usize, y_buf: M.Buffer, y_off: usize) void {
+        pub fn hcUpMix(k: *Self, enc: M.ComputeEncoder, rows: usize, hidden: usize, kdim: usize, streams: usize, low_buf: M.Buffer, low_off: usize, w_buf: M.Buffer, normed_buf: M.Buffer, normed_off: usize, y_buf: M.Buffer, y_off: usize) void {
             const args: HcUpMixArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .k = @intCast(kdim), .streams = @intCast(streams) };
             if (rows >= 32 and hidden >= 32) if (k.nax) |nax| {
                 enc.setPipeline(nax.hc_up_mix);
@@ -313,6 +323,7 @@ pub fn Kernels(comptime M: type) type {
                 enc.barrier();
                 return;
             };
+            if (k.q8) |*q8| if (q8.tryHcUpMix(enc, rows, hidden, kdim, streams, low_buf, low_off, w_buf, normed_buf, normed_off, y_buf, y_off)) return;
             const pipe_idx: usize = if (rows == 1) 9 else if (rows <= 4) 10 else if (rows <= 8) 11 else 12;
             const tg_threads: usize = if (rows == 1) 128 else 64;
             const grid_x: usize = if (rows == 1) (hidden + 7) / 8 else (hidden + 1) / 2;

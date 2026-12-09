@@ -10,21 +10,19 @@ const B = G.Storage;
 const E = F.engine.Engine(G);
 const D = F.metal_draw.Drawer(M, tf.lanes, B);
 
-const usage =
-    \\usage:
-    \\  tf-qwen4-eval logits|bench|calib|selftest ...
-    \\
-;
+const usage = "usage:\n  tf-qwen4-eval logits|bench|calib|selftest ...\n";
 const Loader = struct {
     pub fn load(_: @This(), a: std.mem.Allocator, b: *B, c: *const F.Config, p: *F.Problem) !G {
         var g = try G.load(a, b, c, p, .hf);
         if (std.c.getenv("TF_QWEN4_PROFILE")) |raw| {
             const span = std.mem.span(raw);
-            if (std.mem.eql(u8, span, "prefill")) {
-                g.profile = .{ .every = 1 };
-            } else if (std.fmt.parseInt(u64, span, 10)) |n| {
+            if (std.mem.eql(u8, span, "prefill")) g.profile = .{ .every = 1 } else if (std.fmt.parseInt(u64, span, 10)) |n| {
                 if (F.profile.every(n)) |every| g.profile = .{ .every = every };
             } else |_| {}
+        }
+        if (std.c.getenv("TF_QWEN4_Q8_BACKBONE")) |raw| {
+            const s = std.mem.span(raw);
+            if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) g.enableQ8(a);
         }
         return g;
     }
