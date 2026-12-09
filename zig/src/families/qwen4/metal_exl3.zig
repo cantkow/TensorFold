@@ -217,7 +217,7 @@ pub fn Experts(comptime M: type) type {
         };
         const LruCache = struct {
             const page_bytes: usize = 16384;
-            const max_io_workers: usize = 6;
+            const max_io_workers: usize = 10;
             const ChunkMap = []align(std.heap.page_size_min) u8;
             chunks: []M.Buffer,
             chunk_maps: []ChunkMap,
@@ -264,6 +264,26 @@ pub fn Experts(comptime M: type) type {
                 return null;
             }
 
+            fn projBytes(proj: ProjLoc) usize {
+                var off: usize = 0;
+                off = align16(off + proj.trellis.len);
+                off = align16(off + proj.su.len);
+                off = align16(off + proj.sv.len);
+                return off;
+            }
+
+            inline fn copyPairTile(comptime N: usize, dst: []u8, src: []const u8, k_tiles: usize, n_pairs: usize, src_ks: usize) void {
+                var dst_off: usize = 0;
+                for (0..n_pairs) |np| {
+                    var src_off: usize = np * N;
+                    for (0..k_tiles) |_| {
+                        @memcpy(dst[dst_off..][0..N], src[src_off..][0..N]);
+                        dst_off += N;
+                        src_off += src_ks;
+                    }
+                }
+            }
+
             fn loadProjInto(proj: ProjLoc, dst: []u8, off: *usize, base_gpu: u64, tmp_buf: []u8) !ExpertDesc {
                 const toff = off.*;
                 const tlen = proj.trellis.len;
@@ -272,11 +292,22 @@ pub fn Experts(comptime M: type) type {
                     const pair_b = proj.tile_b * 2;
                     const n_pairs = proj.n_tiles / 2;
                     const src_ks = proj.n_tiles * proj.tile_b;
-                    const dst_ns = proj.k_tiles * pair_b;
-                    for (0..proj.k_tiles) |kt| {
-                        const src_row = kt * src_ks;
+                    const d_slice = dst[toff..][0..tlen];
+                    if (pair_b == 160) {
+                        copyPairTile(160, d_slice, tmp_buf, proj.k_tiles, n_pairs, src_ks);
+                    } else if (pair_b == 256) {
+                        copyPairTile(256, d_slice, tmp_buf, proj.k_tiles, n_pairs, src_ks);
+                    } else if (pair_b == 512) {
+                        copyPairTile(512, d_slice, tmp_buf, proj.k_tiles, n_pairs, src_ks);
+                    } else {
+                        var dst_off: usize = 0;
                         for (0..n_pairs) |np| {
-                            @memcpy(dst[toff + np * dst_ns + kt * pair_b ..][0..pair_b], tmp_buf[src_row + np * pair_b ..][0..pair_b]);
+                            var src_off: usize = np * pair_b;
+                            for (0..proj.k_tiles) |_| {
+                                @memcpy(d_slice[dst_off..][0..pair_b], tmp_buf[src_off..][0..pair_b]);
+                                dst_off += pair_b;
+                                src_off += src_ks;
+                            }
                         }
                     }
                 } else {
@@ -463,7 +494,7 @@ pub fn Experts(comptime M: type) type {
             return .{ .resident_all = true };
         }
 
-        fn useWeightResources(s: *const Self, enc: M.ComputeEncoder, layer: usize) void {
+        pub fn useWeightResources(s: *const Self, enc: M.ComputeEncoder, layer: usize) void {
             if (s.lru) |c| {
                 for (c.chunks) |cb| enc.useResource(cb, M.ResourceUsage.read);
             } else if (s.layers.items[layer].slab) |slab| {
@@ -471,7 +502,7 @@ pub fn Experts(comptime M: type) type {
             }
         }
 
-        fn ensureActive(s: *Self, layer: usize, picks_buf: M.Buffer, picks_off: usize, pairs: usize, num_experts: usize) !void {
+        pub fn ensureActive(s: *Self, layer: usize, picks_buf: M.Buffer, picks_off: usize, pairs: usize, num_experts: usize) !void {
             const c = if (s.lru) |*v| v else return;
             const picks_ptr: [*]const i32 = @ptrCast(@alignCast(picks_buf.contents() + picks_off));
             var seen: [512]bool = @splat(false);
@@ -510,6 +541,8 @@ pub fn Experts(comptime M: type) type {
                 slot_id: i32,
                 dst: []u8,
                 base_gpu: u64,
+                up_off: usize,
+                down_off: usize,
             };
             var jobs: [512]MissJob = undefined;
             var job_n: usize = 0;
@@ -530,16 +563,21 @@ pub fn Experts(comptime M: type) type {
                 victim.pinned = true;
                 c.entries[idx].slot = victim_id;
                 c.moveToHead(victim_id);
+                const entry = &c.entries[idx];
+                const up_off = LruCache.projBytes(entry.gate);
+                const down_off = up_off + LruCache.projBytes(entry.up);
                 jobs[job_n] = .{
                     .e = e,
                     .idx = idx,
                     .slot_id = victim_id,
                     .dst = chunk.contents()[victim.chunk_off..][0..c.slot_bytes],
                     .base_gpu = chunk.gpuAddress() + victim.chunk_off,
+                    .up_off = up_off,
+                    .down_off = down_off,
                 };
                 job_n += 1;
             }
-            // Pass 2b: stream missed experts from NVMe via parallel pread() + pair_repack across Darwin GCD workers.
+            // Pass 2b: stream missed projections from NVMe in parallel (3 independent gate/up/down tasks per expert).
             if (job_n > 0) {
                 const t0 = M.clock.seconds();
                 const RunCtx = struct {
@@ -553,31 +591,40 @@ pub fn Experts(comptime M: type) type {
 
                     fn runWorker(raw_ctx: ?*anyopaque, worker_id: usize) callconv(.c) void {
                         const ctx: *@This() = @ptrCast(@alignCast(raw_ctx.?));
-                        const total = ctx.jobs.len;
+                        const total = ctx.jobs.len * 3;
                         const nw = ctx.n_workers;
                         const start = (total * worker_id) / nw;
                         const end = (total * (worker_id + 1)) / nw;
                         const tmp_buf = ctx.cache.tmp_trellis[worker_id * ctx.cache.tmp_proj_stride ..][0..ctx.cache.tmp_proj_stride];
-                        for (ctx.jobs[start..end]) |j| {
-                            var off: usize = 0;
+                        for (start..end) |task_idx| {
+                            const j = ctx.jobs[task_idx / 3];
+                            const kind = task_idx % 3;
                             const entry = &ctx.cache.entries[j.idx];
-                            ctx.dg[j.e] = LruCache.loadProjInto(entry.gate, j.dst, &off, j.base_gpu, tmp_buf) catch {
-                                ctx.failed.store(1, .release);
-                                return;
-                            };
-                            ctx.du[j.e] = LruCache.loadProjInto(entry.up, j.dst, &off, j.base_gpu, tmp_buf) catch {
-                                ctx.failed.store(1, .release);
-                                return;
-                            };
-                            ctx.dd[j.e] = LruCache.loadProjInto(entry.down, j.dst, &off, j.base_gpu, tmp_buf) catch {
-                                ctx.failed.store(1, .release);
-                                return;
-                            };
+                            if (kind == 0) {
+                                var off: usize = 0;
+                                ctx.dg[j.e] = LruCache.loadProjInto(entry.gate, j.dst, &off, j.base_gpu, tmp_buf) catch {
+                                    ctx.failed.store(1, .release);
+                                    return;
+                                };
+                            } else if (kind == 1) {
+                                var off: usize = j.up_off;
+                                ctx.du[j.e] = LruCache.loadProjInto(entry.up, j.dst, &off, j.base_gpu, tmp_buf) catch {
+                                    ctx.failed.store(1, .release);
+                                    return;
+                                };
+                            } else {
+                                var off: usize = j.down_off;
+                                ctx.dd[j.e] = LruCache.loadProjInto(entry.down, j.dst, &off, j.base_gpu, tmp_buf) catch {
+                                    ctx.failed.store(1, .release);
+                                    return;
+                                };
+                            }
                         }
                     }
                 };
-                const use_parallel = (comptime builtin.os.tag.isDarwin()) and job_n >= 4;
-                const nw: usize = if (use_parallel) @min(LruCache.max_io_workers, job_n) else 1;
+                const total_tasks = job_n * 3;
+                const use_parallel = (comptime builtin.os.tag.isDarwin()) and total_tasks >= 2;
+                const nw: usize = if (use_parallel) @min(LruCache.max_io_workers, total_tasks) else 1;
                 var rctx: RunCtx = .{
                     .cache = c,
                     .jobs = jobs[0..job_n],
@@ -587,7 +634,7 @@ pub fn Experts(comptime M: type) type {
                     .n_workers = nw,
                 };
                 if (use_parallel) {
-                    const q = dispatch_get_global_queue(0x19, 0); // QOS_CLASS_USER_INITIATED
+                    const q = dispatch_get_global_queue(0x21, 0); // QOS_CLASS_USER_INTERACTIVE
                     dispatch_apply_f(nw, q, &rctx, RunCtx.runWorker);
                 } else {
                     RunCtx.runWorker(&rctx, 0);
@@ -1034,7 +1081,7 @@ pub fn Experts(comptime M: type) type {
             const l = s.layers.items[layer];
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .use_buckets = @intFromBool(rows > 1) };
-            if (s.nax != null and l.nax_cb != 0) {
+            if (s.nax != null and l.nax_cb != 0 and !(rows == 1 and l.nax_cb == 4)) {
                 const mi: usize = if (rows == 1) 0 else if (rows <= 8) 1 else if (rows < 32) 2 else if (rows < 1024) 3 else 4;
                 if (mi >= 3) if (s.nax.?.gu_fused) |gf| {
                     s.useWeightResources(enc, layer);
@@ -1085,7 +1132,7 @@ pub fn Experts(comptime M: type) type {
             const l = s.layers.items[layer];
             const args: Args = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .has_shared = 1 };
             const nargs: NaxArgs = .{ .rows = @intCast(rows), .hidden = @intCast(hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(inter), .use_buckets = @intFromBool(rows > 1) };
-            if (s.nax != null and l.nax_cb != 0) {
+            if (s.nax != null and l.nax_cb != 0 and !(rows == 1 and l.nax_cb == 4)) {
                 const mi: usize = if (rows == 1) 0 else if (rows <= 8) 1 else if (rows < 32) 2 else if (rows < 1024) 3 else 4;
                 enc.setPipeline(s.nax.?.down[@as(usize, l.nax_cb - 1)][mi]);
                 inline for (.{ .{ s.scratch, off.act }, .{ l.down, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.buckets }, .{ s.scratch, off.bpairs }, .{ s.scratch, off.bcount }, .{ s.scratch, off.sd } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);

@@ -59,6 +59,11 @@ pub fn Session(comptime M: type) type {
             try s.submit();
             try s.begin();
         }
+        /// Wait for a specific previously-submitted command buffer without waiting for later queued buffers.
+        pub fn waitOnly(s: *Self, target: M.CommandBuffer) !void {
+            if (s.failed) return error.MetalDeviceFailed;
+            try target.waitWithin(@import("command.zig").wait_ms);
+        }
         /// Transfer the retained command buffer after list admission; failures remain owned.
         pub fn submit(s: *Self) !void {
             if (s.failed) return error.MetalDeviceFailed;

@@ -154,7 +154,8 @@ pub fn Ops(comptime G: type) type {
                     const low = try o.take(h.rows, c.lowrank);
                     const mixed = try o.take(h.rows, c.hidden);
                     const inj_t: ?Tensor = if (inject) try o.take(h.rows, c.streams) else null;
-                    if (try o.gpu.hcFusedPreNormed(o.hc(layer, b), h.rows, low, mixed, inj_t)) {
+                    const up_t: ?Tensor = if (h.rows >= 5) try o.take(h.rows, c.wide()) else null;
+                    if (try o.gpu.hcFusedPreNormed(o.hc(layer, b), h.rows, low, mixed, inj_t, up_t)) {
                         try o.maybeTapMixed(layer, b, mixed);
                         return .{ .mixed = mixed, .injection = inj_t };
                     }
@@ -165,7 +166,8 @@ pub fn Ops(comptime G: type) type {
             const low = try o.take(h.rows, c.lowrank);
             const mixed = try o.take(h.rows, c.hidden);
             const inj_t: ?Tensor = if (inject) try o.take(h.rows, c.streams) else null;
-            if (try o.gpu.hcFused(o.hc(layer, b), h, normed, low, mixed, inj_t, c.eps)) {
+            const up_t: ?Tensor = if (h.rows >= 5) try o.take(h.rows, c.wide()) else null;
+            if (try o.gpu.hcFused(o.hc(layer, b), h, normed, low, mixed, inj_t, up_t, c.eps)) {
                 try o.maybeTapMixed(layer, b, mixed);
                 return .{ .mixed = mixed, .injection = inj_t };
             }
@@ -448,17 +450,25 @@ pub fn Ops(comptime G: type) type {
             const shared_gate = router_pair[1];
             try o.at(.shared_expert);
             const shared = if (l.dense) |dense| blk: {
-                const gu_pair = gu: {
-                    if (comptime @hasDecl(G, "projectPair")) {
+                const gu = act_blk: {
+                    if (comptime @hasDecl(G, "sharedGuSwiglu")) {
                         const mark = o.scratch.used;
-                        const gate_t = try o.take(x.rows, @intCast(dense.gate.params.n));
-                        const up_t = try o.take(x.rows, @intCast(dense.up.params.n));
-                        if (try o.gpu.projectPair(dense.gate, dense.up, x, gate_t, up_t)) break :gu .{ gate_t, up_t };
+                        const act_t = try o.take(x.rows, @intCast(dense.gate.params.n));
+                        if (try o.gpu.sharedGuSwiglu(dense.gate, dense.up, x, act_t)) break :act_blk act_t;
                         try o.scratch.rewind(mark);
                     }
-                    break :gu .{ try o.project(dense.gate, x), try o.project(dense.up, x) };
+                    const gu_pair = gu: {
+                        if (comptime @hasDecl(G, "projectPair")) {
+                            const mark = o.scratch.used;
+                            const gate_t = try o.take(x.rows, @intCast(dense.gate.params.n));
+                            const up_t = try o.take(x.rows, @intCast(dense.up.params.n));
+                            if (try o.gpu.projectPair(dense.gate, dense.up, x, gate_t, up_t)) break :gu .{ gate_t, up_t };
+                            try o.scratch.rewind(mark);
+                        }
+                        break :gu .{ try o.project(dense.gate, x), try o.project(dense.up, x) };
+                    };
+                    break :act_blk try o.swiglu(gu_pair[0], gu_pair[1]);
                 };
-                const gu = try o.swiglu(gu_pair[0], gu_pair[1]);
                 break :blk try o.project(dense.down, gu);
             } else blk: {
                 if (!@hasDecl(G, "sharedExpertForward")) return error.Qwen4RoutedLayer;
@@ -504,7 +514,8 @@ pub fn Ops(comptime G: type) type {
             try o.scratch.rewind(o.layer_mark);
             o.layers_done += 1;
             if (comptime @hasDecl(G, "flush")) {
-                if (o.profile == null and o.trace == null and (o.layers_done == 1 or o.layers_done == 8 or o.layers_done == 20)) try o.gpu.flush();
+                const streaming = if (comptime @hasDecl(G, "isStreamingExl3")) o.gpu.isStreamingExl3() else false;
+                if (!streaming and o.profile == null and o.trace == null and (o.layers_done == 1 or o.layers_done == 8 or o.layers_done == 20)) try o.gpu.flush();
             }
         }
     };

@@ -88,8 +88,8 @@ inline half2 q4_exl3_val_h2(uint sa, uint sb) {
         const uint x0 = s0 * 0x83DCD12Du, x1 = s1 * 0x83DCD12Du;
         const uint t0 = (x0 & 0x00FF00FFu) + ((x0 >> 8) & 0x00FF00FFu);
         const uint t1 = (x1 & 0x00FF00FFu) + ((x1 >> 8) & 0x00FF00FFu);
-        const uint h0 = (t0 + (t0 >> 16)) & 0xFFFFu, h1 = (t1 + (t1 >> 16)) & 0xFFFFu;
-        return fma(as_type<half2>(0x64006400u | h0 | (h1 << 16)),
+        const uint h0 = (t0 + (t0 << 16)) >> 16, h1 = (t1 + (t1 << 16)) & 0xFFFF0000u;
+        return fma(as_type<half2>(0x64006400u | h0 | h1),
                    half2(as_type<half>(ushort(0x1EEE))), half2(as_type<half>(ushort(0xC931))));
     } else if constexpr (CB == 1u) {
         const half2 a = as_type<half2>(((s0 * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u);
@@ -157,6 +157,44 @@ inline float q4_exl3_loop_4bpw(
     return acc;
 }
 
+// Fast 2.5 bpw (halves == 5) tile dot: 4 direct-L1 32-bit loads/col, zero ulong shifts, low-reg FP32 float2 FMA.
+template <uint CB>
+inline float q4_exl3_loop_2p5bpw(
+    const device uchar* col_base,
+    ulong ks,
+    const device half* xr,
+    uint kt0,
+    uint kt1,
+    uint wi0,
+    uint wi1,
+    uint wi2,
+    uint wi3,
+    uint off,
+    uint rsh
+) {
+    float2 acc = float2(0.0f);
+    for (uint kt = kt0; kt < kt1; ++kt) {
+        const device uint* tile = reinterpret_cast<const device uint*>(col_base + ulong(kt) * ks);
+        const device half2* xp2 = reinterpret_cast<const device half2*>(xr + (kt << 4));
+        const uint w0 = tile[wi0], w1 = tile[wi1], w2 = tile[wi2], w3 = tile[wi3];
+        const uint v0 = (w0 << off) | (w1 >> rsh);
+        const uint v1 = (w1 << off) | (w2 >> rsh);
+        const uint v2 = (w2 << off) | (w3 >> rsh);
+        acc = fma(float2(xp2[0]), float2(q4_exl3_val_h2<CB>(v0 >> 16, v0 >> 13)), acc);
+        acc = fma(float2(xp2[4]), float2(q4_exl3_val_h2<CB>(v0 >> 11, v0 >> 8)),  acc);
+        const uint u1 = (v0 << 20) | (v1 >> 12);
+        acc = fma(float2(xp2[1]), float2(q4_exl3_val_h2<CB>(u1 >> 16, u1 >> 13)), acc);
+        acc = fma(float2(xp2[5]), float2(q4_exl3_val_h2<CB>(u1 >> 11, u1 >> 8)),  acc);
+        const uint u2 = v1 << 8;
+        acc = fma(float2(xp2[2]), float2(q4_exl3_val_h2<CB>(u2 >> 16, u2 >> 13)), acc);
+        acc = fma(float2(xp2[6]), float2(q4_exl3_val_h2<CB>(u2 >> 11, u2 >> 8)),  acc);
+        const uint u3 = (v1 << 28) | (v2 >> 4);
+        acc = fma(float2(xp2[3]), float2(q4_exl3_val_h2<CB>(u3 >> 16, u3 >> 13)), acc);
+        acc = fma(float2(xp2[7]), float2(q4_exl3_val_h2<CB>(u3 >> 11, u3 >> 8)),  acc);
+    }
+    return acc.x + acc.y;
+}
+
 template <uint SG_COUNT>
 inline void q4_exl3_matmul_ksplit(
     const device half* x_rot,
@@ -203,6 +241,21 @@ inline void q4_exl3_matmul_ksplit(
             acc = q4_exl3_loop_4bpw<2u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
         } else {
             acc = q4_exl3_loop_4bpw<0u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
+        }
+    } else if (halves == 5u && ((ulong(data) | ks | ns) & 3u) == 0u) {
+        const uint base0 = (80u * (cc & 7u) + 10u * (cc >> 3) + 626u) % 640u;
+        const uint wi0 = base0 >> 5;
+        const uint wi1 = (wi0 + 1u == 20u) ? 0u : (wi0 + 1u);
+        const uint wi2 = (wi1 + 1u == 20u) ? 0u : (wi1 + 1u);
+        const uint wi3 = (wi2 + 1u == 20u) ? 0u : (wi2 + 1u);
+        const uint off = base0 & 31u;
+        const uint rsh = 32u - off;
+        if (codebook == 2u) {
+            acc = q4_exl3_loop_2p5bpw<2u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, wi3, off, rsh);
+        } else if (codebook == 1u) {
+            acc = q4_exl3_loop_2p5bpw<1u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, wi3, off, rsh);
+        } else {
+            acc = q4_exl3_loop_2p5bpw<0u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, wi3, off, rsh);
         }
     } else {
         const uint ring = 128u * halves;
@@ -471,11 +524,14 @@ inline bool q4_route_better(float v, int id, float best_v, int best_id) {
     const uint pairs = a.rows * a.top_k;
     if (tg.y >= pairs) return;
     threadgroup float part[8][32];
-    if (tg.z == 0u) {
-        q4_exl3_matmul_ksplit<8u>(x_rot_g, desc_g, picks, sums_g, a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
-    } else {
-        q4_exl3_matmul_ksplit<8u>(x_rot_u, desc_u, picks, sums_u, a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part);
-    }
+    const bool is_up = (tg.z != 0u);
+    q4_exl3_matmul_ksplit<8u>(
+        is_up ? x_rot_u : x_rot_g,
+        is_up ? desc_u : desc_g,
+        picks,
+        is_up ? sums_u : sums_g,
+        a.hidden, a.moe_inter, a.num_experts, tg.y, tg.x * 32u, sg, lane, part
+    );
 }
 
 // 3. Zero-barrier gate/up rotate_out + SwiGLU + down rotate_in (1 SG/TG on rows=1, 4 SGs/TG on prefill).

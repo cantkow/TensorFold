@@ -33,8 +33,11 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
             mlx4_r1: ?mtl.Pipeline = null,
             mlx4_fast: ?mtl.Pipeline = null,
             mlx4_wide: ?mtl.Pipeline = null,
-            mlx4_nax32: ?mtl.Pipeline = null,
-            mlx4_nax64: ?mtl.Pipeline = null,
+            mlx4_nax16: ?mtl.Pipeline = null,
+            mlx4_nax16_act: ?mtl.Pipeline = null,
+            mlx4_hc_up_r1: ?mtl.Pipeline = null,
+            mlx4_hc_up_fast: ?mtl.Pipeline = null,
+            mlx4_gu_swiglu_wide: ?mtl.Pipeline = null,
             pub fn load(device: mtl.Device, text: []const u8, controls: bool) !Kernels {
                 const lib = try mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
                 defer lib.deinit();
@@ -76,20 +79,32 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                     return error.WeightOnlyThreads;
                 }
                 out.mlx4_wide = m4_wide;
+                const m4_hcu_r1 = try mtl.Pipeline.init(device, lib, "tf_weight_only_mlx4_g64_hc_up_mix_r1", false);
+                if (m4_hcu_r1.maxThreads() < 128 or m4_hcu_r1.simdWidth() != 32) { m4_hcu_r1.deinit(); return error.WeightOnlyThreads; }
+                out.mlx4_hc_up_r1 = m4_hcu_r1;
+                const m4_hcu_fast = try mtl.Pipeline.init(device, lib, "tf_weight_only_mlx4_g64_hc_up_mix_fast", false);
+                if (m4_hcu_fast.maxThreads() < 128 or m4_hcu_fast.simdWidth() != 32) { m4_hcu_fast.deinit(); return error.WeightOnlyThreads; }
+                out.mlx4_hc_up_fast = m4_hcu_fast;
+                const m4_gu_sw = try mtl.Pipeline.init(device, lib, "tf_weight_only_mlx4_g64_gu_swiglu_wide", false);
+                if (m4_gu_sw.maxThreads() < 128 or m4_gu_sw.simdWidth() != 32) { m4_gu_sw.deinit(); return error.WeightOnlyThreads; }
+                out.mlx4_gu_swiglu_wide = m4_gu_sw;
                 if (device.tensorUnits()) {
-                    if (mtl.Pipeline.initOptional(device, lib, "tf_weight_only_mlx4_g64_nax32", false)) |p32| {
-                        if (p32.maxThreads() >= 128 and p32.simdWidth() == 32) out.mlx4_nax32 = p32 else p32.deinit();
+                    if (mtl.Pipeline.initOptional(device, lib, "tf_weight_only_mlx4_g64_nax16", false)) |p16| {
+                        if (p16.maxThreads() >= 128 and p16.simdWidth() == 32) out.mlx4_nax16 = p16 else p16.deinit();
                     } else |_| {}
-                    if (mtl.Pipeline.initOptional(device, lib, "tf_weight_only_mlx4_g64_nax64", false)) |p64| {
-                        if (p64.maxThreads() >= 128 and p64.simdWidth() == 32) out.mlx4_nax64 = p64 else p64.deinit();
+                    if (mtl.Pipeline.initOptional(device, lib, "tf_weight_only_mlx4_g64_nax16_act", false)) |p16a| {
+                        if (p16a.maxThreads() >= 128 and p16a.simdWidth() == 32) out.mlx4_nax16_act = p16a else p16a.deinit();
                     } else |_| {}
                 }
                 return out;
             }
             /// The owner must drain its command buffers before releasing these pipelines.
             pub fn deinit(k: *Kernels) void {
-                if (k.mlx4_nax64) |p| p.deinit();
-                if (k.mlx4_nax32) |p| p.deinit();
+                if (k.mlx4_gu_swiglu_wide) |p| p.deinit();
+                if (k.mlx4_hc_up_fast) |p| p.deinit();
+                if (k.mlx4_hc_up_r1) |p| p.deinit();
+                if (k.mlx4_nax16_act) |p| p.deinit();
+                if (k.mlx4_nax16) |p| p.deinit();
                 if (k.mlx4_wide) |p| p.deinit();
                 if (k.mlx4_fast) |p| p.deinit();
                 if (k.mlx4_r1) |p| p.deinit();
@@ -107,9 +122,12 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                 return (x.offset & 7) == 0 and (w.offset & 3) == 0 and (s.offset & sb_mask) == 0 and (b.offset & sb_mask) == 0;
             }
             pub fn encode(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View) !void {
-                return k.encodeOpt(enc, p, x, w, s, b, out, 0, 0, true);
+                return k.encodeActOpt(enc, p, x, w, s, b, out, 0, 0, 0, 1, true);
             }
             pub fn encodeOpt(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View, out_stride: u32, out_col: u32, barrier: bool) !void {
+                return k.encodeActOpt(enc, p, x, w, s, b, out, out_stride, out_col, 0, 1, barrier);
+            }
+            pub fn encodeActOpt(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View, out_stride: u32, out_col: u32, act_mode: u32, streams: u32, barrier: bool) !void {
                 if (canFastMlx4(p, x, w, s, b) and (out_stride == 0 or out_stride >= @as(u32, @intCast(p.n)) + out_col)) {
                     if (enc.deviceId() != k.device.id) return error.WeightOnlyContext;
                     const ranges = [_]wo.Range{ try x.range(k.device), try w.range(k.device), try s.range(k.device), try b.range(k.device), try out.range(k.device) };
@@ -119,41 +137,40 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                     const n_u: usize = @intCast(p.n);
                     const k_u: usize = @intCast(p.k);
                     const rows_u: usize = @intCast(p.rows);
-                    const layout = [2]u32{ out_stride, out_col };
+                    const layout = [4]u32{ out_stride, out_col, act_mode, streams };
                     const views = [_]View{ x, w, s, b, out };
-                    if (rows_u >= 8 and n_u >= 32) {
-                        if (rows_u > 48 and n_u > 512) if (k.mlx4_nax64) |p64| {
-                            enc.setPipeline(p64);
-                            for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
-                            enc.setBytes(std.mem.asBytes(&p), 5);
-                            enc.setBytes(std.mem.asBytes(&layout), 6);
-                            enc.dispatchGroups(mtl.Size.of((n_u + 63) / 64, (rows_u + 63) / 64, 1), mtl.Size.of(128, 1, 1));
-                            if (barrier) enc.barrier();
-                            return;
-                        };
-                        if (k.mlx4_nax32) |p32| {
-                            enc.setPipeline(p32);
-                            for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
-                            enc.setBytes(std.mem.asBytes(&p), 5);
-                            enc.setBytes(std.mem.asBytes(&layout), 6);
-                            enc.dispatchGroups(mtl.Size.of((n_u + 63) / 64, (rows_u + 31) / 32, 1), mtl.Size.of(128, 1, 1));
-                            if (barrier) enc.barrier();
-                            return;
-                        }
-                    }
                     const row_groups = (rows_u + 3) / 4;
                     if (n_u <= 640 and k_u >= 1024) {
+                        // Small-N / large-K projections (hc.down, router, shared_expert): wide K-split has 16-64x more TGs than NAX.
                         enc.setPipeline(k.mlx4_wide.?);
                         for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
                         enc.setBytes(std.mem.asBytes(&p), 5);
                         enc.setBytes(std.mem.asBytes(&layout), 6);
                         enc.dispatchGroups(mtl.Size.of(n_u, row_groups, 1), mtl.Size.of(128, 1, 1));
-                    } else if (rows_u == 1) {
+                        if (barrier) enc.barrier();
+                        return;
+                    }
+                    const use_nax16 = (rows_u >= 9 and n_u > 640) or
+                        (rows_u >= 3 and n_u > 16384) or
+                        (rows_u >= 4 and n_u >= 2048 and k_u <= 512);
+                    if (use_nax16) {
+                        const nax16_p = if (act_mode != 0) k.mlx4_nax16_act else k.mlx4_nax16;
+                        if (nax16_p) |p16| {
+                            enc.setPipeline(p16);
+                            for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                            enc.setBytes(std.mem.asBytes(&p), 5);
+                            enc.setBytes(std.mem.asBytes(&layout), 6);
+                            enc.dispatchGroups(mtl.Size.of((n_u + 63) / 64, (rows_u + 15) / 16, 1), mtl.Size.of(128, 1, 1));
+                            if (barrier) enc.barrier();
+                            return;
+                        }
+                    }
+                    if (rows_u == 1) {
                         enc.setPipeline(k.mlx4_r1.?);
                         for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
                         enc.setBytes(std.mem.asBytes(&p), 5);
                         enc.setBytes(std.mem.asBytes(&layout), 6);
-                        enc.dispatchGroups(mtl.Size.of((n_u + 7) / 8, 1, 1), mtl.Size.of(128, 1, 1));
+                        enc.dispatchGroups(mtl.Size.of((n_u + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
                     } else {
                         enc.setPipeline(k.mlx4_fast.?);
                         for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
@@ -164,6 +181,7 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                     if (barrier) enc.barrier();
                     return;
                 }
+                if (act_mode != 0) return error.WeightOnlyShape;
                 if (canFastBf16(p, x, w) and (out_stride == 0 or out_stride >= @as(u32, @intCast(p.n)) + out_col)) {
                     if (enc.deviceId() != k.device.id) return error.WeightOnlyContext;
                     _ = try x.range(k.device);
@@ -195,6 +213,78 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                 }
                 if (out_stride != 0) return error.WeightOnlyShape;
                 return k.testEncode(enc, p, x, w, s, b, out, .production, 0);
+            }
+            pub fn encodeMlx4HcUpMix(
+                k: *const Kernels,
+                enc: mtl.ComputeEncoder,
+                p: wo.Params,
+                low: View,
+                w: View,
+                s: View,
+                b: View,
+                normed: View,
+                mixed: View,
+                hidden: u32,
+                streams: u32,
+                barrier: bool,
+            ) !void {
+                if (enc.deviceId() != k.device.id) return error.WeightOnlyContext;
+                _ = try low.range(k.device);
+                _ = try w.range(k.device);
+                _ = try s.range(k.device);
+                _ = try b.range(k.device);
+                _ = try normed.range(k.device);
+                _ = try mixed.range(k.device);
+                const rows_u: usize = @intCast(p.rows);
+                const hidden_u: usize = @intCast(hidden);
+                const cfg_v = [4]u32{ hidden, streams, 0, 0 };
+                const views = [_]View{ low, w, s, b, normed, mixed };
+                if (rows_u == 1) {
+                    enc.setPipeline(k.mlx4_hc_up_r1.?);
+                    for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                    enc.setBytes(std.mem.asBytes(&p), 6);
+                    enc.setBytes(std.mem.asBytes(&cfg_v), 7);
+                    enc.dispatchGroups(mtl.Size.of((hidden_u + 7) / 8, 1, 1), mtl.Size.of(128, 1, 1));
+                } else {
+                    enc.setPipeline(k.mlx4_hc_up_fast.?);
+                    for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                    enc.setBytes(std.mem.asBytes(&p), 6);
+                    enc.setBytes(std.mem.asBytes(&cfg_v), 7);
+                    enc.dispatchGroups(mtl.Size.of((hidden_u + 3) / 4, (rows_u + 3) / 4, 1), mtl.Size.of(128, 1, 1));
+                }
+                if (barrier) enc.barrier();
+            }
+            pub fn encodeMlx4GuSwiglu(
+                k: *const Kernels,
+                enc: mtl.ComputeEncoder,
+                p: wo.Params,
+                x: View,
+                wg: View,
+                sg: View,
+                bg: View,
+                wu: View,
+                su: View,
+                bu: View,
+                act: View,
+                barrier: bool,
+            ) !void {
+                if (enc.deviceId() != k.device.id) return error.WeightOnlyContext;
+                _ = try x.range(k.device);
+                _ = try wg.range(k.device);
+                _ = try sg.range(k.device);
+                _ = try bg.range(k.device);
+                _ = try wu.range(k.device);
+                _ = try su.range(k.device);
+                _ = try bu.range(k.device);
+                _ = try act.range(k.device);
+                const rows_u: usize = @intCast(p.rows);
+                const n_u: usize = @intCast(p.n);
+                const views = [_]View{ x, wg, sg, bg, wu, su, bu, act };
+                enc.setPipeline(k.mlx4_gu_swiglu_wide.?);
+                for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
+                enc.setBytes(std.mem.asBytes(&p), 8);
+                enc.dispatchGroups(mtl.Size.of(n_u, (rows_u + 3) / 4, 1), mtl.Size.of(128, 1, 1));
+                if (barrier) enc.barrier();
             }
             pub fn testEncode(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View, control: Control, repetition: c_int) !void {
                 if (@backingInt(control) >= k.count) return error.WeightOnlyControl;

@@ -136,6 +136,9 @@ pub fn Gpu(comptime M: type) type {
             if (g.exl3) |*v| return v.stats();
             return .{};
         }
+        pub fn isStreamingExl3(g: *const Self) bool {
+            return if (g.exl3) |*v| v.isStreaming() else false;
+        }
         pub fn suspendExl3Lru(g: *Self) void {
             if (g.exl3) |*v| v.suspendCache(g.backend);
         }
@@ -184,7 +187,48 @@ pub fn Gpu(comptime M: type) type {
             y: Tensor,
         ) !bool {
             const ex = if (g.exl3) |*v| v else return false;
-            if (ex.isStreaming()) return false;
+            if (ex.isStreaming()) {
+                if (layer >= ex.layers.items.len or x.rows == 0 or x.rows > ex.max_rows or x.rows > projection_rows) return false;
+                const cmd = g.backend.commands orelse return false;
+                // CB #1 (open): router + shared_router + route (or route+bucket for small multi-row).
+                if (!(try g.projectPair(router_w, shared_router_w, x, logits, shared_gate))) {
+                    try g.project(router_w, x, logits);
+                    try g.project(shared_router_w, x, shared_gate);
+                }
+                const enc0 = try cmd.encoder();
+                const did_bucket = ex.canRouteBucket(g, layer, x.rows);
+                if (did_bucket) {
+                    ex.encodeRouteBucket(enc0, g, x.rows, logits, picks, weights, true);
+                } else {
+                    ex.encodeRoute(enc0, g, x.rows, logits, picks, weights, true);
+                }
+                const route_cb = (cmd.active orelse return false).retain();
+                defer route_cb.release();
+                try cmd.flush();
+                // CB #2: shared_expert runs concurrently on the GPU while CPU waits for CB #1 and loads missed LRU experts.
+                if (!(try g.sharedGuSwiglu(dense.gate, dense.up, x, shared_act))) {
+                    if (!(try g.projectPair(dense.gate, dense.up, x, shared_g, shared_u))) {
+                        try g.project(dense.gate, x, shared_g);
+                        try g.project(dense.up, x, shared_u);
+                    }
+                    try g.swiglu(shared_g, shared_u, shared_act);
+                }
+                try g.project(dense.down, shared_act, shared);
+                try cmd.flush();
+                // Wait only for CB #1 (route) while GPU executes CB #2 (shared_expert); ensureActive is 100% disjoint from CB #2.
+                try cmd.waitOnly(route_cb);
+                try ex.ensureActive(layer, picks.buffer, picks.offset, x.rows * g.c.top_k, g.c.experts);
+                // CB #3 (open): MoE matmuls + combine run after CB #2 in queue order.
+                const enc2 = try cmd.encoder();
+                ex.useWeightResources(enc2, layer);
+                if (did_bucket) {
+                    ex.encodeRotGuIn(enc2, g, layer, x, picks, true);
+                } else {
+                    ex.encodePreMatmul(enc2, g, layer, x, picks, true);
+                }
+                ex.encodeMatmulsAndCombine(enc2, g, layer, x, shared_gate, shared, picks, weights, y);
+                return true;
+            }
             const fast = if (g.bf16) |*f| f else return false;
             if (layer >= ex.layers.items.len or x.rows == 0 or x.rows > ex.max_rows or x.rows > projection_rows) return false;
             var rp = router_w.params;
@@ -302,92 +346,171 @@ pub fn Gpu(comptime M: type) type {
             }
         }
         pub fn projectPair(g: *Self, w0: Model.Matrix, w1: Model.Matrix, x: Tensor, y0: Tensor, y1: Tensor) !bool {
+            if (x.rows == 0 or x.rows > projection_rows) return false;
             var p0 = w0.params;
             var p1 = w1.params;
             p0.rows = @intCast(x.rows);
             p1.rows = @intCast(x.rows);
-            if (g.bf16) |*fast| if (Bf16.canHandle(p0, x.offset) and Bf16.canHandle(p1, x.offset)) {
-                if (y0.rows != x.rows or y0.width != w0.params.n or y1.rows != x.rows or y1.width != w1.params.n) return error.Qwen4ProjectionShape;
-                const enc = try g.encoder();
-                fast.encode(enc, p0, x.buffer, x.offset, w0.weight, y0.buffer, y0.offset, y0.width, 0, false);
-                fast.encode(enc, p1, x.buffer, x.offset, w1.weight, y1.buffer, y1.offset, y1.width, 0, false);
-                enc.barrier();
-                return true;
-            };
-            const proj = if (g.projection) |*pr| pr else return false;
-            if (x.rows == 0 or x.rows > core.weight_only.max_rows) return false;
             const xv = try view(Projection.View, x);
-            if (!Projection.Kernels.canFastMlx4(p0, xv, raw(Projection.View, w0.weight), raw(Projection.View, w0.scales), raw(Projection.View, w0.biases))) return false;
-            if (!Projection.Kernels.canFastMlx4(p1, xv, raw(Projection.View, w1.weight), raw(Projection.View, w1.scales), raw(Projection.View, w1.biases))) return false;
+            const b0 = g.bf16 != null and Bf16.canHandle(p0, x.offset);
+            const b1 = g.bf16 != null and Bf16.canHandle(p1, x.offset);
+            const m0 = !b0 and g.projection != null and x.rows <= core.weight_only.max_rows and
+                Projection.Kernels.canFastMlx4(p0, xv, raw(Projection.View, w0.weight), raw(Projection.View, w0.scales), raw(Projection.View, w0.biases));
+            const m1 = !b1 and g.projection != null and x.rows <= core.weight_only.max_rows and
+                Projection.Kernels.canFastMlx4(p1, xv, raw(Projection.View, w1.weight), raw(Projection.View, w1.scales), raw(Projection.View, w1.biases));
+            if ((!b0 and !m0) or (!b1 and !m1)) return false;
             if (y0.rows != x.rows or y0.width != w0.params.n or y1.rows != x.rows or y1.width != w1.params.n) return error.Qwen4ProjectionShape;
             const enc = try g.encoder();
-            try proj.encodeOpt(enc, p0, xv, raw(Projection.View, w0.weight), raw(Projection.View, w0.scales), raw(Projection.View, w0.biases), try view(Projection.View, y0), 0, 0, false);
-            try proj.encodeOpt(enc, p1, xv, raw(Projection.View, w1.weight), raw(Projection.View, w1.scales), raw(Projection.View, w1.biases), try view(Projection.View, y1), 0, 0, false);
+            if (b0) {
+                g.bf16.?.encode(enc, p0, x.buffer, x.offset, w0.weight, y0.buffer, y0.offset, y0.width, 0, false);
+            } else {
+                try g.projection.?.encodeOpt(enc, p0, xv, raw(Projection.View, w0.weight), raw(Projection.View, w0.scales), raw(Projection.View, w0.biases), try view(Projection.View, y0), 0, 0, false);
+            }
+            if (b1) {
+                g.bf16.?.encode(enc, p1, x.buffer, x.offset, w1.weight, y1.buffer, y1.offset, y1.width, 0, false);
+            } else {
+                try g.projection.?.encodeOpt(enc, p1, xv, raw(Projection.View, w1.weight), raw(Projection.View, w1.scales), raw(Projection.View, w1.biases), try view(Projection.View, y1), 0, 0, false);
+            }
             enc.barrier();
             return true;
         }
         pub fn projectPacked(g: *Self, matrices: []const Model.Matrix, x: Tensor, out: Tensor) !bool {
             if (x.rows == 0 or x.rows > projection_rows) return false;
             var total_n: usize = 0;
-            var all_bf16 = g.bf16 != null;
-            var all_mlx4 = g.projection != null and x.rows <= core.weight_only.max_rows;
             const xv = try view(Projection.View, x);
             for (matrices) |m| {
                 if (m.params.k != @as(c_int, @intCast(x.width))) return false;
-                if (all_bf16 and !Bf16.canHandle(m.params, x.offset)) all_bf16 = false;
-                if (all_mlx4 and !Projection.Kernels.canFastMlx4(m.params, xv, raw(Projection.View, m.weight), raw(Projection.View, m.scales), raw(Projection.View, m.biases))) all_mlx4 = false;
+                var mp = m.params;
+                mp.rows = @intCast(x.rows);
+                const ok_bf16 = g.bf16 != null and Bf16.canHandle(mp, x.offset);
+                const ok_mlx4 = !ok_bf16 and g.projection != null and x.rows <= core.weight_only.max_rows and
+                    Projection.Kernels.canFastMlx4(mp, xv, raw(Projection.View, m.weight), raw(Projection.View, m.scales), raw(Projection.View, m.biases));
+                if (!ok_bf16 and !ok_mlx4) return false;
                 total_n += @intCast(m.params.n);
             }
-            if (!all_bf16 and !all_mlx4) return false;
             if (out.rows != x.rows or out.width != total_n) return error.Qwen4ProjectionShape;
             const enc = try g.encoder();
+            const ov = try view(Projection.View, out);
             var col: usize = 0;
-            if (all_bf16) {
-                const fast = &(g.bf16.?);
-                for (matrices) |m| {
-                    var p = m.params;
-                    p.rows = @intCast(x.rows);
+            for (matrices) |m| {
+                var p = m.params;
+                p.rows = @intCast(x.rows);
+                if (g.bf16) |*fast| if (Bf16.canHandle(p, x.offset)) {
                     fast.encode(enc, p, x.buffer, x.offset, m.weight, out.buffer, out.offset, out.width, col, false);
                     col += @intCast(m.params.n);
-                }
-            } else {
-                const proj = &(g.projection.?);
-                const ov = try view(Projection.View, out);
-                for (matrices) |m| {
-                    var p = m.params;
-                    p.rows = @intCast(x.rows);
-                    try proj.encodeOpt(enc, p, xv, raw(Projection.View, m.weight), raw(Projection.View, m.scales), raw(Projection.View, m.biases), ov, @intCast(out.width), @intCast(col), false);
-                    col += @intCast(m.params.n);
-                }
+                    continue;
+                };
+                try g.projection.?.encodeOpt(enc, p, xv, raw(Projection.View, m.weight), raw(Projection.View, m.scales), raw(Projection.View, m.biases), ov, @intCast(out.width), @intCast(col), false);
+                col += @intCast(m.params.n);
             }
             enc.barrier();
             return true;
         }
-        pub fn hcFused(g: *Self, hc: Model.Hc, h: Tensor, normed: Tensor, low: Tensor, mixed: Tensor, inject_out: ?Tensor, eps: f32) !bool {
+        pub fn sharedGuSwiglu(g: *Self, gate_m: Model.Matrix, up_m: Model.Matrix, x: Tensor, act: Tensor) !bool {
+            if (x.rows == 0 or gate_m.params.n != up_m.params.n or gate_m.params.k != up_m.params.k) return false;
+            var gp = gate_m.params;
+            var up = up_m.params;
+            gp.rows = @intCast(x.rows);
+            up.rows = @intCast(x.rows);
+            if (g.bf16) |*fast| if (Bf16.canHandle(gp, x.offset) and Bf16.canHandle(up, x.offset)) {
+                fast.encodeGuSwiglu(try g.encoder(), gp, x.buffer, x.offset, gate_m.weight, up_m.weight, act.buffer, act.offset, true);
+                return true;
+            };
+            const proj = if (g.projection) |*pr| pr else return false;
+            // Fused wide K-split gate+up+SwiGLU beats NAX across all batch sizes for N <= 640, K >= 1024.
+            if (x.rows > core.weight_only.max_rows) return false;
+            const xv = try view(Projection.View, x);
+            if (!Projection.Kernels.canFastMlx4(gp, xv, raw(Projection.View, gate_m.weight), raw(Projection.View, gate_m.scales), raw(Projection.View, gate_m.biases))) return false;
+            if (!Projection.Kernels.canFastMlx4(up, xv, raw(Projection.View, up_m.weight), raw(Projection.View, up_m.scales), raw(Projection.View, up_m.biases))) return false;
+            try proj.encodeMlx4GuSwiglu(
+                try g.encoder(),
+                gp,
+                xv,
+                raw(Projection.View, gate_m.weight),
+                raw(Projection.View, gate_m.scales),
+                raw(Projection.View, gate_m.biases),
+                raw(Projection.View, up_m.weight),
+                raw(Projection.View, up_m.scales),
+                raw(Projection.View, up_m.biases),
+                try view(Projection.View, act),
+                true,
+            );
+            return true;
+        }
+        fn hcFusedDispatch(g: *Self, hc: Model.Hc, rows: usize, normed_buf: M.Buffer, normed_off: usize, low: Tensor, mixed: Tensor, inject_out: ?Tensor, up_tmp: ?Tensor) !bool {
             const fast = if (g.bf16) |*f| f else return false;
-            if (!hc.norm.prepared or h.rows == 0 or h.rows > projection_rows) return false;
-            if ((h.offset & 7) != 0 or (normed.offset & 7) != 0 or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
             var down_p = hc.down.params;
-            down_p.rows = @intCast(h.rows);
+            down_p.rows = @intCast(rows);
             var up_p = hc.up.params;
-            up_p.rows = @intCast(h.rows);
-            if (!Bf16.canHandle(down_p, normed.offset) or !Bf16.canHandle(up_p, low.offset)) return false;
+            up_p.rows = @intCast(rows);
             var inj_p: core.weight_only.Params = undefined;
             if (inject_out != null) {
                 const iw = hc.inject orelse return error.Qwen4InjectionMissing;
                 inj_p = iw.params;
-                inj_p.rows = @intCast(h.rows);
-                if (!Bf16.canHandle(inj_p, normed.offset)) return false;
+                inj_p.rows = @intCast(rows);
+            }
+            const bf16_ok = Bf16.canHandle(down_p, normed_off) and Bf16.canHandle(up_p, low.offset) and (inject_out == null or Bf16.canHandle(inj_p, normed_off));
+            if (bf16_ok) {
+                const enc = try g.encoder();
+                if (inject_out) |inj| {
+                    fast.encodeHcDownInject(enc, down_p, inj_p, normed_buf, normed_off, hc.down.weight, hc.inject.?.weight, low.buffer, low.offset, low.width, inj.buffer, inj.offset, inj.width, @intCast(g.c.streams));
+                } else {
+                    fast.encodeAct(enc, down_p, normed_buf, normed_off, hc.down.weight, low.buffer, low.offset, low.width, 0, 1, @intCast(g.c.streams), true);
+                }
+                fast.hcUpMix(enc, rows, g.c.hidden, low.width, g.c.streams, low.buffer, low.offset, hc.up.weight, normed_buf, normed_off, mixed.buffer, mixed.offset);
+                return true;
+            }
+            const proj = if (g.projection) |*pr| pr else return false;
+            if (rows > core.weight_only.max_rows) return false;
+            const norm_v: Projection.View = .{ .buffer = normed_buf, .offset = normed_off, .len = rows * g.c.wide() * 2 };
+            const low_v = try view(Projection.View, low);
+            if (!Projection.Kernels.canFastMlx4(down_p, norm_v, raw(Projection.View, hc.down.weight), raw(Projection.View, hc.down.scales), raw(Projection.View, hc.down.biases))) return false;
+            if (!Projection.Kernels.canFastMlx4(up_p, low_v, raw(Projection.View, hc.up.weight), raw(Projection.View, hc.up.scales), raw(Projection.View, hc.up.biases))) return false;
+            if (@as(usize, @intCast(up_p.n)) != g.c.streams * g.c.hidden) return false;
+            var inj_bf16 = false;
+            if (inject_out != null) {
+                const iw = hc.inject.?;
+                inj_bf16 = Bf16.canHandle(inj_p, normed_off);
+                if (!inj_bf16 and !Projection.Kernels.canFastMlx4(inj_p, norm_v, raw(Projection.View, iw.weight), raw(Projection.View, iw.scales), raw(Projection.View, iw.biases))) return false;
             }
             const enc = try g.encoder();
-            fast.hcNormFused(enc, h.rows, g.c.hidden, g.c.streams, eps, h.buffer, h.offset, hc.norm.buffer, normed.buffer, normed.offset);
+            try proj.encodeActOpt(enc, down_p, norm_v, raw(Projection.View, hc.down.weight), raw(Projection.View, hc.down.scales), raw(Projection.View, hc.down.biases), low_v, 0, 0, 1, @intCast(g.c.streams), inject_out == null);
             if (inject_out) |inj| {
-                fast.encodeHcDownInject(enc, down_p, inj_p, normed.buffer, normed.offset, hc.down.weight, hc.inject.?.weight, low.buffer, low.offset, low.width, inj.buffer, inj.offset, inj.width, @intCast(g.c.streams));
-            } else {
-                fast.encodeAct(enc, down_p, normed.buffer, normed.offset, hc.down.weight, low.buffer, low.offset, low.width, 0, 1, @intCast(g.c.streams), true);
+                const iw = hc.inject.?;
+                if (inj_bf16) {
+                    fast.encodeAct(enc, inj_p, normed_buf, normed_off, iw.weight, inj.buffer, inj.offset, inj.width, 0, 2, @intCast(g.c.streams), true);
+                } else {
+                    try proj.encodeActOpt(enc, inj_p, norm_v, raw(Projection.View, iw.weight), raw(Projection.View, iw.scales), raw(Projection.View, iw.biases), try view(Projection.View, inj), 0, 0, 2, @intCast(g.c.streams), true);
+                }
             }
-            fast.hcUpMix(enc, h.rows, g.c.hidden, low.width, g.c.streams, low.buffer, low.offset, hc.up.weight, normed.buffer, normed.offset, mixed.buffer, mixed.offset);
+            if (rows >= 5) {
+                if (up_tmp) |up_t| {
+                    try proj.encodeOpt(enc, up_p, low_v, raw(Projection.View, hc.up.weight), raw(Projection.View, hc.up.scales), raw(Projection.View, hc.up.biases), try view(Projection.View, up_t), 0, 0, true);
+                    const norm_hc: Hc.View = .{ .buffer = normed_buf, .offset = normed_off, .len = rows * g.c.wide() * 2 };
+                    try g.hc.?.encode(enc, .mix, .{ .rows = rows }, &.{ try view(Hc.View, up_t), norm_hc, try view(Hc.View, mixed) });
+                    return true;
+                }
+            }
+            try proj.encodeMlx4HcUpMix(enc, up_p, low_v, raw(Projection.View, hc.up.weight), raw(Projection.View, hc.up.scales), raw(Projection.View, hc.up.biases), norm_v, try view(Projection.View, mixed), @intCast(g.c.hidden), @intCast(g.c.streams), true);
             return true;
+        }
+        pub fn hcFused(g: *Self, hc: Model.Hc, h: Tensor, normed: Tensor, low: Tensor, mixed: Tensor, inject_out: ?Tensor, up_tmp: ?Tensor, eps: f32) !bool {
+            const fast = if (g.bf16) |*f| f else return false;
+            if (!hc.norm.prepared or h.rows == 0 or h.rows > projection_rows) return false;
+            if ((h.offset & 7) != 0 or (normed.offset & 7) != 0 or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
+            // Verify down/up/inject are supported before encoding hcNormFused so we never emit orphan work on false.
+            var down_p = hc.down.params;
+            down_p.rows = @intCast(h.rows);
+            var up_p = hc.up.params;
+            up_p.rows = @intCast(h.rows);
+            const bf16_ok = Bf16.canHandle(down_p, normed.offset) and Bf16.canHandle(up_p, low.offset);
+            const mlx4_ok = g.projection != null and h.rows <= core.weight_only.max_rows and
+                Projection.Kernels.canFastMlx4(down_p, try view(Projection.View, normed), raw(Projection.View, hc.down.weight), raw(Projection.View, hc.down.scales), raw(Projection.View, hc.down.biases)) and
+                Projection.Kernels.canFastMlx4(up_p, try view(Projection.View, low), raw(Projection.View, hc.up.weight), raw(Projection.View, hc.up.scales), raw(Projection.View, hc.up.biases));
+            if (!bf16_ok and !mlx4_ok) return false;
+            const enc = try g.encoder();
+            fast.hcNormFused(enc, h.rows, g.c.hidden, g.c.streams, eps, h.buffer, h.offset, hc.norm.buffer, normed.buffer, normed.offset);
+            return g.hcFusedDispatch(hc, h.rows, normed.buffer, normed.offset, low, mixed, inject_out, up_tmp);
         }
         pub fn embedBroadcast(g: *Self, src: Tensor, dst: Tensor, hidden: usize, streams: usize) !bool {
             const fast = if (g.bf16) |*f| f else return false;
@@ -403,31 +526,12 @@ pub fn Gpu(comptime M: type) type {
             fast.hcWritebackNorm(try g.encoder(), h.rows, g.c.hidden, g.c.streams, @intFromBool(g.rounding == .hf), eps, h.buffer, h.offset, branch.buffer, branch.offset, injection.buffer, injection.offset, next_norm.buffer, pn);
             return true;
         }
-        pub fn hcFusedPreNormed(g: *Self, hc: Model.Hc, rows: usize, low: Tensor, mixed: Tensor, inject_out: ?Tensor) !bool {
-            const fast = if (g.bf16) |*f| f else return false;
+        pub fn hcFusedPreNormed(g: *Self, hc: Model.Hc, rows: usize, low: Tensor, mixed: Tensor, inject_out: ?Tensor, up_tmp: ?Tensor) !bool {
+            if (g.bf16 == null) return false;
             const pn = g.pre_normed orelse return false;
             const pn_rows: usize = if (comptime @import("builtin").os.tag == .ios) 512 else 8192;
             if (rows == 0 or rows > pn_rows or rows > projection_rows or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
-            var down_p = hc.down.params;
-            down_p.rows = @intCast(rows);
-            var up_p = hc.up.params;
-            up_p.rows = @intCast(rows);
-            if (!Bf16.canHandle(down_p, 0) or !Bf16.canHandle(up_p, low.offset)) return false;
-            var inj_p: core.weight_only.Params = undefined;
-            if (inject_out != null) {
-                const iw = hc.inject orelse return error.Qwen4InjectionMissing;
-                inj_p = iw.params;
-                inj_p.rows = @intCast(rows);
-                if (!Bf16.canHandle(inj_p, 0)) return false;
-            }
-            const enc = try g.encoder();
-            if (inject_out) |inj| {
-                fast.encodeHcDownInject(enc, down_p, inj_p, pn, 0, hc.down.weight, hc.inject.?.weight, low.buffer, low.offset, low.width, inj.buffer, inj.offset, inj.width, @intCast(g.c.streams));
-            } else {
-                fast.encodeAct(enc, down_p, pn, 0, hc.down.weight, low.buffer, low.offset, low.width, 0, 1, @intCast(g.c.streams), true);
-            }
-            fast.hcUpMix(enc, rows, g.c.hidden, low.width, g.c.streams, low.buffer, low.offset, hc.up.weight, pn, 0, mixed.buffer, mixed.offset);
-            return true;
+            return g.hcFusedDispatch(hc, rows, pn, 0, low, mixed, inject_out, up_tmp);
         }
         pub fn setTapPipe(g: *Self, pipe: ?M.Pipeline, mode: u32) void {
             g.tap_pipe = pipe;

@@ -463,6 +463,7 @@ pub const TfQwen4Handle = struct {
     think_close_id: ?u32 = null,
     im_end_id: ?u32 = null,
     context_capacity: u32 = 0,
+    spec_window: usize = 1,
     vision_cfg: ?vl.Config = null,
     vision_rows: ?M.Buffer = null,
     vision_rows_cap: u32 = 0,
@@ -482,6 +483,37 @@ pub const TfQwen4Handle = struct {
         for (self.eos_ids[0..self.eos_count]) |e| if (e == id) return true;
         if (self.im_end_id) |im| if (im == id) return true;
         return false;
+    }
+
+    fn findNgramDraft(self: *const TfQwen4Handle, history: []const u32, cur_tok: u32, out_draft: []u32) usize {
+        if (out_draft.len < 2 or history.len < 3) return 0;
+        const max_n: usize = @min(@as(usize, 5), history.len);
+        var n: usize = max_n;
+        while (n >= 3) : (n -= 1) {
+            const tail = history[history.len - (n - 1) .. history.len];
+            var j: usize = history.len;
+            while (j > n - 1) {
+                j -= 1;
+                if (history[j] != cur_tok) continue;
+                if (!std.mem.eql(u32, history[j - (n - 1) .. j], tail)) continue;
+                const period = history.len - j;
+                var d: usize = 0;
+                while (d < out_draft.len) : (d += 1) {
+                    const src_idx = j + 1 + d;
+                    const tok: u32 = if (src_idx < history.len)
+                        history[src_idx]
+                    else if (src_idx == history.len)
+                        cur_tok
+                    else
+                        out_draft[d - period];
+                    if (self.isEos(tok)) break;
+                    out_draft[d] = tok;
+                }
+                if (d >= 2) return d;
+                break;
+            }
+        }
+        return 0;
     }
 
     fn resetVisionState(self: *TfQwen4Handle) void {
@@ -630,12 +662,13 @@ export fn tf_qwen4_open(
     else
         0;
 
+    const spec_window: usize = if (tight_ios) 3 else 5;
     var problem: F.Problem = .{};
     const opts: F.native_admission.Options = .{
         .budget = budget,
         .capacity = ctx_len,
         .streams = 1,
-        .window = 1,
+        .window = spec_window,
         .prefill_window = @min(ctx_len, max_rows),
         .unmapped = params.pread_mode != 0,
         .expert_cache_bytes = expert_cache_bytes,
@@ -657,7 +690,7 @@ export fn tf_qwen4_open(
     }
 
     emitProgress(progress_cb, progress_ctx, "sampler", 0.90, "Preparing Metal sampler and stream slot");
-    h.drawer = D.load(a, &h.storage, h.engine.c.vocab, 1, 1) catch |err| {
+    h.drawer = D.load(a, &h.storage, h.engine.c.vocab, spec_window, 1) catch |err| {
         writeErr(err_buf, err_cap, "drawer load failed: {s}", .{@errorName(err)});
         return -8;
     };
@@ -667,7 +700,11 @@ export fn tf_qwen4_open(
         writeErr(err_buf, err_cap, "lease slot failed: {s}", .{@errorName(err)});
         return -9;
     };
+    if (std.c.getenv("TF_QWEN4_PROFILE") != null) {
+        h.engine.gpu.profile = .{ .every = 1 };
+    }
     h.context_capacity = @intCast(ctx_len);
+    h.spec_window = spec_window;
     h.vision_cfg = detectVisionConfig(a, io, dir, h.engine.c.hidden);
     releaseHeapPressure();
 
@@ -1066,6 +1103,14 @@ export fn tf_qwen4_generate_multimodal(
             try c.d.draw(x, 0, &.{c.pos}, c.sampling, &.{});
         }
     };
+    const DrawMany = struct {
+        d: *D,
+        positions: []const u64,
+        sampling: L.Sampling,
+        pub fn encode(c: @This(), _: *G, x: E.Tensor, _: []const E.Segment) !void {
+            try c.d.draw(x, 0, c.positions, c.sampling, &.{});
+        }
+    };
 
     var problem: F.Problem = .{};
     const es_before = h.engine.gpu.exl3Stats();
@@ -1119,49 +1164,129 @@ export fn tf_qwen4_generate_multimodal(
     const max_new: u32 = if (params.max_new_tokens == 0) 256 else params.max_new_tokens;
     const t_dec0 = M.clock.seconds();
     var gen: u32 = 0;
+    const no_spec = if (std.c.getenv("TF_QWEN4_NO_SPEC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    const log_spec = if (std.c.getenv("TF_QWEN4_SPEC_STATS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    var spec_steps: u64 = 0;
+    var spec_drafted: u64 = 0;
+    var spec_accepted: u64 = 0;
+
+    const emitTok = struct {
+        fn call(
+            handle: *TfQwen4Handle,
+            alloc: std.mem.Allocator,
+            tok: u32,
+            thinking: *bool,
+            cb_opt: TfTokenCallback,
+            cb_ctx: ?*anyopaque,
+        ) bool {
+            var is_think_tag = false;
+            if (handle.think_open_id) |tid| if (tok == tid) {
+                thinking.* = true;
+                is_think_tag = true;
+            };
+            if (handle.think_close_id) |tid| if (tok == tid) {
+                thinking.* = false;
+                is_think_tag = true;
+            };
+            if (!is_think_tag) {
+                const tok_bytes_opt = handle.tokenizer.tokenBytes(alloc, tok) catch null;
+                defer if (tok_bytes_opt) |tb| alloc.free(tb);
+                if (cb_opt) |cb| {
+                    const bytes = tok_bytes_opt orelse "";
+                    if (cb(bytes.ptr, bytes.len, tok, @intFromBool(thinking.*), cb_ctx) != 0) return true;
+                }
+            }
+            return false;
+        }
+    }.call;
 
     while (gen < max_new) {
         if (h.isEos(cur_tok)) break;
-        var is_think_tag = false;
-        if (h.think_open_id) |tid| if (cur_tok == tid) {
-            in_thinking = true;
-            is_think_tag = true;
-        };
-        if (h.think_close_id) |tid| if (cur_tok == tid) {
-            in_thinking = false;
-            is_think_tag = true;
-        };
-
-        if (!is_think_tag) {
-            const tok_bytes_opt = h.tokenizer.tokenBytes(a, cur_tok) catch null;
-            defer if (tok_bytes_opt) |tb| a.free(tb);
-            if (token_cb) |cb| {
-                const bytes = tok_bytes_opt orelse "";
-                const cancel = cb(bytes.ptr, bytes.len, cur_tok, @intFromBool(in_thinking), token_ctx);
-                if (cancel != 0) break;
-            }
-        }
+        if (emitTok(h, a, cur_tok, &in_thinking, token_cb, token_ctx)) break;
         gen += 1;
         if (gen >= max_new) break;
-        if (h.slot.state.pos + 1 >= h.context_capacity) break;
+        const step_base_pos = h.slot.state.pos;
+        if (step_base_pos + 1 >= h.context_capacity) break;
 
-        const next_pos: u64 = @intCast(h.slot.state.pos + 1);
-        const feed = [_]u32{cur_tok};
-        const seg = [_]E.Segment{.{ .state = &h.slot.state, .tokens = &feed }};
-        h.engine.forward(&seg, Draw{ .d = &h.drawer, .pos = next_pos, .sampling = sampling }, &problem) catch |err| {
+        var feed_buf: [8]u32 = undefined;
+        var pos_buf: [8]u64 = undefined;
+        var out_buf: [8]u32 = undefined;
+        var draft_buf: [8]u32 = undefined;
+        feed_buf[0] = cur_tok;
+        pos_buf[0] = @intCast(step_base_pos + 1);
+
+        var draft_n: usize = 0;
+        if (!no_spec and h.spec_window >= 3) {
+            const rem_gen: usize = @intCast(max_new - gen);
+            const rem_ctx: usize = @as(usize, h.context_capacity) - 1 - step_base_pos;
+            const max_draft: usize = @min(h.spec_window - 1, @min(rem_gen, rem_ctx));
+            if (max_draft >= 2) {
+                draft_n = h.findNgramDraft(h.slot.state.history(), cur_tok, draft_buf[0..max_draft]);
+            }
+        }
+
+        const k_rows: usize = 1 + draft_n;
+        for (0..draft_n) |i| {
+            feed_buf[1 + i] = draft_buf[i];
+            pos_buf[1 + i] = @intCast(step_base_pos + 2 + i);
+        }
+        const seg = [_]E.Segment{.{ .state = &h.slot.state, .tokens = feed_buf[0..k_rows] }};
+        h.engine.forward(&seg, DrawMany{ .d = &h.drawer, .positions = pos_buf[0..k_rows], .sampling = sampling }, &problem) catch |err| {
             writeErr(err_buf, err_cap, "decode step failed: {s} ({s})", .{ @errorName(err), problem.name() });
             return -8;
         };
-        h.engine.keep(h.slot, 1) catch |err| {
-            writeErr(err_buf, err_cap, "decode keep failed: {s}", .{@errorName(err)});
-            return -8;
-        };
-        var out_tok: [1]u32 = .{0};
-        h.drawer.read(0, &out_tok) catch |err| {
+        h.drawer.read(0, out_buf[0..k_rows]) catch |err| {
             writeErr(err_buf, err_cap, "decode read failed: {s}", .{@errorName(err)});
             return -9;
         };
-        cur_tok = out_tok[0];
+
+        if (draft_n == 0) {
+            h.engine.keep(h.slot, 1) catch |err| {
+                writeErr(err_buf, err_cap, "decode keep failed: {s}", .{@errorName(err)});
+                return -8;
+            };
+            cur_tok = out_buf[0];
+            continue;
+        }
+
+        spec_steps += 1;
+        spec_drafted += draft_n;
+        var matched: usize = 0;
+        var stopped = false;
+        while (matched < draft_n and out_buf[matched] == draft_buf[matched]) {
+            const accepted_tok = draft_buf[matched];
+            if (h.isEos(accepted_tok)) {
+                h.engine.keep(h.slot, 1 + matched) catch |err| {
+                    writeErr(err_buf, err_cap, "decode keep failed: {s}", .{@errorName(err)});
+                    return -8;
+                };
+                spec_accepted += matched;
+                stopped = true;
+                break;
+            }
+            const canceled = emitTok(h, a, accepted_tok, &in_thinking, token_cb, token_ctx);
+            gen += 1;
+            matched += 1;
+            if (canceled or gen >= max_new or step_base_pos + 1 + matched >= h.context_capacity) {
+                h.engine.keep(h.slot, 1 + matched) catch |err| {
+                    writeErr(err_buf, err_cap, "decode keep failed: {s}", .{@errorName(err)});
+                    return -8;
+                };
+                spec_accepted += matched;
+                stopped = true;
+                break;
+            }
+        }
+        if (stopped) break;
+        spec_accepted += matched;
+        h.engine.keep(h.slot, 1 + matched) catch |err| {
+            writeErr(err_buf, err_cap, "decode keep failed: {s}", .{@errorName(err)});
+            return -8;
+        };
+        cur_tok = out_buf[matched];
+    }
+    if (log_spec) {
+        std.log.info("spec: window={d} steps={d} drafted={d} accepted={d} gen={d}", .{ h.spec_window, spec_steps, spec_drafted, spec_accepted, gen });
     }
 
     const t_dec1 = M.clock.seconds();
