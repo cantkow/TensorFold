@@ -90,15 +90,42 @@ pub const Checkpoint = struct {
     }
     /// Every shard of `dir`, mapped, with only names under `prefixes` indexed (an empty list: every name).
     pub fn openModelPrefixes(gpa: std.mem.Allocator, io: Io, dir: []const u8, prefixes: []const []const u8) !Checkpoint {
+        return openModelImpl(gpa, io, dir, prefixes, false);
+    }
+    /// Every shard of `dir`, open unmapped for zero-VA pread() access.
+    pub fn openModelUnmapped(gpa: std.mem.Allocator, io: Io, dir: []const u8) !Checkpoint {
+        return openModelImpl(gpa, io, dir, &.{}, true);
+    }
+    fn openModelImpl(gpa: std.mem.Allocator, io: Io, dir: []const u8, prefixes: []const []const u8, unmapped: bool) !Checkpoint {
         try @import("save_guard").check(io, dir);
         const paths = try shardFiles(gpa, io, dir);
         defer freeShardFiles(gpa, paths);
         var ck: Checkpoint = .{ .gpa = gpa, .io = io };
         errdefer ck.close();
         try ck.files.ensureTotalCapacityPrecise(gpa, paths.len);
-        for (paths) |p| ck.files.appendAssumeCapacity(try st.File.openPrefixes(gpa, io, p, prefixes));
+        for (paths) |p| {
+            const f = if (unmapped) try st.File.openPrefixesUnmapped(gpa, io, p, prefixes) else try st.File.openPrefixes(gpa, io, p, prefixes);
+            ck.files.appendAssumeCapacity(f);
+        }
         try @import("checkpoint_bindings.zig").validate(gpa, io, dir, paths, ck.files.items, prefixes);
         return ck;
+    }
+
+    pub fn isUnmapped(self: *const Checkpoint) bool {
+        return self.files.items.len > 0 and self.files.items[0].unmapped;
+    }
+
+    /// Locate a tensor's on-disk file handle and byte range (works in both mapped and unmapped modes).
+    pub fn locate(self: *Checkpoint, short: []const u8) !st.Location {
+        var buf: [320]u8 = undefined;
+        const name = try self.scoped(&buf, short);
+        for (self.files.items) |*f| if (f.locate(name)) |loc| {
+            const key = f.names.getKey(name).?;
+            try self.used.put(self.gpa, key, {});
+            return loc;
+        };
+        std.log.err("checkpoint has no tensor {s}", .{name});
+        return error.MissingTensor;
     }
 
     /// One more file (an MTP head beside the model's files).

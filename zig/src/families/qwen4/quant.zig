@@ -22,7 +22,25 @@ pub const Config = struct {
     }
 
     pub fn of(c: Config, name: []const u8, p: *f.Problem) !Recipe {
-        if (c.mode == .bf16 or c.mode == .exl3) return .{};
+        if (c.mode == .bf16) return .{};
+        if (c.mode == .exl3) {
+            if (c.default.format == .bf16) return .{};
+            const wanted_exl3 = keys.canonical(name);
+            // Keep token lookup table and tiny MoE router gates in BF16.
+            if (std.mem.endsWith(u8, wanted_exl3, "embed_tokens") or
+                std.mem.endsWith(u8, wanted_exl3, "mlp.gate") or
+                std.mem.endsWith(u8, wanted_exl3, "mlp.shared_expert_gate"))
+                return .{};
+            if (c.block.get("backbone_exclude")) |v| {
+                if (v != .array) return p.reject("backbone_exclude");
+                for (v.array.items) |item| {
+                    if (item != .string) return p.reject("backbone_exclude");
+                    const s = keys.canonical(item.string);
+                    if (std.mem.eql(u8, wanted_exl3, s) or std.mem.endsWith(u8, wanted_exl3, s)) return .{};
+                }
+            }
+            return c.default;
+        }
         const wanted = keys.canonical(name);
         const block = if (c.mode == .modelopt and c.block.get("quantized_layers") != null)
             try f.object(c.block.get("quantized_layers").?, "quantized_layers", p)
@@ -100,8 +118,16 @@ pub fn parse(root: f.Object, text: f.Object, p: *f.Problem) !Config {
         return .{ .block = o, .mode = .mlx, .default = default };
     }
     if (f.word(method.?, "exl3")) {
-        try f.known(o, &.{ "quant_method", "bits", "head_bits", "out_scales", "codebook", "format", "version", "calibration", "group_size", "expert_bits", "kv_cache_quant_algo", "activation_quantization", "activation_quant_algo" }, p);
-        return .{ .block = o, .mode = .exl3 };
+        try f.known(o, &.{ "quant_method", "bits", "head_bits", "out_scales", "codebook", "format", "version", "calibration", "group_size", "expert_bits", "backbone_bits", "backbone_group_size", "backbone_exclude", "kv_cache_quant_algo", "activation_quantization", "activation_quant_algo" }, p);
+        var default: Recipe = .{};
+        if (o.get("backbone_bits")) |bv| if (bv != .null) {
+            const bb = try f.int(o, "backbone_bits", p);
+            if (bb != 4 and bb != 8) return p.reject("backbone_bits");
+            const bg = try f.natural(o, "backbone_group_size", 64, p);
+            if (bg != 32 and bg != 64 and bg != 128) return p.reject("backbone_group_size");
+            default = .{ .format = if (bb == 4) .mlx4 else .mlx8, .group = bg };
+        };
+        return .{ .block = o, .mode = .exl3, .default = default };
     }
     if (!f.word(method.?, "modelopt")) return p.reject("quantization_config.quant_method");
     try f.known(o, &.{ "quant_method", "quant_algo", "quantized_layers", "group_size", "weight_scale_encoding", "kv_cache_quant_algo", "activation_quantization", "activation_quant_algo", "ignore", "exclude_modules" }, p);

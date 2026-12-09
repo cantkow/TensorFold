@@ -33,11 +33,11 @@ pub fn measure(comptime B: type, reader: *Reader, c: *const cfg.Config, mode: Re
     };
     for (tails) |tail| {
         var key: [320]u8 = undefined;
-        const tensor = try reader.get(try std.fmt.bufPrint(&key, "{s}.{s}", .{ name, tail }));
-        out.stored = try std.math.add(u64, out.stored, tensor.bytes.len);
+        const loc = try reader.locate(try std.fmt.bufPrint(&key, "{s}.{s}", .{ name, tail }));
+        out.stored = try std.math.add(u64, out.stored, loc.len);
         // Global scale scalars are host parameters, not separate device uploads.
         if (c.tie_embeddings and !(recipe.format == .fp8 and std.mem.eql(u8, tail, "weight_scale")) and !std.mem.eql(u8, tail, "weight_scale_2"))
-            out.device = try std.math.add(u64, out.device, try B.allocationBytes(tensor.bytes.len));
+            out.device = try std.math.add(u64, out.device, try B.allocationBytes(loc.len));
     }
     out.host_ram = out.stored; // checkpoint payload mappings remain retained by the existing load-cache owner
     if (mode == .host) out.pinned = out.stored;

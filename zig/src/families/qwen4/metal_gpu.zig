@@ -71,7 +71,8 @@ pub fn Gpu(comptime M: type) type {
             out.projection = try Projection.Kernels.load(b.device, projection_text, false);
             out.bf16 = try Bf16.load(b.device);
             out.argmax_out = try b.allocate(4);
-            out.pre_normed = try b.device.buffer(8192 * c.wide() * 2, M.ResourceOptions.private);
+            const pn_rows: usize = if (comptime @import("builtin").os.tag == .ios) 512 else 8192;
+            out.pre_normed = try b.device.buffer(pn_rows * c.wide() * 2, M.ResourceOptions.private);
             const activation_text = try Activation.source(a, body, hc_body, @embedFile("../../../kernels/metal/core/hc_activation.metal"), false);
             defer a.free(activation_text);
             out.activation = try Activation.Kernels.load(b.device, activation_text, false);
@@ -120,10 +121,20 @@ pub fn Gpu(comptime M: type) type {
             return c.experts > 0 and c.quant.mode == .exl3;
         }
         pub fn exl3Bytes(reader: *const @import("reader.zig").Reader, c: *const cfg.Config, rows: usize, p: *cfg.Problem) !usize {
-            return @import("metal_exl3.zig").bytes(reader, c, rows, p);
+            return @import("metal_exl3.zig").bytesBudgeted(reader, c, rows, 0, p);
+        }
+        pub fn exl3BytesBudgeted(reader: *const @import("reader.zig").Reader, c: *const cfg.Config, rows: usize, cache_bytes: u64, p: *cfg.Problem) !usize {
+            return @import("metal_exl3.zig").bytesBudgeted(reader, c, rows, cache_bytes, p);
         }
         pub fn loadExl3(g: *Self, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, rows: usize, p: *cfg.Problem) !void {
-            g.exl3 = try Exl3.load(a, reader, g, rows, p);
+            g.exl3 = try Exl3.loadBudgeted(a, reader, g, rows, 0, p);
+        }
+        pub fn loadExl3Budgeted(g: *Self, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, rows: usize, cache_bytes: u64, p: *cfg.Problem) !void {
+            g.exl3 = try Exl3.loadBudgeted(a, reader, g, rows, cache_bytes, p);
+        }
+        pub fn exl3Stats(g: *const Self) @import("metal_exl3.zig").LruStats {
+            if (g.exl3) |*v| return v.stats();
+            return .{};
         }
         pub fn usesBf16Moe(reader: *const @import("reader.zig").Reader, c: *const cfg.Config) bool {
             return bf16_moe.matches(reader, c);
@@ -167,6 +178,7 @@ pub fn Gpu(comptime M: type) type {
             y: Tensor,
         ) !bool {
             const ex = if (g.exl3) |*v| v else return false;
+            if (ex.isStreaming()) return false;
             const fast = if (g.bf16) |*f| f else return false;
             if (layer >= ex.layers.items.len or x.rows == 0 or x.rows > ex.max_rows or x.rows > projection_rows) return false;
             var rp = router_w.params;
@@ -252,7 +264,7 @@ pub fn Gpu(comptime M: type) type {
         }
         /// GPU timestamps' host clock; other hosts only compile the profiled path.
         pub fn profileNow(_: *Self) f64 {
-            return if (comptime @import("builtin").os.tag == .macos) M.clock.seconds() else 0;
+            return if (comptime @import("builtin").os.tag.isDarwin()) M.clock.seconds() else 0;
         }
         /// TF_QWEN4_PROFILE only: the open command buffer's GPU seconds, after committing it and waiting.
         pub fn profileCut(g: *Self) !f64 {
@@ -352,14 +364,16 @@ pub fn Gpu(comptime M: type) type {
         pub fn hcWritebackNorm(g: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_norm: Model.Norm, eps: f32) !bool {
             const fast = if (g.bf16) |*f| f else return false;
             const pn = g.pre_normed orelse return false;
-            if (!next_norm.prepared or h.rows == 0 or h.rows > 8192 or (h.offset & 7) != 0 or (branch.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
+            const pn_rows: usize = if (comptime @import("builtin").os.tag == .ios) 512 else 8192;
+            if (!next_norm.prepared or h.rows == 0 or h.rows > pn_rows or (h.offset & 7) != 0 or (branch.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
             fast.hcWritebackNorm(try g.encoder(), h.rows, g.c.hidden, g.c.streams, @intFromBool(g.rounding == .hf), eps, h.buffer, h.offset, branch.buffer, branch.offset, injection.buffer, injection.offset, next_norm.buffer, pn);
             return true;
         }
         pub fn hcFusedPreNormed(g: *Self, hc: Model.Hc, rows: usize, low: Tensor, mixed: Tensor, inject_out: ?Tensor) !bool {
             const fast = if (g.bf16) |*f| f else return false;
             const pn = g.pre_normed orelse return false;
-            if (rows == 0 or rows > 8192 or rows > projection_rows or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
+            const pn_rows: usize = if (comptime @import("builtin").os.tag == .ios) 512 else 8192;
+            if (rows == 0 or rows > pn_rows or rows > projection_rows or (low.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
             var down_p = hc.down.params;
             down_p.rows = @intCast(rows);
             var up_p = hc.up.params;

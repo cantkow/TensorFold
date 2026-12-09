@@ -38,6 +38,8 @@ pub const Options = struct {
     embedding: @import("input_embedding.zig").Bytes = .{},
     pinned_budget: u64 = std.math.maxInt(u64),
     shared_pool: bool = false,
+    unmapped: bool = false,
+    expert_cache_bytes: u64 = 0,
 };
 pub fn prefillWindow(o: Options) usize {
     return if (o.prefill_window > 0) o.prefill_window else o.window;

@@ -17,7 +17,10 @@ pub const Reader = struct {
         return openLayout(a, io, dir, c, .safetensors, p);
     }
     pub fn openLayout(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, shared_expert: weights.SharedExpert, p: *cfg.Problem) !Reader {
-        var ck = try checkpoint.Checkpoint.openModel(a, io, dir);
+        return openLayoutMode(a, io, dir, c, shared_expert, false, p);
+    }
+    pub fn openLayoutMode(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, shared_expert: weights.SharedExpert, unmapped: bool, p: *cfg.Problem) !Reader {
+        var ck = if (unmapped) try checkpoint.Checkpoint.openModelUnmapped(a, io, dir) else try checkpoint.Checkpoint.openModel(a, io, dir);
         var transferred = false;
         errdefer if (!transferred) ck.close();
         var header: st.Header = .empty;
@@ -46,13 +49,32 @@ pub const Reader = struct {
     pub fn get(r: *Reader, name: []const u8) !st.Tensor {
         return r.checkpoint.get(name);
     }
+    pub fn locate(r: *Reader, name: []const u8) !st.Location {
+        return r.checkpoint.locate(name);
+    }
+    pub fn readAlloc(r: *Reader, a: std.mem.Allocator, name: []const u8) ![]u8 {
+        if (!r.checkpoint.isUnmapped()) {
+            const t = try r.checkpoint.get(name);
+            return a.dupe(u8, t.bytes);
+        }
+        const loc = try r.checkpoint.locate(name);
+        return loc.readAlloc(a);
+    }
+    fn readBytes(r: *Reader, name: []const u8, buf: []u8) ![]const u8 {
+        if (!r.checkpoint.isUnmapped()) return (try r.get(name)).bytes;
+        const loc = try r.locate(name);
+        if (loc.len > buf.len) return error.BadSafetensors;
+        try loc.readInto(0, buf[0..loc.len]);
+        return buf[0..loc.len];
+    }
     fn constants(r: *Reader, c: *const cfg.Config, p: *cfg.Problem) !void {
+        var small: [2048]u8 = undefined;
         for (r.header.keys()) |name| {
             if (std.mem.endsWith(u8, name, ".input_scale") or std.mem.endsWith(u8, name, ".input_scale_2") or std.mem.endsWith(u8, name, ".weight_scale_2") or
                 (std.mem.endsWith(u8, name, ".weight_scale") and r.header.get(name).?.dtype == .f32))
             {
-                const t = try r.get(name);
-                const value: f32 = @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
+                const bytes = try r.readBytes(name, &small);
+                const value: f32 = @bitCast(std.mem.readInt(u32, bytes[0..4], .little));
                 if (!std.math.isFinite(value)) return p.reject(name);
             }
         }
@@ -63,18 +85,20 @@ pub const Reader = struct {
             const stem = try std.fmt.bufPrint(&b, "{s}layers.{d}.ple.ple_embedding", .{ r.namespace.prefix(), layer });
             var name: [320]u8 = undefined;
             const multiplier_name = try std.fmt.bufPrint(&name, "{s}.layer_multipliers", .{stem});
-            const multipliers = try r.get(multiplier_name);
+            const multipliers = try r.readBytes(multiplier_name, &small);
             for (0..c.ngram) |i| {
-                if (integer(multipliers, i) != try ngram.multiplier(c.seed, ordinal, i, c.vocab)) return p.reject(multiplier_name);
+                if (integerBytes(multipliers, i) != try ngram.multiplier(c.seed, ordinal, i, c.vocab)) return p.reject(multiplier_name);
             }
-            const sizes = try r.get(try std.fmt.bufPrint(&name, "{s}.ngram_heads_vocab_sizes", .{stem}));
-            const offsets = try r.get(try std.fmt.bufPrint(&name, "{s}.ngram_heads_offsets", .{stem}));
+            var sizes_buf: [2048]u8 = undefined;
+            var offsets_buf: [2048]u8 = undefined;
+            const sizes = try r.readBytes(try std.fmt.bufPrint(&name, "{s}.ngram_heads_vocab_sizes", .{stem}), &sizes_buf);
+            const offsets = try r.readBytes(try std.fmt.bufPrint(&name, "{s}.ngram_heads_offsets", .{stem}), &offsets_buf);
             var prime: u64 = c.ngram_vocab - 1;
             for (0..ordinal * heads) |_| prime = try ngram.nextPrime(prime);
             var offset: i64 = 0;
             for (0..heads) |i| {
                 prime = try ngram.nextPrime(prime);
-                if (integer(sizes, i) != prime or integer(offsets, i) != offset) return p.reject(stem);
+                if (integerBytes(sizes, i) != prime or integerBytes(offsets, i) != offset) return p.reject(stem);
                 offset = try std.math.add(i64, offset, @intCast(prime));
             }
             ordinal += 1;
@@ -85,8 +109,8 @@ pub fn normPolicy(ns: weights.Namespace, c: *const cfg.Config, p: *cfg.Problem) 
     // The supplied HF model defines gamma. A converted MLX namespace does not establish its exporter's norm rule.
     if (ns == .mlx and !c.norm_explicit) return p.reject("norm_weight_mode");
 }
-fn integer(t: st.Tensor, i: usize) i64 {
-    return std.mem.readInt(i64, t.bytes[i * 8 ..][0..8], .little);
+fn integerBytes(bytes: []const u8, i: usize) i64 {
+    return std.mem.readInt(i64, bytes[i * 8 ..][0..8], .little);
 }
 pub fn namespace(header: st.Header, p: *cfg.Problem) !weights.Namespace {
     var result: ?weights.Namespace = null;

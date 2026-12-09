@@ -117,16 +117,26 @@ fn inspectProj(header: st.Header, stem: []const u8, k: usize, n: usize, p: *cfg.
     };
 }
 
-/// Validates and totals EXL3 expert weight, descriptor, and scratch bytes for admission.
-pub fn bytes(reader: *const Reader, c: *const cfg.Config, rows: usize, p: *cfg.Problem) !usize {
-    if (c.experts == 0) return 0;
+pub const LruStats = struct {
+    slots_used: u64 = 0,
+    slots_total: u64 = 0,
+    cache_bytes: u64 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    io_ns: u64 = 0,
+    resident_all: bool = true,
+};
+
+fn measureLayout(reader: *const Reader, c: *const cfg.Config, p: *cfg.Problem) !struct { weight_bytes: usize, max_expert_bytes: usize, max_proj_bytes: usize } {
     try moe_quant.geometry(c);
     const pre = reader.namespace.prefix();
-    var total: usize = try scratchBytes(c, rows);
-    const desc_per_layer = try std.math.mul(usize, c.experts * 3, @sizeOf(ExpertDesc));
+    var weight_bytes: usize = 0;
+    var max_expert_bytes: usize = 0;
+    var max_proj_bytes: usize = 0;
     for (0..c.layers) |l| {
         var slab: usize = 0;
         for (0..c.experts) |e| {
+            var exp_b: usize = 0;
             var stem: [200]u8 = undefined;
             for ([_]struct { []const u8, usize, usize }{
                 .{ "gate_proj", c.hidden, c.intermediate },
@@ -135,18 +145,152 @@ pub fn bytes(reader: *const Reader, c: *const cfg.Config, rows: usize, p: *cfg.P
             }) |spec| {
                 const s = try std.fmt.bufPrint(&stem, "{s}layers.{d}.mlp.experts.{d}.{s}", .{ pre, l, e, spec[0] });
                 const info = try inspectProj(reader.header, s, spec[1], spec[2], p);
-                slab += align16(info.trellis.end - info.trellis.begin) + align16(info.su.end - info.su.begin) + align16(info.sv.end - info.sv.begin);
+                const tlen = info.trellis.end - info.trellis.begin;
+                if (tlen > max_proj_bytes) max_proj_bytes = tlen;
+                exp_b += align16(tlen) + align16(info.su.end - info.su.begin) + align16(info.sv.end - info.sv.begin);
             }
+            exp_b = align16(exp_b);
+            if (exp_b > max_expert_bytes) max_expert_bytes = exp_b;
+            slab += exp_b;
         }
-        total = try std.math.add(usize, total, align16(slab) + align16(desc_per_layer));
+        weight_bytes = try std.math.add(usize, weight_bytes, align16(slab));
     }
-    return total;
+    return .{ .weight_bytes = weight_bytes, .max_expert_bytes = max_expert_bytes, .max_proj_bytes = max_proj_bytes };
+}
+
+/// Validates and totals EXL3 expert weight, descriptor, and scratch bytes for admission.
+pub fn bytes(reader: *const Reader, c: *const cfg.Config, rows: usize, p: *cfg.Problem) !usize {
+    return bytesBudgeted(reader, c, rows, 0, p);
+}
+
+pub fn bytesBudgeted(reader: *const Reader, c: *const cfg.Config, rows: usize, cache_bytes: u64, p: *cfg.Problem) !usize {
+    if (c.experts == 0) return 0;
+    const m = try measureLayout(reader, c, p);
+    const desc_per_layer = align16(try std.math.mul(usize, c.experts * 3, @sizeOf(ExpertDesc)));
+    const all_desc = try std.math.mul(usize, c.layers, desc_per_layer);
+    const sc = try scratchBytes(c, rows);
+    if (cache_bytes == 0 or cache_bytes >= m.weight_bytes) {
+        return try std.math.add(usize, try std.math.add(usize, m.weight_bytes, all_desc), sc);
+    }
+    const min_pool = try std.math.mul(usize, c.experts, m.max_expert_bytes);
+    const pool_bytes: usize = @max(min_pool, @as(usize, @intCast(cache_bytes)));
+    return try std.math.add(usize, try std.math.add(usize, pool_bytes, all_desc), sc);
 }
 
 pub fn Experts(comptime M: type) type {
     return struct {
         const Self = @This();
-        const Layer = struct { slab: M.Buffer, gate: M.Buffer, up: M.Buffer, down: M.Buffer, nax_cb: u8 };
+        const Layer = struct { slab: ?M.Buffer, gate: M.Buffer, up: M.Buffer, down: M.Buffer, nax_cb: u8 };
+        const ProjLoc = struct {
+            trellis: st.Location,
+            su: st.Location,
+            sv: st.Location,
+            halves: u32,
+            codebook: u32,
+            su_signs: u32,
+            sv_signs: u32,
+            tile_k_stride: u64,
+            tile_n_stride: u64,
+            k_tiles: usize,
+            n_tiles: usize,
+            tile_b: usize,
+            pair_repack: bool,
+        };
+        const ExpertEntry = struct {
+            gate: ProjLoc,
+            up: ProjLoc,
+            down: ProjLoc,
+            slot: i32 = -1,
+        };
+        const CacheSlot = struct {
+            owner: i32 = -1,
+            prev: i32 = -1,
+            next: i32 = -1,
+            pinned: bool = false,
+            chunk_idx: u32 = 0,
+            chunk_off: usize = 0,
+        };
+        const LruCache = struct {
+            chunks: []M.Buffer,
+            slots: []CacheSlot,
+            entries: []ExpertEntry,
+            tmp_trellis: []u8,
+            slot_bytes: usize,
+            total_bytes: u64,
+            head: i32 = -1,
+            tail: i32 = -1,
+            used_count: u64 = 0,
+            hits: u64 = 0,
+            misses: u64 = 0,
+            io_ns: u64 = 0,
+
+            fn moveToHead(c: *LruCache, id: i32) void {
+                if (c.head == id) return;
+                const s = &c.slots[@intCast(id)];
+                if (s.prev >= 0) c.slots[@intCast(s.prev)].next = s.next;
+                if (s.next >= 0) c.slots[@intCast(s.next)].prev = s.prev else c.tail = s.prev;
+                s.prev = -1;
+                s.next = c.head;
+                if (c.head >= 0) c.slots[@intCast(c.head)].prev = id else c.tail = id;
+                c.head = id;
+            }
+
+            fn findVictim(c: *const LruCache) ?i32 {
+                var cur = c.tail;
+                while (cur >= 0) {
+                    if (!c.slots[@intCast(cur)].pinned) return cur;
+                    cur = c.slots[@intCast(cur)].prev;
+                }
+                return null;
+            }
+
+            fn loadProjInto(c: *LruCache, proj: ProjLoc, dst: []u8, off: *usize, base_gpu: u64) !ExpertDesc {
+                const toff = off.*;
+                const tlen = proj.trellis.len;
+                if (proj.pair_repack) {
+                    try proj.trellis.readInto(0, c.tmp_trellis[0..tlen]);
+                    const pair_b = proj.tile_b * 2;
+                    const n_pairs = proj.n_tiles / 2;
+                    const src_ks = proj.n_tiles * proj.tile_b;
+                    const dst_ns = proj.k_tiles * pair_b;
+                    for (0..proj.k_tiles) |kt| {
+                        const src_row = kt * src_ks;
+                        for (0..n_pairs) |np| {
+                            @memcpy(dst[toff + np * dst_ns + kt * pair_b ..][0..pair_b], c.tmp_trellis[src_row + np * pair_b ..][0..pair_b]);
+                        }
+                    }
+                } else {
+                    try proj.trellis.readInto(0, dst[toff..][0..tlen]);
+                }
+                off.* = align16(toff + tlen);
+                const uoff = off.*;
+                try proj.su.readInto(0, dst[uoff..][0..proj.su.len]);
+                off.* = align16(uoff + proj.su.len);
+                const voff = off.*;
+                try proj.sv.readInto(0, dst[voff..][0..proj.sv.len]);
+                off.* = align16(voff + proj.sv.len);
+                return .{
+                    .trellis = base_gpu + toff,
+                    .su = base_gpu + uoff,
+                    .sv = base_gpu + voff,
+                    .tile_k_stride = proj.tile_k_stride,
+                    .tile_n_stride = proj.tile_n_stride,
+                    .halves = proj.halves,
+                    .codebook = proj.codebook,
+                    .su_signs = proj.su_signs,
+                    .sv_signs = proj.sv_signs,
+                    .reserved = @intFromBool(proj.pair_repack),
+                };
+            }
+
+            fn deinit(c: *LruCache, a: std.mem.Allocator, b: anytype) void {
+                for (c.chunks) |buf| b.release(buf);
+                a.free(c.chunks);
+                a.free(c.slots);
+                a.free(c.entries);
+                a.free(c.tmp_trellis);
+            }
+        };
         const NaxPipes = struct {
             bucket: M.Pipeline,
             route_bucket: M.Pipeline,
@@ -225,8 +369,108 @@ pub fn Experts(comptime M: type) type {
         scratch: M.Buffer,
         max_rows: usize,
         layers: std.ArrayList(Layer) = .empty,
+        lru: ?LruCache = null,
+
+        pub fn isStreaming(s: *const Self) bool {
+            return s.lru != null;
+        }
+
+        pub fn stats(s: *const Self) LruStats {
+            if (s.lru) |c| {
+                return .{
+                    .slots_used = c.used_count,
+                    .slots_total = c.slots.len,
+                    .cache_bytes = c.total_bytes,
+                    .hits = c.hits,
+                    .misses = c.misses,
+                    .io_ns = c.io_ns,
+                    .resident_all = false,
+                };
+            }
+            return .{ .resident_all = true };
+        }
+
+        fn useWeightResources(s: *const Self, enc: M.ComputeEncoder, layer: usize) void {
+            if (s.lru) |c| {
+                for (c.chunks) |cb| enc.useResource(cb, M.ResourceUsage.read);
+            } else if (s.layers.items[layer].slab) |slab| {
+                enc.useResource(slab, M.ResourceUsage.read);
+            }
+        }
+
+        fn ensureActive(s: *Self, layer: usize, picks_buf: M.Buffer, picks_off: usize, pairs: usize, num_experts: usize) !void {
+            const c = if (s.lru) |*v| v else return;
+            const picks_ptr: [*]const i32 = @ptrCast(@alignCast(picks_buf.contents() + picks_off));
+            var seen: [512]bool = @splat(false);
+            var active: [512]u16 = undefined;
+            var active_n: usize = 0;
+            for (0..pairs) |i| {
+                const raw_e = picks_ptr[i];
+                if (raw_e < 0) continue;
+                const e: usize = @intCast(raw_e);
+                if (e >= num_experts or e >= seen.len) continue;
+                if (!seen[e]) {
+                    seen[e] = true;
+                    active[active_n] = @intCast(e);
+                    active_n += 1;
+                }
+            }
+            const layer_base = layer * num_experts;
+            // Pass 1: pin cache hits so they cannot be evicted while loading misses for this layer.
+            for (active[0..active_n]) |e16| {
+                const idx = layer_base + e16;
+                const slot_id = c.entries[idx].slot;
+                if (slot_id >= 0) {
+                    c.hits += 1;
+                    c.slots[@intCast(slot_id)].pinned = true;
+                    c.moveToHead(slot_id);
+                }
+            }
+            // Pass 2: stream missed experts from NVMe via pread() into LRU victim slots.
+            const l = s.layers.items[layer];
+            const dg: [*]ExpertDesc = @ptrCast(@alignCast(l.gate.contents()));
+            const du: [*]ExpertDesc = @ptrCast(@alignCast(l.up.contents()));
+            const dd: [*]ExpertDesc = @ptrCast(@alignCast(l.down.contents()));
+            for (active[0..active_n]) |e16| {
+                const e: usize = e16;
+                const idx = layer_base + e;
+                if (c.entries[idx].slot >= 0) continue;
+                c.misses += 1;
+                const victim_id = c.findVictim() orelse return error.Qwen4MemoryBudget;
+                const victim = &c.slots[@intCast(victim_id)];
+                if (victim.owner >= 0) {
+                    c.entries[@intCast(victim.owner)].slot = -1;
+                } else {
+                    c.used_count += 1;
+                }
+                const chunk = c.chunks[victim.chunk_idx];
+                const dst = chunk.contents()[victim.chunk_off..][0..c.slot_bytes];
+                const base_gpu = chunk.gpuAddress() + victim.chunk_off;
+                const t0 = M.clock.seconds();
+                var off: usize = 0;
+                const entry = &c.entries[idx];
+                dg[e] = try c.loadProjInto(entry.gate, dst, &off, base_gpu);
+                du[e] = try c.loadProjInto(entry.up, dst, &off, base_gpu);
+                dd[e] = try c.loadProjInto(entry.down, dst, &off, base_gpu);
+                const dt_s = M.clock.seconds() - t0;
+                if (dt_s > 0) c.io_ns += @intFromFloat(dt_s * 1e9);
+                victim.owner = @intCast(idx);
+                victim.pinned = true;
+                entry.slot = victim_id;
+                c.moveToHead(victim_id);
+            }
+            // Pass 3: unpin all active experts now that the layer's experts are resident.
+            for (active[0..active_n]) |e16| {
+                const slot_id = c.entries[layer_base + e16].slot;
+                if (slot_id >= 0) c.slots[@intCast(slot_id)].pinned = false;
+            }
+        }
 
         pub fn load(a: std.mem.Allocator, reader: *Reader, g: anytype, rows: usize, p: *cfg.Problem) !Self {
+            return loadBudgeted(a, reader, g, rows, 0, p);
+        }
+
+        pub fn loadBudgeted(a: std.mem.Allocator, reader: *Reader, g: anytype, rows: usize, cache_bytes: u64, p: *cfg.Problem) !Self {
             try moe_quant.geometry(g.c);
             const device = g.backend.device;
             const pool = M.objc.Pool.push();
@@ -269,10 +513,127 @@ pub fn Experts(comptime M: type) type {
             errdefer out.dropLayers(g.backend);
             try out.layers.ensureTotalCapacity(a, g.c.layers);
             const pre = reader.namespace.prefix();
+            const layout = try measureLayout(reader, g.c, p);
+
+            if (cache_bytes > 0 and cache_bytes < layout.weight_bytes) {
+                // Streaming GPU LRU expert cache: allocate shared Metal chunks and index on-disk locations.
+                const slot_bytes = layout.max_expert_bytes;
+                const min_slots = g.c.experts;
+                const want_slots: usize = @max(min_slots, @as(usize, @intCast(cache_bytes)) / slot_bytes);
+                const chunk_target: usize = 32 * 1024 * 1024;
+                const slots_per_chunk: usize = @max(@as(usize, 1), chunk_target / slot_bytes);
+                const num_chunks: usize = (want_slots + slots_per_chunk - 1) / slots_per_chunk;
+                const total_slots = num_chunks * slots_per_chunk;
+
+                const chunks = try a.alloc(M.Buffer, num_chunks);
+                var chunks_made: usize = 0;
+                errdefer {
+                    for (chunks[0..chunks_made]) |cb| g.backend.release(cb);
+                    a.free(chunks);
+                }
+                const chunk_bytes = slots_per_chunk * slot_bytes;
+                for (0..num_chunks) |ci| {
+                    chunks[ci] = try device.buffer(chunk_bytes, M.ResourceOptions.shared);
+                    chunks_made += 1;
+                }
+
+                const slots = try a.alloc(CacheSlot, total_slots);
+                errdefer a.free(slots);
+                for (0..total_slots) |si| {
+                    slots[si] = .{
+                        .owner = -1,
+                        .prev = if (si == 0) -1 else @intCast(si - 1),
+                        .next = if (si + 1 == total_slots) -1 else @intCast(si + 1),
+                        .pinned = false,
+                        .chunk_idx = @intCast(si / slots_per_chunk),
+                        .chunk_off = (si % slots_per_chunk) * slot_bytes,
+                    };
+                }
+
+                const entries = try a.alloc(ExpertEntry, g.c.layers * g.c.experts);
+                errdefer a.free(entries);
+                const tmp_trellis = try a.alloc(u8, @max(layout.max_proj_bytes, 16));
+                errdefer a.free(tmp_trellis);
+
+                const zero_desc = try a.alloc(ExpertDesc, g.c.experts);
+                defer a.free(zero_desc);
+                @memset(zero_desc, std.mem.zeroes(ExpertDesc));
+
+                for (0..g.c.layers) |l| {
+                    var nax_cb: u8 = 0;
+                    var nax_ok = g.c.experts <= 512;
+                    for (0..g.c.experts) |e| {
+                        var stem: [200]u8 = undefined;
+                        var tbuf: [256]u8 = undefined;
+                        const entry = &entries[l * g.c.experts + e];
+                        entry.slot = -1;
+                        const specs = [_]struct { []const u8, usize, usize, *ProjLoc }{
+                            .{ "gate_proj", g.c.hidden, g.c.intermediate, &entry.gate },
+                            .{ "up_proj", g.c.hidden, g.c.intermediate, &entry.up },
+                            .{ "down_proj", g.c.intermediate, g.c.hidden, &entry.down },
+                        };
+                        for (specs) |spec| {
+                            const s = try std.fmt.bufPrint(&stem, "{s}layers.{d}.mlp.experts.{d}.{s}", .{ pre, l, e, spec[0] });
+                            const info = try inspectProj(reader.header, s, spec[1], spec[2], p);
+                            const loc_t = try reader.locate(try std.fmt.bufPrint(&tbuf, "{s}.trellis", .{s}));
+                            const loc_u = try reader.locate(try std.fmt.bufPrint(&tbuf, "{s}.{s}", .{ s, info.su_name }));
+                            const loc_v = try reader.locate(try std.fmt.bufPrint(&tbuf, "{s}.{s}", .{ s, info.sv_name }));
+                            const k_tiles: usize = spec[1] / 16;
+                            const n_tiles: usize = spec[2] / 16;
+                            const tile_b: usize = @intCast(info.tile_n_stride);
+                            const pair_repack = (n_tiles & 1) == 0;
+                            const cb_slot: u8 = if (pair_repack and info.halves == 8 and (info.codebook == 1 or info.codebook == 2))
+                                @intCast(info.codebook)
+                            else if (pair_repack and info.halves == 16 and info.codebook == 2)
+                                3
+                            else
+                                0;
+                            if (cb_slot == 0 or (nax_cb != 0 and nax_cb != cb_slot)) nax_ok = false else nax_cb = cb_slot;
+                            spec[3].* = .{
+                                .trellis = loc_t,
+                                .su = loc_u,
+                                .sv = loc_v,
+                                .halves = info.halves,
+                                .codebook = info.codebook,
+                                .su_signs = info.su_signs,
+                                .sv_signs = info.sv_signs,
+                                .tile_k_stride = if (pair_repack) @as(u64, tile_b * 2) else info.tile_k_stride,
+                                .tile_n_stride = if (pair_repack) @as(u64, k_tiles * tile_b * 2) else info.tile_n_stride,
+                                .k_tiles = k_tiles,
+                                .n_tiles = n_tiles,
+                                .tile_b = tile_b,
+                                .pair_repack = pair_repack,
+                            };
+                        }
+                    }
+                    const gb = try g.backend.upload(std.mem.sliceAsBytes(zero_desc));
+                    errdefer g.backend.release(gb);
+                    const ub = try g.backend.upload(std.mem.sliceAsBytes(zero_desc));
+                    errdefer g.backend.release(ub);
+                    const db = try g.backend.upload(std.mem.sliceAsBytes(zero_desc));
+                    out.layers.appendAssumeCapacity(.{ .slab = null, .gate = gb, .up = ub, .down = db, .nax_cb = if (nax_ok) nax_cb else 0 });
+                }
+
+                out.lru = .{
+                    .chunks = chunks,
+                    .slots = slots,
+                    .entries = entries,
+                    .tmp_trellis = tmp_trellis,
+                    .slot_bytes = slot_bytes,
+                    .total_bytes = @as(u64, num_chunks) * chunk_bytes,
+                    .head = 0,
+                    .tail = @intCast(total_slots - 1),
+                };
+                return out;
+            }
+
             const dg = try a.alloc(ExpertDesc, g.c.experts);
             const du = try a.alloc(ExpertDesc, g.c.experts);
             const dd = try a.alloc(ExpertDesc, g.c.experts);
+            const unmapped = reader.checkpoint.isUnmapped();
+            const tmp_read: []u8 = if (unmapped) try a.alloc(u8, @max(layout.max_proj_bytes, 16)) else &.{};
             defer {
+                if (unmapped) a.free(tmp_read);
                 a.free(dg);
                 a.free(du);
                 a.free(dd);
@@ -305,7 +666,12 @@ pub fn Experts(comptime M: type) type {
                     for (targets) |spec| {
                         const s = try std.fmt.bufPrint(&stem, "{s}layers.{d}.mlp.experts.{d}.{s}", .{ pre, l, e, spec[0] });
                         const info = try inspectProj(reader.header, s, spec[1], spec[2], p);
-                        const tt = try reader.get(try std.fmt.bufPrint(&tbuf, "{s}.trellis", .{s}));
+                        const tt_name = try std.fmt.bufPrint(&tbuf, "{s}.trellis", .{s});
+                        const tt_bytes: []const u8 = if (unmapped) blk_t: {
+                            const loc = try reader.locate(tt_name);
+                            try loc.readInto(0, tmp_read[0..loc.len]);
+                            break :blk_t tmp_read[0..loc.len];
+                        } else (try reader.get(tt_name)).bytes;
                         const toff = off;
                         const k_tiles: usize = spec[1] / 16;
                         const n_tiles: usize = spec[2] / 16;
@@ -319,21 +685,35 @@ pub fn Experts(comptime M: type) type {
                             for (0..k_tiles) |kt| {
                                 const src_row = kt * src_ks;
                                 for (0..n_pairs) |np| {
-                                    @memcpy(host_slab[toff + np * dst_ns + kt * pair_b ..][0..pair_b], tt.bytes[src_row + np * pair_b ..][0..pair_b]);
+                                    @memcpy(host_slab[toff + np * dst_ns + kt * pair_b ..][0..pair_b], tt_bytes[src_row + np * pair_b ..][0..pair_b]);
                                 }
                             }
                         } else {
-                            @memcpy(host_slab[toff..][0..tt.bytes.len], tt.bytes);
+                            @memcpy(host_slab[toff..][0..tt_bytes.len], tt_bytes);
                         }
-                        off = align16(toff + tt.bytes.len);
-                        const tu = try reader.get(try std.fmt.bufPrint(&tbuf, "{s}.{s}", .{ s, info.su_name }));
+                        off = align16(toff + tt_bytes.len);
+                        const su_name = try std.fmt.bufPrint(&tbuf, "{s}.{s}", .{ s, info.su_name });
                         const uoff = off;
-                        @memcpy(host_slab[uoff..][0..tu.bytes.len], tu.bytes);
-                        off = align16(uoff + tu.bytes.len);
-                        const tv = try reader.get(try std.fmt.bufPrint(&tbuf, "{s}.{s}", .{ s, info.sv_name }));
+                        if (unmapped) {
+                            const loc = try reader.locate(su_name);
+                            try loc.readInto(0, host_slab[uoff..][0..loc.len]);
+                            off = align16(uoff + loc.len);
+                        } else {
+                            const tu = try reader.get(su_name);
+                            @memcpy(host_slab[uoff..][0..tu.bytes.len], tu.bytes);
+                            off = align16(uoff + tu.bytes.len);
+                        }
+                        const sv_name = try std.fmt.bufPrint(&tbuf, "{s}.{s}", .{ s, info.sv_name });
                         const voff = off;
-                        @memcpy(host_slab[voff..][0..tv.bytes.len], tv.bytes);
-                        off = align16(voff + tv.bytes.len);
+                        if (unmapped) {
+                            const loc = try reader.locate(sv_name);
+                            try loc.readInto(0, host_slab[voff..][0..loc.len]);
+                            off = align16(voff + loc.len);
+                        } else {
+                            const tv = try reader.get(sv_name);
+                            @memcpy(host_slab[voff..][0..tv.bytes.len], tv.bytes);
+                            off = align16(voff + tv.bytes.len);
+                        }
                         const cb_slot: u8 = if (pair_repack and info.halves == 8 and (info.codebook == 1 or info.codebook == 2))
                             @intCast(info.codebook)
                         else if (pair_repack and info.halves == 16 and info.codebook == 2)
@@ -365,8 +745,15 @@ pub fn Experts(comptime M: type) type {
         }
 
         fn dropLayers(s: *Self, b: anytype) void {
-            for (s.layers.items) |l| inline for (.{ l.down, l.up, l.gate, l.slab }) |buf| b.release(buf);
+            for (s.layers.items) |l| {
+                inline for (.{ l.down, l.up, l.gate }) |buf| b.release(buf);
+                if (l.slab) |slab| b.release(slab);
+            }
             s.layers.deinit(s.a);
+            if (s.lru) |*c| {
+                c.deinit(s.a, b);
+                s.lru = null;
+            }
         }
 
         pub fn deinit(s: *Self, b: anytype) void {
@@ -405,7 +792,7 @@ pub fn Experts(comptime M: type) type {
             const off = scratchOffsets(pairs, g.c.hidden, g.c.intermediate);
             const l = s.layers.items[layer];
             const args: Args = .{ .rows = 1, .hidden = @intCast(g.c.hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(g.c.intermediate), .has_shared = 1 };
-            enc.useResource(l.slab, M.ResourceUsage.read);
+            s.useWeightResources(enc, layer);
             enc.setPipeline(s.route_rot_gu_r1);
             inline for (.{ .{ logits.buffer, logits.offset }, .{ x.buffer, x.offset }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ picks.buffer, picks.offset }, .{ weights.buffer, weights.offset }, .{ s.scratch, off.xrg }, .{ s.scratch, off.xru } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
             enc.setBytes(std.mem.asBytes(&args), 8);
@@ -429,7 +816,7 @@ pub fn Experts(comptime M: type) type {
             const l = s.layers.items[layer];
             const sorted = s.usesSorted(layer, x.rows);
             const args: Args = .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .num_experts = @intCast(g.c.experts), .top_k = @intCast(g.c.top_k), .moe_inter = @intCast(g.c.intermediate), .has_shared = if (sorted) 3 else 1 };
-            enc.useResource(l.slab, M.ResourceUsage.read);
+            s.useWeightResources(enc, layer);
             enc.setPipeline(s.rot_gu_in);
             inline for (.{ .{ x.buffer, x.offset }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.xrg }, .{ s.scratch, off.xru } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
             enc.setBytes(std.mem.asBytes(&args), 6);
@@ -490,7 +877,7 @@ pub fn Experts(comptime M: type) type {
             if (s.nax != null and l.nax_cb != 0) {
                 const mi: usize = if (rows == 1) 0 else if (rows <= 8) 1 else if (rows < 32) 2 else if (rows < 1024) 3 else 4;
                 if (mi >= 3) if (s.nax.?.gu_fused) |gf| {
-                    enc.useResource(l.slab, M.ResourceUsage.read);
+                    s.useWeightResources(enc, layer);
                     enc.setPipeline(gf[@as(usize, l.nax_cb - 1)][mi - 3]);
                     inline for (.{ .{ x.buffer, x.offset }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ s.scratch, off.buckets }, .{ s.scratch, off.bpairs }, .{ s.scratch, off.bcount }, .{ s.scratch, off.sg }, .{ s.scratch, off.su } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
                     enc.setBytes(std.mem.asBytes(&nargs), 8);
@@ -585,6 +972,20 @@ pub fn Experts(comptime M: type) type {
             _ = try checked(logits, x.rows, g.c.experts, .bf16);
             _ = try checked(picks, x.rows, g.c.top_k, .i32);
             _ = try checked(weights, x.rows, g.c.top_k, .bf16);
+            if (s.lru != null) {
+                const cmd = g.backend.commands orelse return error.Qwen4CommandSessionMissing;
+                const enc0 = try cmd.encoder();
+                s.encodeRoute(enc0, g, x.rows, logits, picks, weights, true);
+                try cmd.submit();
+                try cmd.drain();
+                try s.ensureActive(layer, picks.buffer, picks.offset, x.rows * g.c.top_k, g.c.experts);
+                try cmd.begin();
+                const enc1 = try cmd.encoder();
+                s.useWeightResources(enc1, layer);
+                s.encodePreMatmul(enc1, g, layer, x, picks, true);
+                s.encodeMatmulsAndCombine(enc1, g, layer, x, shared_gate, shared, picks, weights, y);
+                return;
+            }
             const enc = try g.backend.commands.?.encoder();
             s.encodeRouteAndPreMatmul(enc, g, layer, x, logits, picks, weights);
             s.encodeMatmulsAndCombine(enc, g, layer, x, shared_gate, shared, picks, weights, y);

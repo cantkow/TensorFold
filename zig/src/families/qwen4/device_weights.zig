@@ -26,6 +26,7 @@ pub fn Placed(comptime B: type) type {
         };
         const CachedPle = struct {
             shards: [][]const u8,
+            locs: ?[]st.Location = null,
             rows_per_shard: usize,
             cols: usize,
             is_bf16: bool,
@@ -34,6 +35,7 @@ pub fn Placed(comptime B: type) type {
         };
         const CachedEmbed = struct {
             bytes: []const u8,
+            loc: ?st.Location = null,
             rows: usize,
             cols: usize,
         };
@@ -150,7 +152,21 @@ pub fn Placed(comptime B: type) type {
             var buf: [320]u8 = undefined;
             return self.reader.get(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ name, tail }));
         }
+        fn locateTail(self: *Self, name: []const u8, tail: []const u8) !st.Location {
+            var buf: [320]u8 = undefined;
+            return self.reader.locate(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ name, tail }));
+        }
         fn raw(self: *Self, name: []const u8, tail: []const u8) !B.Buffer {
+            if (self.reader.checkpoint.isUnmapped()) {
+                const loc = try self.locateTail(name, tail);
+                if (self.dry) {
+                    try self.addBytes(loc.len);
+                    return undefined;
+                }
+                const bytes = try loc.readAlloc(self.a);
+                defer self.a.free(bytes);
+                return self.put(bytes);
+            }
             const t = try self.tensor(name, tail);
             if (self.dry) {
                 try self.addBytes(t.bytes.len);
@@ -164,14 +180,19 @@ pub fn Placed(comptime B: type) type {
             if (want.role == .embedding and !(self.c.tie_embeddings and std.mem.endsWith(u8, name, "embed_tokens"))) return;
             const mem = self.storage.allocator();
             if (want.role != .matrix and want.role != .embedding) {
-                const t = try self.reader.get(name);
-                const count = t.bytes.len / t.dtype.size();
+                const unmapped = self.reader.checkpoint.isUnmapped();
+                const dtype = if (unmapped) (try self.reader.locate(name)).dtype else (try self.reader.get(name)).dtype;
+                const byte_len = if (unmapped) (try self.reader.locate(name)).len else (try self.reader.get(name)).bytes.len;
+                const count = byte_len / dtype.size();
                 const bytes = try std.math.mul(usize, count, 4);
                 if (self.dry) return self.addBytes(bytes);
+                const raw_bytes = if (unmapped) try (try self.reader.locate(name)).readAlloc(self.a) else null;
+                defer if (raw_bytes) |rb| self.a.free(rb);
+                const src_bytes: []const u8 = raw_bytes orelse (try self.reader.get(name)).bytes;
                 const widened = try mem.alloc(f32, count);
-                for (widened, 0..) |*v, i| v.* = switch (t.dtype) {
-                    .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little)) << 16),
-                    .f32 => @bitCast(std.mem.readInt(u32, t.bytes[4 * i ..][0..4], .little)),
+                for (widened, 0..) |*v, i| v.* = switch (dtype) {
+                    .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, src_bytes[2 * i ..][0..2], .little)) << 16),
+                    .f32 => @bitCast(std.mem.readInt(u32, src_bytes[4 * i ..][0..4], .little)),
                     else => return error.Qwen4VectorStorage,
                 };
                 // These HF names store gamma, while the shared native kernels read the prepared F32 multiplier.
@@ -192,14 +213,21 @@ pub fn Placed(comptime B: type) type {
             const biases = if (recipe.format == .mlx4 or recipe.format == .mlx8) try self.raw(name, "biases") else self.dummy;
             const weight = try self.raw(name, "weight");
             if (self.dry) return;
-            const kind: wo.Scale = if (recipe.format == .mlx4 or recipe.format == .mlx8) switch ((try self.tensor(name, "scales")).dtype) {
+            const kind: wo.Scale = if (recipe.format == .mlx4 or recipe.format == .mlx8) switch ((try self.locateTail(name, "scales")).dtype) {
                 .bf16 => .bf16,
                 .f16 => .f16,
                 .f32 => .f32,
                 else => return error.Qwen4ScaleStorage,
             } else .bf16;
             const global: f32 = if (recipe.format == .fp8 or recipe.format == .nvfp4) blk: {
-                const t = try self.tensor(name, if (recipe.format == .fp8) "weight_scale" else "weight_scale_2");
+                const tail = if (recipe.format == .fp8) "weight_scale" else "weight_scale_2";
+                if (self.reader.checkpoint.isUnmapped()) {
+                    const loc = try self.locateTail(name, tail);
+                    var b4: [4]u8 = undefined;
+                    try loc.readInto(0, &b4);
+                    break :blk @bitCast(std.mem.readInt(u32, &b4, .little));
+                }
+                const t = try self.tensor(name, tail);
                 break :blk @bitCast(std.mem.readInt(u32, t.bytes[0..4], .little));
             } else 1;
             const p: wo.Params = .{
@@ -222,8 +250,16 @@ pub fn Placed(comptime B: type) type {
                 try self.lookup(name, ids_all[0], out[0..width], problem);
                 const cached = self.ple_cache.get(name) orelse return error.Qwen4MoeTableShardShape;
                 if (cached.cols != width) return error.Qwen4MoeTableShardShape;
-                for (ids_all) |id| if (id / cached.rows_per_shard >= cached.shards.len) return error.Qwen4LookupShape;
+                const n_shards = if (cached.locs) |ls| ls.len else cached.shards.len;
+                for (ids_all) |id| if (id / cached.rows_per_shard >= n_shards) return error.Qwen4LookupShape;
                 const ple_dim = heads * width;
+                if (cached.locs != null) {
+                    // Unmapped pread() path: zero virtual address space, ~2 KB/token direct NVMe reads.
+                    for (0..rows) |r| for (0..heads) |j| {
+                        try self.lookup(name, ids_all[r * heads + j], out[r * ple_dim + j * width ..][0..width], problem);
+                    };
+                    return;
+                }
                 const Worker = struct {
                     cached: CachedPle,
                     ids: []const usize,
@@ -312,7 +348,8 @@ pub fn Placed(comptime B: type) type {
             for (1..streams) |s| @memcpy(out[s * hidden ..][0..hidden], out[0..hidden]);
             if (tokens.len == 1) return;
             if (self.embed_cache.get(name)) |cached| {
-                for (tokens) |tok| if (tok >= cached.rows) return error.TokenOutOfRange;
+                if (cached.loc == null) {
+                    for (tokens) |tok| if (tok >= cached.rows) return error.TokenOutOfRange;
                 const Worker = struct {
                     bytes: []const u8,
                     tokens: []const u32,
@@ -362,6 +399,7 @@ pub fn Placed(comptime B: type) type {
                 }
                 Worker.run(.{ .bytes = cached.bytes, .tokens = tokens, .out = out, .hidden = hidden, .streams = streams, .r0 = 1, .r1 = tokens.len });
                 return;
+                }
             }
             for (tokens[1..], 1..) |token, r| {
                 const first = out[r * streams * hidden ..][0..hidden];
@@ -373,35 +411,76 @@ pub fn Placed(comptime B: type) type {
         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
             if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
                 const cached = self.ple_cache.get(name) orelse blk: {
-                    const first = try self.tensor(name, "shard_0.weight");
+                    const unmapped = self.reader.checkpoint.isUnmapped();
+                    const first = try self.locateTail(name, "shard_0.weight");
                     if (first.rank != 2 or first.shape[0] == 0 or first.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
                     const is_bf16 = self.reader.stats.packed_ple == .bf16;
-                    const scale: f32 = if (is_bf16) 1 else scalar(try self.tensor(name, "weight_scale"), 0);
+                    const scale: f32 = if (is_bf16) 1 else sc_blk: {
+                        if (unmapped) {
+                            const sloc = try self.locateTail(name, "weight_scale");
+                            var sb: [4]u8 = undefined;
+                            try sloc.readInto(0, sb[0..@min(4, sloc.len)]);
+                            break :sc_blk switch (sloc.dtype) {
+                                .f32 => @bitCast(std.mem.readInt(u32, sb[0..4], .little)),
+                                .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, sb[0..2], .little)) << 16),
+                                .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, sb[0..2], .little)))),
+                                else => return error.Qwen4ScaleStorage,
+                            };
+                        }
+                        break :sc_blk scalar(try self.tensor(name, "weight_scale"), 0);
+                    };
                     if (!is_bf16 and (!std.math.isFinite(scale) or scale <= 0)) return error.Qwen4ScaleStorage;
                     const mem = self.storage.allocator();
-                    const shards = try mem.alloc([]const u8, self.c.ngram_parts);
                     var buf: [96]u8 = undefined;
-                    for (0..self.c.ngram_parts) |s| {
-                        const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{s}));
-                        if (part.rank != 2 or part.shape[0] != first.shape[0] or part.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
-                        if (is_bf16 and part.dtype != .bf16) return error.Qwen4MoeTableShardShape;
-                        if (!is_bf16 and part.dtype != .f8_e4m3) return error.Qwen4MoeTableShardShape;
-                        shards[s] = part.bytes;
+                    var shards: [][]const u8 = &.{};
+                    var locs_opt: ?[]st.Location = null;
+                    if (unmapped) {
+                        const locs = try mem.alloc(st.Location, self.c.ngram_parts);
+                        for (0..self.c.ngram_parts) |s| {
+                            const ploc = try self.locateTail(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{s}));
+                            if (ploc.rank != 2 or ploc.shape[0] != first.shape[0] or ploc.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
+                            if (is_bf16 and ploc.dtype != .bf16) return error.Qwen4MoeTableShardShape;
+                            if (!is_bf16 and ploc.dtype != .f8_e4m3) return error.Qwen4MoeTableShardShape;
+                            locs[s] = ploc;
+                        }
+                        locs_opt = locs;
+                    } else {
+                        shards = try mem.alloc([]const u8, self.c.ngram_parts);
+                        for (0..self.c.ngram_parts) |s| {
+                            const part = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{s}));
+                            if (part.rank != 2 or part.shape[0] != first.shape[0] or part.shape[1] != out.len) return error.Qwen4MoeTableShardShape;
+                            if (is_bf16 and part.dtype != .bf16) return error.Qwen4MoeTableShardShape;
+                            if (!is_bf16 and part.dtype != .f8_e4m3) return error.Qwen4MoeTableShardShape;
+                            shards[s] = part.bytes;
+                        }
                     }
                     var lut: [256]u16 = @splat(0);
                     if (!is_bf16) for (&lut, 0..) |*dst, code| {
                         dst.* = quant.convert.bf16(@as(f32, @floatCast(quant.fp8.e4m3(@intCast(code)))) * scale);
                     };
-                    const entry: CachedPle = .{ .shards = shards, .rows_per_shard = first.shape[0], .cols = first.shape[1], .is_bf16 = is_bf16, .scale = scale, .fp8_lut = lut };
+                    const entry: CachedPle = .{ .shards = shards, .locs = locs_opt, .rows_per_shard = first.shape[0], .cols = first.shape[1], .is_bf16 = is_bf16, .scale = scale, .fp8_lut = lut };
                     try self.ple_cache.put(mem, try mem.dupe(u8, name), entry);
                     break :blk entry;
                 };
                 if (cached.cols != out.len) return error.Qwen4MoeTableShardShape;
                 const shard_id = id / cached.rows_per_shard;
-                if (shard_id >= cached.shards.len) return error.Qwen4LookupShape;
                 const esz: usize = if (cached.is_bf16) 2 else 1;
                 const width = try std.math.mul(usize, out.len, esz);
                 const start = try std.math.mul(usize, id % cached.rows_per_shard, width);
+                if (cached.locs) |locs| {
+                    if (shard_id >= locs.len) return error.Qwen4LookupShape;
+                    var row_stack: [4096]u8 = undefined;
+                    const row_buf = if (width <= row_stack.len) row_stack[0..width] else try self.a.alloc(u8, width);
+                    defer if (width > row_stack.len) self.a.free(row_buf);
+                    try locs[shard_id].readInto(@intCast(start), row_buf);
+                    if (cached.is_bf16) {
+                        for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, row_buf[i * 2 ..][0..2], .little);
+                        return;
+                    }
+                    for (out, row_buf) |*v, code| v.* = cached.fp8_lut[code];
+                    return;
+                }
+                if (shard_id >= cached.shards.len) return error.Qwen4LookupShape;
                 const bytes = cached.shards[shard_id];
                 if (start > bytes.len or width > bytes.len - start) return error.Qwen4MoeTableShardShape;
                 const row = bytes[start..][0..width];
@@ -415,7 +494,23 @@ pub fn Placed(comptime B: type) type {
             if (self.embed_cache.get(name)) |cached| {
                 if (id >= cached.rows) return error.TokenOutOfRange;
                 if (out.len != cached.cols) return error.Qwen4LookupShape;
+                if (cached.loc) |loc| {
+                    const row_b = cached.cols * 2;
+                    try loc.readInto(@intCast(id * row_b), std.mem.sliceAsBytes(out));
+                    return;
+                }
                 for (out, 0..) |*v, i| v.* = std.mem.readInt(u16, cached.bytes[2 * (id * cached.cols + i) ..][0..2], .little);
+                return;
+            }
+            if (self.reader.checkpoint.isUnmapped()) {
+                const loc = try self.locateTail(name, "weight");
+                if (loc.rank != 2) return error.Qwen4LookupShape;
+                if (id >= loc.shape[0]) return error.TokenOutOfRange;
+                const recipe = try self.c.quant.of(name, problem);
+                if (recipe.format != .bf16 or loc.shape[1] != out.len) return error.Qwen4LookupShape;
+                const mem = self.storage.allocator();
+                try self.embed_cache.put(mem, try mem.dupe(u8, name), .{ .bytes = &.{}, .loc = loc, .rows = loc.shape[0], .cols = out.len });
+                try loc.readInto(@intCast(id * out.len * 2), std.mem.sliceAsBytes(out));
                 return;
             }
             const w = try self.tensor(name, "weight");

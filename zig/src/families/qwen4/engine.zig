@@ -69,13 +69,29 @@ pub fn Engine(comptime G: type) type {
                 if (!@hasDecl(G, "tfp6Bytes")) return error.Qwen4RoutedLayer;
                 break :blk try G.tfp6Bytes(a, io, dir, &e.c, try admission.maxBatchRows(o), p);
             } else null;
-            e.reader = try @import("reader.zig").Reader.openLayout(a, io, dir, &e.c, if (use_tfp6) .tfp6 else .safetensors, p);
+            e.reader = try @import("reader.zig").Reader.openLayoutMode(a, io, dir, &e.c, if (use_tfp6) .tfp6 else .safetensors, o.unmapped, p);
             e.stage = .reader;
             if (o.embedding_residency != .auto and G.kind != .cuda) return p.reject("--embedding-residency: explicit Qwen4 placement requires CUDA");
             const placement = try Placed.measureFor(a, &e.reader, &e.c, o.embedding_residency, p);
             const bytes = placement.device;
             const use_bf16_moe = !use_tfp6 and !use_exl3 and (if (@hasDecl(G, "usesBf16Moe")) G.usesBf16Moe(&e.reader, &e.c) else false);
+            const auto_cache = use_exl3 and o.expert_cache_bytes == std.math.maxInt(u64);
+            var effective_cache_bytes: u64 = o.expert_cache_bytes;
+            if (auto_cache) {
+                var probe_opts = o;
+                probe_opts.budget = std.math.maxInt(u64);
+                probe_opts.embedding = placement.embedding;
+                const base_plan = try admission.Plan.make(&e.c, G.kind, bytes, probe_opts, p);
+                const non_expert = base_plan.device + (if (o.shared_pool) placement.embedding.pinned else 0);
+                // Reserve 160 MiB slack for Metal 4 internal heaps, descriptors, and LRU chunk rounding.
+                const slack: u64 = 160 * 1024 * 1024;
+                const avail_for_experts: u64 = o.budget -| non_expert -| slack;
+                effective_cache_bytes = @max(@as(u64, 256 * 1024 * 1024), avail_for_experts);
+            }
             const expert_bytes = packed_expert_bytes orelse if (use_exl3) blk: {
+                if (@hasDecl(G, "exl3BytesBudgeted")) {
+                    break :blk try G.exl3BytesBudgeted(&e.reader, &e.c, try admission.maxBatchRows(o), effective_cache_bytes, p);
+                }
                 if (!@hasDecl(G, "exl3Bytes")) return error.Qwen4RoutedLayer;
                 break :blk try G.exl3Bytes(&e.reader, &e.c, try admission.maxBatchRows(o), p);
             } else if (use_bf16_moe) blk: {
@@ -104,8 +120,11 @@ pub fn Engine(comptime G: type) type {
                     if (!@hasDecl(G, "loadTfp6")) return error.Qwen4RoutedLayer;
                     try e.gpu.loadTfp6(a, io, dir, e.plan.rows, expert_bytes, p);
                 } else if (use_exl3) {
-                    if (!@hasDecl(G, "loadExl3")) return error.Qwen4RoutedLayer;
-                    try e.gpu.loadExl3(a, &e.reader, e.plan.rows, p);
+                    if (@hasDecl(G, "loadExl3Budgeted")) {
+                        try e.gpu.loadExl3Budgeted(a, &e.reader, e.plan.rows, effective_cache_bytes, p);
+                    } else if (@hasDecl(G, "loadExl3")) {
+                        try e.gpu.loadExl3(a, &e.reader, e.plan.rows, p);
+                    } else return error.Qwen4RoutedLayer;
                 } else if (use_bf16_moe) {
                     if (!@hasDecl(G, "loadBf16Moe")) return error.Qwen4RoutedLayer;
                     try e.gpu.loadBf16Moe(a, &e.reader, p);

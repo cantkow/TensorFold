@@ -207,11 +207,43 @@ pub const Metadata = struct {
     }
 };
 
-/// A file mapped read-only with its header indexed.
+/// A tensor's on-disk byte range inside an open safetensors file (for zero-VA pread()).
+pub const Location = struct {
+    file: Io.File,
+    offset: u64,
+    len: usize,
+    dtype: DType,
+    rank: u8,
+    shape: [max_rank]usize,
+
+    pub fn readInto(self: Location, sub_offset: u64, dst: []u8) !void {
+        if (sub_offset > self.len or dst.len > self.len - @as(usize, @intCast(sub_offset))) return error.BadSafetensors;
+        if (dst.len == 0) return;
+        const c_pread = struct {
+            extern "c" fn pread(fd: c_int, buf: *anyopaque, count: usize, offset: i64) isize;
+        }.pread;
+        var done: usize = 0;
+        while (done < dst.len) {
+            const n = c_pread(self.file.handle, dst.ptr + done, dst.len - done, @intCast(self.offset + sub_offset + done));
+            if (n <= 0) return error.InputOutput;
+            done += @intCast(n);
+        }
+    }
+
+    pub fn readAlloc(self: Location, a: std.mem.Allocator) ![]u8 {
+        const buf = try a.alloc(u8, self.len);
+        errdefer a.free(buf);
+        try self.readInto(0, buf);
+        return buf;
+    }
+};
+
+/// A file mapped read-only (or open unmapped for zero-VA pread()) with its header indexed.
 pub const File = struct {
     path: [:0]const u8,
     file: Io.File,
     map: Io.File.MemoryMap,
+    unmapped: bool = false,
     data: usize,
     names: Header,
     arena: std.heap.ArenaAllocator,
@@ -235,7 +267,26 @@ pub const File = struct {
         errdefer arena.deinit();
         const names = try parseHeaderPrefixes(arena.allocator(), map.memory[8..][0..header_len], len - 8 - header_len, prefixes);
         const own = try arena.allocator().dupeSentinel(u8, path, 0);
-        return .{ .path = own, .file = file, .map = map, .data = 8 + header_len, .names = names, .arena = arena };
+        return .{ .path = own, .file = file, .map = map, .unmapped = false, .data = 8 + header_len, .names = names, .arena = arena };
+    }
+
+    /// Open a safetensors shard without mmap (zero virtual address space; tensor reads use pread()).
+    pub fn openPrefixesUnmapped(gpa: std.mem.Allocator, io: Io, path: []const u8, prefixes: []const []const u8) !File {
+        var file = try Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
+        const len = std.math.cast(usize, try file.length(io)) orelse return error.BadSafetensors;
+        if (len < 8) return error.BadSafetensors;
+        var prefix_bytes: [8]u8 = undefined;
+        if (try file.readPositionalAll(io, &prefix_bytes, 0) != 8) return error.BadSafetensors;
+        const header_len = try headerSize(std.mem.readInt(u64, &prefix_bytes, .little), len);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const text = try arena.allocator().alloc(u8, header_len);
+        if (try file.readPositionalAll(io, text, 8) != header_len) return error.BadSafetensors;
+        const names = try parseHeaderPrefixes(arena.allocator(), text, len - 8 - header_len, prefixes);
+        const own = try arena.allocator().dupeSentinel(u8, path, 0);
+        const empty_map: Io.File.MemoryMap = .{ .file = file, .offset = 0, .memory = &.{}, .section = null };
+        return .{ .path = own, .file = file, .map = empty_map, .unmapped = true, .data = 8 + header_len, .names = names, .arena = arena };
     }
 
     pub fn close(self: *File, io: Io) void {
@@ -248,7 +299,7 @@ pub const File = struct {
     }
 
     fn finish(self: *File, io: Io, copied: bool) void {
-        self.map.destroy(io);
+        if (!self.unmapped) self.map.destroy(io);
         if (copied) @import("checkpoint_file_cache.zig").release(self.file.handle);
         self.file.close(io);
         self.arena.deinit();
@@ -285,8 +336,21 @@ pub const File = struct {
         _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, std.os.linux.MADV.RANDOM);
     }
 
+    pub fn locate(self: *const File, name: []const u8) ?Location {
+        const e = self.names.get(name) orelse return null;
+        return .{
+            .file = self.file,
+            .offset = @intCast(self.data + e.begin),
+            .len = e.end - e.begin,
+            .dtype = e.dtype,
+            .rank = e.rank,
+            .shape = e.shape,
+        };
+    }
+
     pub fn get(self: *const File, name: []const u8) ?Tensor {
         const e = self.names.get(name) orelse return null;
+        if (self.unmapped) return .{ .dtype = e.dtype, .rank = e.rank, .shape = e.shape, .bytes = &.{} };
         return .{ .dtype = e.dtype, .rank = e.rank, .shape = e.shape, .bytes = self.map.memory[self.data + e.begin .. self.data + e.end] };
     }
 };
