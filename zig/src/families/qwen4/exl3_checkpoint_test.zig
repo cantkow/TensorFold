@@ -288,9 +288,10 @@ test "Qwen4 EXL3 Mia-AiLab: config variants, dual-backend admission, inline BF16
         "{\"quant_method\":\"exl3\",\"codebook\":\"mul1\"}",
         "{\"quant_method\":\"exl3\",\"codebook\":\"mul1\",\"out_scales\":true}",
         "{\"quant_method\":\"exl3\",\"codebook\":\"mul1\",\"out_scales\":false}",
+        "{\"quant_method\":\"exl3\",\"codebook\":\"mul1\",\"out_scales\":true,\"backbone_bits\":4,\"backbone_group_size\":64,\"backbone_exclude\":[\"model.language_model.layers.0.attn_hyper_connection.block_inject_weight\"]}",
         "{\"quant_method\":\"exl3\",\"codebook\":\"inst3\"}",
     };
-    const expected_cb = [_]exl3.Codebook{ .mcg, .mcg, .mcg, .mul1, .mul1, .mul1, .inst3 };
+    const expected_cb = [_]exl3.Codebook{ .mcg, .mcg, .mcg, .mul1, .mul1, .mul1, .mul1, .inst3 };
     for (variants, expected_cb) |qjson, cb| {
         var p: cfg.Problem = .{};
         var c = try cfg.parse(a, try miaConfig(mem, qjson), &p);
@@ -324,6 +325,8 @@ test "Qwen4 EXL3 Mia-AiLab: config variants, dual-backend admission, inline BF16
         "{\"quant_method\":\"exl3\",\"codebook\":\"bogus\"}",
         "{\"quant_method\":\"exl3\",\"codebook\":\"mcg\",\"out_scales\":\"bogus\"}",
         "{\"quant_method\":\"exl3\",\"codebook\":\"mcg\",\"out_scales\":123}",
+        "{\"quant_method\":\"exl3\",\"codebook\":\"mul1\",\"backbone_bits\":3}",
+        "{\"quant_method\":\"exl3\",\"codebook\":\"mul1\",\"backbone_bits\":4,\"backbone_group_size\":16}",
         "{\"quant_method\":\"exl3\",\"codebook\":\"mcg\",\"activation_quant_algo\":\"FP8\"}",
     }) |bad_q| {
         var p: cfg.Problem = .{};

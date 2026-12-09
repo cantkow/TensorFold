@@ -30,6 +30,8 @@ pub fn Gpu(comptime M: type) type {
         const Self = @This();
         pub const Metal = M;
         pub const Storage = B;
+        pub const ProjectionKernels = Projection;
+        pub const HcKernels = Hc;
         pub const kind: @import("native_admission.zig").Backend = .metal;
         pub const projection_rows = 8192; // Bf16 handles arbitrary rows; weight_only slices at core.weight_only.max_rows
         /// Only the real Metal module answers `ane.available`; recording stubs keep the GPU-only path.
@@ -81,12 +83,13 @@ pub fn Gpu(comptime M: type) type {
             const metal4 = isMetal4(b);
             const body = @embedFile("../../../kernels/metal/core/weight_only.h");
             const hc_body = @embedFile("../../../kernels/metal/core/hc_activation.h");
-            const projection_text = try Projection.source(a, body, (@embedFile("../../../kernels/metal/core/weight_only.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_fast_math.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_fast.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_argmax.metal")), false);
+            const projection_text = try Projection.source(a, body, (@embedFile("../../../kernels/metal/core/weight_only.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_fast_math.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_fast.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_argmax.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_mlx4.metal")), false);
             defer a.free(projection_text);
             out.projection = try Projection.Kernels.load(b.device, projection_text, false);
             if (comptime Bf16 != void) if (metal4) {
                 out.bf16 = try Bf16.load(b.device, true);
-                const pn_rows = @min(@as(usize, 8192), c.context);
+                const max_pn: usize = if (comptime @import("builtin").os.tag == .ios) 512 else 8192;
+                const pn_rows = @min(max_pn, c.context);
                 if (b.device.buffer(pn_rows * c.wide() * 2, M.ResourceOptions.private)) |pn| {
                     out.pre_normed = pn;
                     out.pre_normed_rows = pn_rows;
@@ -265,6 +268,13 @@ pub fn Gpu(comptime M: type) type {
             if (comptime Q8 != void) if (g.q8) |*q8| if (p.format == .bf16) {
                 if (q8.tryEncodeAct(try g.encoder(), p, x.buffer, x.offset, w.weight, y.buffer, y.offset, y.width, 0, 0, 1, true)) return;
             };
+            if (g.projection) |*proj| if (proj.hasFastMlx4() and x.rows <= projection_rows) {
+                const xv = try view(Projection.View, x);
+                if (Projection.Kernels.canFastMlx4(p, xv, raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases))) {
+                    try proj.encodeOpt(try g.encoder(), p, xv, raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, y), 0, 0, true);
+                    return;
+                }
+            };
             var from: usize = 0;
             while (from < x.rows) : (from += core.weight_only.max_rows) {
                 const n = @min(core.weight_only.max_rows, x.rows - from);
@@ -279,8 +289,11 @@ pub fn Gpu(comptime M: type) type {
         pub fn projectPacked(g: *Self, matrices: []const Model.Matrix, x: Tensor, out: Tensor) !bool {
             return if (comptime Bf16 != void) fast_ops.projectPacked(g, matrices, x, out) else false;
         }
-        pub fn hcFused(g: *Self, hc: Model.Hc, h: Tensor, normed: Tensor, low: Tensor, mixed: Tensor, inject_out: ?Tensor, eps: f32) !bool {
-            return if (comptime Bf16 != void) fast_ops.hcFused(g, hc, h, normed, low, mixed, inject_out, eps) else false;
+        pub fn sharedGuSwiglu(g: *Self, gate_m: Model.Matrix, up_m: Model.Matrix, x: Tensor, act: Tensor) !bool {
+            return if (comptime Bf16 != void) fast_ops.sharedGuSwiglu(g, gate_m, up_m, x, act) else false;
+        }
+        pub fn hcFused(g: *Self, hc: Model.Hc, h: Tensor, normed: Tensor, low: Tensor, mixed: Tensor, inject_out: ?Tensor, up_tmp: ?Tensor, eps: f32) !bool {
+            return if (comptime Bf16 != void) fast_ops.hcFused(g, hc, h, normed, low, mixed, inject_out, up_tmp, eps) else false;
         }
         pub fn embedBroadcast(g: *Self, src: Tensor, dst: Tensor, hidden: usize, streams: usize) !bool {
             return if (comptime Bf16 != void) fast_ops.embedBroadcast(g, src, dst, hidden, streams) else false;
@@ -288,8 +301,8 @@ pub fn Gpu(comptime M: type) type {
         pub fn hcWritebackNorm(g: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_norm: Model.Norm, eps: f32) !bool {
             return if (comptime Bf16 != void) fast_ops.hcWritebackNorm(g, h, branch, injection, next_norm, eps) else false;
         }
-        pub fn hcFusedPreNormed(g: *Self, hc: Model.Hc, rows: usize, low: Tensor, mixed: Tensor, inject_out: ?Tensor) !bool {
-            return if (comptime Bf16 != void) fast_ops.hcFusedPreNormed(g, hc, rows, low, mixed, inject_out) else false;
+        pub fn hcFusedPreNormed(g: *Self, hc: Model.Hc, rows: usize, low: Tensor, mixed: Tensor, inject_out: ?Tensor, up_tmp: ?Tensor) !bool {
+            return if (comptime Bf16 != void) fast_ops.hcFusedPreNormed(g, hc, rows, low, mixed, inject_out, up_tmp) else false;
         }
         pub fn routedFused(g: *Self, layer: usize, router_w: Model.Matrix, shared_router_w: Model.Matrix, dense: Model.Dense, x: Tensor, logits: Tensor, shared_gate: Tensor, shared_act: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, y: Tensor) !bool {
             return if (comptime Bf16 != void) fast_ops.routedFused(g, layer, router_w, shared_router_w, dense, x, logits, shared_gate, shared_act, shared, picks, weights, y) else false;

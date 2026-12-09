@@ -256,16 +256,18 @@ pub fn Ops(comptime G: type) type {
             const low = try o.take(h.rows, o.model.c.lowrank);
             const mixed = try o.take(h.rows, o.model.c.hidden);
             const inj: ?Tensor = if (inject) try o.take(h.rows, o.model.c.streams) else null;
+            const hc_w = o.hc(layer, b);
+            const up_t: ?Tensor = if (h.rows >= 5 and hc_w.up.params.format == .mlx4) try o.take(@min(h.rows, 128), o.model.c.wide()) else null;
             if (o.pre_normed) {
                 o.pre_normed = false;
                 if (comptime @hasDecl(G, "hcFusedPreNormed")) {
-                    if (try o.gpu.hcFusedPreNormed(o.hc(layer, b), h.rows, low, mixed, inj)) {
+                    if (try o.gpu.hcFusedPreNormed(hc_w, h.rows, low, mixed, inj, up_t)) {
                         return .{ .mixed = try o.finishMix(mixed), .injection = inj };
                     }
                 }
             }
             const normed = try o.take(h.rows, h.width);
-            if (!try o.gpu.hcFused(o.hc(layer, b), h, normed, low, mixed, inj, o.model.c.eps)) {
+            if (!try o.gpu.hcFused(hc_w, h, normed, low, mixed, inj, up_t, o.model.c.eps)) {
                 try o.scratch.rewind(mark);
                 return null;
             }
@@ -528,25 +530,50 @@ pub fn Ops(comptime G: type) type {
                 };
             }
             try o.at(.router);
-            const logits = try o.project(l.router orelse return error.Qwen4RoutedLayer, x);
-            const shared_gate = try o.project(l.shared_router orelse return error.Qwen4RoutedLayer, x);
+            const router_w = l.router orelse return error.Qwen4RoutedLayer;
+            const shared_router_w = l.shared_router orelse return error.Qwen4RoutedLayer;
+            const router_pair = blk: {
+                if (comptime @hasDecl(G, "projectPair")) {
+                    const mark = o.scratch.used;
+                    const l0 = try o.take(x.rows, @intCast(router_w.params.n));
+                    const l1 = try o.take(x.rows, @intCast(shared_router_w.params.n));
+                    if (try o.gpu.projectPair(router_w, shared_router_w, x, l0, l1)) break :blk .{ l0, l1 };
+                    try o.scratch.rewind(mark);
+                }
+                break :blk .{ try o.project(router_w, x), try o.project(shared_router_w, x) };
+            };
+            const logits, const shared_gate = router_pair;
             try o.at(.shared_expert);
             const shared = if (l.dense) |dense| blk: {
-                const gu = try o.swiglu(try o.project(dense.gate, x), try o.project(dense.up, x));
+                const gu = act_blk: {
+                    if (comptime @hasDecl(G, "sharedGuSwiglu")) {
+                        const mark = o.scratch.used;
+                        const act_t = try o.take(x.rows, @intCast(dense.gate.params.n));
+                        if (try o.gpu.sharedGuSwiglu(dense.gate, dense.up, x, act_t)) break :act_blk act_t;
+                        try o.scratch.rewind(mark);
+                    }
+                    const gu_pair = gu: {
+                        if (comptime @hasDecl(G, "projectPair")) {
+                            const mark = o.scratch.used;
+                            const gate_t = try o.take(x.rows, @intCast(dense.gate.params.n));
+                            const up_t = try o.take(x.rows, @intCast(dense.up.params.n));
+                            if (try o.gpu.projectPair(dense.gate, dense.up, x, gate_t, up_t)) break :gu .{ gate_t, up_t };
+                            try o.scratch.rewind(mark);
+                        }
+                        break :gu .{ try o.project(dense.gate, x), try o.project(dense.up, x) };
+                    };
+                    break :act_blk try o.swiglu(gu_pair[0], gu_pair[1]);
+                };
                 break :blk try o.project(dense.down, gu);
             } else blk: {
                 if (!@hasDecl(G, "sharedExpertForward")) return error.Qwen4RoutedLayer;
                 const out = try o.take(x.rows, x.width);
-                const act = try o.take(x.rows, o.model.c.intermediate);
-                try o.gpu.sharedExpertForward(layer, x, act, out);
+                try o.gpu.sharedExpertForward(layer, x, try o.take(x.rows, o.model.c.intermediate), out);
                 break :blk out;
             };
-            const y = try o.take(x.rows, x.width);
-            const top = o.model.c.top_k;
-            const picks = try o.scratch.take(x.rows, top, .i32);
-            const weights = try o.take(x.rows, top);
-            const expert_out = try o.take(x.rows, top * x.width);
-            const acts = try o.take(x.rows, top * o.model.c.intermediate);
+            const y, const top = .{ try o.take(x.rows, x.width), o.model.c.top_k };
+            const picks, const weights = .{ try o.scratch.take(x.rows, top, .i32), try o.take(x.rows, top) };
+            const expert_out, const acts = .{ try o.take(x.rows, top * x.width), try o.take(x.rows, top * o.model.c.intermediate) };
             const moe = @import("moe_quant.zig");
             try moe.geometry(o.model.c);
             try moe.shape(x, x.rows, o.model.c.hidden, .bf16);
