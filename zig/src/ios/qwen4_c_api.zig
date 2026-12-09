@@ -471,6 +471,12 @@ pub const TfQwen4Handle = struct {
     vision_pos3: std.ArrayList(i32) = .empty,
     vision_frame_end: u32 = 0,
     vision_delta: i32 = 0,
+    status_cb: TfLoadProgressCallback = null,
+    status_ctx: ?*anyopaque = null,
+
+    fn emitStatus(self: *const TfQwen4Handle, stage: [:0]const u8, pct: f32, detail: [:0]const u8) void {
+        if (self.status_cb) |f| f(stage.ptr, pct, detail.ptr, self.status_ctx);
+    }
 
     fn isEos(self: *const TfQwen4Handle, id: u32) bool {
         for (self.eos_ids[0..self.eos_count]) |e| if (e == id) return true;
@@ -560,6 +566,8 @@ export fn tf_qwen4_open(
     h.vision_pos3 = .empty;
     h.vision_frame_end = 0;
     h.vision_delta = 0;
+    h.status_cb = null;
+    h.status_ctx = null;
     const io = ios_io.io();
 
     h.device = M.Device.init() catch {
@@ -603,10 +611,10 @@ export fn tf_qwen4_open(
     const ws = h.device.maxWorkingSet();
     const ceiling: u64 = if (avail > 0 and ws > 0) @min(avail, ws) else if (ws > 0) ws else avail;
     const tight_ios = (comptime builtin.os.tag == .ios) and ceiling > 0 and ceiling <= (4096 << 20);
-    const default_rows: usize = if (tight_ios) 32 else if (comptime builtin.os.tag == .ios) 64 else 128;
+    const default_rows: usize = if (tight_ios) 128 else if (comptime builtin.os.tag == .ios) 256 else 128;
     const max_rows: usize = if (params.max_batch_rows == 0) default_rows else @intCast(params.max_batch_rows);
     const reserve: u64 = if (tight_ios)
-        @as(u64, 832 << 20)
+        @as(u64, 800 << 20)
     else if (comptime builtin.os.tag == .ios)
         @as(u64, 960 << 20)
     else
@@ -670,6 +678,16 @@ export fn tf_qwen4_open(
 export fn tf_qwen4_has_vision(handle_opt: ?*TfQwen4Handle) callconv(.c) c_int {
     const h = handle_opt orelse return 0;
     return if (h.vision_cfg != null) 1 else 0;
+}
+
+export fn tf_qwen4_set_status_cb(
+    handle_opt: ?*TfQwen4Handle,
+    cb: TfLoadProgressCallback,
+    ctx: ?*anyopaque,
+) callconv(.c) void {
+    const h = handle_opt orelse return;
+    h.status_cb = cb;
+    h.status_ctx = ctx;
 }
 
 export fn tf_qwen4_suspend_cache(handle_opt: ?*TfQwen4Handle) callconv(.c) void {
@@ -900,8 +918,20 @@ export fn tf_qwen4_generate_multimodal(
             };
             defer vq.deinit();
 
+            const visProgress = struct {
+                fn cb(done: u32, total: u32, raw: ?*anyopaque) void {
+                    const hh: *TfQwen4Handle = @ptrCast(@alignCast(raw.?));
+                    var buf: [96]u8 = undefined;
+                    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], "Vision encoder: block {d}/{d}...", .{ done, total }) catch return;
+                    buf[s.len] = 0;
+                    const pct: f32 = if (total > 0) @as(f32, @floatFromInt(done)) / @as(f32, @floatFromInt(total)) else 0;
+                    hh.emitStatus("vision", pct, buf[0..s.len :0]);
+                }
+            }.cb;
+
             for (0..n_imgs) |ii| {
                 const row_start = h.vision_rows_used;
+                h.emitStatus("vision", 0.0, "Vision encoder: compiling & loading block 1/27...");
                 vl.Tower.encodeStreamed(
                     a,
                     io,
@@ -917,6 +947,8 @@ export fn tf_qwen4_generate_multimodal(
                         .buf = h.vision_rows.?,
                         .off = @as(usize, row_start) * hidden_bytes,
                     },
+                    visProgress,
+                    h,
                 ) catch |err| {
                     writeErr(err_buf, err_cap, "vision encode failed: {s}", .{@errorName(err)});
                     return -18;
@@ -1038,8 +1070,16 @@ export fn tf_qwen4_generate_multimodal(
     const chunk_max: usize = if (h.slot.state.vision != null) @min(raw_chunk_max, 256) else raw_chunk_max;
     const t_pre0 = M.clock.seconds();
     var off: usize = 0;
+    const total_chunks = (prompt_ids.len + chunk_max - 1) / chunk_max;
+    var chunk_idx: usize = 0;
     while (off < prompt_ids.len) {
+        chunk_idx += 1;
         const end = @min(prompt_ids.len, off + chunk_max);
+        var pbuf: [96]u8 = undefined;
+        if (std.fmt.bufPrint(pbuf[0 .. pbuf.len - 1], "Prefilling chunk {d}/{d} ({d}/{d} tok)...", .{ chunk_idx, total_chunks, end, prompt_ids.len })) |s| {
+            pbuf[s.len] = 0;
+            h.emitStatus("prefill", @as(f32, @floatFromInt(end)) / @as(f32, @floatFromInt(prompt_ids.len)), pbuf[0..s.len :0]);
+        } else |_| {}
         const is_last = (end == prompt_ids.len);
         const seg = [_]E.Segment{.{ .state = &h.slot.state, .tokens = prompt_ids[off..end] }};
         if (is_last) {
@@ -1059,6 +1099,7 @@ export fn tf_qwen4_generate_multimodal(
         };
         off = end;
     }
+    h.emitStatus("decode", 1.0, "");
 
     var first_tok: [1]u32 = .{0};
     h.drawer.read(0, &first_tok) catch |err| {

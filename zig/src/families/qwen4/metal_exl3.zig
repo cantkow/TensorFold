@@ -1,10 +1,15 @@
 //! Metal EXL3 routed experts for Qwen4 MoE (5 fused dispatches/layer, compatible with native MTP drafting).
 const std = @import("std");
+const builtin = @import("builtin");
 const cfg = @import("config.zig");
 const moe_quant = @import("moe_quant.zig");
 const arena = @import("arena.zig");
 const st = @import("core").safetensors;
 const Reader = @import("reader.zig").Reader;
+
+const dispatch_queue_t = ?*anyopaque;
+extern "c" fn dispatch_get_global_queue(identifier: isize, flags: usize) dispatch_queue_t;
+extern "c" fn dispatch_apply_f(iterations: usize, queue: dispatch_queue_t, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
 
 pub const source: []const u8 = @embedFile("../../../kernels/metal/qwen4/moe_exl3.metal");
 pub const nax_source: []const u8 = @embedFile("../../../kernels/metal/qwen4/moe_exl3_nax.metal");
@@ -212,12 +217,14 @@ pub fn Experts(comptime M: type) type {
         };
         const LruCache = struct {
             const page_bytes: usize = 16384;
+            const max_io_workers: usize = 6;
             const ChunkMap = []align(std.heap.page_size_min) u8;
             chunks: []M.Buffer,
             chunk_maps: []ChunkMap,
             slots: []CacheSlot,
             entries: []ExpertEntry,
             tmp_trellis: []u8,
+            tmp_proj_stride: usize,
             slot_bytes: usize,
             chunk_bytes: usize,
             chunk_alloc_bytes: usize,
@@ -257,11 +264,11 @@ pub fn Experts(comptime M: type) type {
                 return null;
             }
 
-            fn loadProjInto(c: *LruCache, proj: ProjLoc, dst: []u8, off: *usize, base_gpu: u64) !ExpertDesc {
+            fn loadProjInto(proj: ProjLoc, dst: []u8, off: *usize, base_gpu: u64, tmp_buf: []u8) !ExpertDesc {
                 const toff = off.*;
                 const tlen = proj.trellis.len;
                 if (proj.pair_repack) {
-                    try proj.trellis.readInto(0, c.tmp_trellis[0..tlen]);
+                    try proj.trellis.readInto(0, tmp_buf[0..tlen]);
                     const pair_b = proj.tile_b * 2;
                     const n_pairs = proj.n_tiles / 2;
                     const src_ks = proj.n_tiles * proj.tile_b;
@@ -269,7 +276,7 @@ pub fn Experts(comptime M: type) type {
                     for (0..proj.k_tiles) |kt| {
                         const src_row = kt * src_ks;
                         for (0..n_pairs) |np| {
-                            @memcpy(dst[toff + np * dst_ns + kt * pair_b ..][0..pair_b], c.tmp_trellis[src_row + np * pair_b ..][0..pair_b]);
+                            @memcpy(dst[toff + np * dst_ns + kt * pair_b ..][0..pair_b], tmp_buf[src_row + np * pair_b ..][0..pair_b]);
                         }
                     }
                 } else {
@@ -489,11 +496,20 @@ pub fn Experts(comptime M: type) type {
                     c.moveToHead(slot_id);
                 }
             }
-            // Pass 2: stream missed experts from NVMe via pread() into LRU victim slots.
+            // Pass 2a: reserve victim slots for all misses on the main thread (no locking during I/O).
             const l = s.layers.items[layer];
             const dg: [*]ExpertDesc = @ptrCast(@alignCast(l.gate.contents()));
             const du: [*]ExpertDesc = @ptrCast(@alignCast(l.up.contents()));
             const dd: [*]ExpertDesc = @ptrCast(@alignCast(l.down.contents()));
+            const MissJob = struct {
+                e: usize,
+                idx: usize,
+                slot_id: i32,
+                dst: []u8,
+                base_gpu: u64,
+            };
+            var jobs: [512]MissJob = undefined;
+            var job_n: usize = 0;
             for (active[0..active_n]) |e16| {
                 const e: usize = e16;
                 const idx = layer_base + e;
@@ -507,20 +523,82 @@ pub fn Experts(comptime M: type) type {
                     c.used_count += 1;
                 }
                 const chunk = c.chunks[victim.chunk_idx];
-                const dst = chunk.contents()[victim.chunk_off..][0..c.slot_bytes];
-                const base_gpu = chunk.gpuAddress() + victim.chunk_off;
-                const t0 = M.clock.seconds();
-                var off: usize = 0;
-                const entry = &c.entries[idx];
-                dg[e] = try c.loadProjInto(entry.gate, dst, &off, base_gpu);
-                du[e] = try c.loadProjInto(entry.up, dst, &off, base_gpu);
-                dd[e] = try c.loadProjInto(entry.down, dst, &off, base_gpu);
-                const dt_s = M.clock.seconds() - t0;
-                if (dt_s > 0) c.io_ns += @intFromFloat(dt_s * 1e9);
                 victim.owner = @intCast(idx);
                 victim.pinned = true;
-                entry.slot = victim_id;
+                c.entries[idx].slot = victim_id;
                 c.moveToHead(victim_id);
+                jobs[job_n] = .{
+                    .e = e,
+                    .idx = idx,
+                    .slot_id = victim_id,
+                    .dst = chunk.contents()[victim.chunk_off..][0..c.slot_bytes],
+                    .base_gpu = chunk.gpuAddress() + victim.chunk_off,
+                };
+                job_n += 1;
+            }
+            // Pass 2b: stream missed experts from NVMe via parallel pread() + pair_repack across Darwin GCD workers.
+            if (job_n > 0) {
+                const t0 = M.clock.seconds();
+                const RunCtx = struct {
+                    cache: *LruCache,
+                    jobs: []const MissJob,
+                    dg: [*]ExpertDesc,
+                    du: [*]ExpertDesc,
+                    dd: [*]ExpertDesc,
+                    n_workers: usize,
+                    failed: std.atomic.Value(u32) = .init(0),
+
+                    fn runWorker(raw_ctx: ?*anyopaque, worker_id: usize) callconv(.c) void {
+                        const ctx: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                        const total = ctx.jobs.len;
+                        const nw = ctx.n_workers;
+                        const start = (total * worker_id) / nw;
+                        const end = (total * (worker_id + 1)) / nw;
+                        const tmp_buf = ctx.cache.tmp_trellis[worker_id * ctx.cache.tmp_proj_stride ..][0..ctx.cache.tmp_proj_stride];
+                        for (ctx.jobs[start..end]) |j| {
+                            var off: usize = 0;
+                            const entry = &ctx.cache.entries[j.idx];
+                            ctx.dg[j.e] = LruCache.loadProjInto(entry.gate, j.dst, &off, j.base_gpu, tmp_buf) catch {
+                                ctx.failed.store(1, .release);
+                                return;
+                            };
+                            ctx.du[j.e] = LruCache.loadProjInto(entry.up, j.dst, &off, j.base_gpu, tmp_buf) catch {
+                                ctx.failed.store(1, .release);
+                                return;
+                            };
+                            ctx.dd[j.e] = LruCache.loadProjInto(entry.down, j.dst, &off, j.base_gpu, tmp_buf) catch {
+                                ctx.failed.store(1, .release);
+                                return;
+                            };
+                        }
+                    }
+                };
+                const use_parallel = (comptime builtin.os.tag.isDarwin()) and job_n >= 4;
+                const nw: usize = if (use_parallel) @min(LruCache.max_io_workers, job_n) else 1;
+                var rctx: RunCtx = .{
+                    .cache = c,
+                    .jobs = jobs[0..job_n],
+                    .dg = dg,
+                    .du = du,
+                    .dd = dd,
+                    .n_workers = nw,
+                };
+                if (use_parallel) {
+                    const q = dispatch_get_global_queue(0x19, 0); // QOS_CLASS_USER_INITIATED
+                    dispatch_apply_f(nw, q, &rctx, RunCtx.runWorker);
+                } else {
+                    RunCtx.runWorker(&rctx, 0);
+                }
+                const dt_s = M.clock.seconds() - t0;
+                if (dt_s > 0) c.io_ns += @intFromFloat(dt_s * 1e9);
+                if (rctx.failed.load(.acquire) != 0) {
+                    for (jobs[0..job_n]) |j| {
+                        c.entries[j.idx].slot = -1;
+                        c.slots[@intCast(j.slot_id)].owner = -1;
+                        c.slots[@intCast(j.slot_id)].pinned = false;
+                    }
+                    return error.InputOutput;
+                }
             }
             // Pass 3: unpin all active experts now that the layer's experts are resident.
             for (active[0..active_n]) |e16| {
@@ -622,7 +700,8 @@ pub fn Experts(comptime M: type) type {
 
                 const entries = try a.alloc(ExpertEntry, g.c.layers * g.c.experts);
                 errdefer a.free(entries);
-                const tmp_trellis = try a.alloc(u8, @max(layout.max_proj_bytes, 16));
+                const tmp_proj_stride = align16(@max(layout.max_proj_bytes, 16));
+                const tmp_trellis = try a.alloc(u8, tmp_proj_stride * LruCache.max_io_workers);
                 errdefer a.free(tmp_trellis);
 
                 const zero_desc = try a.alloc(ExpertDesc, g.c.experts);
@@ -690,6 +769,7 @@ pub fn Experts(comptime M: type) type {
                     .slots = slots,
                     .entries = entries,
                     .tmp_trellis = tmp_trellis,
+                    .tmp_proj_stride = tmp_proj_stride,
                     .slot_bytes = slot_bytes,
                     .chunk_bytes = chunk_bytes,
                     .chunk_alloc_bytes = chunk_alloc_bytes,

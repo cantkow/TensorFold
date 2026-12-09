@@ -226,6 +226,8 @@ pub const Tower = struct {
         gh: u32,
         gw: u32,
         out: Ref,
+        progress_cb: ?*const fn (done: u32, total: u32, ctx: ?*anyopaque) void,
+        progress_ctx: ?*anyopaque,
     ) !void {
         const M = c.merge;
         const P: u32 = gh * gw;
@@ -398,6 +400,7 @@ pub const Tower = struct {
                 std.log.err("qwen vision streamed block {d} failed: {s}", .{ bi, msg });
                 return error.TowerGpuFailure;
             }
+            if (progress_cb) |pcb| pcb(@intCast(bi + 1), c.depth, progress_ctx);
         }
 
         // Final pass: merger (~61 MiB) -> out
