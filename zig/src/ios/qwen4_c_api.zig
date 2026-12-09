@@ -529,12 +529,16 @@ export fn tf_qwen4_open(
     h.im_end_id = h.tokenizer.specialTokenId("<|im_end|>");
 
     emitProgress(progress_cb, progress_ctx, "weights", 0.30, "Loading Qwen4 Metal 4 weights and compiling kernels");
-    const ctx_len: usize = if (params.context_len == 0) 4096 else @intCast(params.context_len);
-    const max_rows: usize = if (params.max_batch_rows == 0) 128 else @intCast(params.max_batch_rows);
+    const ctx_len: usize = if (params.context_len == 0) 2048 else @intCast(params.context_len);
+    const default_rows: usize = if (comptime builtin.os.tag == .ios) 64 else 128;
+    const max_rows: usize = if (params.max_batch_rows == 0) default_rows else @intCast(params.max_batch_rows);
     const avail = procAvailableMemory();
     const ws = h.device.maxWorkingSet();
     const ceiling: u64 = if (avail > 0 and ws > 0) @min(avail, ws) else if (ws > 0) ws else avail;
-    const reserve: u64 = if (comptime builtin.os.tag == .ios) 640 << 20 else sys.memory_policy.margin;
+    const reserve: u64 = if (comptime builtin.os.tag == .ios)
+        (if (ceiling <= 4 * 1024 * 1024 * 1024) @as(u64, 384 << 20) else @as(u64, 512 << 20))
+    else
+        sys.memory_policy.margin;
     const budget: u64 = ceiling -| h.device.allocated() -| reserve;
 
     const expert_cache_bytes: u64 = if (params.expert_cache_mb > 0)
