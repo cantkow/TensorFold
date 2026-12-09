@@ -154,7 +154,7 @@ pub fn Ops(comptime G: type) type {
                     const low = try o.take(h.rows, c.lowrank);
                     const mixed = try o.take(h.rows, c.hidden);
                     const inj_t: ?Tensor = if (inject) try o.take(h.rows, c.streams) else null;
-                    const up_t: ?Tensor = if (h.rows >= 5) try o.take(h.rows, c.wide()) else null;
+                    const up_t: ?Tensor = if (h.rows >= 5) try o.take(@min(h.rows, 128), c.wide()) else null;
                     if (try o.gpu.hcFusedPreNormed(o.hc(layer, b), h.rows, low, mixed, inj_t, up_t)) {
                         try o.maybeTapMixed(layer, b, mixed);
                         return .{ .mixed = mixed, .injection = inj_t };
@@ -166,7 +166,7 @@ pub fn Ops(comptime G: type) type {
             const low = try o.take(h.rows, c.lowrank);
             const mixed = try o.take(h.rows, c.hidden);
             const inj_t: ?Tensor = if (inject) try o.take(h.rows, c.streams) else null;
-            const up_t: ?Tensor = if (h.rows >= 5) try o.take(h.rows, c.wide()) else null;
+            const up_t: ?Tensor = if (h.rows >= 5) try o.take(@min(h.rows, 128), c.wide()) else null;
             if (try o.gpu.hcFused(o.hc(layer, b), h, normed, low, mixed, inj_t, up_t, c.eps)) {
                 try o.maybeTapMixed(layer, b, mixed);
                 return .{ .mixed = mixed, .injection = inj_t };

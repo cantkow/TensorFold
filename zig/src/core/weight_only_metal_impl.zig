@@ -127,12 +127,33 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
             pub fn encodeOpt(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View, out_stride: u32, out_col: u32, barrier: bool) !void {
                 return k.encodeActOpt(enc, p, x, w, s, b, out, out_stride, out_col, 0, 1, barrier);
             }
+            fn validateFastMlx4(p: wo.Params, ranges: [5]wo.Range, out_stride: u32, out_col: u32) !void {
+                if (p.rows < 1 or p.rows > 8192 or p.n < 1 or p.k < 1 or p.reserved0 != 0 or p.reserved1 != 0) return error.WeightOnlyShape;
+                const rows_u: usize = @intCast(p.rows);
+                const n_u: usize = @intCast(p.n);
+                const k_u: usize = @intCast(p.k);
+                const stride_u: usize = if (out_stride > 0) @intCast(out_stride) else n_u;
+                if (stride_u < n_u + @as(usize, out_col)) return error.WeightOnlyShape;
+                const x_bytes = try std.math.mul(usize, try std.math.mul(usize, rows_u, k_u), 2);
+                const nk = try std.math.mul(usize, n_u, k_u);
+                const w_bytes = nk / 2;
+                const scale_bytes: usize = if (p.scale_kind == .f32) 4 else 2;
+                const sb_bytes = try std.math.mul(usize, nk / 64, scale_bytes);
+                const out_elems = try std.math.add(usize, try std.math.mul(usize, rows_u - 1, stride_u), try std.math.add(usize, @as(usize, out_col), n_u));
+                const out_bytes = try std.math.mul(usize, out_elems, 2);
+                const needed = [_]usize{ x_bytes, w_bytes, sb_bytes, sb_bytes, out_bytes };
+                for (ranges, needed) |r, need| {
+                    if (r.len < need or (need > 0 and r.address == 0)) return error.WeightOnlyBuffer;
+                }
+            }
             pub fn encodeActOpt(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View, out_stride: u32, out_col: u32, act_mode: u32, streams: u32, barrier: bool) !void {
                 if (canFastMlx4(p, x, w, s, b) and (out_stride == 0 or out_stride >= @as(u32, @intCast(p.n)) + out_col)) {
                     if (enc.deviceId() != k.device.id) return error.WeightOnlyContext;
                     const ranges = [_]wo.Range{ try x.range(k.device), try w.range(k.device), try s.range(k.device), try b.range(k.device), try out.range(k.device) };
-                    if (out_stride == 0) {
+                    if (out_stride == 0 and p.rows <= wo.max_rows) {
                         try wo.buffers(p, ranges[0], ranges[1], ranges[2], ranges[3], ranges[4]);
+                    } else {
+                        try validateFastMlx4(p, ranges, out_stride, out_col);
                     }
                     const n_u: usize = @intCast(p.n);
                     const k_u: usize = @intCast(p.k);
@@ -140,8 +161,8 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                     const layout = [4]u32{ out_stride, out_col, act_mode, streams };
                     const views = [_]View{ x, w, s, b, out };
                     const row_groups = (rows_u + 3) / 4;
-                    if (n_u <= 640 and k_u >= 1024) {
-                        // Small-N / large-K projections (hc.down, router, shared_expert): wide K-split has 16-64x more TGs than NAX.
+                    if (n_u <= 640 and k_u >= 1024 and (n_u < 64 or rows_u <= 256)) {
+                        // Small-N / large-K projections (hc.down, router, shared_expert) at small batches: wide K-split has 16-64x more TGs than NAX.
                         enc.setPipeline(k.mlx4_wide.?);
                         for (views, 0..) |v, i| enc.setBuffer(v.buffer, v.offset, i);
                         enc.setBytes(std.mem.asBytes(&p), 5);
@@ -151,6 +172,7 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
                         return;
                     }
                     const use_nax16 = (rows_u >= 9 and n_u > 640) or
+                        (rows_u > 256 and n_u >= 64) or
                         (rows_u >= 3 and n_u > 16384) or
                         (rows_u >= 4 and n_u >= 2048 and k_u <= 512);
                     if (use_nax16) {

@@ -337,6 +337,13 @@ pub fn Gpu(comptime M: type) type {
                 fast.encode(try g.encoder(), p, x.buffer, x.offset, w.weight, y.buffer, y.offset, y.width, 0, true);
                 return;
             };
+            const xv = try view(Projection.View, x);
+            if (g.projection != null and x.rows <= projection_rows and
+                Projection.Kernels.canFastMlx4(p, xv, raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases)))
+            {
+                try g.projection.?.encode(try g.encoder(), p, xv, raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, y));
+                return;
+            }
             var from: usize = 0;
             while (from < x.rows) : (from += core.weight_only.max_rows) {
                 const n = @min(core.weight_only.max_rows, x.rows - from);
@@ -354,9 +361,9 @@ pub fn Gpu(comptime M: type) type {
             const xv = try view(Projection.View, x);
             const b0 = g.bf16 != null and Bf16.canHandle(p0, x.offset);
             const b1 = g.bf16 != null and Bf16.canHandle(p1, x.offset);
-            const m0 = !b0 and g.projection != null and x.rows <= core.weight_only.max_rows and
+            const m0 = !b0 and g.projection != null and
                 Projection.Kernels.canFastMlx4(p0, xv, raw(Projection.View, w0.weight), raw(Projection.View, w0.scales), raw(Projection.View, w0.biases));
-            const m1 = !b1 and g.projection != null and x.rows <= core.weight_only.max_rows and
+            const m1 = !b1 and g.projection != null and
                 Projection.Kernels.canFastMlx4(p1, xv, raw(Projection.View, w1.weight), raw(Projection.View, w1.scales), raw(Projection.View, w1.biases));
             if ((!b0 and !m0) or (!b1 and !m1)) return false;
             if (y0.rows != x.rows or y0.width != w0.params.n or y1.rows != x.rows or y1.width != w1.params.n) return error.Qwen4ProjectionShape;
@@ -383,7 +390,7 @@ pub fn Gpu(comptime M: type) type {
                 var mp = m.params;
                 mp.rows = @intCast(x.rows);
                 const ok_bf16 = g.bf16 != null and Bf16.canHandle(mp, x.offset);
-                const ok_mlx4 = !ok_bf16 and g.projection != null and x.rows <= core.weight_only.max_rows and
+                const ok_mlx4 = !ok_bf16 and g.projection != null and
                     Projection.Kernels.canFastMlx4(mp, xv, raw(Projection.View, m.weight), raw(Projection.View, m.scales), raw(Projection.View, m.biases));
                 if (!ok_bf16 and !ok_mlx4) return false;
                 total_n += @intCast(m.params.n);
@@ -417,8 +424,8 @@ pub fn Gpu(comptime M: type) type {
                 return true;
             };
             const proj = if (g.projection) |*pr| pr else return false;
-            // Fused wide K-split gate+up+SwiGLU beats NAX across all batch sizes for N <= 640, K >= 1024.
-            if (x.rows > core.weight_only.max_rows) return false;
+            // Fused wide K-split gate+up+SwiGLU beats NAX for small batches (rows <= 256); larger batches use NAX16 via projectPair + swiglu.
+            if (x.rows > 256) return false;
             const xv = try view(Projection.View, x);
             if (!Projection.Kernels.canFastMlx4(gp, xv, raw(Projection.View, gate_m.weight), raw(Projection.View, gate_m.scales), raw(Projection.View, gate_m.biases))) return false;
             if (!Projection.Kernels.canFastMlx4(up, xv, raw(Projection.View, up_m.weight), raw(Projection.View, up_m.scales), raw(Projection.View, up_m.biases))) return false;
@@ -461,7 +468,7 @@ pub fn Gpu(comptime M: type) type {
                 return true;
             }
             const proj = if (g.projection) |*pr| pr else return false;
-            if (rows > core.weight_only.max_rows) return false;
+            if (rows > projection_rows) return false;
             const norm_v: Projection.View = .{ .buffer = normed_buf, .offset = normed_off, .len = rows * g.c.wide() * 2 };
             const low_v = try view(Projection.View, low);
             if (!Projection.Kernels.canFastMlx4(down_p, norm_v, raw(Projection.View, hc.down.weight), raw(Projection.View, hc.down.scales), raw(Projection.View, hc.down.biases))) return false;
@@ -485,9 +492,17 @@ pub fn Gpu(comptime M: type) type {
             }
             if (rows >= 5) {
                 if (up_tmp) |up_t| {
-                    try proj.encodeOpt(enc, up_p, low_v, raw(Projection.View, hc.up.weight), raw(Projection.View, hc.up.scales), raw(Projection.View, hc.up.biases), try view(Projection.View, up_t), 0, 0, true);
-                    const norm_hc: Hc.View = .{ .buffer = normed_buf, .offset = normed_off, .len = rows * g.c.wide() * 2 };
-                    try g.hc.?.encode(enc, .mix, .{ .rows = rows }, &.{ try view(Hc.View, up_t), norm_hc, try view(Hc.View, mixed) });
+                    const step = @min(up_t.rows, @as(usize, 128));
+                    var from: usize = 0;
+                    while (from < rows) : (from += step) {
+                        const chunk = @min(step, rows - from);
+                        var cup = up_p;
+                        cup.rows = @intCast(chunk);
+                        const up_slice = try up_t.subRows(0, chunk);
+                        try proj.encodeOpt(enc, cup, try view(Projection.View, try low.subRows(from, chunk)), raw(Projection.View, hc.up.weight), raw(Projection.View, hc.up.scales), raw(Projection.View, hc.up.biases), try view(Projection.View, up_slice), 0, 0, true);
+                        const norm_hc: Hc.View = .{ .buffer = normed_buf, .offset = normed_off + from * g.c.wide() * 2, .len = chunk * g.c.wide() * 2 };
+                        try g.hc.?.encode(enc, .mix, .{ .rows = chunk }, &.{ try view(Hc.View, up_slice), norm_hc, try view(Hc.View, try mixed.subRows(from, chunk)) });
+                    }
                     return true;
                 }
             }
@@ -503,8 +518,19 @@ pub fn Gpu(comptime M: type) type {
             down_p.rows = @intCast(h.rows);
             var up_p = hc.up.params;
             up_p.rows = @intCast(h.rows);
-            const bf16_ok = Bf16.canHandle(down_p, normed.offset) and Bf16.canHandle(up_p, low.offset);
-            const mlx4_ok = g.projection != null and h.rows <= core.weight_only.max_rows and
+            var inj_bf16_ok = true;
+            var inj_mlx4_ok = true;
+            if (inject_out != null) {
+                const iw = hc.inject orelse return error.Qwen4InjectionMissing;
+                var inj_p = iw.params;
+                inj_p.rows = @intCast(h.rows);
+                inj_bf16_ok = Bf16.canHandle(inj_p, normed.offset);
+                inj_mlx4_ok = inj_bf16_ok or (g.projection != null and Projection.Kernels.canFastMlx4(inj_p, try view(Projection.View, normed), raw(Projection.View, iw.weight), raw(Projection.View, iw.scales), raw(Projection.View, iw.biases)));
+            }
+            const bf16_ok = Bf16.canHandle(down_p, normed.offset) and Bf16.canHandle(up_p, low.offset) and inj_bf16_ok;
+            const mlx4_ok = g.projection != null and
+                @as(usize, @intCast(up_p.n)) == g.c.streams * g.c.hidden and
+                inj_mlx4_ok and
                 Projection.Kernels.canFastMlx4(down_p, try view(Projection.View, normed), raw(Projection.View, hc.down.weight), raw(Projection.View, hc.down.scales), raw(Projection.View, hc.down.biases)) and
                 Projection.Kernels.canFastMlx4(up_p, try view(Projection.View, low), raw(Projection.View, hc.up.weight), raw(Projection.View, hc.up.scales), raw(Projection.View, hc.up.biases));
             if (!bf16_ok and !mlx4_ok) return false;
@@ -621,9 +647,13 @@ pub fn Gpu(comptime M: type) type {
                 fast.hcNormFused(try g.encoder(), x.rows, g.c.hidden, g.c.streams, eps, x.buffer, x.offset, n.buffer, y.buffer, y.offset);
                 return;
             };
-            const p: @import("hc_layout.zig").Call = .{ .rows = x.rows, .eps = eps };
-            try g.hc.?.encode(try g.encoder(), .sum, p, &.{ try view(Hc.View, x), try view(Hc.View, sums) });
-            try g.hc.?.encode(try g.encoder(), .norm, p, &.{ try view(Hc.View, x), try view(Hc.View, sums), raw(Hc.View, n.buffer), try view(Hc.View, y) });
+            var from: usize = 0;
+            while (from < x.rows) : (from += 128) {
+                const chunk = @min(@as(usize, 128), x.rows - from);
+                const p: @import("hc_layout.zig").Call = .{ .rows = chunk, .eps = eps };
+                try g.hc.?.encode(try g.encoder(), .sum, p, &.{ try view(Hc.View, try x.subRows(from, chunk)), try view(Hc.View, try sums.subRows(from, chunk)) });
+                try g.hc.?.encode(try g.encoder(), .norm, p, &.{ try view(Hc.View, try x.subRows(from, chunk)), try view(Hc.View, try sums.subRows(from, chunk)), raw(Hc.View, n.buffer), try view(Hc.View, try y.subRows(from, chunk)) });
+            }
         }
         pub fn hcActivation(g: *Self, x: Tensor, y: Tensor, streams: usize, injection: bool) !void {
             var from: usize = 0;
@@ -633,7 +663,15 @@ pub fn Gpu(comptime M: type) type {
             }
         }
         pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, _: Tensor) !void {
-            try g.hc.?.encode(try g.encoder(), .mix, .{ .rows = x.rows }, &.{ try view(Hc.View, up), try view(Hc.View, x), try view(Hc.View, y) });
+            var from: usize = 0;
+            while (from < x.rows) : (from += 128) {
+                const chunk = @min(@as(usize, 128), x.rows - from);
+                try g.hc.?.encode(try g.encoder(), .mix, .{ .rows = chunk }, &.{
+                    try view(Hc.View, try up.subRows(from, chunk)),
+                    try view(Hc.View, try x.subRows(from, chunk)),
+                    try view(Hc.View, try y.subRows(from, chunk)),
+                });
+            }
         }
         pub fn writeback(g: *Self, x: Tensor, branch: Tensor, injection: Tensor, y: Tensor) !void {
             var from: usize = 0;
