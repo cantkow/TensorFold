@@ -614,9 +614,9 @@ export fn tf_qwen4_open(
     const default_rows: usize = if (tight_ios) 128 else if (comptime builtin.os.tag == .ios) 256 else 128;
     const max_rows: usize = if (params.max_batch_rows == 0) default_rows else @intCast(params.max_batch_rows);
     const reserve: u64 = if (tight_ios)
-        @as(u64, 800 << 20)
+        @as(u64, 512 << 20)
     else if (comptime builtin.os.tag == .ios)
-        @as(u64, 960 << 20)
+        @as(u64, 768 << 20)
     else
         sys.memory_policy.margin;
     const budget: u64 = ceiling -| h.device.allocated() -| reserve;
