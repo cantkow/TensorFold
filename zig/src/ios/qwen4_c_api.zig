@@ -611,8 +611,9 @@ export fn tf_qwen4_open(
     const ws = h.device.maxWorkingSet();
     const ceiling: u64 = if (avail > 0 and ws > 0) @min(avail, ws) else if (ws > 0) ws else avail;
     const tight_ios = (comptime builtin.os.tag == .ios) and ceiling > 0 and ceiling <= (4096 << 20);
-    const default_rows: usize = if (tight_ios) 128 else if (comptime builtin.os.tag == .ios) 256 else 128;
-    const max_rows: usize = if (params.max_batch_rows == 0) default_rows else @intCast(params.max_batch_rows);
+    // hc_activation / hc_pointwise cap per-call rows at 128, so keep default_rows <= 128 across all devices.
+    const default_rows: usize = 128;
+    const max_rows: usize = if (params.max_batch_rows == 0) default_rows else @min(@as(usize, @intCast(params.max_batch_rows)), 128);
     const reserve: u64 = if (tight_ios)
         @as(u64, 512 << 20)
     else if (comptime builtin.os.tag == .ios)
@@ -1067,7 +1068,7 @@ export fn tf_qwen4_generate_multimodal(
     var problem: F.Problem = .{};
     const es_before = h.engine.gpu.exl3Stats();
     const raw_chunk_max: usize = @max(@as(usize, 1), h.engine.plan.rows);
-    const chunk_max: usize = if (h.slot.state.vision != null) @min(raw_chunk_max, 256) else raw_chunk_max;
+    const chunk_max: usize = @min(raw_chunk_max, 128);
     const t_pre0 = M.clock.seconds();
     var off: usize = 0;
     const total_chunks = (prompt_ids.len + chunk_max - 1) / chunk_max;
