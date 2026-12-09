@@ -61,6 +61,14 @@ pub fn choiceRequiresCall(a: Allocator, choice: ?Value) Allocator.Error!bool {
     return false;
 }
 
+/// OpenAI's named function choice (``{"type": "function", "function": {"name": "..."}}``).
+pub fn choiceNamesFunction(a: Allocator, choice: ?Value) Allocator.Error!bool {
+    const c = choice orelse return false;
+    if (!try isFunctionChoice(a, c)) return false;
+    const function = c.get("function");
+    return function != null and function.? == .object;
+}
+
 fn isFunctionChoice(a: Allocator, c: Value) Allocator.Error!bool {
     if (c != .object) return false;
     const t = c.get("type") orelse return false;
