@@ -75,8 +75,9 @@ const Scratch = struct {
     fn of(c: Config, P: usize) Scratch {
         const h: usize = c.hidden;
         const hd: usize = c.headDim();
-        // the scores take at most 256 MiB: every head's `chunk` query rows by P keys in fp32
-        const chunk: u32 = @intCast(std.math.clamp((256 << 20) / (c.heads * P * 4) / 64 * 64, 64, 4096));
+        // Cap attention score scratch to 32 MiB on iOS (256 MiB desktop) to stay inside tight Jetsam limits.
+        const score_budget: usize = if (@import("builtin").os.tag == .ios) (32 << 20) else (256 << 20);
+        const chunk: u32 = @intCast(std.math.clamp(score_budget / (c.heads * P * 4) / 64 * 64, 64, 4096));
         return .{ .chunk = chunk, .parts = .{ P * c.patchWidth() * 2, P * 4 * 4, P * 4 * 4, P * hd * 4, P * hd * 4, P * h * 4, P * h * 2, P * h * 2, P * 3 * h * 2, P * h * 4, P * h * 4, P * h * 4, @as(usize, c.heads) * chunk * P * 4, @as(usize, c.heads) * chunk * hd * 4, P * c.intermediate * 2 } };
     }
 

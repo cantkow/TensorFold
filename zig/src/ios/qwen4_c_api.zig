@@ -598,7 +598,7 @@ export fn tf_qwen4_open(
     const ws = h.device.maxWorkingSet();
     const ceiling: u64 = if (avail > 0 and ws > 0) @min(avail, ws) else if (ws > 0) ws else avail;
     const reserve: u64 = if (comptime builtin.os.tag == .ios)
-        (if (ceiling <= 4 * 1024 * 1024 * 1024) @as(u64, 384 << 20) else @as(u64, 512 << 20))
+        @as(u64, 512 << 20)
     else
         sys.memory_policy.margin;
     const budget: u64 = ceiling -| h.device.allocated() -| reserve;
@@ -659,6 +659,22 @@ export fn tf_qwen4_open(
 export fn tf_qwen4_has_vision(handle_opt: ?*TfQwen4Handle) callconv(.c) c_int {
     const h = handle_opt orelse return 0;
     return if (h.vision_cfg != null) 1 else 0;
+}
+
+export fn tf_qwen4_suspend_cache(handle_opt: ?*TfQwen4Handle) callconv(.c) void {
+    const h = handle_opt orelse return;
+    const pool = M.objc.Pool.push();
+    defer pool.pop();
+    h.storage.drain() catch {};
+    h.engine.gpu.suspendExl3Lru();
+}
+
+export fn tf_qwen4_resume_cache(handle_opt: ?*TfQwen4Handle) callconv(.c) c_int {
+    const h = handle_opt orelse return -1;
+    const pool = M.objc.Pool.push();
+    defer pool.pop();
+    h.engine.gpu.resumeExl3Lru() catch return -2;
+    return 0;
 }
 
 export fn tf_qwen4_reset(handle_opt: ?*TfQwen4Handle) callconv(.c) c_int {
@@ -842,16 +858,16 @@ export fn tf_qwen4_generate_multimodal(
             return -14;
         }
 
-        // On tight iOS Jetsam ceilings (< 1.4 GiB free), temporarily release LRU chunks while the 0.83 GiB vision tower runs.
+        // On tight iOS Jetsam ceilings (< 1.6 GiB free), temporarily release LRU chunks while the 0.83 GiB vision tower runs.
         const avail_now = procAvailableMemory();
-        const yield_lru = (avail_now > 0 and avail_now < 1400 * 1024 * 1024);
+        const yield_lru = (avail_now > 0 and avail_now < 1600 * 1024 * 1024);
         if (yield_lru) {
             h.storage.drain() catch {};
             h.engine.gpu.suspendExl3Lru();
         }
-        defer if (yield_lru) {
+        defer {
             h.engine.gpu.resumeExl3Lru() catch {};
-        };
+        }
 
         const prefixes = [_][]const u8{ "model.visual.", vl.weights.prefix };
         const tower = vl.Tower.loadWithPrefixes(a, io, h.device, h.model_dir, vc, largest_tokens, h.device, &prefixes) catch |err| {
@@ -961,6 +977,12 @@ export fn tf_qwen4_generate_multimodal(
             .delta = h.vision_delta,
         };
     }
+
+    // Ensure LRU cache is active before prefill/decode (e.g. if suspended during camera/photo picker).
+    h.engine.gpu.resumeExl3Lru() catch |err| {
+        writeErr(err_buf, err_cap, "failed to restore expert cache: {s}", .{@errorName(err)});
+        return -23;
+    };
 
     const prompt_ids: []const u32 = if (image_count > 0) expanded_ids.items else raw_ids;
     if (base_pos + prompt_ids.len + 1 >= h.context_capacity) {
