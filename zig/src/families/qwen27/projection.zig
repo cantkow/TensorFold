@@ -58,9 +58,10 @@ pub fn laneSplit(bits: u8, group: u32, key: Split) u32 {
     return if (bits == 4 and group == 64) key.m5 orelse key.slices else key.slices;
 }
 
-/// A prompt pass's split: 5/6/8-bit g64 keep the decode split (their plain kernel's fp32 K order); 4-bit its table.
+/// A prompt pass's split: 5/6-bit g64 keep the decode split; 8-bit g64 uses single-pass K on prompt chunks; 4-bit its table.
 pub fn promptSlices(bits: u8, group: u32, gn: usize, k: usize, slices: u32) u32 {
-    if (group == 64 and (bits == 5 or bits == 6 or bits == 8)) return slices;
+    if (group == 64 and (bits == 5 or bits == 6)) return slices;
+    if (group == 64 and bits == 8) return 1;
     return promptSplit(gn, k) orelse slices;
 }
 
