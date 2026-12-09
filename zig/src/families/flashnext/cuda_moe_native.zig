@@ -14,8 +14,19 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const dims = wt.dims;
         const experts_n = wt.experts_n;
 
+        /// Record the side-stream fork event before routing when s.y does not need clearing (1-GPU rank 0).
+        pub fn markShared(self: anytype, native: *const mixed.Owned) !?shared.Side {
+            if (clearsY(native.world, native.rank)) return null;
+            return shared.mark(self, native);
+        }
+
+        /// Launch the shared expert on a previously marked side stream.
+        pub fn launchShared(self: anytype, side: shared.Side, native: *const mixed.Owned, n: usize) !void {
+            return shared.launch(self, side, native, n);
+        }
+
         /// moeBlockKeep's native layer: each routed pair's fp32 row into y [pairs, dims], the shared slot's on rank 0.
-        pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan) !void {
+        pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan, pre_side: ?shared.Side) !void {
             const s = self.s;
             if (native.exl3) |*el| {
                 const ek = if (self.k.exl3) |*t| t else return error.UnsupportedQuantization;
@@ -24,7 +35,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
                 const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
                 if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
-                const side = try shared.fork(self, native, n);
+                const side = pre_side orelse try shared.fork(self, native, n);
                 const tile: usize = if (n >= 32 and el.layer.codebook == .mul1) 32 else 16;
                 const sc = try cuda.exl3_experts.fusedScratch(s.exl3_scratch, el.layer, n, s.slots);
                 try ek.runWith(self.stream, el.layer, s.mixed, dims, .bf16, picks, 0, n, 0, sc, s.y, .{ .router = &self.k.router, .plan = plan, .tile = tile });
@@ -42,7 +53,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
                 const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
                 if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
-                const side = try shared.fork(self, native, n);
+                const side = pre_side orelse try shared.fork(self, native, n);
                 const sl: u32 = @intCast(s.slots);
                 const mma = cuda.tfq5_prompt.mmaTile(self.k.forms.tfq5_mma, n);
                 if (self.k.tfq5_grouped != null and (mma != null or cuda.tfq5_prompt.takes(n))) {
@@ -64,7 +75,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
                 const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
                 if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
-                const side = try shared.fork(self, native, n);
+                const side = pre_side orelse try shared.fork(self, native, n);
                 const sl: u32 = @intCast(s.slots);
                 if (self.k.forms.tfq3Mma(tl.layer.has_tfq4)) {
                     const mma = self.k.tfq3_mma orelse return error.UnsupportedQuantization;
@@ -91,7 +102,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             const picks = if (native.world == 1) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
             const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
             if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
-            const side = try shared.fork(self, native, n);
+            const side = pre_side orelse try shared.fork(self, native, n);
             switch (owned.format) {
                 .nvfp4 => {
                     const pt = nvfp4_tile.size(self.k, n);
