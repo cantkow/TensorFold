@@ -13,21 +13,21 @@ struct ErgoPrefillAttnArgs {
 };
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 
-// Exact 16 KiB union for BQ=32 x BKV=128 NAX FlashAttention-2 (2 TGs/core on M5).
+// Exact 32 KiB union for BQ=64 x BKV=128 NAX FlashAttention-2 (8 SGs/TG on M5).
 union ErgoAttnSmSP128 {
-  float s[32 * 128];
-  bfloat p[32 * 256];
+  float s[64 * 128];
+  bfloat p[64 * 256];
 };
 
-// Direct-device Q/K/V Metal 4 NAX FlashAttention-2 (BQ=32, BKV=128, 16 KiB TG, ring-wrap safe, Q-tile inner).
-[[kernel, max_total_threads_per_threadgroup(128)]]
+// Direct-device Q/K/V Metal 4 NAX FlashAttention-2 (BQ=64, BKV=128, 32 KiB TG, 8 SGs, ring-wrap safe).
+[[kernel, max_total_threads_per_threadgroup(256)]]
 void ergo_flash_attn_prefill_m4(const device bfloat* q_in [[buffer(0)]], const device bfloat* k_cache [[buffer(1)]],
                                 const device bfloat* v_cache [[buffer(2)]], const device uint* seq_lens [[buffer(3)]],
                                 const device uint* slots [[buffer(4)]], device bfloat* out [[buffer(5)]],
                                 constant ErgoPrefillAttnArgs& a [[buffer(6)]], uint2 gid [[threadgroup_position_in_grid]],
                                 ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   using namespace mpp::tensor_ops;
-  constexpr uint BQ = 32u, BKV = 128u, HD = 128u;
+  constexpr uint BQ = 64u, BKV = 128u, HD = 128u;
   const uint q0 = gid.x * BQ, head = gid.y;
   if (head >= a.num_heads || q0 >= a.rows) return;
   const uint m_rem = min(BQ, a.rows - q0);
@@ -41,7 +41,7 @@ void ergo_flash_attn_prefill_m4(const device bfloat* q_in [[buffer(0)]], const d
   float m_r[8], l_r[8];
   #pragma clang loop unroll(full)
   for (uint j = 0u; j < 8u; ++j) {
-    const uint r = uint(sg) + j * 4u;
+    const uint r = uint(sg) + j * 8u;
     const uint sq = (r < m_rem) ? seq_lens[q0 + r] : 0u;
     seq_r[j] = sq;
     sw_r[j] = (a.sliding_window != 0u && sq > a.sliding_window) ? (sq - a.sliding_window) : 0u;
@@ -56,7 +56,7 @@ void ergo_flash_attn_prefill_m4(const device bfloat* q_in [[buffer(0)]], const d
   if (min_kv >= max_kv) {
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < 8u; ++j) {
-      const uint r = uint(sg) + j * 4u;
+      const uint r = uint(sg) + j * 8u;
       if (r < m_rem) *(device bfloat4*)(out + (ulong(q0 + r) * a.num_heads + head) * HD + uint(lane) * 4u) = bfloat4(bfloat(0.0f));
     }
     return;
@@ -67,12 +67,12 @@ void ergo_flash_attn_prefill_m4(const device bfloat* q_in [[buffer(0)]], const d
   tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sm.s, dextents<int32_t, 2>(BKV, BQ));
   tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tP(sm.p, dextents<int32_t, 2>(256, BQ));
   tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tKV_d((device bfloat*)k_cache, dextents<int32_t, 2>(int(kv_stride), 1));
-  constexpr auto descQK = matmul2d_descriptor(32, 128, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-  constexpr auto descPV = matmul2d_descriptor(32, 128, 128, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<descQK, execution_simdgroups<4>> opQK;
-  matmul2d<descPV, execution_simdgroups<4>> opPV;
+  constexpr auto descQK = matmul2d_descriptor(64, 128, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto descPV = matmul2d_descriptor(64, 128, 128, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descQK, execution_simdgroups<8>> opQK;
+  matmul2d<descPV, execution_simdgroups<8>> opPV;
   auto oT = opPV.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV_d), float>();
-  constexpr ushort C_OUT = (BQ * HD) / 128u;
+  constexpr ushort C_OUT = (BQ * HD) / 256u;
   short orow[C_OUT], ocol[C_OUT];
   #pragma clang loop unroll(full)
   for (ushort i = 0; i < C_OUT; ++i) {
@@ -91,7 +91,7 @@ void ergo_flash_attn_prefill_m4(const device bfloat* q_in [[buffer(0)]], const d
     if (k_rem == BKV && m_rem == BQ) {
       tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQf((device bfloat*)q_base, dextents<int32_t, 2>(int(q_stride), BQ));
       tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tKf((device bfloat*)k_ptr, dextents<int32_t, 2>(int(kv_stride), BKV));
-      auto sQf = tQf.slice<128, 32>(0, 0);
+      auto sQf = tQf.slice<128, 64>(0, 0);
       auto sKf = tKf.slice<128, 128>(0, 0);
       opQK.run(sQf, sKf, tS);
     } else {
@@ -104,7 +104,7 @@ void ergo_flash_attn_prefill_m4(const device bfloat* q_in [[buffer(0)]], const d
     bool sg_rescale = false;
     #pragma clang loop unroll(full)
     for (uint j = 0u; j < 8u; ++j) {
-      const uint r = uint(sg) + j * 4u;
+      const uint r = uint(sg) + j * 8u;
       if (r < m_rem) {
         const uint c0 = uint(lane), c1 = c0 + 32u, c2 = c0 + 64u, c3 = c0 + 96u;
         const float r0 = sm.s[r * BKV + c0], r1 = sm.s[r * BKV + c1], r2 = sm.s[r * BKV + c2], r3 = sm.s[r * BKV + c3];
@@ -139,11 +139,11 @@ void ergo_flash_attn_prefill_m4(const device bfloat* q_in [[buffer(0)]], const d
     if (lane == 0u) sm.s[uint(sg) * BKV + 65u] = sg_rescale ? 1.0f : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if ((sm.s[65u] + sm.s[193u] + sm.s[321u] + sm.s[449u]) > 0.0f) {
+    if ((sm.s[65u] + sm.s[193u] + sm.s[321u] + sm.s[449u] + sm.s[577u] + sm.s[705u] + sm.s[833u] + sm.s[961u]) > 0.0f) {
       #pragma clang loop unroll(full)
       for (ushort i = 0; i < C_OUT; ++i) oT[i] *= sm.s[uint(orow[i]) * BKV + 64u];
     }
-    auto sP = tP.slice<128, 32>(0, 0);
+    auto sP = tP.slice<128, 64>(0, 0);
     if (k_rem == BKV) {
       tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tVf((device bfloat*)v_ptr, dextents<int32_t, 2>(int(kv_stride), BKV));
       auto sVf = tVf.slice<128, 128>(0, 0);
@@ -159,7 +159,7 @@ void ergo_flash_attn_prefill_m4(const device bfloat* q_in [[buffer(0)]], const d
 
   if (lane == 0u) {
     #pragma clang loop unroll(full)
-    for (uint j = 0u; j < 8u; ++j) sm.s[(uint(sg) + j * 4u) * BKV + 64u] = l_r[j];
+    for (uint j = 0u; j < 8u; ++j) sm.s[(uint(sg) + j * 8u) * BKV + 64u] = l_r[j];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   #pragma clang loop unroll(full)
@@ -542,8 +542,7 @@ void ergo_flash_attn_wo_rot(const device bfloat* q_in [[buffer(0)]], const devic
   const ulong slot_base = ulong(slot) * a.kv_slot_stride, kv_stride = ulong(a.num_kv_heads) * D, kh_off = ulong(kv_head) * D;
   float m_val = -INFINITY, l_val = 0.0f;
   float4 av = float4(0.0f);
-  auto step = [&](uint phys_t) {
-    const uint pos = (a.ring_size != 0u) ? (phys_t % a.ring_size) : phys_t;
+  auto step_pos = [&](uint pos) {
     const ulong kv_i = (slot_base + pos) * kv_stride + kh_off;
     const float s = simd_sum(ergo_m4_fma4(qv, float4(((const device bfloat4*)(k_cache + kv_i))[lane]), 0.0f));
     const float nm = max(m_val, s), al = (m_val == -INFINITY) ? 0.0f : exp(m_val - nm), pr = exp(s - nm);
@@ -553,9 +552,17 @@ void ergo_flash_attn_wo_rot(const device bfloat* q_in [[buffer(0)]], const devic
   const uint p_end = (ti.z != 0u) ? ti.y : total_seq;
   uint t = uint(sg);
   if (t < sw_start) t += ((sw_start - t + 3u) & ~3u);
-  for (; t < p_end; t += 4u) step(t);
+  uint pos = (a.ring_size != 0u && t < p_end) ? (t % a.ring_size) : t;
+  for (; t < p_end; t += 4u) {
+    step_pos(pos);
+    pos += 4u;
+    if (a.ring_size != 0u && pos >= a.ring_size) pos -= a.ring_size;
+  }
   for (uint m = ti.z, lp = ti.y; m != 0u; m &= m - 1u, ++lp)
-    if (lp >= sw_start && (lp & 3u) == uint(sg)) step(ti.y + ctz(m));
+    if (lp >= sw_start && (lp & 3u) == uint(sg)) {
+      const uint phys_t = ti.y + ctz(m);
+      step_pos((a.ring_size != 0u) ? (phys_t % a.ring_size) : phys_t);
+    }
   threadgroup float tg_m[4], tg_l[4];
   threadgroup float4 tg_a[4][32];
   if (lane == 0u) { tg_m[sg] = m_val; tg_l[sg] = l_val; }

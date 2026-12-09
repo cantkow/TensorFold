@@ -66,8 +66,24 @@ pub const SlabAttnArgs = extern struct {
     scale: f32,
 };
 
+pub const QkExl3Args = extern struct {
+    rows: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    qkv_stride: u32,
+    use_rope: u32,
+    ring_size: u32,
+    kv_slot_stride: u32,
+    eps: f32,
+    qk_scale: f32,
+    sv_signs: u32,
+    pad0: u32 = 0,
+};
+
 pub const Pipelines = struct {
     qk_norm_i8: mtl.Pipeline,
+    qk_norm_i8_exl3: mtl.Pipeline,
     attn_i8: mtl.Pipeline,
     attn_split_i8: mtl.Pipeline,
     kv_deq_slab_i8: mtl.Pipeline,
@@ -81,6 +97,8 @@ pub const Pipelines = struct {
         defer lib.deinit();
         const qk = try mtl.Pipeline.init(device, lib, "ergo_qk_norm_global_i8", false);
         errdefer qk.deinit();
+        const qk_exl3 = try mtl.Pipeline.init(device, lib, "ergo_qk_norm_global_i8_exl3", false);
+        errdefer qk_exl3.deinit();
         const attn = try mtl.Pipeline.init(device, lib, "ergo_flash_attn_i8", false);
         errdefer attn.deinit();
         const split = try mtl.Pipeline.init(device, lib, "ergo_flash_attn_split_i8", false);
@@ -93,6 +111,7 @@ pub const Pipelines = struct {
         errdefer compact.deinit();
         return .{
             .qk_norm_i8 = qk,
+            .qk_norm_i8_exl3 = qk_exl3,
             .attn_i8 = attn,
             .attn_split_i8 = split,
             .kv_deq_slab_i8 = deq_slab,
@@ -103,6 +122,7 @@ pub const Pipelines = struct {
 
     pub fn deinit(p: *Pipelines) void {
         p.qk_norm_i8.deinit();
+        p.qk_norm_i8_exl3.deinit();
         p.attn_i8.deinit();
         p.attn_split_i8.deinit();
         p.kv_deq_slab_i8.deinit();
@@ -142,6 +162,45 @@ pub const Pipelines = struct {
         enc.setBuffer(kv.global_k_sc.?, sc_off, 8);
         enc.setBuffer(kv.global_v_sc.?, sc_off, 9);
         enc.setValue(qa, 10);
+        enc.dispatchGroups(.{ .width = args.num_heads + args.num_kv_heads, .height = args.rows }, .{ .width = 32 });
+    }
+
+    pub fn encodeQkNormExl3(
+        p: *const Pipelines,
+        enc: mtl.ComputeEncoder,
+        wqkv_sums: mtl.Buffer,
+        wqkv_sums_off: usize,
+        svh: mtl.Buffer,
+        svh_off: usize,
+        norms: mtl.Buffer,
+        q_norm_off: usize,
+        k_norm_off: usize,
+        positions: mtl.Buffer,
+        slots: mtl.Buffer,
+        u32_off: usize,
+        q_out: mtl.Buffer,
+        kv: *const gpu.KvCache,
+        global_idx: u32,
+        args: QkExl3Args,
+    ) void {
+        const k_off = @as(usize, global_idx) * kv.global_k_layer_stride;
+        const v_off = @as(usize, global_idx) * kv.global_v_layer_stride;
+        const sc_off = @as(usize, global_idx) * kv.global_sc_layer_stride;
+        var qa = args;
+        qa.use_rope = kv.globalKvMode();
+        enc.setPipeline(p.qk_norm_i8_exl3);
+        enc.setBuffer(wqkv_sums, wqkv_sums_off, 0);
+        enc.setBuffer(svh, svh_off, 1);
+        enc.setBuffer(norms, q_norm_off, 2);
+        enc.setBuffer(norms, k_norm_off, 3);
+        enc.setBuffer(positions, u32_off, 4);
+        enc.setBuffer(slots, u32_off, 5);
+        enc.setBuffer(q_out, 0, 6);
+        enc.setBuffer(kv.global_k, k_off, 7);
+        enc.setBuffer(kv.global_v, v_off, 8);
+        enc.setBuffer(kv.global_k_sc.?, sc_off, 9);
+        enc.setBuffer(kv.global_v_sc.?, sc_off, 10);
+        enc.setValue(qa, 11);
         enc.dispatchGroups(.{ .width = args.num_heads + args.num_kv_heads, .height = args.rows }, .{ .width = 32 });
     }
 
@@ -208,7 +267,7 @@ pub const Pipelines = struct {
             enc.setBuffer(tree_info, ti_off, 7);
             enc.setBuffer(kv.global_k_sc.?, sc_off, 8);
             enc.setBuffer(kv.global_v_sc.?, sc_off, 9);
-            enc.dispatchGroups(.{ .width = args.num_kv_heads, .height = (args.rows + 3) / 4, .depth = gpu.attn_splits }, .{ .width = 256 });
+            enc.dispatchGroups(.{ .width = args.num_kv_heads, .height = (args.rows + 7) / 8, .depth = gpu.attn_splits }, .{ .width = 256 });
             enc.barrier();
             if (wo_rot) |wr| {
                 enc.setPipeline(wr.pipe);
@@ -245,7 +304,7 @@ pub const Pipelines = struct {
                     .kv_slot_stride = args.kv_slot_stride,
                     .kv_mode = aa.kv_mode,
                 }, 6);
-                enc.dispatchGroups(.{ .width = args.num_kv_heads, .height = cnt }, .{ .width = 32 });
+                enc.dispatchGroups(.{ .width = args.num_kv_heads, .height = (cnt + 7) / 8 }, .{ .width = 256 });
                 enc.barrier();
                 enc.setPipeline(p.attn_prefill_slab_m4.?);
                 enc.setBuffer(q_in, 0, 0);
@@ -263,7 +322,7 @@ pub const Pipelines = struct {
                     .save_ml = @intFromBool(more),
                     .scale = args.scale,
                 }, 6);
-                enc.dispatchGroups(.{ .width = (args.rows + 31) / 32, .height = args.num_heads }, .{ .width = 128 });
+                enc.dispatchGroups(.{ .width = (args.rows + 63) / 64, .height = args.num_heads }, .{ .width = 256 });
                 kv_base += cnt;
                 if (more) enc.barrier();
             }

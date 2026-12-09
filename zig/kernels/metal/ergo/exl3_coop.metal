@@ -63,12 +63,14 @@ inline float ergo_coop_tg_sum32(float v, threadgroup float* sh, ushort sg, ushor
   return simd_sum(sh[lane]);
 }
 
-// CSR-sorted routed EXL3 input Hadamard rotation for cooperative prefill (writes contiguous sorted_pos order).
-kernel void ergo_exl3_rotate_in_sorted(const device bfloat* x [[buffer(0)]], const device ErgoCoopDesc* descs [[buffer(1)]],
-                                       const device uint* local_ids [[buffer(2)]], const device uint* gbuf [[buffer(3)]],
-                                       device half* dst [[buffer(4)]], constant ErgoCoopRotArgs& a [[buffer(5)]],
-                                       uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  const uint sp = tg.y;
+// CSR-sorted routed EXL3 input Hadamard rotation for cooperative prefill (4 rows/TG = 128 th/TG).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void ergo_exl3_rotate_in_sorted(const device bfloat* x [[buffer(0)]], const device ErgoCoopDesc* descs [[buffer(1)]],
+                                const device uint* local_ids [[buffer(2)]], const device uint* gbuf [[buffer(3)]],
+                                device half* dst [[buffer(4)]], constant ErgoCoopRotArgs& a [[buffer(5)]],
+                                uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  const uint sp = tg.y * 4u + sg;
   if (sp >= gbuf[15u]) return;
   const uint pair = gbuf[2832u + sp];
   const uint le = local_ids[pair];
@@ -84,16 +86,17 @@ kernel void ergo_exl3_rotate_in_sorted(const device bfloat* x [[buffer(0)]], con
   for (uint j = 0u; j < 4u; ++j) dst[ulong(sp) * a.dim + base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
 }
 
-// CSR-sorted fused up rotate_out -> BF16 -> ReLU^2 -> BF16 -> down rotate_in in contiguous sorted_pos order.
-kernel void ergo_exl3_up_relu2_down_rot_sorted(const device float* up_sums [[buffer(0)]],
-                                               const device ErgoCoopDesc* up_descs [[buffer(1)]],
-                                               const device ErgoCoopDesc* dn_descs [[buffer(2)]],
-                                               const device uint* local_ids [[buffer(3)]],
-                                               const device uint* gbuf [[buffer(4)]], device half* dn_rot [[buffer(5)]],
-                                               constant ErgoCoopRotArgs& a [[buffer(6)]],
-                                               uint2 tg [[threadgroup_position_in_grid]],
-                                               uint lane [[thread_index_in_simdgroup]]) {
-  const uint sp = tg.y;
+// CSR-sorted fused up rotate_out -> BF16 -> ReLU^2 -> BF16 -> down rotate_in (4 rows/TG = 128 th/TG).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void ergo_exl3_up_relu2_down_rot_sorted(const device float* up_sums [[buffer(0)]],
+                                        const device ErgoCoopDesc* up_descs [[buffer(1)]],
+                                        const device ErgoCoopDesc* dn_descs [[buffer(2)]],
+                                        const device uint* local_ids [[buffer(3)]],
+                                        const device uint* gbuf [[buffer(4)]], device half* dn_rot [[buffer(5)]],
+                                        constant ErgoCoopRotArgs& a [[buffer(6)]],
+                                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+  const uint sp = tg.y * 4u + sg;
   if (sp >= gbuf[15u]) return;
   const uint pair = gbuf[2832u + sp];
   const uint le = local_ids[pair];
@@ -233,13 +236,15 @@ inline void ergo_coop_sph_finish(thread float (&bv0)[4], thread float (&bv1)[4],
     const float inv_r = rsqrt(ergo_coop_tg_sum32(sq_r, sh_r, sg, lane) / float(H) + eps);
     const bool do_rot = (next_rot_flags & 1u) != 0u;
     const uint nsigns = (next_rot_flags >> 1) & 1u;
+    const bool also_bf16 = (next_rot_flags & 4u) != 0u;
     auto emit_next = [&](uint blk, thread float (&rn)[4]) {
       const uint base = blk * 128u;
       float y[4];
       for (uint j = 0u; j < 4u; ++j) {
         const uint n = base + lane + 32u * j;
         const bfloat yb = bfloat(rn[j] * inv_r * next_w[n]);
-        if (!do_rot) next_in[row_off + n] = yb; else y[j] = float(yb) * ergo_coop_scale(next_su, n, nsigns);
+        if (!do_rot || also_bf16) next_in[row_off + n] = yb;
+        if (do_rot) y[j] = float(yb) * ergo_coop_scale(next_su, n, nsigns);
       }
       if (do_rot) { ergo_coop_h128(y, lane); for (uint j = 0u; j < 4u; ++j) next_rot_out[row_off + base + lane + 32u * j] = half(y[j] * 0.08838834764831845f); }
     };
@@ -312,33 +317,56 @@ void ergo_exl3_combine_res_single(const device float* dn_sums [[buffer(0)]], con
   const bool has0 = b0 < blocks, has1 = b1 < blocks;
   const ulong row_off = ulong(row) * H;
   const device uint* inv_perm = gbuf + 2832u + ulong(a.rows) * a.top_k;
-  threadgroup float sh[2][32];
+  threadgroup float sh[4][32];
   float bv0[4] = {0,0,0,0}, bv1[4] = {0,0,0,0};
-  for (uint k = 0u; k < a.top_k; ++k) {
-    const ulong pair = ulong(row) * a.top_k + k;
-    const uint le = expert_ids[pair];
-    const device ErgoCoopDesc* d = dn_descs + le;
-    const float w = expert_w[pair];
-    const ulong src_row = (a.use_inv_perm != 0u) ? ulong(inv_perm[pair]) : pair;
-    const device float* src = dn_sums + src_row * H;
-    float v0[4] = {0,0,0,0}, v1[4] = {0,0,0,0}, sq = 0.0f;
-    auto dec_blk = [&](uint blk, thread float (&v)[4]) {
-      const uint base = blk * 128u;
-      for (uint j = 0u; j < 4u; ++j) v[j] = src[base + lane + 32u * j];
-      ergo_coop_h128(v, lane);
-      for (uint j = 0u; j < 4u; ++j) {
-        const uint n = base + lane + 32u * j;
-        float x = (v[j] * 0.08838834764831845f) * ergo_coop_scale(d->sv, n, d->sv_signs);
-        if (d->has_bias) x += float(d->bias[n]);
-        v[j] = x; sq = fma(x, x, sq);
-      }
-    };
-    if (has0) dec_blk(b0, v0);
-    if (has1) dec_blk(b1, v1);
-    const float inv = rsqrt(ergo_coop_tg_sum32(sq, sh[k & 1u], sg, lane) / float(H) + a.eps);
-    const device float* ns = exp_norm + ulong(le) * H;
-    if (has0) for (uint j = 0u; j < 4u; ++j) { const uint n = b0 * 128u + lane + 32u * j; bv0[j] = fma(w, float(bfloat(v0[j] * inv * ns[n])), bv0[j]); }
-    if (has1) for (uint j = 0u; j < 4u; ++j) { const uint n = b1 * 128u + lane + 32u * j; bv1[j] = fma(w, float(bfloat(v1[j] * inv * ns[n])), bv1[j]); }
+  auto dec_blk = [&](const device float* src, const device ErgoCoopDesc* d, uint blk, thread float (&v)[4], thread float& sq) {
+    const uint base = blk * 128u;
+    for (uint j = 0u; j < 4u; ++j) v[j] = src[base + lane + 32u * j];
+    ergo_coop_h128(v, lane);
+    for (uint j = 0u; j < 4u; ++j) {
+      const uint n = base + lane + 32u * j;
+      float x = (v[j] * 0.08838834764831845f) * ergo_coop_scale(d->sv, n, d->sv_signs);
+      if (d->has_bias) x += float(d->bias[n]);
+      v[j] = x; sq = fma(x, x, sq);
+    }
+  };
+  for (uint k = 0u; k < a.top_k; k += 2u) {
+    const ulong pair0 = ulong(row) * a.top_k + k;
+    const uint le0 = expert_ids[pair0];
+    const device ErgoCoopDesc* d0 = dn_descs + le0;
+    const float w0 = expert_w[pair0];
+    const ulong src_row0 = (a.use_inv_perm != 0u) ? ulong(inv_perm[pair0]) : pair0;
+    const device float* src0 = dn_sums + src_row0 * H;
+    float v0a[4] = {0,0,0,0}, v1a[4] = {0,0,0,0}, sqa = 0.0f;
+    if (has0) dec_blk(src0, d0, b0, v0a, sqa);
+    if (has1) dec_blk(src0, d0, b1, v1a, sqa);
+    const bool has_k1 = (k + 1u) < a.top_k;
+    uint le1 = 0u; float w1 = 0.0f;
+    float v0b[4] = {0,0,0,0}, v1b[4] = {0,0,0,0}, sqb = 0.0f;
+    if (has_k1) {
+      const ulong pair1 = pair0 + 1ul;
+      le1 = expert_ids[pair1];
+      const device ErgoCoopDesc* d1 = dn_descs + le1;
+      w1 = expert_w[pair1];
+      const ulong src_row1 = (a.use_inv_perm != 0u) ? ulong(inv_perm[pair1]) : pair1;
+      const device float* src1 = dn_sums + src_row1 * H;
+      if (has0) dec_blk(src1, d1, b0, v0b, sqb);
+      if (has1) dec_blk(src1, d1, b1, v1b, sqb);
+    }
+    const uint sl = ((k >> 1) & 1u) * 2u;
+    const float sa = simd_sum(sqa), sb = simd_sum(sqb);
+    if (lane == 0u) { sh[sl][sg] = sa; sh[sl + 1u][sg] = sb; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inva = rsqrt(simd_sum(sh[sl][lane]) / float(H) + a.eps);
+    const float invb = rsqrt(simd_sum(sh[sl + 1u][lane]) / float(H) + a.eps);
+    const device float* ns0 = exp_norm + ulong(le0) * H;
+    if (has0) for (uint j = 0u; j < 4u; ++j) { const uint n = b0 * 128u + lane + 32u * j; bv0[j] = fma(w0, float(bfloat(v0a[j] * inva * ns0[n])), bv0[j]); }
+    if (has1) for (uint j = 0u; j < 4u; ++j) { const uint n = b1 * 128u + lane + 32u * j; bv1[j] = fma(w0, float(bfloat(v1a[j] * inva * ns0[n])), bv1[j]); }
+    if (has_k1) {
+      const device float* ns1 = exp_norm + ulong(le1) * H;
+      if (has0) for (uint j = 0u; j < 4u; ++j) { const uint n = b0 * 128u + lane + 32u * j; bv0[j] = fma(w1, float(bfloat(v0b[j] * invb * ns1[n])), bv0[j]); }
+      if (has1) for (uint j = 0u; j < 4u; ++j) { const uint n = b1 * 128u + lane + 32u * j; bv1[j] = fma(w1, float(bfloat(v1b[j] * invb * ns1[n])), bv1[j]); }
+    }
   }
   float sv0[4] = {0,0,0,0}, sv1[4] = {0,0,0,0}, sq_s = 0.0f;
   auto load_sh = [&](uint blk, thread float (&v)[4]) {
@@ -355,12 +383,104 @@ void ergo_exl3_combine_res_single(const device float* dn_sums [[buffer(0)]], con
   };
   if (has0) load_sh(b0, sv0);
   if (has1) load_sh(b1, sv1);
-  const uint s0 = a.top_k & 1u, s1 = s0 ^ 1u;
+  const uint s0 = (((a.top_k + 1u) >> 1) & 1u) * 2u, s1 = s0 + 1u;
   const float inv_s = rsqrt(ergo_coop_tg_sum32(sq_s, sh[s0], sg, lane) / float(H) + a.eps);
   if (has0) for (uint j = 0u; j < 4u; ++j) bv0[j] = float(bfloat(float(bfloat(bv0[j])) + float(bfloat(sv0[j] * inv_s * shared_scale[b0 * 128u + lane + 32u * j]))));
   if (has1) for (uint j = 0u; j < 4u; ++j) bv1[j] = float(bfloat(float(bfloat(bv1[j])) + float(bfloat(sv1[j] * inv_s * shared_scale[b1 * 128u + lane + 32u * j]))));
   ergo_coop_sph_finish(bv0, bv1, has0, has1, b0, b1, H, row_off, a.eps, a.has_next_norm, a.next_rot_flags,
                        post_w, res_scale, next_w, residual, next_in, next_su, next_rot_out, sh[s1], sh[s0], sg, lane);
+}
+
+// 32-TG parallel EXL3 MoE expert + shared rotate_out & exact-pair RMS sq (grid=(32, rows), 288 th/TG, 0-ULP to combine_res_single).
+[[kernel, max_total_threads_per_threadgroup(288)]]
+void ergo_exl3_combine_p1(device float* dn_sums [[buffer(0)]], const device ErgoCoopDesc* dn_descs [[buffer(1)]],
+                          const device uint* expert_ids [[buffer(2)]], const device float* shared_in [[buffer(3)]],
+                          const device ushort* shared_sv [[buffer(4)]], device float* shared_out [[buffer(5)]],
+                          device float* part_sq [[buffer(6)]], constant ErgoCombResArgs& a [[buffer(7)]],
+                          uint2 gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+  const uint H = a.hidden, blocks = H >> 7, b0 = gid.x, b1 = gid.x + 32u, row = gid.y, k = uint(sg);
+  if (b0 >= 32u || row >= a.rows || k > a.top_k) return;
+  const bool has0 = b0 < blocks, has1 = b1 < blocks;
+  float sq = 0.0f;
+  if (k < a.top_k) {
+    const ulong pair = ulong(row) * a.top_k + k;
+    const uint le = expert_ids[pair];
+    const device ErgoCoopDesc* d = dn_descs + le;
+    device float* row_src = dn_sums + pair * H;
+    auto dec_blk = [&](uint blk) {
+      const uint base = blk * 128u;
+      device float* src = row_src + base;
+      float v[4];
+      for (uint j = 0u; j < 4u; ++j) v[j] = src[lane + 32u * j];
+      ergo_coop_h128(v, lane);
+      for (uint j = 0u; j < 4u; ++j) {
+        const uint n = base + lane + 32u * j;
+        float x = (v[j] * 0.08838834764831845f) * ergo_coop_scale(d->sv, n, d->sv_signs);
+        if (d->has_bias) x += float(d->bias[n]);
+        src[lane + 32u * j] = x;
+        sq = fma(x, x, sq);
+      }
+    };
+    if (has0) dec_blk(b0);
+    if (has1) dec_blk(b1);
+  } else {
+    const ulong row_off = ulong(row) * H;
+    auto dec_sh = [&](uint blk) {
+      const uint base = blk * 128u;
+      float v[4];
+      for (uint j = 0u; j < 4u; ++j) v[j] = shared_in[row_off + base + lane + 32u * j];
+      if ((a.shared_rot_flags & 1u) != 0u) {
+        ergo_coop_h128(v, lane);
+        const uint signs = (a.shared_rot_flags >> 1) & 1u;
+        for (uint j = 0u; j < 4u; ++j) v[j] = float(bfloat((v[j] * 0.08838834764831845f) * ergo_coop_scale(shared_sv, base + lane + 32u * j, signs)));
+      } else {
+        for (uint j = 0u; j < 4u; ++j) v[j] = float(bfloat(v[j]));
+      }
+      device float* dst = shared_out + row_off + base;
+      for (uint j = 0u; j < 4u; ++j) { dst[lane + 32u * j] = v[j]; sq = fma(v[j], v[j], sq); }
+    };
+    if (has0) dec_sh(b0);
+    if (has1) dec_sh(b1);
+  }
+  const float s = simd_sum(sq);
+  if (lane == 0u) part_sq[(ulong(row) * (a.top_k + 1u) + k) * 32u + b0] = s;
+}
+
+// 64-TG parallel EXL3 MoE expert_norm + weighted combine + shared add -> bv_out (grid=(H/128, rows), 32 th/TG, 0-ULP).
+[[kernel, max_total_threads_per_threadgroup(32)]]
+void ergo_exl3_combine_p2(const device float* dn_rot [[buffer(0)]], const device uint* expert_ids [[buffer(1)]],
+                          const device float* expert_w [[buffer(2)]], const device float* exp_norm [[buffer(3)]],
+                          const device float* shared_rot [[buffer(4)]], const device float* shared_scale [[buffer(5)]],
+                          const device float* part_sq [[buffer(6)]], device float* bv_out [[buffer(7)]],
+                          constant ErgoCombResArgs& a [[buffer(8)]], uint2 gid [[threadgroup_position_in_grid]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+  const uint H = a.hidden, blocks = H >> 7, blk = gid.x, row = gid.y;
+  if (blk >= blocks || row >= a.rows) return;
+  const uint base = blk * 128u;
+  const ulong row_off = ulong(row) * H;
+  float bv[4] = {0,0,0,0};
+  for (uint k = 0u; k < a.top_k; ++k) {
+    const ulong p_base = (ulong(row) * (a.top_k + 1u) + k) * 32u;
+    const float inv = rsqrt(simd_sum(part_sq[p_base + lane]) / float(H) + a.eps);
+    const ulong pair = ulong(row) * a.top_k + k;
+    const uint le = expert_ids[pair];
+    const float w = expert_w[pair];
+    const device float* ns = exp_norm + ulong(le) * H + base;
+    const device float* src = dn_rot + pair * H + base;
+    for (uint j = 0u; j < 4u; ++j) {
+      const uint idx = lane + 32u * j;
+      bv[j] = fma(w, float(bfloat(src[idx] * inv * ns[idx])), bv[j]);
+    }
+  }
+  const ulong p_s = (ulong(row) * (a.top_k + 1u) + a.top_k) * 32u;
+  const float inv_s = rsqrt(simd_sum(part_sq[p_s + lane]) / float(H) + a.eps);
+  const device float* ssrc = shared_rot + row_off + base;
+  device float* dst = bv_out + row_off + base;
+  for (uint j = 0u; j < 4u; ++j) {
+    const uint idx = lane + 32u * j;
+    dst[idx] = float(bfloat(float(bfloat(bv[j])) + float(bfloat(ssrc[idx] * inv_s * shared_scale[base + idx]))));
+  }
 }
 
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
@@ -470,7 +590,7 @@ inline void ergo_exl3_coop_impl(const device half* X, const device ErgoCoopDesc*
       const uint n_sub = idx / K_SUBS, k_sub = idx % K_SUBS;
       const device uchar* rp = base_t + ulong((n0 >> 5) + n_sub) * n_stride + ulong(k_tile_base + k_sub) * TILE_B;
       uint a0, a1, a2, a3 = 0u, a4 = 0u, b0, b1, b2, b3 = 0u, b4 = 0u;
-      if constexpr (HALVES <= 7u) {
+      if constexpr (HALVES <= 8u) {
         const device uint* rpu = reinterpret_cast<const device uint*>(rp);
         a0 = rpu[s0]; a1 = rpu[s1]; a2 = rpu[s2]; a3 = (HALVES >= 7u) ? rpu[s3] : 0u;
         b0 = rpu[W32 + s0]; b1 = rpu[W32 + s1]; b2 = rpu[W32 + s2]; b3 = (HALVES >= 7u) ? rpu[W32 + s3] : 0u;
@@ -516,7 +636,7 @@ inline void ergo_exl3_dense_deq_impl(const device uchar* trellis, device half* W
   constexpr uint W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1, TILE_B = 32u * HALVES;
   const uint n_pair = tg.x * 8u + uint(sg);
   if (n_pair * 32u >= a.chunk_n) return;
-  const uint k_tiles = a.k >> 4, steps = k_tiles >> 3, k0_tile = tg.y * steps;
+  const uint k_tiles = a.k >> 4, steps = k_tiles >> 4, k0_tile = tg.y * steps;
   const short2 home = ergo_cp_home(lane);
   const uint hx = uint(home.x), hy = uint(home.y);
   const uint p0 = (4u * hy + ((hx & 4u) >> 1)) * 8u + 2u * (hx >> 3);
@@ -565,31 +685,61 @@ void ergo_exl3_dense_nax_64x128(const device half* A [[buffer(0)]], const device
   op.run(sA, sB, sC);
 }
 
-#define ERGO_COOP_SET(NAME, H, MCG) \
-  [[kernel, max_total_threads_per_threadgroup(256)]] void ergo_exl3_dense_##NAME##_deq(const device uchar* t [[buffer(0)]], device half* W [[buffer(1)]], constant ErgoDeqArgs& a [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { ergo_exl3_dense_deq_impl<(H),(MCG)>(t,W,a,tg,sg,ln); } \
-  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_pf64(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoCoopMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(64, 64)), t1(w + 64*64, dextents<int32_t, 2>(64, 64)); ergo_exl3_coop_impl<(H),(MCG),64u,64u,4u,true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,t0,t1,w,sm); } \
-  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_pf128(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoCoopMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(64, 64)), t1(w + 64*64, dextents<int32_t, 2>(64, 64)); ergo_exl3_coop_impl<(H),(MCG),128u,64u,4u,true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,t0,t1,w,sm); } \
-  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_##NAME##_pf64(const device half* X [[buffer(0)]], const device ErgoCoopDesc* d [[buffer(1)]], const device uint* g [[buffer(2)]], device float* s [[buffer(3)]], constant ErgoCoopMatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; threadgroup uint sm[(H)<=7u?1u:4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(64, 64)), t1(w + 64*64, dextents<int32_t, 2>(64, 64)); ergo_exl3_coop_impl<(H),(MCG),64u,64u,4u,false>(X,d,g,nullptr,s,a,tg,sg,ln,t0,t1,w,sm); }
+// Pure Metal 4 NAX 128x128 8SG 2D-swizzled FP16 GEMM for SLC-dequantized dense EXL3 slices (rows >= 512).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void ergo_exl3_dense_nax_128x128(const device half* A [[buffer(0)]], const device half* W [[buffer(1)]],
+                                 device float* C [[buffer(2)]], constant ErgoDeqArgs& a [[buffer(3)]],
+                                 constant uint& rows [[buffer(4)]], uint2 gid [[threadgroup_position_in_grid]]) {
+  using namespace mpp::tensor_ops;
+  constexpr uint BM = 128u, BN = 128u, GW = 4u;
+  const uint nb = a.chunk_n / BN, mb = (rows + BM - 1u) / BM;
+  const uint lin = gid.y * nb + gid.x;
+  const uint gm = lin / (GW * nb), rem = lin % (GW * nb), mg = min(GW, mb - gm * GW);
+  const int r0 = int((gm * GW + (rem % mg)) * BM), c0 = int((rem / mg) * BN);
+  if (uint(r0) >= rows || uint(c0) >= a.chunk_n) return;
+  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>((device half*)A, dextents<int32_t, 2>(int(a.k), int(rows)));
+  auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>((device half*)W, dextents<int32_t, 2>(int(a.k), int(a.chunk_n)));
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(C, dextents<int32_t, 2>(int(a.total_n), int(rows)));
+  constexpr auto desc = matmul2d_descriptor(BM, BN, dynamic_length_v<int32_t>, false, true, false);
+  matmul2d<desc, execution_simdgroups<8>> op;
+  auto sA = tA.slice(0, r0);
+  auto sB = tB.slice(0, c0);
+  auto sC = tC.slice(int(a.n_off) + c0, r0);
+  op.run(sA, sB, sC);
+}
 
-ERGO_COOP_SET(mul1_4,   4u, false)
-ERGO_COOP_SET(mul1_5,   5u, false)
-ERGO_COOP_SET(mul1_6,   6u, false)
-ERGO_COOP_SET(mul1_7,   7u, false)
-ERGO_COOP_SET(mul1_8,   8u, false)
-ERGO_COOP_SET(mul1_9,   9u, false)
-ERGO_COOP_SET(mul1_10, 10u, false)
-ERGO_COOP_SET(mul1_11, 11u, false)
-ERGO_COOP_SET(mul1_12, 12u, false)
-ERGO_COOP_SET(mul1_13, 13u, false)
-ERGO_COOP_SET(mul1_14, 14u, false)
-ERGO_COOP_SET(mul1_15, 15u, false)
-ERGO_COOP_SET(mul1_16, 16u, false)
-ERGO_COOP_SET(mcg_4,    4u, true)
-ERGO_COOP_SET(mcg_6,    6u, true)
-ERGO_COOP_SET(mcg_8,    8u, true)
-ERGO_COOP_SET(mcg_10,  10u, true)
-ERGO_COOP_SET(mcg_12,  12u, true)
-ERGO_COOP_SET(mcg_14,  14u, true)
-ERGO_COOP_SET(mcg_16,  16u, true)
-#undef ERGO_COOP_SET
+#define ERGO_COOP_SET_L1(NAME, H, MCG) \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void ergo_exl3_dense_##NAME##_deq(const device uchar* t [[buffer(0)]], device half* W [[buffer(1)]], constant ErgoDeqArgs& a [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { ergo_exl3_dense_deq_impl<(H),(MCG)>(t,W,a,tg,sg,ln); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_pf64(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoCoopMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> t0(w, extents<int32_t, 64, 64>()), t1(w + 64*64, extents<int32_t, 64, 64>()); ergo_exl3_coop_impl<(H),(MCG),64u,64u,4u,true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,t0,t1,w,nullptr); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_pf128(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoCoopMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> t0(w, extents<int32_t, 64, 64>()), t1(w + 64*64, extents<int32_t, 64, 64>()); ergo_exl3_coop_impl<(H),(MCG),128u,64u,4u,true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,t0,t1,w,nullptr); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_##NAME##_pf64(const device half* X [[buffer(0)]], const device ErgoCoopDesc* d [[buffer(1)]], const device uint* g [[buffer(2)]], device float* s [[buffer(3)]], constant ErgoCoopMatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> t0(w, extents<int32_t, 64, 64>()), t1(w + 64*64, extents<int32_t, 64, 64>()); ergo_exl3_coop_impl<(H),(MCG),64u,64u,4u,false>(X,d,g,nullptr,s,a,tg,sg,ln,t0,t1,w,nullptr); }
+
+#define ERGO_COOP_SET_SM(NAME, H, MCG) \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void ergo_exl3_dense_##NAME##_deq(const device uchar* t [[buffer(0)]], device half* W [[buffer(1)]], constant ErgoDeqArgs& a [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { ergo_exl3_dense_deq_impl<(H),(MCG)>(t,W,a,tg,sg,ln); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_pf64(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoCoopMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; threadgroup uint sm[4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(64, 64)), t1(w + 64*64, dextents<int32_t, 2>(64, 64)); ergo_exl3_coop_impl<(H),(MCG),64u,64u,4u,true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,t0,t1,w,sm); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_pf128(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoCoopMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; threadgroup uint sm[4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(64, 64)), t1(w + 64*64, dextents<int32_t, 2>(64, 64)); ergo_exl3_coop_impl<(H),(MCG),128u,64u,4u,true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,t0,t1,w,sm); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_##NAME##_pf64(const device half* X [[buffer(0)]], const device ErgoCoopDesc* d [[buffer(1)]], const device uint* g [[buffer(2)]], device float* s [[buffer(3)]], constant ErgoCoopMatArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup half w[2*64*64]; threadgroup uint sm[4u*8u*(H)]; tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> t0(w, dextents<int32_t, 2>(64, 64)), t1(w + 64*64, dextents<int32_t, 2>(64, 64)); ergo_exl3_coop_impl<(H),(MCG),64u,64u,4u,false>(X,d,g,nullptr,s,a,tg,sg,ln,t0,t1,w,sm); }
+
+ERGO_COOP_SET_L1(mul1_4,   4u, false)
+ERGO_COOP_SET_L1(mul1_5,   5u, false)
+ERGO_COOP_SET_L1(mul1_6,   6u, false)
+ERGO_COOP_SET_L1(mul1_7,   7u, false)
+ERGO_COOP_SET_L1(mul1_8,   8u, false)
+ERGO_COOP_SET_SM(mul1_9,   9u, false)
+ERGO_COOP_SET_SM(mul1_10, 10u, false)
+ERGO_COOP_SET_SM(mul1_11, 11u, false)
+ERGO_COOP_SET_SM(mul1_12, 12u, false)
+ERGO_COOP_SET_SM(mul1_13, 13u, false)
+ERGO_COOP_SET_SM(mul1_14, 14u, false)
+ERGO_COOP_SET_SM(mul1_15, 15u, false)
+ERGO_COOP_SET_SM(mul1_16, 16u, false)
+ERGO_COOP_SET_L1(mcg_4,    4u, true)
+ERGO_COOP_SET_L1(mcg_6,    6u, true)
+ERGO_COOP_SET_L1(mcg_8,    8u, true)
+ERGO_COOP_SET_SM(mcg_10,  10u, true)
+ERGO_COOP_SET_SM(mcg_12,  12u, true)
+ERGO_COOP_SET_SM(mcg_14,  14u, true)
+ERGO_COOP_SET_SM(mcg_16,  16u, true)
+#undef ERGO_COOP_SET_L1
+#undef ERGO_COOP_SET_SM
 #endif

@@ -293,20 +293,41 @@ pub const Drafter = struct {
         enc.barrier();
         const qw = d.c.num_heads * d.c.head_dim;
         const kvw = kvh * d.c.head_dim;
-        for (d.w.layers, 0..) |*l, li| {
-            const kv_mat = l.qkv_proj.rowSlice(qw, 2 * kvw);
-            q4Linear(m, enc, d.hctx_bf16, 0, &kv_mat, d.qkv_bf16, 0, keep, false);
+        const layer_qkv_bytes: usize = @as(usize, keep) * 2 * kvw * 2;
+        if (layer_qkv_bytes * d.w.layers.len <= d.qkv_bf16.length()) {
+            for (d.w.layers, 0..) |*l, li| {
+                const kv_mat = l.qkv_proj.rowSlice(qw, 2 * kvw);
+                q4Linear(m, enc, d.hctx_bf16, 0, &kv_mat, d.qkv_bf16, li * layer_qkv_bytes, keep, false);
+            }
             enc.barrier();
-            enc.setPipeline(d.qk_rope);
-            enc.setBuffer(d.qkv_bf16, 0, 0);
-            enc.setBuffer(l.norms_buf, l.q_norm_off, 1);
-            enc.setBuffer(l.norms_buf, l.k_norm_off, 2);
-            enc.setBuffer(d.q_rot_bf16, 0, 3);
-            enc.setBuffer(d.k_rings[li], 0, 4);
-            enc.setBuffer(d.v_rings[li], 0, 5);
-            enc.setValue(QkArgs{ .rows = keep, .num_heads = 0, .num_kv_heads = kvh, .ring_size = d.ring_size, .kv_only = 1, .blk_size = keep, .n_streams = 1, .eps = d.c.rms_norm_eps, .theta = d.c.rope_theta, .slots = .{ slot, 0, 0, 0 }, .pos0 = .{ eff_start, 0, 0, 0 } }, 6);
-            enc.dispatchGroups(.{ .width = kvh, .height = keep }, .{ .width = 32 });
+            for (d.w.layers, 0..) |*l, li| {
+                enc.setPipeline(d.qk_rope);
+                enc.setBuffer(d.qkv_bf16, li * layer_qkv_bytes, 0);
+                enc.setBuffer(l.norms_buf, l.q_norm_off, 1);
+                enc.setBuffer(l.norms_buf, l.k_norm_off, 2);
+                enc.setBuffer(d.q_rot_bf16, 0, 3);
+                enc.setBuffer(d.k_rings[li], 0, 4);
+                enc.setBuffer(d.v_rings[li], 0, 5);
+                enc.setValue(QkArgs{ .rows = keep, .num_heads = 0, .num_kv_heads = kvh, .ring_size = d.ring_size, .kv_only = 1, .blk_size = keep, .n_streams = 1, .eps = d.c.rms_norm_eps, .theta = d.c.rope_theta, .slots = .{ slot, 0, 0, 0 }, .pos0 = .{ eff_start, 0, 0, 0 } }, 6);
+                enc.dispatchGroups(.{ .width = kvh, .height = keep }, .{ .width = 32 });
+            }
             enc.barrier();
+        } else {
+            for (d.w.layers, 0..) |*l, li| {
+                const kv_mat = l.qkv_proj.rowSlice(qw, 2 * kvw);
+                q4Linear(m, enc, d.hctx_bf16, 0, &kv_mat, d.qkv_bf16, 0, keep, false);
+                enc.barrier();
+                enc.setPipeline(d.qk_rope);
+                enc.setBuffer(d.qkv_bf16, 0, 0);
+                enc.setBuffer(l.norms_buf, l.q_norm_off, 1);
+                enc.setBuffer(l.norms_buf, l.k_norm_off, 2);
+                enc.setBuffer(d.q_rot_bf16, 0, 3);
+                enc.setBuffer(d.k_rings[li], 0, 4);
+                enc.setBuffer(d.v_rings[li], 0, 5);
+                enc.setValue(QkArgs{ .rows = keep, .num_heads = 0, .num_kv_heads = kvh, .ring_size = d.ring_size, .kv_only = 1, .blk_size = keep, .n_streams = 1, .eps = d.c.rms_norm_eps, .theta = d.c.rope_theta, .slots = .{ slot, 0, 0, 0 }, .pos0 = .{ eff_start, 0, 0, 0 } }, 6);
+                enc.dispatchGroups(.{ .width = kvh, .height = keep }, .{ .width = 32 });
+                enc.barrier();
+            }
         }
         enc.end();
         cb.commit();

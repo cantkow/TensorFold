@@ -61,6 +61,7 @@ pub const KvCompactArgs = extern struct {
 pub const Kernels = struct {
     embed_norm: mtl.Pipeline,
     qk_norm_rope: mtl.Pipeline,
+    qk_norm_rope_exl3: mtl.Pipeline,
     flash_attn: mtl.Pipeline,
     flash_attn_wo_rot: ?mtl.Pipeline,
     flash_attn_split: ?mtl.Pipeline,
@@ -129,6 +130,8 @@ pub const Kernels = struct {
         errdefer embed_norm.deinit();
         const qk_norm_rope = try mtl.Pipeline.init(device, core_lib, "ergo_qk_norm_rope", false);
         errdefer qk_norm_rope.deinit();
+        const qk_norm_rope_exl3 = try mtl.Pipeline.init(device, core_lib, "ergo_qk_norm_rope_exl3", false);
+        errdefer qk_norm_rope_exl3.deinit();
         const flash_attn = try mtl.Pipeline.init(device, core_lib, "ergo_flash_attn", false);
         errdefer flash_attn.deinit();
         const flash_attn_wo_rot = if (prefill_lib) |lib| mtl.Pipeline.init(device, lib, "ergo_flash_attn_wo_rot", false) catch null else null;
@@ -228,6 +231,7 @@ pub const Kernels = struct {
         return .{
             .embed_norm = embed_norm,
             .qk_norm_rope = qk_norm_rope,
+            .qk_norm_rope_exl3 = qk_norm_rope_exl3,
             .flash_attn = flash_attn,
             .flash_attn_wo_rot = flash_attn_wo_rot,
             .flash_attn_split = flash_attn_split,
@@ -282,14 +286,13 @@ pub const Kernels = struct {
 
     pub fn deinit(k: *Kernels) void {
         for ([_]mtl.Pipeline{
-            k.embed_norm,             k.qk_norm_rope,               k.flash_attn,        k.bf16_linear,
-            k.bf16_gemm,              k.residual_single,            k.residual_pair,     k.residual_pair_i8,
-            k.pack_i16,               k.pack_i8,                    k.f32_to_bf16,       k.argmax_single,
-            k.pair_argmax,            k.pair_pick,                  k.router,            k.relu2,
-            k.mxfp4_routed,           k.combine,                    k.exl3_combine,      k.exl3_group,
-            k.exl3_up_relu2_down_rot, k.exl3_dense_up_relu2_dn_rot, k.exl3_mul1_grouped, k.q8_linear_2c,
-            k.q8_linear_hi,           k.q8_gemm,                    k.q4_linear_2c,      k.q4_linear_hi,
-            k.q4_gemm,                k.gpu_hold,                   k.kv_compact,
+            k.embed_norm,   k.qk_norm_rope,           k.qk_norm_rope_exl3,          k.flash_attn,        k.bf16_linear,
+            k.bf16_gemm,    k.residual_single,        k.residual_pair,              k.residual_pair_i8,  k.pack_i16,
+            k.pack_i8,      k.f32_to_bf16,            k.argmax_single,              k.pair_argmax,       k.pair_pick,
+            k.router,       k.relu2,                  k.mxfp4_routed,               k.combine,           k.exl3_combine,
+            k.exl3_group,   k.exl3_up_relu2_down_rot, k.exl3_dense_up_relu2_dn_rot, k.exl3_mul1_grouped, k.q8_linear_2c,
+            k.q8_linear_hi, k.q8_gemm,                k.q4_linear_2c,               k.q4_linear_hi,      k.q4_gemm,
+            k.gpu_hold,     k.kv_compact,
         }) |p| p.deinit();
         for ([_]?mtl.Pipeline{
             k.flash_attn_wo_rot,     k.flash_attn_split,  k.flash_attn_reduce, k.flash_attn_reduce_wo_rot,
@@ -371,7 +374,7 @@ pub const Kernels = struct {
         e.setBuffer(wbuf, b_off, 3);
         e.setBuffer(y, y_off, 4);
         e.setValue(args, 5);
-        // Keep target rows 1..12 on 0-ULP 2c/hi for EXACT_MAX parity; drafter (5..16) and batched 13..16 use NAX.
+        // Keep target rows 1..12 on coalesced 0-ULP 2c/hi for EXACT_MAX parity; drafter (5..16) and batched 13..16 use NAX.
         const sm4_min: u32 = if (is_drafter and is_q4) 5 else 13;
         const k_align: u32 = if (is_q4) 256 else 512;
         if (!force_gemm and rows >= sm4_min and rows <= 16 and in_k >= k_align and (in_k & (k_align - 1)) == 0) {

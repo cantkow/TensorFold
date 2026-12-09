@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const pr = @import("../../core/pair.zig");
 const cfg = @import("config.zig");
+const exl3_coop = @import("exl3_coop.zig");
 const exl3_dense = @import("exl3_dense.zig");
 const exl3_pair = @import("exl3_pair.zig");
 const gpu = @import("gpu.zig");
@@ -35,6 +36,7 @@ pub fn encode(
     defer enc_ptr.* = enc;
     var wo_sums_off: ?usize = null;
     const attn_bytes = encodeAttnEx(enc, K, c, l, kv, s, pair, world, rank, row_off, rows, is_prefill, wqkv_pre_rot, if (pair == null) &wo_sums_off else null);
+    var sh_pre_rot = false;
     if (pair) |p| {
         enc.end();
         const ex = p.asyncExchange(queue, cb_ptr, attn_bytes);
@@ -43,16 +45,24 @@ pub fn encode(
     } else if (wo_sums_off) |so| {
         const sv = l.wo.exl3.matrix.svh;
         const bf: u32 = 1 | (@as(u32, @intFromBool(l.wo.exl3.matrix.svh_format == .packed_signs)) << 1);
-        K.exl3_coop.encodeResidualExl3Single(enc, s.dense_exl3_scratch, so, s.shared_f32, 0, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_scale_off, l.norms_buf, l.ffn_norm_off, s.res_f32, @as(usize, row_off) * c.hidden_size * 4, s.normed_bf16, @as(usize, row_off) * c.hidden_size * 2, sv.buffer, sv.offset, sv.buffer, sv.offset, sv.buffer, sv.offset, s.dense_exl3_scratch, .{
+        const can_sh_rot = l.is_moe and rows <= 16 and l.routed == .exl3 and l.ffn_up == .exl3 and l.ffn_down == .exl3 and
+            c.sharedCols(world, rank).len() <= c.hidden_size and
+            K.exl3_dense_fast.select(l.ffn_up.exl3.fast_kind, rows) != null and
+            K.exl3_dense_fast.select(l.ffn_down.exl3.fast_kind, rows) != null;
+        const nx_su_buf = if (can_sh_rot) l.ffn_up.exl3.matrix.suh.buffer else sv.buffer;
+        const nx_su_off: usize = if (can_sh_rot) l.ffn_up.exl3.matrix.suh.offset else sv.offset;
+        const nx_rot: u32 = if (can_sh_rot) (1 | (@as(u32, @intFromBool(l.ffn_up.exl3.matrix.suh_format == .packed_signs)) << 1) | 4) else 0;
+        K.exl3_coop.encodeResidualExl3Single(enc, s.dense_exl3_scratch, so, s.shared_f32, 0, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_norm_off, l.norms_buf, l.post_attn_scale_off, l.norms_buf, l.ffn_norm_off, s.res_f32, @as(usize, row_off) * c.hidden_size * 4, s.normed_bf16, @as(usize, row_off) * c.hidden_size * 2, sv.buffer, sv.offset, sv.buffer, sv.offset, nx_su_buf, nx_su_off, s.dense_exl3_scratch, .{
             .rows = rows,
             .hidden = c.hidden_size,
             .has_shared = 0,
             .has_next_norm = 1,
             .branch_rot_flags = bf,
             .shared_rot_flags = 0,
-            .next_rot_flags = 0,
+            .next_rot_flags = nx_rot,
             .eps = c.rms_norm_eps,
         });
+        sh_pre_rot = can_sh_rot;
     } else {
         encodeAttnRes(enc, K, c, l, null, s, row_off, rows, is_prefill);
     }
@@ -60,7 +70,7 @@ pub fn encode(
 
     var sh_sums_off: ?usize = null;
     var fused_moe: ?exl3_pair.Result = null;
-    const ffn_bytes = try encodeFfnEx(enc, K, c, l, s, pair, world, rank, row_off, rows, is_prefill, if (pair == null) &sh_sums_off else null, if (pair == null) &fused_moe else null);
+    const ffn_bytes = try encodeFfnEx(enc, K, c, l, s, pair, world, rank, row_off, rows, is_prefill, sh_pre_rot, if (pair == null) &sh_sums_off else null, if (pair == null) &fused_moe else null);
     var pre_rot_next = false;
     if (pair) |p| {
         enc.end();
@@ -76,47 +86,119 @@ pub fn encode(
         const sh_sv_off: usize = if (fm.sh_dn_sums_off != null) l.ffn_down.exl3.matrix.svh.offset else 0;
         const nx_su_buf = if (nxt_rot != 0) next_wqkv.?.matrix.suh.buffer else s.shared_f32;
         const nx_su_off: usize = if (nxt_rot != 0) next_wqkv.?.matrix.suh.offset else 0;
-        K.exl3_coop.encodeCombineResSingle(
-            enc,
-            s.exl3_scratch,
-            fm.dn_sums_off,
-            dn_exp.descriptors.buffer,
-            dn_exp.descriptors.offset,
-            s.router_ids,
-            s.router_w,
-            l.norms_buf,
-            l.expert_norm_off,
-            s.moe_group,
-            if (fm.sh_dn_sums_off != null) s.dense_exl3_scratch else s.shared_f32,
-            fm.sh_dn_sums_off orelse 0,
-            l.norms_buf,
-            l.shared_norm_off,
-            l.norms_buf,
-            l.post_ffn_norm_off,
-            l.norms_buf,
-            l.post_ffn_scale_off,
-            next_norm_buf,
-            next_norm_off,
-            s.res_f32,
-            @as(usize, row_off) * c.hidden_size * 4,
-            s.normed_bf16,
-            @as(usize, row_off) * c.hidden_size * 2,
-            sh_sv_buf,
-            sh_sv_off,
-            nx_su_buf,
-            nx_su_off,
-            s.dense_exl3_scratch,
-            .{
-                .rows = rows,
-                .hidden = c.hidden_size,
-                .top_k = c.num_experts_per_tok,
-                .use_inv_perm = @intFromBool(fm.sorted),
-                .has_next_norm = @intFromBool(has_next_norm),
-                .shared_rot_flags = sh_rot,
-                .next_rot_flags = nxt_rot,
-                .eps = c.rms_norm_eps,
-            },
-        );
+        const comb_args: exl3_coop.CombResArgs = .{
+            .rows = rows,
+            .hidden = c.hidden_size,
+            .top_k = c.num_experts_per_tok,
+            .use_inv_perm = @intFromBool(fm.sorted),
+            .has_next_norm = @intFromBool(has_next_norm),
+            .shared_rot_flags = sh_rot,
+            .next_rot_flags = nxt_rot,
+            .eps = c.rms_norm_eps,
+        };
+        if (rows <= 16 and !fm.sorted and c.num_experts_per_tok <= 8 and (c.hidden_size >> 7) <= 64) {
+            K.exl3_coop.encodeCombineP1(
+                enc,
+                s.exl3_scratch,
+                fm.dn_sums_off,
+                dn_exp.descriptors.buffer,
+                dn_exp.descriptors.offset,
+                s.router_ids,
+                if (fm.sh_dn_sums_off != null) s.dense_exl3_scratch else s.shared_f32,
+                fm.sh_dn_sums_off orelse 0,
+                sh_sv_buf,
+                sh_sv_off,
+                s.shared_f32,
+                s.qkv_bf16,
+                comb_args,
+            );
+            enc.barrier();
+            K.exl3_coop.encodeCombineP2(
+                enc,
+                s.exl3_scratch,
+                fm.dn_sums_off,
+                s.router_ids,
+                s.router_w,
+                l.norms_buf,
+                l.expert_norm_off,
+                s.shared_f32,
+                l.norms_buf,
+                l.shared_norm_off,
+                s.qkv_bf16,
+                s.delta_f32,
+                comb_args,
+            );
+            enc.barrier();
+            K.exl3_coop.encodeResidualExl3Single(
+                enc,
+                s.delta_f32,
+                0,
+                s.shared_f32,
+                0,
+                l.norms_buf,
+                l.shared_norm_off,
+                l.norms_buf,
+                l.post_ffn_norm_off,
+                l.norms_buf,
+                l.post_ffn_scale_off,
+                next_norm_buf,
+                next_norm_off,
+                s.res_f32,
+                @as(usize, row_off) * c.hidden_size * 4,
+                s.normed_bf16,
+                @as(usize, row_off) * c.hidden_size * 2,
+                sh_sv_buf,
+                sh_sv_off,
+                sh_sv_buf,
+                sh_sv_off,
+                nx_su_buf,
+                nx_su_off,
+                s.dense_exl3_scratch,
+                .{
+                    .rows = rows,
+                    .hidden = c.hidden_size,
+                    .has_shared = 0,
+                    .has_next_norm = @intFromBool(has_next_norm),
+                    .branch_rot_flags = 0,
+                    .shared_rot_flags = 0,
+                    .next_rot_flags = nxt_rot,
+                    .eps = c.rms_norm_eps,
+                },
+            );
+        } else {
+            K.exl3_coop.encodeCombineResSingle(
+                enc,
+                s.exl3_scratch,
+                fm.dn_sums_off,
+                dn_exp.descriptors.buffer,
+                dn_exp.descriptors.offset,
+                s.router_ids,
+                s.router_w,
+                l.norms_buf,
+                l.expert_norm_off,
+                s.moe_group,
+                if (fm.sh_dn_sums_off != null) s.dense_exl3_scratch else s.shared_f32,
+                fm.sh_dn_sums_off orelse 0,
+                l.norms_buf,
+                l.shared_norm_off,
+                l.norms_buf,
+                l.post_ffn_norm_off,
+                l.norms_buf,
+                l.post_ffn_scale_off,
+                next_norm_buf,
+                next_norm_off,
+                s.res_f32,
+                @as(usize, row_off) * c.hidden_size * 4,
+                s.normed_bf16,
+                @as(usize, row_off) * c.hidden_size * 2,
+                sh_sv_buf,
+                sh_sv_off,
+                nx_su_buf,
+                nx_su_off,
+                s.dense_exl3_scratch,
+                comb_args,
+            );
+        }
         pre_rot_next = (nxt_rot != 0);
     } else if (sh_sums_off != null or (has_next_norm and next_wqkv != null)) {
         const sh_off = if (l.is_moe) l.shared_norm_off else l.post_ffn_norm_off;
@@ -177,7 +259,11 @@ fn encodeAttnEx(
     const cs_off: usize = @as(usize, row_off) * (hd / 2) * 8;
     const ti_off: usize = @as(usize, row_off) * 16;
 
-    if (wqkv_pre_rot and l.wqkv == .exl3 and exl3_dense.encodeFast(&K.exl3_pipes, &K.exl3_dense_fast, &K.exl3_coop, enc, l.wqkv.exl3, s.normed_bf16, norm_off, s.qkv_bf16, 0, s.dense_exl3_scratch, s.dense_w_fp16, rows, H, qkv_stride, false, true, false) != null) {} else {
+    var wqkv_sums_off: ?usize = null;
+    if (l.wqkv == .exl3 and l.wqkv.exl3.matrix.bias == null) {
+        wqkv_sums_off = exl3_dense.encodeFast(&K.exl3_pipes, &K.exl3_dense_fast, &K.exl3_coop, enc, l.wqkv.exl3, s.normed_bf16, norm_off, s.qkv_bf16, 0, s.dense_exl3_scratch, s.dense_w_fp16, rows, H, qkv_stride, false, wqkv_pre_rot, true);
+    }
+    if (wqkv_sums_off == null) {
         K.denseLinearMode(enc, s.normed_bf16, norm_off, l.wqkv, s.qkv_bf16, 0, s.dense_exl3_scratch, s.dense_w_fp16, rows, H, qkv_stride, false, is_prefill);
     }
     enc.barrier();
@@ -189,7 +275,39 @@ fn encodeAttnEx(
     const ring_sz: u32 = if (l.is_local) kv.ring_size else 0;
     const use_global_i8 = !l.is_local and kv.global_i8;
 
-    if (use_global_i8) {
+    if (wqkv_sums_off) |so| {
+        const sv = l.wqkv.exl3.matrix.svh;
+        const sv_signs: u32 = @intFromBool(l.wqkv.exl3.matrix.svh_format == .packed_signs);
+        if (use_global_i8) {
+            K.kv_i8_pipes.encodeQkNormExl3(enc, s.dense_exl3_scratch, so, sv.buffer, sv.offset, l.norms_buf, l.q_norm_off, l.k_norm_off, s.positions, s.slots, u32_off, s.q_bf16, kv, l.global_idx, .{
+                .rows = rows,
+                .num_heads = qh,
+                .num_kv_heads = kvh,
+                .head_dim = hd,
+                .qkv_stride = qkv_stride,
+                .use_rope = 0,
+                .ring_size = 0,
+                .kv_slot_stride = kv_slot_stride,
+                .eps = c.rms_norm_eps,
+                .qk_scale = qk_scale,
+                .sv_signs = sv_signs,
+            });
+        } else {
+            exl3_coop.Pipelines.encodeQkNormRopeExl3(K.qk_norm_rope_exl3, enc, s.dense_exl3_scratch, so, sv.buffer, sv.offset, l.norms_buf, l.q_norm_off, l.k_norm_off, s.cos_sin, cs_off, s.positions, s.slots, u32_off, s.q_bf16, k_buf, v_buf, kv_off, .{
+                .rows = rows,
+                .num_heads = qh,
+                .num_kv_heads = kvh,
+                .head_dim = hd,
+                .qkv_stride = qkv_stride,
+                .use_rope = @intFromBool(l.is_local),
+                .ring_size = ring_sz,
+                .kv_slot_stride = kv_slot_stride,
+                .eps = c.rms_norm_eps,
+                .qk_scale = qk_scale,
+                .sv_signs = sv_signs,
+            });
+        }
+    } else if (use_global_i8) {
         K.kv_i8_pipes.encodeQkNorm(enc, s.qkv_bf16, l.norms_buf, l.q_norm_off, l.k_norm_off, s.positions, s.slots, u32_off, s.q_bf16, kv, l.global_idx, .{
             .rows = rows,
             .num_heads = qh,
@@ -317,7 +435,7 @@ fn encodeAttnEx(
         enc.setBuffer(s.attn_out_bf16, 0, 5);
         enc.setValue(attn_args, 6);
         if (!use_prefill_attn) enc.setBuffer(s.tree_info, ti_off, 7);
-        enc.dispatchGroups(if (use_prefill_attn) .{ .width = (rows + 31) / 32, .height = qh } else .{ .width = qh, .height = rows }, .{ .width = 128 });
+        enc.dispatchGroups(if (use_prefill_attn) .{ .width = (rows + 63) / 64, .height = qh } else .{ .width = qh, .height = rows }, .{ .width = if (use_prefill_attn) @as(usize, 256) else 128 });
     }
     enc.barrier();
 
@@ -354,7 +472,7 @@ pub fn encodeAttnRes(enc: mtl.ComputeEncoder, K: *const kn.Kernels, c: *const cf
 
 /// Encode FFN (L0 dense ReLU^2 or L1..L63 MoE + shared -> RDMA pack) for `[row_off .. row_off+rows)`.
 pub fn encodeFfn(enc: mtl.ComputeEncoder, K: *const kn.Kernels, c: *const cfg.Config, l: *const wt.LayerWeights, s: *const gpu.Scratch, pair: ?*pr.Pair, world: u32, rank: u32, row_off: u32, rows: u32, is_prefill: bool) !usize {
-    return encodeFfnEx(enc, K, c, l, s, pair, world, rank, row_off, rows, is_prefill, null, null);
+    return encodeFfnEx(enc, K, c, l, s, pair, world, rank, row_off, rows, is_prefill, false, null, null);
 }
 
 fn encodeFfnEx(
@@ -369,6 +487,7 @@ fn encodeFfnEx(
     row_off: u32,
     rows: u32,
     is_prefill: bool,
+    sh_pre_rot: bool,
     sh_sums_out: ?*?usize,
     fused_moe_out: ?*?exl3_pair.Result,
 ) !usize {
@@ -399,9 +518,12 @@ fn encodeFfnEx(
     const sh_w = c.sharedCols(world, rank).len();
     const sh_cnt: u32 = rows * sh_w;
     const inter: u32 = c.moe_intermediate_size;
-    K.bf16LinearMode(enc, s.normed_bf16, norm_off, l.norms_buf, l.gate_t_off, s.router_logits, 0, rows, H, c.num_experts, true, is_prefill);
-    enc.barrier();
     const fused_rg = (l.routed == .exl3 and rows <= 16);
+    const sh_overlap = fused_rg and sh_pre_rot;
+    const sh_up_sums_off = exl3_dense.sumsOffset(rows, H);
+    K.bf16LinearMode(enc, s.normed_bf16, norm_off, l.norms_buf, l.gate_t_off, s.router_logits, 0, rows, H, c.num_experts, true, is_prefill);
+    if (sh_overlap) _ = exl3_dense.encodeMatmulFast(&K.exl3_dense_fast, enc, l.ffn_up.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, H, sh_w);
+    enc.barrier();
     if (fused_rg) {
         K.exl3_coop.encodeRouterGroup(enc, s.router_logits, l.norms_buf, l.router_bias_off, s.router_ids, s.router_w, s.router_local_ids, s.moe_group, .{
             .rows = rows,
@@ -414,6 +536,7 @@ fn encodeFfnEx(
             .up_n = inter,
             .dn_n = H,
         });
+        if (sh_overlap) exl3_dense.encodeFusedUpRelu2DnRot(K.exl3_dense_up_relu2_dn_rot, enc, l.ffn_up.exl3, l.ffn_down.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, sh_w);
     } else {
         enc.setPipeline(K.router);
         enc.setBuffer(s.router_logits, 0, 0);
@@ -432,7 +555,7 @@ fn encodeFfnEx(
     switch (l.routed) {
         .exl3 => |*xm| {
             xm.useResources(enc);
-            const res = try exl3_pair.encode(K, enc, l, xm, c, s, norm_off, rows, sh_w, sh_cnt, is_prefill, fused_rg);
+            const res = try exl3_pair.encode(K, enc, l, xm, c, s, norm_off, rows, sh_w, sh_cnt, is_prefill, fused_rg, sh_overlap);
             if (pair == null and fused_moe_out != null and (res.sh_dn_sums_off == null or l.ffn_down.exl3.matrix.bias == null)) {
                 fused_moe_out.?.* = res;
                 return @as(usize, rows) * row_bytes * 2;

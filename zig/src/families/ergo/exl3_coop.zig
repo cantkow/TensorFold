@@ -46,6 +46,21 @@ pub const CombResArgs = extern struct {
     eps: f32,
 };
 
+pub const QkExl3Args = extern struct {
+    rows: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    qkv_stride: u32,
+    use_rope: u32,
+    ring_size: u32,
+    kv_slot_stride: u32,
+    eps: f32,
+    qk_scale: f32,
+    sv_signs: u32,
+    pad0: u32 = 0,
+};
+
 pub const CoopRoutedSet = struct {
     pf64: ?mtl.Pipeline = null,
 
@@ -80,7 +95,10 @@ pub const Pipelines = struct {
     router_group: mtl.Pipeline,
     residual_exl3_single: mtl.Pipeline,
     combine_res_single: mtl.Pipeline,
+    combine_p1: mtl.Pipeline,
+    combine_p2: mtl.Pipeline,
     dense_nax_64x128: ?mtl.Pipeline = null,
+    dense_nax_128x128: ?mtl.Pipeline = null,
     routed: [fast_names.len]CoopRoutedSet = @splat(.{}),
     dense: [fast_names.len]CoopDenseSet = @splat(.{}),
 
@@ -97,7 +115,12 @@ pub const Pipelines = struct {
         errdefer residual_exl3_single.deinit();
         const combine_res_single = try mtl.Pipeline.init(device, lib, "ergo_exl3_combine_res_single", false);
         errdefer combine_res_single.deinit();
+        const combine_p1 = try mtl.Pipeline.init(device, lib, "ergo_exl3_combine_p1", false);
+        errdefer combine_p1.deinit();
+        const combine_p2 = try mtl.Pipeline.init(device, lib, "ergo_exl3_combine_p2", false);
+        errdefer combine_p2.deinit();
         const dense_nax_64x128 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_nax_64x128", false) catch null;
+        const dense_nax_128x128 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_nax_128x128", false) catch null;
         return .{
             .lib = lib,
             .rotate_in_sorted = rotate_in_sorted,
@@ -105,7 +128,10 @@ pub const Pipelines = struct {
             .router_group = router_group,
             .residual_exl3_single = residual_exl3_single,
             .combine_res_single = combine_res_single,
+            .combine_p1 = combine_p1,
+            .combine_p2 = combine_p2,
             .dense_nax_64x128 = dense_nax_64x128,
+            .dense_nax_128x128 = dense_nax_128x128,
         };
     }
 
@@ -134,17 +160,56 @@ pub const Pipelines = struct {
         p.router_group.deinit();
         p.residual_exl3_single.deinit();
         p.combine_res_single.deinit();
+        p.combine_p1.deinit();
+        p.combine_p2.deinit();
         if (p.dense_nax_64x128) |pipe| pipe.deinit();
+        if (p.dense_nax_128x128) |pipe| pipe.deinit();
         for (&p.routed) |*s| s.deinit();
         for (&p.dense) |*s| s.deinit();
         if (p.lib) |lib| lib.deinit();
     }
 
     pub fn selectRoutedPrefill(p: *const Pipelines, kind: Exl3FastKind, rows: u32, k: u32, n: u32) ?RoutedSelection {
-        if (kind == .none or rows <= 800 or (k % 128) != 0 or (n % 64) != 0) return null;
+        if (kind == .none or rows <= 512 or (k % 128) != 0 or (n % 64) != 0) return null;
         const set = p.routed[@backingInt(kind) - 1];
         if (set.pf64) |pipe| return .{ .pipe = pipe, .tg = 128, .bm = 64, .bn = 64 };
         return null;
+    }
+
+    pub fn encodeQkNormRopeExl3(
+        pipe: mtl.Pipeline,
+        enc: mtl.ComputeEncoder,
+        wqkv_sums: mtl.Buffer,
+        wqkv_sums_off: usize,
+        svh: mtl.Buffer,
+        svh_off: usize,
+        norms_buf: mtl.Buffer,
+        q_norm_off: usize,
+        k_norm_off: usize,
+        cos_sin: mtl.Buffer,
+        cs_off: usize,
+        positions: mtl.Buffer,
+        slots: mtl.Buffer,
+        u32_off: usize,
+        q_out: mtl.Buffer,
+        k_buf: mtl.Buffer,
+        v_buf: mtl.Buffer,
+        kv_off: usize,
+        args: QkExl3Args,
+    ) void {
+        enc.setPipeline(pipe);
+        enc.setBuffer(wqkv_sums, wqkv_sums_off, 0);
+        enc.setBuffer(svh, svh_off, 1);
+        enc.setBuffer(norms_buf, q_norm_off, 2);
+        enc.setBuffer(norms_buf, k_norm_off, 3);
+        enc.setBuffer(cos_sin, cs_off, 4);
+        enc.setBuffer(positions, u32_off, 5);
+        enc.setBuffer(slots, u32_off, 6);
+        enc.setBuffer(q_out, 0, 7);
+        enc.setBuffer(k_buf, kv_off, 8);
+        enc.setBuffer(v_buf, kv_off, 9);
+        enc.setValue(args, 10);
+        enc.dispatchGroups(.{ .width = args.num_heads + args.num_kv_heads, .height = args.rows }, .{ .width = 32 });
     }
 
     pub fn canDenseSingleSlc(p: *const Pipelines, m: exl3_dense.Exl3Dense, rows: u32, in_k: u32, out_n: u32) bool {
@@ -159,17 +224,22 @@ pub const Pipelines = struct {
         enc.setBuffer(m.matrix.trellis.buffer, m.matrix.trellis.offset, 0);
         enc.setBuffer(w_fp16, 0, 1);
         enc.setValue(DeqArgs{ .k = in_k, .chunk_n = chunk_n, .n_off = n_off, .total_n = total_n }, 2);
-        enc.dispatchGroups(.{ .width = (chunk_n + 255) / 256, .height = 8 }, .{ .width = 256 });
+        enc.dispatchGroups(.{ .width = (chunk_n + 255) / 256, .height = 16 }, .{ .width = 256 });
     }
 
     pub fn encodeDenseNax(p: *const Pipelines, enc: mtl.ComputeEncoder, scratch: mtl.Buffer, sums_off: usize, w_fp16: mtl.Buffer, rows: u32, in_k: u32, chunk_n: u32, n_off: u32, total_n: u32) void {
-        enc.setPipeline(p.dense_nax_64x128.?);
+        const use128 = rows >= 512 and p.dense_nax_128x128 != null;
+        enc.setPipeline(if (use128) p.dense_nax_128x128.? else p.dense_nax_64x128.?);
         enc.setBuffer(scratch, 0, 0);
         enc.setBuffer(w_fp16, 0, 1);
         enc.setBuffer(scratch, sums_off, 2);
         enc.setValue(DeqArgs{ .k = in_k, .chunk_n = chunk_n, .n_off = n_off, .total_n = total_n }, 3);
         enc.setValue(rows, 4);
-        enc.dispatchGroups(.{ .width = chunk_n / 128, .height = (rows + 63) / 64 }, .{ .width = 128 });
+        if (use128) {
+            enc.dispatchGroups(.{ .width = chunk_n / 128, .height = (rows + 127) / 128 }, .{ .width = 256 });
+        } else {
+            enc.dispatchGroups(.{ .width = chunk_n / 128, .height = (rows + 63) / 64 }, .{ .width = 128 });
+        }
     }
 
     pub fn encodeDensePrefill(
@@ -233,7 +303,7 @@ pub const Pipelines = struct {
         enc.setBuffer(gbuf, 0, 3);
         enc.setBuffer(dst, 0, 4);
         enc.setValue(CoopRotArgs{ .pairs = pairs, .local_count = local_count, .dim = hidden, .top_k = top_k }, 5);
-        enc.dispatchGroups(.{ .width = hidden / 128, .height = pairs }, .{ .width = 32 });
+        enc.dispatchGroups(.{ .width = hidden / 128, .height = (pairs + 3) / 4 }, .{ .width = 128 });
     }
 
     pub fn encodeUpRelu2DownRotSorted(
@@ -259,7 +329,7 @@ pub const Pipelines = struct {
         enc.setBuffer(gbuf, 0, 4);
         enc.setBuffer(dn_rot, 0, 5);
         enc.setValue(CoopRotArgs{ .pairs = pairs, .local_count = local_count, .dim = inter, .top_k = top_k }, 6);
-        enc.dispatchGroups(.{ .width = inter / 128, .height = pairs }, .{ .width = 32 });
+        enc.dispatchGroups(.{ .width = inter / 128, .height = (pairs + 3) / 4 }, .{ .width = 128 });
     }
 
     pub fn encodeRouterGroup(
@@ -382,5 +452,62 @@ pub const Pipelines = struct {
         enc.setBuffer(next_rot_out, 0, 15);
         enc.setValue(args, 16);
         enc.dispatchGroups(.{ .width = 1, .height = args.rows }, .{ .width = 1024 });
+    }
+
+    pub fn encodeCombineP1(
+        p: *const Pipelines,
+        enc: mtl.ComputeEncoder,
+        dn_sums: mtl.Buffer,
+        dn_sums_off: usize,
+        dn_descs: mtl.Buffer,
+        dn_descs_off: usize,
+        expert_ids: mtl.Buffer,
+        shared_in: mtl.Buffer,
+        shared_off: usize,
+        shared_sv: mtl.Buffer,
+        shared_sv_off: usize,
+        shared_out: mtl.Buffer,
+        part_sq: mtl.Buffer,
+        args: CombResArgs,
+    ) void {
+        enc.setPipeline(p.combine_p1);
+        enc.setBuffer(dn_sums, dn_sums_off, 0);
+        enc.setBuffer(dn_descs, dn_descs_off, 1);
+        enc.setBuffer(expert_ids, 0, 2);
+        enc.setBuffer(shared_in, shared_off, 3);
+        enc.setBuffer(shared_sv, shared_sv_off, 4);
+        enc.setBuffer(shared_out, 0, 5);
+        enc.setBuffer(part_sq, 0, 6);
+        enc.setValue(args, 7);
+        enc.dispatchGroups(.{ .width = 32, .height = args.rows }, .{ .width = @as(usize, args.top_k + 1) * 32 });
+    }
+
+    pub fn encodeCombineP2(
+        p: *const Pipelines,
+        enc: mtl.ComputeEncoder,
+        dn_rot: mtl.Buffer,
+        dn_rot_off: usize,
+        expert_ids: mtl.Buffer,
+        expert_w: mtl.Buffer,
+        exp_norm: mtl.Buffer,
+        exp_norm_off: usize,
+        shared_rot: mtl.Buffer,
+        shared_scale: mtl.Buffer,
+        shared_scale_off: usize,
+        part_sq: mtl.Buffer,
+        bv_out: mtl.Buffer,
+        args: CombResArgs,
+    ) void {
+        enc.setPipeline(p.combine_p2);
+        enc.setBuffer(dn_rot, dn_rot_off, 0);
+        enc.setBuffer(expert_ids, 0, 1);
+        enc.setBuffer(expert_w, 0, 2);
+        enc.setBuffer(exp_norm, exp_norm_off, 3);
+        enc.setBuffer(shared_rot, 0, 4);
+        enc.setBuffer(shared_scale, shared_scale_off, 5);
+        enc.setBuffer(part_sq, 0, 6);
+        enc.setBuffer(bv_out, 0, 7);
+        enc.setValue(args, 8);
+        enc.dispatchGroups(.{ .width = args.hidden >> 7, .height = args.rows }, .{ .width = 32 });
     }
 };

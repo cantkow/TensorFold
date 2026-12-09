@@ -315,8 +315,72 @@ void ergo_q4_small_m4(const device bfloat* x [[buffer(0)]], const device uchar* 
                       device uchar* y [[buffer(4)]], constant ErgoQ4Args& a [[buffer(5)]],
                       uint2 gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                       ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup float part[4u * 8u * 32u];
-  ergo_affine_small_m4<4u, false>(x, w, sc, bi, y, a, gid, sg, lane, part);
+  constexpr uint SK = 4u;
+  const uint w0 = 32u * gid.x, K = a.k, N = a.n, M = a.rows, gpr = K >> 6;
+  if (w0 >= N || M == 0u) return;
+  const uint steps = K / (16u * SK), k_sg = uint(sg) * steps;
+  const uint hx = uint((lane & 8) + ((lane & 1) << 2)), hy = uint(((lane & 16) >> 2) | ((lane >> 1) & 3)), hx4 = hx >> 2;
+  const uint c0 = w0 + hy, c1 = c0 + 8u, c2 = c0 + 16u, c3 = c0 + 24u;
+  const bool v0 = c0 < N, v1 = c1 < N, v2 = c2 < N, v3 = c3 < N;
+  const ulong u0 = ulong(v0 ? c0 : 0u), u1 = ulong(v1 ? c1 : 0u), u2 = ulong(v2 ? c2 : 0u), u3 = ulong(v3 ? c3 : 0u);
+  const device bfloat *s0 = sc + u0 * gpr, *b0 = bi + u0 * gpr, *s1 = sc + u1 * gpr, *b1 = bi + u1 * gpr;
+  const device bfloat *s2 = sc + u2 * gpr, *b2 = bi + u2 * gpr, *s3 = sc + u3 * gpr, *b3 = bi + u3 * gpr;
+  const bool live0 = hy < M, live1 = (hy + 8u) < M;
+  const device bfloat4* x0 = reinterpret_cast<const device bfloat4*>(x + ulong(live0 ? hy : 0u) * K + 16u * k_sg + hx);
+  const device bfloat4* x1 = reinterpret_cast<const device bfloat4*>(x + ulong(live1 ? (hy + 8u) : 0u) * K + 16u * k_sg + hx);
+  threadgroup union { uint4 sw[SK][64]; float part[SK * 8u * 32u]; } sh;
+  const uint lc = uint(lane) >> 1, lh = uint(lane) & 1u;
+  const uint colA = w0 + lc, colB = w0 + 16u + lc;
+  const bool valA = colA < N, valB = colB < N;
+  const device uint4* wA = reinterpret_cast<const device uint4*>(w) + ulong(valA ? colA : 0u) * (gpr * 2u) + lh;
+  const device uint4* wB = reinterpret_cast<const device uint4*>(w) + ulong(valB ? colB : 0u) * (gpr * 2u) + lh;
+  using namespace mpp::tensor_ops;
+  constexpr auto mat_sh = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<mat_sh, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+  for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
+  const uint g_lo = k_sg >> 2, g_hi = (k_sg + steps) >> 2;
+  uint4 pA = valA ? wA[g_lo * 2u] : uint4(0u), pB = valB ? wB[g_lo * 2u] : uint4(0u);
+  const threadgroup ushort* su = reinterpret_cast<const threadgroup ushort*>(sh.sw[sg]);
+  for (uint g = g_lo; g < g_hi; ++g) {
+    sh.sw[sg][lane] = pA;
+    sh.sw[sg][32u + lane] = pB;
+    if (g + 1u < g_hi) {
+      pA = valA ? wA[(g + 1u) * 2u] : uint4(0u);
+      pB = valB ? wB[(g + 1u) * 2u] : uint4(0u);
+    }
+    const float4 sv0 = v0 ? float4(float(s0[g])) : float4(0), bv0 = v0 ? float4(float(b0[g])) : float4(0);
+    const float4 sv1 = v1 ? float4(float(s1[g])) : float4(0), bv1 = v1 ? float4(float(b1[g])) : float4(0);
+    const float4 sv2 = v2 ? float4(float(s2[g])) : float4(0), bv2 = v2 ? float4(float(b2[g])) : float4(0);
+    const float4 sv3 = v3 ? float4(float(s3[g])) : float4(0), bv3 = v3 ? float4(float(b3[g])) : float4(0);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 4u; ++s) {
+      const bfloat4 lx0 = live0 ? x0[0] : bfloat4(0), lx1 = live1 ? x1[0] : bfloat4(0); x0 += 4u; x1 += 4u;
+      const uint off = s * 4u + hx4;
+      const bfloat4 r0 = bfloat4(ergo_q4_lo(uint(su[hy * 16u + off]), sv0, bv0));
+      const bfloat4 r1 = bfloat4(ergo_q4_lo(uint(su[(hy + 8u) * 16u + off]), sv1, bv1));
+      const bfloat4 r2 = bfloat4(ergo_q4_lo(uint(su[(hy + 16u) * 16u + off]), sv2, bv2));
+      const bfloat4 r3 = bfloat4(ergo_q4_lo(uint(su[(hy + 24u) * 16u + off]), sv3, bv3));
+      for (short e = 0; e < 4; ++e) { left[e] = lx0[e]; left[4 + e] = lx1[e]; right[e] = r0[e]; right[4 + e] = r1[e]; right[8 + e] = r2[e]; right[12 + e] = r3[e]; }
+      op.run(left, right, acc);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto flush8 = [&](bool live, uint row_off, uint n_rows, short base_e) {
+    if (live) { const uint b = (uint(sg) * 8u + hy) * 32u + hx; for (short e = 0; e < 4; ++e) { sh.part[b + e] = acc[base_e + e]; sh.part[b + 16u + e] = acc[base_e + 8 + e]; } }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (w0 + lane < N) for (uint r = uint(sg); r < n_rows; r += SK) {
+      float v = sh.part[r * 32u + lane]; for (uint o = 1u; o < SK; ++o) v += sh.part[(o * 8u + r) * 32u + lane];
+      const ulong oi = ulong(row_off + r) * N + w0 + lane;
+      if (a.out_f32 != 0u) ((device float*)y)[oi] = v; else ((device bfloat*)y)[oi] = bfloat(v);
+    }
+  };
+  flush8(live0, 0u, min(8u, M), 0);
+  if (M > 8u) { threadgroup_barrier(mem_flags::mem_threadgroup); flush8(live1, 8u, M - 8u, 4); }
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]]

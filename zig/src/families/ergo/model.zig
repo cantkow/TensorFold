@@ -350,7 +350,6 @@ pub const Model = struct {
                     wqkv_pre_rot = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, next_wqkv, wqkv_pre_rot, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rows, contiguous_prefill);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rows);
-                        enc.barrier();
                     }
                 } else {
                     const rA: u32 = rows / 2;
@@ -359,12 +358,10 @@ pub const Model = struct {
                     _ = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, null, false, &m.kv, &m.scratch, m.pair, m.world, m.rank, 0, rA, contiguous_prefill);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, 0, m.scratch.taps_bf16, 0, rA);
-                        enc.barrier();
                     }
                     _ = try ly.encode(m.queue, &cb, &enc, &m.K, &m.c, &m.layers[li], next_buf, next_off, has_next, null, false, &m.kv, &m.scratch, m.pair, m.world, m.rank, rA, rB, contiguous_prefill);
                     if (taps) |th| {
                         th.encode(th.ctx, enc, li, m.scratch.res_f32, @as(usize, rA) * H * 4, m.scratch.taps_bf16, @as(usize, rA) * gpu.dspark_taps.len * H * 2, rB);
-                        enc.barrier();
                     }
                     wqkv_pre_rot = false;
                 }

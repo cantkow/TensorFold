@@ -22,6 +22,7 @@ pub fn encode(
     sh_cnt: u32,
     is_prefill: bool,
     pre_grouped: bool,
+    shared_ready_down: bool,
 ) !Result {
     const H: u32 = c.hidden_size;
     const inter: u32 = c.moe_intermediate_size;
@@ -118,7 +119,11 @@ pub fn encode(
         enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
     }
     try exl3.encodeRotateIndexed(&K.exl3_pipes, enc, up_exp, .{ .buffer = s.normed_bf16, .offset = norm_off }, .{ .buffer = s.router_local_ids }, sc, pairs, c.num_experts_per_tok, H);
-    if (shared_fast) exl3_dense.encodeRotateIn(&K.exl3_pipes, enc, l.ffn_up.exl3, s.normed_bf16, norm_off, s.dense_exl3_scratch, rows, H);
+    if (shared_ready_down) {
+        _ = exl3_dense.encodeMatmulFast(&K.exl3_dense_fast, enc, l.ffn_down.exl3, s.dense_exl3_scratch, sh_dn_sums_off, rows, sh_w, H);
+    } else if (shared_fast) {
+        exl3_dense.encodeRotateIn(&K.exl3_pipes, enc, l.ffn_up.exl3, s.normed_bf16, norm_off, s.dense_exl3_scratch, rows, H);
+    }
     enc.barrier();
 
     enc.setPipeline(sel_up.pipe);
@@ -128,11 +133,13 @@ pub fn encode(
     enc.setBuffer(s.exl3_scratch, up_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = H, .n = inter }, 4);
     enc.dispatchIndirect(s.moe_group, up_ind_off, .{ .width = sel_up.tg });
-    if (shared_fast) {
-        if (!K.exl3_coop.encodeDensePrefill(enc, l.ffn_up.exl3, s.dense_exl3_scratch, sh_up_sums_off, s.dense_w_fp16, rows, H, sh_w))
-            _ = exl3_dense.encodeMatmulFast(&K.exl3_dense_fast, enc, l.ffn_up.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, H, sh_w);
-    } else {
-        K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, s.dense_exl3_scratch, s.dense_w_fp16, rows, H, sh_w, false, is_prefill);
+    if (!shared_ready_down) {
+        if (shared_fast) {
+            if (!K.exl3_coop.encodeDensePrefill(enc, l.ffn_up.exl3, s.dense_exl3_scratch, sh_up_sums_off, s.dense_w_fp16, rows, H, sh_w))
+                _ = exl3_dense.encodeMatmulFast(&K.exl3_dense_fast, enc, l.ffn_up.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, H, sh_w);
+        } else {
+            K.denseLinearMode(enc, s.normed_bf16, norm_off, l.ffn_up, s.dense_act_bf16, 0, s.dense_exl3_scratch, s.dense_w_fp16, rows, H, sh_w, false, is_prefill);
+        }
     }
     enc.barrier();
 
@@ -145,14 +152,16 @@ pub fn encode(
         enc.setBuffer(s.exl3_scratch, 0, 4);
         enc.setValue(kn.Exl3FuseArgs{ .pairs = pairs, .local_count = xm.local_count, .inter = inter }, 5);
         enc.dispatchGroups(.{ .width = inter / 128, .height = pairs }, .{ .width = 32 });
-        if (shared_fast) {
-            exl3_dense.encodeFusedUpRelu2DnRot(K.exl3_dense_up_relu2_dn_rot, enc, l.ffn_up.exl3, l.ffn_down.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, sh_w);
-        } else {
-            enc.setPipeline(K.relu2);
-            enc.setBuffer(s.dense_act_bf16, 0, 0);
-            enc.setBuffer(s.dense_act_bf16, 0, 1);
-            enc.setValue(sh_cnt, 2);
-            enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
+        if (!shared_ready_down) {
+            if (shared_fast) {
+                exl3_dense.encodeFusedUpRelu2DnRot(K.exl3_dense_up_relu2_dn_rot, enc, l.ffn_up.exl3, l.ffn_down.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, sh_w);
+            } else {
+                enc.setPipeline(K.relu2);
+                enc.setBuffer(s.dense_act_bf16, 0, 0);
+                enc.setBuffer(s.dense_act_bf16, 0, 1);
+                enc.setValue(sh_cnt, 2);
+                enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
+            }
         }
         enc.barrier();
     } else {
@@ -163,14 +172,16 @@ pub fn encode(
         enc.setBuffer(s.moe_act_bf16, 0, 1);
         enc.setValue(act_cnt, 2);
         enc.dispatchThreads(.{ .width = act_cnt }, .{ .width = 256 });
-        if (shared_fast) {
-            exl3_dense.encodeFusedUpRelu2DnRot(K.exl3_dense_up_relu2_dn_rot, enc, l.ffn_up.exl3, l.ffn_down.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, sh_w);
-        } else {
-            enc.setPipeline(K.relu2);
-            enc.setBuffer(s.dense_act_bf16, 0, 0);
-            enc.setBuffer(s.dense_act_bf16, 0, 1);
-            enc.setValue(sh_cnt, 2);
-            enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
+        if (!shared_ready_down) {
+            if (shared_fast) {
+                exl3_dense.encodeFusedUpRelu2DnRot(K.exl3_dense_up_relu2_dn_rot, enc, l.ffn_up.exl3, l.ffn_down.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, sh_w);
+            } else {
+                enc.setPipeline(K.relu2);
+                enc.setBuffer(s.dense_act_bf16, 0, 0);
+                enc.setBuffer(s.dense_act_bf16, 0, 1);
+                enc.setValue(sh_cnt, 2);
+                enc.dispatchThreads(.{ .width = sh_cnt }, .{ .width = 256 });
+            }
         }
         enc.barrier();
         try exl3.encodeRotateIndexed(&K.exl3_pipes, enc, dn_exp, .{ .buffer = s.moe_act_bf16 }, .{ .buffer = s.router_local_ids }, sc, pairs, 1, inter);
@@ -184,11 +195,13 @@ pub fn encode(
     enc.setBuffer(s.exl3_scratch, dn_sums_off, 3);
     enc.setValue(kn.Exl3MatArgs{ .k = inter, .n = H }, 4);
     enc.dispatchIndirect(s.moe_group, dn_ind_off, .{ .width = sel_dn.tg });
-    if (shared_fast) {
-        if (!K.exl3_coop.encodeDensePrefill(enc, l.ffn_down.exl3, s.dense_exl3_scratch, sh_dn_sums_off, s.dense_w_fp16, rows, sh_w, H))
-            _ = exl3_dense.encodeMatmulFast(&K.exl3_dense_fast, enc, l.ffn_down.exl3, s.dense_exl3_scratch, sh_dn_sums_off, rows, sh_w, H);
-    } else {
-        K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.shared_f32, 0, s.dense_exl3_scratch, s.dense_w_fp16, rows, sh_w, H, true, is_prefill);
+    if (!shared_ready_down) {
+        if (shared_fast) {
+            if (!K.exl3_coop.encodeDensePrefill(enc, l.ffn_down.exl3, s.dense_exl3_scratch, sh_dn_sums_off, s.dense_w_fp16, rows, sh_w, H))
+                _ = exl3_dense.encodeMatmulFast(&K.exl3_dense_fast, enc, l.ffn_down.exl3, s.dense_exl3_scratch, sh_dn_sums_off, rows, sh_w, H);
+        } else {
+            K.denseLinearMode(enc, s.dense_act_bf16, 0, l.ffn_down, s.shared_f32, 0, s.dense_exl3_scratch, s.dense_w_fp16, rows, sh_w, H, true, is_prefill);
+        }
     }
     enc.barrier();
     return .{ .dn_sums_off = dn_sums_off, .sh_dn_sums_off = if (shared_fast) sh_dn_sums_off else null, .sorted = false };
