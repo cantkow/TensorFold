@@ -152,7 +152,7 @@ const bf16_proj_source =
 
 /// 64 MiB shared scratch holds 64 lm_head rows or 1000+ MLP rows without overflowing.
 const scratch_bytes: usize = 64 << 20;
-const moe_chunk_rows: u32 = 2048;
+const moe_chunk_rows: u32 = 4096;
 
 fn align16(v: usize) usize {
     return std.mem.alignForward(usize, v, 16);
@@ -401,10 +401,15 @@ const MoeGpu = struct {
             var tmp = n.*;
             tmp.deinit();
         };
-        const sc_bytes = moeScratchBytes(c, moe_chunk_rows);
+        const req_rows: u32 = if (std.c.getenv("TF_PROMPT_ROWS")) |raw| blk: {
+            const v = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch moe_chunk_rows;
+            break :blk if (v >= 16 and v <= 4096 and v % 16 == 0) v else moe_chunk_rows;
+        } else moe_chunk_rows;
+        const chunk_cap: u32 = @max(moe_chunk_rows, req_rows);
+        const sc_bytes = moeScratchBytes(c, chunk_cap);
         const scratch = try device.buffer(sc_bytes, mtl.ResourceOptions.private);
         errdefer scratch.deinit();
-        const shared_gate = try device.buffer(@as(usize, moe_chunk_rows) * 2, mtl.ResourceOptions.private);
+        const shared_gate = try device.buffer(@as(usize, chunk_cap) * 2, mtl.ResourceOptions.private);
         const fuse_rot = if (std.c.getenv("TF_EXL3_FUSE_ROT")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
         return .{
             .route = route,
@@ -417,7 +422,7 @@ const MoeGpu = struct {
             .nax = nax,
             .scratch = scratch,
             .shared_gate = shared_gate,
-            .max_rows = moe_chunk_rows,
+            .max_rows = chunk_cap,
             .fuse_rot = fuse_rot,
         };
     }

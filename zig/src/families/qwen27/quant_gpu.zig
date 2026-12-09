@@ -193,6 +193,13 @@ pub const Kernels = struct {
         const entry = try k.lanes.getOrPut(k.allocator, key);
         if (!entry.found_existing) {
             errdefer _ = k.lanes.remove(key);
+            const q8_rm: u8 = if (long and reg and p.bits == 8 and p.group == 64 and key.slices == 1 and skip == 0 and cut[1] == 0) blk: {
+                if (std.c.getenv("TF_Q27_Q8_RM")) |raw| {
+                    const v = std.fmt.parseInt(u8, std.mem.span(raw), 10) catch 4;
+                    break :blk if (v == 1 or v == 2 or v == 4 or v == 6 or v == 8) v else 4;
+                }
+                break :blk 4;
+            } else 1;
             entry.value_ptr.* = try lane.Projection.init(k.allocator, k.device, .{
                 .n = p.n,
                 .k = p.k,
@@ -206,6 +213,7 @@ pub const Kernels = struct {
                 .cooperative = cooperative,
                 .row_blocks = long and !reg,
                 .rows = if (long) lane.max_reg_rows else if (reg or cooperative) lane.reg_rows else 16,
+                .reg_rm = q8_rm,
             });
             k.joined(entry.value_ptr);
         }
