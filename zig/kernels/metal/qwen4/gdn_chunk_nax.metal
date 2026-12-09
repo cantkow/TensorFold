@@ -666,7 +666,6 @@ inline float q4_gc_softplus(float x) {
             load_dev_l(left, KdT_c, C, dk0 + 16u, t0);
             op.run(left, right, h1);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Store final FP32 state transposed back to SO[hv, dv, dk] (slot 0, last_only).

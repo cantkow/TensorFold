@@ -532,7 +532,8 @@ pub fn Experts(comptime M: type) type {
             inline for (.{ .{ s.scratch, off.sg }, .{ s.scratch, off.su }, .{ l.gate, 0 }, .{ l.up, 0 }, .{ l.down, 0 }, .{ picks.buffer, picks.offset }, .{ s.scratch, off.act } }, 0..) |b, i| enc.setBuffer(b[0], b[1], i);
             enc.setBytes(std.mem.asBytes(&args), 7);
             enc.setBuffer(s.scratch, off.bpairs, 8);
-            enc.dispatchGroups(.{ .width = (inter + 511) / 512, .height = pairs, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            const wg_w: usize = if (rows == 1) (inter + 127) / 128 else (inter + 511) / 512;
+            enc.dispatchGroups(.{ .width = wg_w, .height = pairs, .depth = 1 }, .{ .width = if (rows == 1) 32 else 128, .height = 1, .depth = 1 });
             if (with_barrier) enc.barrier();
         }
 

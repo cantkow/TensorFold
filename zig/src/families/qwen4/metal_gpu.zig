@@ -182,14 +182,22 @@ pub fn Gpu(comptime M: type) type {
             if (!Bf16.canHandle(rp, x.offset) or !Bf16.canHandle(srp, x.offset) or !Bf16.canHandle(gp, x.offset) or !Bf16.canHandle(up, x.offset) or !Bf16.canHandle(dp, shared_act.offset) or gp.n != up.n or gp.k != up.k) return false;
             _ = .{ shared_g, shared_u };
             const enc = try g.encoder();
+            if (x.rows == 1 and g.c.experts <= 256) {
+                fast.encode(enc, rp, x.buffer, x.offset, router_w.weight, logits.buffer, logits.offset, logits.width, 0, false);
+                fast.encode(enc, srp, x.buffer, x.offset, shared_router_w.weight, shared_gate.buffer, shared_gate.offset, shared_gate.width, 0, true);
+                ex.encodeRouteRotGuR1(enc, g, layer, x, logits, picks, weights, false);
+                fast.encodeGuSwiglu(enc, gp, x.buffer, x.offset, dense.gate.weight, dense.up.weight, shared_act.buffer, shared_act.offset, true);
+                ex.encodeGu(enc, g, layer, x.rows, picks, true);
+                ex.encodeSwigluRot(enc, g, layer, x.rows, picks, false);
+                fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, true);
+                ex.encodeDown(enc, g, layer, x.rows, picks, true);
+                ex.encodeCombine(enc, g, layer, x.rows, shared_gate, shared, picks, weights, y);
+                return true;
+            }
             fast.encode(enc, rp, x.buffer, x.offset, router_w.weight, logits.buffer, logits.offset, logits.width, 0, false);
             fast.encode(enc, srp, x.buffer, x.offset, shared_router_w.weight, shared_gate.buffer, shared_gate.offset, shared_gate.width, 0, false);
             fast.encodeGuSwiglu(enc, gp, x.buffer, x.offset, dense.gate.weight, dense.up.weight, shared_act.buffer, shared_act.offset, true);
-            if (x.rows == 1 and g.c.experts <= 256) {
-                ex.encodeRouteRotGuR1(enc, g, layer, x, logits, picks, weights, false);
-                fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, true);
-                ex.encodeGu(enc, g, layer, x.rows, picks, true);
-            } else if (ex.canRouteBucket(g, layer, x.rows)) {
+            if (ex.canRouteBucket(g, layer, x.rows)) {
                 ex.encodeRouteBucket(enc, g, x.rows, logits, picks, weights, false);
                 fast.encode(enc, dp, shared_act.buffer, shared_act.offset, dense.down.weight, shared.buffer, shared.offset, shared.width, 0, true);
                 ex.encodeRotGuIn(enc, g, layer, x, picks, true);
@@ -332,27 +340,17 @@ pub fn Gpu(comptime M: type) type {
             fast.hcUpMix(enc, h.rows, g.c.hidden, low.width, g.c.streams, low.buffer, low.offset, hc.up.weight, normed.buffer, normed.offset, mixed.buffer, mixed.offset);
             return true;
         }
+        pub fn embedBroadcast(g: *Self, src: Tensor, dst: Tensor, hidden: usize, streams: usize) !bool {
+            const fast = if (g.bf16) |*f| f else return false;
+            if ((hidden & 7) != 0 or (src.offset & 15) != 0 or (dst.offset & 15) != 0 or src.rows == 0) return false;
+            fast.embedBroadcast(try g.encoder(), src.buffer, src.offset, dst.buffer, dst.offset, src.rows, hidden, streams);
+            return true;
+        }
         pub fn hcWritebackNorm(g: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_norm: Model.Norm, eps: f32) !bool {
             const fast = if (g.bf16) |*f| f else return false;
             const pn = g.pre_normed orelse return false;
-            if (!next_norm.prepared or h.rows == 0 or h.rows > 8192) return false;
-            if ((h.offset & 7) != 0 or (branch.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
-            fast.hcWritebackNorm(
-                try g.encoder(),
-                h.rows,
-                g.c.hidden,
-                g.c.streams,
-                @intFromBool(g.rounding == .hf),
-                eps,
-                h.buffer,
-                h.offset,
-                branch.buffer,
-                branch.offset,
-                injection.buffer,
-                injection.offset,
-                next_norm.buffer,
-                pn,
-            );
+            if (!next_norm.prepared or h.rows == 0 or h.rows > 8192 or (h.offset & 7) != 0 or (branch.offset & 7) != 0 or (g.c.hidden & 3) != 0) return false;
+            fast.hcWritebackNorm(try g.encoder(), h.rows, g.c.hidden, g.c.streams, @intFromBool(g.rounding == .hf), eps, h.buffer, h.offset, branch.buffer, branch.offset, injection.buffer, injection.offset, next_norm.buffer, pn);
             return true;
         }
         pub fn hcFusedPreNormed(g: *Self, hc: Model.Hc, rows: usize, low: Tensor, mixed: Tensor, inject_out: ?Tensor) !bool {
