@@ -7,6 +7,7 @@ const L = @import("lanes");
 const Tok = @import("tokenizer");
 const sys = @import("sys");
 const ios_io = @import("ios_io.zig");
+const vl = @import("core").qwen_vl;
 
 /// Enable Metal 4 command queues & NAX residency tracking in zig/src/metal/metal4.zig.
 pub const tf_metal4 = true;
@@ -141,6 +142,13 @@ pub const TfQwen4GenParams = extern struct {
     enable_thinking: u32 = 0,
     raw_prompt: u32 = 0,
     seed: u64 = 42,
+};
+
+pub const TfQwen4Image = extern struct {
+    rgb: [*]const u8,
+    width: u32,
+    height: u32,
+    max_tokens: u32 = 0,
 };
 
 pub const TfQwen4GenStats = extern struct {
@@ -433,6 +441,7 @@ const Loader = struct {
 
 pub const TfQwen4Handle = struct {
     a: std.mem.Allocator,
+    model_dir: []u8,
     device: M.Device,
     queue: M.Queue,
     commands: M.CommandSession,
@@ -447,13 +456,53 @@ pub const TfQwen4Handle = struct {
     think_close_id: ?u32 = null,
     im_end_id: ?u32 = null,
     context_capacity: u32 = 0,
+    vision_cfg: ?vl.Config = null,
+    vision_rows: ?M.Buffer = null,
+    vision_rows_cap: u32 = 0,
+    vision_rows_used: u32 = 0,
+    vision_spans: std.ArrayList(E.State.VisionSpan) = .empty,
+    vision_pos3: std.ArrayList(i32) = .empty,
+    vision_frame_end: u32 = 0,
+    vision_delta: i32 = 0,
 
     fn isEos(self: *const TfQwen4Handle, id: u32) bool {
         for (self.eos_ids[0..self.eos_count]) |e| if (e == id) return true;
         if (self.im_end_id) |im| if (im == id) return true;
         return false;
     }
+
+    fn resetVisionState(self: *TfQwen4Handle) void {
+        self.vision_rows_used = 0;
+        self.vision_spans.clearRetainingCapacity();
+        self.vision_pos3.clearRetainingCapacity();
+        self.vision_frame_end = 0;
+        self.vision_delta = 0;
+        self.slot.state.vision = null;
+    }
 };
+
+fn readOptionalFile(a: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) ?[]u8 {
+    const path = std.fs.path.join(a, &.{ dir, name }) catch return null;
+    defer a.free(path);
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)) catch null;
+}
+
+fn detectVisionConfig(a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize) ?vl.Config {
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const aa = arena_state.allocator();
+    const cfg_json = readOptionalFile(aa, io, dir, "config.json") orelse return null;
+    const pre_json = readOptionalFile(aa, io, dir, "preprocessor_config.json");
+    const proc_json = readOptionalFile(aa, io, dir, "processor_config.json");
+    const c = (vl.Config.parse(aa, cfg_json, pre_json, proc_json) catch return null) orelse return null;
+    if (c.out_hidden != hidden) return null;
+    // Confirm the checkpoint actually carries a vision shard/tensors before advertising vision.
+    const idx_json = readOptionalFile(aa, io, dir, "model.safetensors.index.json") orelse return null;
+    if (std.mem.indexOf(u8, idx_json, "\"model.visual.") == null and std.mem.indexOf(u8, idx_json, "\"vision_tower.") == null) {
+        return null;
+    }
+    return c;
+}
 
 fn emitProgress(cb: TfLoadProgressCallback, ctx: ?*anyopaque, stage: [:0]const u8, pct: f32, detail: [:0]const u8) void {
     if (cb) |f| f(stage.ptr, pct, detail.ptr, ctx);
@@ -491,6 +540,19 @@ export fn tf_qwen4_open(
     errdefer a.destroy(h);
 
     h.a = a;
+    h.model_dir = a.dupe(u8, dir) catch {
+        writeErr(err_buf, err_cap, "oom model_dir", .{});
+        return -2;
+    };
+    errdefer a.free(h.model_dir);
+    h.vision_cfg = null;
+    h.vision_rows = null;
+    h.vision_rows_cap = 0;
+    h.vision_rows_used = 0;
+    h.vision_spans = .empty;
+    h.vision_pos3 = .empty;
+    h.vision_frame_end = 0;
+    h.vision_delta = 0;
     const io = ios_io.io();
 
     h.device = M.Device.init() catch {
@@ -587,10 +649,16 @@ export fn tf_qwen4_open(
         return -9;
     };
     h.context_capacity = @intCast(ctx_len);
+    h.vision_cfg = detectVisionConfig(a, io, dir, h.engine.c.hidden);
 
     emitProgress(progress_cb, progress_ctx, "ready", 1.0, "Model ready");
     out_h.* = h;
     return 0;
+}
+
+export fn tf_qwen4_has_vision(handle_opt: ?*TfQwen4Handle) callconv(.c) c_int {
+    const h = handle_opt orelse return 0;
+    return if (h.vision_cfg != null) 1 else 0;
 }
 
 export fn tf_qwen4_reset(handle_opt: ?*TfQwen4Handle) callconv(.c) c_int {
@@ -601,6 +669,7 @@ export fn tf_qwen4_reset(handle_opt: ?*TfQwen4Handle) callconv(.c) c_int {
     h.slot.has_logits = false;
     h.slot.rows_end = 0;
     h.slot.taps_end = 0;
+    h.resetVisionState();
     return 0;
 }
 
@@ -633,6 +702,21 @@ export fn tf_qwen4_generate(
     err_buf: ?[*]u8,
     err_cap: usize,
 ) callconv(.c) c_int {
+    return tf_qwen4_generate_multimodal(handle_opt, params_opt, null, 0, 1, token_cb, token_ctx, out_stats_opt, err_buf, err_cap);
+}
+
+export fn tf_qwen4_generate_multimodal(
+    handle_opt: ?*TfQwen4Handle,
+    params_opt: ?*const TfQwen4GenParams,
+    images_opt: ?[*]const TfQwen4Image,
+    image_count: u32,
+    reset_state: u32,
+    token_cb: TfTokenCallback,
+    token_ctx: ?*anyopaque,
+    out_stats_opt: ?*TfQwen4GenStats,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) c_int {
     const h = handle_opt orelse {
         writeErr(err_buf, err_cap, "null handle", .{});
         return -1;
@@ -646,6 +730,7 @@ export fn tf_qwen4_generate(
 
     var stats: TfQwen4GenStats = .{};
     const a = h.a;
+    const io = ios_io.io();
     const user_text = std.mem.span(params.prompt);
     const sys_text = if (params.system_prompt) |sp| std.mem.span(sp) else "You are a helpful assistant.";
 
@@ -675,22 +760,213 @@ export fn tf_qwen4_generate(
         };
     defer a.free(formatted);
 
-    const prompt_ids = h.tokenizer.encode(a, formatted) catch |err| {
+    const raw_ids = h.tokenizer.encode(a, formatted) catch |err| {
         writeErr(err_buf, err_cap, "tokenize failed: {s}", .{@errorName(err)});
         return -3;
     };
-    defer a.free(prompt_ids);
-    if (prompt_ids.len == 0) {
+    defer a.free(raw_ids);
+    if (raw_ids.len == 0) {
         writeErr(err_buf, err_cap, "empty prompt", .{});
         return -4;
     }
 
-    // Reset state for clean single-turn generation.
-    h.slot.state.reset() catch |err| {
-        writeErr(err_buf, err_cap, "state reset failed: {s}", .{@errorName(err)});
-        return -5;
-    };
-    h.slot.has_logits = false;
+    if (reset_state != 0) {
+        h.slot.state.reset() catch |err| {
+            writeErr(err_buf, err_cap, "state reset failed: {s}", .{@errorName(err)});
+            return -5;
+        };
+        h.slot.has_logits = false;
+        h.slot.rows_end = 0;
+        h.slot.taps_end = 0;
+        h.resetVisionState();
+    }
+
+    const base_pos: usize = h.slot.state.pos;
+    var expanded_ids: std.ArrayList(u32) = .empty;
+    defer expanded_ids.deinit(a);
+
+    if (image_count > 0) {
+        const imgs_ptr = images_opt orelse {
+            writeErr(err_buf, err_cap, "null images pointer", .{});
+            return -10;
+        };
+        const vc = h.vision_cfg orelse {
+            writeErr(err_buf, err_cap, "vision shard not present in this model pack", .{});
+            return -11;
+        };
+        const n_imgs: usize = @intCast(image_count);
+        const preps = a.alloc(vl.geometry.Prepared, n_imgs) catch {
+            writeErr(err_buf, err_cap, "oom vision preps", .{});
+            return -12;
+        };
+        var preps_made: usize = 0;
+        defer {
+            for (preps[0..preps_made]) |pr| a.free(pr.pixels);
+            a.free(preps);
+        }
+        var largest_tokens: u32 = 0;
+        var sum_tokens: u32 = 0;
+        for (0..n_imgs) |ii| {
+            const im = imgs_ptr[ii];
+            const byte_len = @as(usize, im.width) * @as(usize, im.height) * 3;
+            const max_tok: u32 = if (im.max_tokens == 0) 256 else @min(im.max_tokens, 512);
+            const prep = vl.geometry.prepareRgb(
+                a,
+                .{ .width = im.width, .height = im.height, .pixels = @constCast(im.rgb[0..byte_len]) },
+                @as(u64, ii + 1) * 0x9E37_79B9_7F4A_7C15,
+                vc,
+                max_tok,
+            ) catch |err| {
+                writeErr(err_buf, err_cap, "image prepare failed: {s}", .{@errorName(err)});
+                return -13;
+            };
+            preps[ii] = prep;
+            preps_made += 1;
+            largest_tokens = @max(largest_tokens, prep.tokens);
+            sum_tokens += prep.tokens;
+        }
+
+        // Allocate reusable 1024-token (~4 MiB) vision row buffer on first image.
+        const need_rows = h.vision_rows_used + sum_tokens;
+        if (h.vision_rows == null) {
+            const cap_rows: u32 = @max(@as(u32, 1024), need_rows);
+            const row_bytes = @as(usize, cap_rows) * h.engine.c.hidden * 2;
+            h.vision_rows = h.device.buffer(row_bytes, M.ResourceOptions.shared) catch {
+                writeErr(err_buf, err_cap, "oom vision row buffer", .{});
+                return -14;
+            };
+            h.vision_rows_cap = cap_rows;
+        }
+        if (need_rows > h.vision_rows_cap) {
+            writeErr(err_buf, err_cap, "image token budget exceeded (tap Clear to start a new chat)", .{});
+            return -14;
+        }
+
+        // On tight iOS Jetsam ceilings (< 1.4 GiB free), temporarily release LRU chunks while the 0.83 GiB vision tower runs.
+        const avail_now = procAvailableMemory();
+        const yield_lru = (avail_now > 0 and avail_now < 1400 * 1024 * 1024);
+        if (yield_lru) {
+            h.storage.drain() catch {};
+            h.engine.gpu.suspendExl3Lru();
+        }
+        defer if (yield_lru) {
+            h.engine.gpu.resumeExl3Lru() catch {};
+        };
+
+        const prefixes = [_][]const u8{ "model.visual.", vl.weights.prefix };
+        const tower = vl.Tower.loadWithPrefixes(a, io, h.device, h.model_dir, vc, largest_tokens, h.device, &prefixes) catch |err| {
+            writeErr(err_buf, err_cap, "vision tower load failed: {s}", .{@errorName(err)});
+            return -15;
+        };
+        defer tower.deinit();
+
+        const vq = h.device.queue() catch {
+            writeErr(err_buf, err_cap, "vision Metal queue failed", .{});
+            return -16;
+        };
+        defer vq.deinit();
+
+        const img_rows = a.alloc(u32, n_imgs) catch {
+            writeErr(err_buf, err_cap, "oom img_rows", .{});
+            return -17;
+        };
+        defer a.free(img_rows);
+        const hidden_bytes = h.engine.c.hidden * 2;
+        for (0..n_imgs) |ii| {
+            const row_start = h.vision_rows_used;
+            tower.image(vq, preps[ii].pixels, preps[ii].gh, preps[ii].gw, .{
+                .buf = h.vision_rows.?,
+                .off = @as(usize, row_start) * hidden_bytes,
+            }) catch |err| {
+                writeErr(err_buf, err_cap, "vision encode failed: {s}", .{@errorName(err)});
+                return -18;
+            };
+            img_rows[ii] = row_start;
+            h.vision_rows_used += preps[ii].tokens;
+        }
+
+        // Expand each <|image_pad|> marker into prep.tokens image tokens and record spans.
+        var img_idx: usize = 0;
+        const ImgLoc = struct { at: usize, tokens: u32, mh: u32, mw: u32, row: u32 };
+        var locs: std.ArrayList(ImgLoc) = .empty;
+        defer locs.deinit(a);
+        for (raw_ids) |tid| {
+            if (tid == vc.image_token and img_idx < n_imgs) {
+                const pr = preps[img_idx];
+                const at_abs = base_pos + expanded_ids.items.len;
+                locs.append(a, .{
+                    .at = at_abs,
+                    .tokens = pr.tokens,
+                    .mh = pr.gh / vc.merge,
+                    .mw = pr.gw / vc.merge,
+                    .row = img_rows[img_idx],
+                }) catch {
+                    writeErr(err_buf, err_cap, "oom locs", .{});
+                    return -19;
+                };
+                for (0..pr.tokens) |_| {
+                    expanded_ids.append(a, vc.image_token) catch {
+                        writeErr(err_buf, err_cap, "oom expanded_ids", .{});
+                        return -19;
+                    };
+                }
+                img_idx += 1;
+            } else {
+                expanded_ids.append(a, tid) catch {
+                    writeErr(err_buf, err_cap, "oom expanded_ids", .{});
+                    return -19;
+                };
+            }
+        }
+        if (img_idx == 0) {
+            writeErr(err_buf, err_cap, "prompt missing <|image_pad|> placeholder for attached image", .{});
+            return -20;
+        }
+
+        // Extend 3D M-RoPE pos3 table from previous vision_frame_end through the end of the last image.
+        const last_loc = locs.items[locs.items.len - 1];
+        const new_frame_end: usize = last_loc.at + last_loc.tokens;
+        var pos: usize = h.vision_frame_end;
+        var cur: i64 = @as(i64, @intCast(h.vision_frame_end)) + @as(i64, h.vision_delta);
+        for (locs.items) |loc| {
+            while (pos < loc.at) : (pos += 1) {
+                const p32: i32 = @intCast(cur);
+                h.vision_pos3.appendSlice(a, &.{ p32, p32, p32 }) catch return -21;
+                cur += 1;
+            }
+            for (0..loc.tokens) |k| {
+                const r_idx: i64 = @intCast(k / loc.mw);
+                const c_idx: i64 = @intCast(k % loc.mw);
+                h.vision_pos3.appendSlice(a, &.{
+                    @intCast(cur),
+                    @intCast(cur + r_idx),
+                    @intCast(cur + c_idx),
+                }) catch return -21;
+            }
+            h.vision_spans.append(a, .{
+                .at = @intCast(loc.at),
+                .n = loc.tokens,
+                .row = loc.row,
+            }) catch return -21;
+            pos += loc.tokens;
+            cur += @max(@as(i64, loc.mh), @as(i64, loc.mw));
+        }
+        h.vision_frame_end = @intCast(new_frame_end);
+        h.vision_delta = @intCast(cur - @as(i64, @intCast(new_frame_end)));
+        h.slot.state.vision = .{
+            .rows = h.vision_rows.?,
+            .spans = h.vision_spans.items,
+            .pos3 = h.vision_pos3.items,
+            .frame_end = h.vision_frame_end,
+            .delta = h.vision_delta,
+        };
+    }
+
+    const prompt_ids: []const u32 = if (image_count > 0) expanded_ids.items else raw_ids;
+    if (base_pos + prompt_ids.len + 1 >= h.context_capacity) {
+        writeErr(err_buf, err_cap, "context window full ({d}/{d} tokens) - tap Clear to start a new chat", .{ base_pos + prompt_ids.len, h.context_capacity });
+        return -22;
+    }
 
     const sampling: L.Sampling = .{
         .temperature = if (params.temperature < 0) 0 else params.temperature,
@@ -710,7 +986,8 @@ export fn tf_qwen4_generate(
 
     var problem: F.Problem = .{};
     const es_before = h.engine.gpu.exl3Stats();
-    const chunk_max: usize = @max(@as(usize, 1), h.engine.plan.rows);
+    const raw_chunk_max: usize = @max(@as(usize, 1), h.engine.plan.rows);
+    const chunk_max: usize = if (h.slot.state.vision != null) @min(raw_chunk_max, 256) else raw_chunk_max;
     const t_pre0 = M.clock.seconds();
     var off: usize = 0;
     while (off < prompt_ids.len) {
@@ -718,7 +995,7 @@ export fn tf_qwen4_generate(
         const is_last = (end == prompt_ids.len);
         const seg = [_]E.Segment{.{ .state = &h.slot.state, .tokens = prompt_ids[off..end] }};
         if (is_last) {
-            h.engine.forwardRows(&seg, .last, Draw{ .d = &h.drawer, .pos = @intCast(end), .sampling = sampling }, &problem) catch |err| {
+            h.engine.forwardRows(&seg, .last, Draw{ .d = &h.drawer, .pos = @intCast(base_pos + end), .sampling = sampling }, &problem) catch |err| {
                 writeErr(err_buf, err_cap, "prefill failed: {s} ({s})", .{ @errorName(err), problem.name() });
                 return -6;
             };
@@ -753,19 +1030,24 @@ export fn tf_qwen4_generate(
 
     while (gen < max_new) {
         if (h.isEos(cur_tok)) break;
+        var is_think_tag = false;
         if (h.think_open_id) |tid| if (cur_tok == tid) {
             in_thinking = true;
+            is_think_tag = true;
         };
         if (h.think_close_id) |tid| if (cur_tok == tid) {
             in_thinking = false;
+            is_think_tag = true;
         };
 
-        const tok_bytes_opt = h.tokenizer.tokenBytes(a, cur_tok) catch null;
-        defer if (tok_bytes_opt) |tb| a.free(tb);
-        if (token_cb) |cb| {
-            const bytes = tok_bytes_opt orelse "";
-            const cancel = cb(bytes.ptr, bytes.len, cur_tok, @intFromBool(in_thinking), token_ctx);
-            if (cancel != 0) break;
+        if (!is_think_tag) {
+            const tok_bytes_opt = h.tokenizer.tokenBytes(a, cur_tok) catch null;
+            defer if (tok_bytes_opt) |tb| a.free(tb);
+            if (token_cb) |cb| {
+                const bytes = tok_bytes_opt orelse "";
+                const cancel = cb(bytes.ptr, bytes.len, cur_tok, @intFromBool(in_thinking), token_ctx);
+                if (cancel != 0) break;
+            }
         }
         gen += 1;
         if (gen >= max_new) break;
@@ -811,6 +1093,11 @@ export fn tf_qwen4_close(handle_opt: ?*TfQwen4Handle) callconv(.c) void {
     const pool = M.objc.Pool.push();
     defer pool.pop();
     const a = h.a;
+    h.slot.state.vision = null;
+    if (h.vision_rows) |vr| vr.deinit();
+    h.vision_spans.deinit(a);
+    h.vision_pos3.deinit(a);
+    a.free(h.model_dir);
     h.engine.release(h.slot) catch {};
     h.drawer.close() catch {};
     h.engine.close() catch {};

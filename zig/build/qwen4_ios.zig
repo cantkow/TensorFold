@@ -45,21 +45,28 @@ fn buildStaticLib(
         .link_libc = true,
         .imports = &.{.{ .name = "lanes", .module = lanes }},
     });
+    const metal = b.createModule(.{
+        .root_source_file = b.path("zig/src/metal/metal.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const kernel_sources = b.createModule(.{
+        .root_source_file = b.path("zig/kernels/metal/sources.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const core = b.createModule(.{
-        .root_source_file = b.path("zig/qwen4_core_host.zig"),
+        .root_source_file = b.path("zig/qwen4_ios_core.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
             .{ .name = "lanes", .module = lanes },
             .{ .name = "engine_api", .module = api },
+            .{ .name = "metal", .module = metal },
+            .{ .name = "kernel_sources", .module = kernel_sources },
         },
-    });
-    const metal = b.createModule(.{
-        .root_source_file = b.path("zig/src/metal/metal.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
     });
     const tok = b.createModule(.{
         .root_source_file = b.path("zig/src/core/tokenizer/tokenizer.zig"),
@@ -78,6 +85,7 @@ fn buildStaticLib(
             .{ .name = "qwen4", .module = qwen4 },
             .{ .name = "lanes", .module = lanes },
             .{ .name = "tokenizer", .module = tok },
+            .{ .name = "core", .module = core },
         },
     });
     if (sdk) |s| {

@@ -136,6 +136,12 @@ pub fn Gpu(comptime M: type) type {
             if (g.exl3) |*v| return v.stats();
             return .{};
         }
+        pub fn suspendExl3Lru(g: *Self) void {
+            if (g.exl3) |*v| v.suspendCache(g.backend);
+        }
+        pub fn resumeExl3Lru(g: *Self) !void {
+            if (g.exl3) |*v| try v.resumeCache(g.backend.device, g.backend);
+        }
         pub fn usesBf16Moe(reader: *const @import("reader.zig").Reader, c: *const cfg.Config) bool {
             return bf16_moe.matches(reader, c);
         }

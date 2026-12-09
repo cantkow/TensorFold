@@ -216,7 +216,9 @@ pub fn Experts(comptime M: type) type {
             entries: []ExpertEntry,
             tmp_trellis: []u8,
             slot_bytes: usize,
+            chunk_bytes: usize,
             total_bytes: u64,
+            suspended: bool = false,
             head: i32 = -1,
             tail: i32 = -1,
             used_count: u64 = 0,
@@ -283,8 +285,36 @@ pub fn Experts(comptime M: type) type {
                 };
             }
 
-            fn deinit(c: *LruCache, a: std.mem.Allocator, b: anytype) void {
+            fn suspendChunks(c: *LruCache, b: anytype) void {
+                if (c.suspended) return;
                 for (c.chunks) |buf| b.release(buf);
+                for (c.entries) |*e| e.slot = -1;
+                c.used_count = 0;
+                c.suspended = true;
+            }
+
+            fn resumeChunks(c: *LruCache, device: M.Device, b: anytype) !void {
+                if (!c.suspended) return;
+                var made: usize = 0;
+                errdefer for (c.chunks[0..made]) |buf| b.release(buf);
+                for (0..c.chunks.len) |ci| {
+                    c.chunks[ci] = try device.buffer(c.chunk_bytes, M.ResourceOptions.shared);
+                    made += 1;
+                }
+                for (c.slots, 0..) |*s, si| {
+                    s.owner = -1;
+                    s.prev = if (si == 0) -1 else @intCast(si - 1);
+                    s.next = if (si + 1 == c.slots.len) -1 else @intCast(si + 1);
+                    s.pinned = false;
+                }
+                c.head = 0;
+                c.tail = @intCast(c.slots.len - 1);
+                c.used_count = 0;
+                c.suspended = false;
+            }
+
+            fn deinit(c: *LruCache, a: std.mem.Allocator, b: anytype) void {
+                if (!c.suspended) for (c.chunks) |buf| b.release(buf);
                 a.free(c.chunks);
                 a.free(c.slots);
                 a.free(c.entries);
@@ -373,6 +403,14 @@ pub fn Experts(comptime M: type) type {
 
         pub fn isStreaming(s: *const Self) bool {
             return s.lru != null;
+        }
+
+        pub fn suspendCache(s: *Self, b: anytype) void {
+            if (s.lru) |*c| c.suspendChunks(b);
+        }
+
+        pub fn resumeCache(s: *Self, device: M.Device, b: anytype) !void {
+            if (s.lru) |*c| try c.resumeChunks(device, b);
         }
 
         pub fn stats(s: *const Self) LruStats {
@@ -620,6 +658,7 @@ pub fn Experts(comptime M: type) type {
                     .entries = entries,
                     .tmp_trellis = tmp_trellis,
                     .slot_bytes = slot_bytes,
+                    .chunk_bytes = chunk_bytes,
                     .total_bytes = @as(u64, num_chunks) * chunk_bytes,
                     .head = 0,
                     .tail = @intCast(total_slots - 1),
