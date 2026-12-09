@@ -84,15 +84,18 @@ pub fn Ops(comptime G: type) type {
                     if (token >= o.model.c.vocab) return error.TokenOutOfRange;
                     for (0..streams) |s| try o.scratch.backend.copy(h.buffer, h.offset + (r * streams + s) * bytes, table, token * bytes, bytes);
                 }
+            } else if (comptime @hasDecl(B, "beginStage")) {
+                const count = tokens.len * streams * hidden;
+                const stage = try o.scratch.backend.beginStage(count * 2);
+                errdefer o.scratch.backend.release(stage);
+                const dst: [*]u16 = @ptrCast(@alignCast(stage.contents()));
+                try o.model.weights.lookupEmbedBatch(o.model.embedding, tokens, hidden, streams, dst[0..count], o.problem);
+                try o.scratch.backend.commitStage(h.buffer, h.offset, stage, count * 2);
             } else {
                 // Every stream's copy of every row goes up in one staged write.
                 const rows = try o.host.alloc(u16, tokens.len * streams * hidden);
                 defer o.host.free(rows);
-                for (tokens, 0..) |token, r| {
-                    const first = rows[r * streams * hidden ..][0..hidden];
-                    try o.model.weights.lookup(o.model.embedding, token, first, o.problem);
-                    for (1..streams) |s| @memcpy(rows[(r * streams + s) * hidden ..][0..hidden], first);
-                }
+                try o.model.weights.lookupEmbedBatch(o.model.embedding, tokens, hidden, streams, rows, o.problem);
                 try o.scratch.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(rows));
             }
             for (o.embed_patches) |pt| {
@@ -355,22 +358,29 @@ pub fn Ops(comptime G: type) type {
             const c = o.model.c;
             const heads = (c.ngram - 1) * c.ngram_heads;
             const width = c.ple_dim / heads;
-            const ids = try o.host.alloc(usize, heads);
-            defer o.host.free(ids);
+            const ids_all = try o.host.alloc(usize, try std.math.mul(usize, tokens.len, heads));
+            defer o.host.free(ids_all);
             const tail = try o.host.alloc(u32, c.ngram - 1);
             defer o.host.free(tail);
             @memset(tail, @intCast(c.ple_eos));
             const kept = @min(tail.len, history.len);
             @memcpy(tail[tail.len - kept ..], history[history.len - kept ..]);
-            const row = try o.host.alloc(u16, try std.math.mul(usize, tokens.len, c.ple_dim));
-            defer o.host.free(row);
             for (tokens, 0..) |token, r| {
-                try w.policy.step(tail, token, ids);
-                for (ids, 0..) |id, j| {
-                    try o.model.weights.lookup(w.table, id, row[r * c.ple_dim + j * width ..][0..width], o.problem);
-                }
+                try w.policy.step(tail, token, ids_all[r * heads ..][0..heads]);
             }
-            try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(row));
+            if (comptime @hasDecl(B, "beginStage")) {
+                const count = try std.math.mul(usize, tokens.len, c.ple_dim);
+                const stage = try o.scratch.backend.beginStage(count * 2);
+                errdefer o.scratch.backend.release(stage);
+                const dst: [*]u16 = @ptrCast(@alignCast(stage.contents()));
+                try o.model.weights.lookupPleBatch(w.table, ids_all, tokens.len, heads, width, dst[0..count], o.problem);
+                try o.scratch.backend.commitStage(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, stage, count * 2);
+            } else {
+                const row = try o.host.alloc(u16, try std.math.mul(usize, tokens.len, c.ple_dim));
+                defer o.host.free(row);
+                try o.model.weights.lookupPleBatch(w.table, ids_all, tokens.len, heads, width, row, o.problem);
+                try o.scratch.backend.write(embedding.buffer, embedding.offset + offset * c.ple_dim * 2, std.mem.sliceAsBytes(row));
+            }
         }
         pub fn head(o: *Self, x: Tensor) !Tensor {
             try o.at(.head);

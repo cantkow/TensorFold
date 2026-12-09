@@ -75,7 +75,7 @@ pub fn Kernels(comptime metal: type) type {
         fn encodeMode(k: *const Self, session: anytype, rows: usize, v: [11]View, tail_stride: usize, repeat: u32, last_only: bool) !void {
             const c = k.c;
             const wide = c.wide();
-            if (rows == 0 or rows > 2048 or rows * wide > std.math.maxInt(i32) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
+            if (rows == 0 or rows > 8192 or rows * wide > std.math.maxInt(i32) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
             const tail = (c.ple_conv - 1) * c.ngram * wide * 2;
             const out_tail_need = if (last_only) tail else (rows - 1) * tail_stride + tail;
             const needs = [_]usize{ rows * (wide + c.hidden) * 2, rows * wide * 2, wide * 4, wide * 4, wide * 4, rows * wide * 2, rows * wide * 2, (tail + rows * wide * 2), wide * c.ple_conv * 4, tail, out_tail_need };

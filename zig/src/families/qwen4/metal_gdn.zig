@@ -48,7 +48,9 @@ pub fn Kernels(comptime metal: type) type {
             wy: metal.Pipeline,
             recur: metal.Pipeline,
             scratch: metal.Buffer,
+            max_r: usize,
             fn load(device: metal.Device, values: usize) ?ChunkNax {
+                if (comptime !@hasDecl(metal.Device, "tensorUnits")) return null;
                 if (!device.tensorUnits()) return null;
                 const lib = metal.Library.fromSourceNoLog(device, chunk_nax_source, metal.CompileOptions.mlx()) catch return null;
                 defer lib.deinit();
@@ -59,18 +61,21 @@ pub fn Kernels(comptime metal: type) type {
                 const recur = metal.Pipeline.initOptional(device, lib, "qwen4_gdn_chunk_recur_nax", false) catch return null;
                 errdefer recur.deinit();
                 if (qkv.maxThreads() < 128 or wy.maxThreads() < 128 or recur.maxThreads() < 128) return null;
-                const max_r: usize = 2048;
-                const max_nc: usize = max_r / 64;
-                const mat_b = values * max_r * 128 * 2;
-                const m_b = values * max_nc * 64 * 64 * 2;
-                const vec_b = values * max_r * 4;
-                const gend_b = values * max_nc * 4;
-                const total = mat_b * 6 + m_b + vec_b * 2 + gend_b + 256;
-                const scratch = device.buffer(total, metal.ResourceOptions.shared) catch return null;
-                return .{ .qkv = qkv, .wy = wy, .recur = recur, .scratch = scratch };
+                for ([_]usize{ 8192, 4096, 2048 }) |max_r| {
+                    const max_nc: usize = max_r / 64;
+                    const mat_b = values * max_r * 128 * 2;
+                    const m_b = values * max_nc * 64 * 64 * 2;
+                    const vec_b = values * max_r * 4;
+                    const gend_b = values * max_nc * 4;
+                    const total = mat_b * 6 + m_b + vec_b * 2 + gend_b + 256;
+                    if (device.buffer(total, metal.ResourceOptions.private)) |scratch| {
+                        return .{ .qkv = qkv, .wy = wy, .recur = recur, .scratch = scratch, .max_r = max_r };
+                    } else |_| {}
+                }
+                return null;
             }
             fn deinit(cn: *ChunkNax) void {
-                cn.scratch.deinit();
+                if (comptime @hasDecl(metal.Buffer, "deinit")) cn.scratch.deinit();
                 cn.recur.deinit();
                 cn.wy.deinit();
                 cn.qkv.deinit();
@@ -156,7 +161,7 @@ pub fn Kernels(comptime metal: type) type {
             return self.encodeMode(encoder, p, views, repeat, false);
         }
         fn encodeMode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View, repeat: u32, last_only: bool) !void {
-            const max_rows: usize = if (last_only and self.control == .production) 2048 else 16;
+            const max_rows: usize = if (last_only and self.control == .production) 8192 else 16;
             if (p.rows > max_rows or p.weight_flags & 3 != 3 or p.keys != self.keys or p.values != self.values or p.gate != self.gate) return error.Qwen4GdnShape;
             const sizes = try gdn.sizes(p);
             if (encoder.deviceId() != self.device.id) return error.Qwen4GdnContext;
@@ -216,7 +221,7 @@ pub fn Kernels(comptime metal: type) type {
                 encoder.barrier();
                 return;
             };
-            if (self.control == .production and last_only and p.rows >= 32 and p.rows <= 2048) if (self.chunk_nax) |cn| if (self.fast_norm) |fn_p| {
+            if (self.control == .production and last_only and p.rows >= 32) if (self.chunk_nax) |cn| if (p.rows <= cn.max_r) if (self.fast_norm) |fn_p| {
                 const nc: usize = (p.rows + 63) / 64;
                 const r_pad: usize = nc * 64;
                 const mat_b: u64 = @intCast(self.values * r_pad * 128 * 2);

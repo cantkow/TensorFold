@@ -214,6 +214,147 @@ pub fn Placed(comptime B: type) type {
             _ = try wo.validate(p);
             try self.matrices.put(mem, try mem.dupe(u8, name), .{ .weight = weight, .scales = scale, .biases = biases, .params = p });
         }
+        /// Batched parallel PLE table lookup for prefill (8 threads when rows >= 256, single CachedPle fetch).
+        pub fn lookupPleBatch(self: *Self, name: []const u8, ids_all: []const usize, rows: usize, heads: usize, width: usize, out: []u16, problem: *cfg.Problem) !void {
+            if (rows == 0) return;
+            if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {
+                // Ensure ple_cache entry is populated once before spawning workers.
+                try self.lookup(name, ids_all[0], out[0..width], problem);
+                const cached = self.ple_cache.get(name) orelse return error.Qwen4MoeTableShardShape;
+                if (cached.cols != width) return error.Qwen4MoeTableShardShape;
+                for (ids_all) |id| if (id / cached.rows_per_shard >= cached.shards.len) return error.Qwen4LookupShape;
+                const ple_dim = heads * width;
+                const Worker = struct {
+                    cached: CachedPle,
+                    ids: []const usize,
+                    out: []u16,
+                    heads: usize,
+                    width: usize,
+                    ple_dim: usize,
+                    r0: usize,
+                    r1: usize,
+                    fn run(ctx: @This()) void {
+                        const esz: usize = if (ctx.cached.is_bf16) 2 else 1;
+                        const row_b = ctx.width * esz;
+                        for (ctx.r0..ctx.r1) |r| {
+                            const id_row = ctx.ids[r * ctx.heads ..][0..ctx.heads];
+                            const dst_row = ctx.out[r * ctx.ple_dim ..][0..ctx.ple_dim];
+                            for (id_row, 0..) |id, j| {
+                                const shard_id = id / ctx.cached.rows_per_shard;
+                                const start = (id % ctx.cached.rows_per_shard) * row_b;
+                                const src = ctx.cached.shards[shard_id][start..][0..row_b];
+                                const dst = dst_row[j * ctx.width ..][0..ctx.width];
+                                if (ctx.cached.is_bf16) {
+                                    @memcpy(std.mem.sliceAsBytes(dst), src);
+                                } else {
+                                    for (dst, src) |*v, code| v.* = ctx.cached.fp8_lut[code];
+                                }
+                            }
+                        }
+                    }
+                };
+                if (rows >= 256) {
+                    var threads: [7]std.Thread = undefined;
+                    var spawned: usize = 0;
+                    const n_workers: usize = 8;
+                    const chunk = (rows + n_workers - 1) / n_workers;
+                    for (1..n_workers) |wi| {
+                        const r0 = wi * chunk;
+                        if (r0 >= rows) break;
+                        const r1 = @min(rows, r0 + chunk);
+                        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{Worker{
+                            .cached = cached,
+                            .ids = ids_all,
+                            .out = out,
+                            .heads = heads,
+                            .width = width,
+                            .ple_dim = ple_dim,
+                            .r0 = r0,
+                            .r1 = r1,
+                        }}) catch break;
+                        spawned += 1;
+                    }
+                    const first_end = if (spawned > 0) @min(rows, chunk) else rows;
+                    Worker.run(.{ .cached = cached, .ids = ids_all, .out = out, .heads = heads, .width = width, .ple_dim = ple_dim, .r0 = 0, .r1 = first_end });
+                    if (spawned < n_workers - 1 and first_end < rows) {
+                        const tail_start = (spawned + 1) * chunk;
+                        if (tail_start < rows) Worker.run(.{ .cached = cached, .ids = ids_all, .out = out, .heads = heads, .width = width, .ple_dim = ple_dim, .r0 = tail_start, .r1 = rows });
+                    }
+                    for (threads[0..spawned]) |t| t.join();
+                    return;
+                }
+                Worker.run(.{ .cached = cached, .ids = ids_all, .out = out, .heads = heads, .width = width, .ple_dim = ple_dim, .r0 = 0, .r1 = rows });
+                return;
+            }
+            const ple_dim = heads * width;
+            for (0..rows) |r| for (0..heads) |j| {
+                try self.lookup(name, ids_all[r * heads + j], out[r * ple_dim + j * width ..][0..width], problem);
+            };
+        }
+        /// Batched parallel BF16 token embedding lookup + stream broadcast for prefill.
+        pub fn lookupEmbedBatch(self: *Self, name: []const u8, tokens: []const u32, hidden: usize, streams: usize, out: []u16, problem: *cfg.Problem) !void {
+            if (tokens.len == 0) return;
+            try self.lookup(name, tokens[0], out[0..hidden], problem);
+            for (1..streams) |s| @memcpy(out[s * hidden ..][0..hidden], out[0..hidden]);
+            if (tokens.len == 1) return;
+            if (self.embed_cache.get(name)) |cached| {
+                for (tokens) |tok| if (tok >= cached.rows) return error.TokenOutOfRange;
+                const Worker = struct {
+                    bytes: []const u8,
+                    tokens: []const u32,
+                    out: []u16,
+                    hidden: usize,
+                    streams: usize,
+                    r0: usize,
+                    r1: usize,
+                    fn run(ctx: @This()) void {
+                        const row_b = ctx.hidden * 2;
+                        for (ctx.r0..ctx.r1) |r| {
+                            const src = ctx.bytes[ctx.tokens[r] * row_b ..][0..row_b];
+                            const dst0 = ctx.out[r * ctx.streams * ctx.hidden ..][0..ctx.hidden];
+                            @memcpy(std.mem.sliceAsBytes(dst0), src);
+                            for (1..ctx.streams) |s| @memcpy(ctx.out[(r * ctx.streams + s) * ctx.hidden ..][0..ctx.hidden], dst0);
+                        }
+                    }
+                };
+                if (tokens.len >= 256) {
+                    var threads: [7]std.Thread = undefined;
+                    var spawned: usize = 0;
+                    const n_workers: usize = 8;
+                    const chunk = (tokens.len + n_workers - 1) / n_workers;
+                    for (1..n_workers) |wi| {
+                        const r0 = wi * chunk;
+                        if (r0 >= tokens.len) break;
+                        const r1 = @min(tokens.len, r0 + chunk);
+                        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{Worker{
+                            .bytes = cached.bytes,
+                            .tokens = tokens,
+                            .out = out,
+                            .hidden = hidden,
+                            .streams = streams,
+                            .r0 = r0,
+                            .r1 = r1,
+                        }}) catch break;
+                        spawned += 1;
+                    }
+                    const first_end = if (spawned > 0) @min(tokens.len, chunk) else tokens.len;
+                    Worker.run(.{ .bytes = cached.bytes, .tokens = tokens, .out = out, .hidden = hidden, .streams = streams, .r0 = 1, .r1 = first_end });
+                    if (spawned < n_workers - 1 and first_end < tokens.len) {
+                        const tail_start = (spawned + 1) * chunk;
+                        if (tail_start < tokens.len) Worker.run(.{ .bytes = cached.bytes, .tokens = tokens, .out = out, .hidden = hidden, .streams = streams, .r0 = tail_start, .r1 = tokens.len });
+                    }
+                    for (threads[0..spawned]) |t| t.join();
+                    return;
+                }
+                Worker.run(.{ .bytes = cached.bytes, .tokens = tokens, .out = out, .hidden = hidden, .streams = streams, .r0 = 1, .r1 = tokens.len });
+                return;
+            }
+            for (tokens[1..], 1..) |token, r| {
+                const first = out[r * streams * hidden ..][0..hidden];
+                try self.lookup(name, token, first, problem);
+                for (1..streams) |s| @memcpy(out[(r * streams + s) * hidden ..][0..hidden], first);
+            }
+        }
         /// The checkpoint's row is a lookup, not a projection: only the selected row is decoded and staged.
         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
             if (self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding")) {

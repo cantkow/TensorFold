@@ -59,7 +59,7 @@ pub const Plan = struct {
         const g = try check(c, backend, p);
         if (o.capacity == 0 or o.capacity > c.context or o.capacity > std.math.maxInt(i32)) return p.reject("--context");
         if (o.window == 0 or o.window > 16) return p.reject("--window");
-        if (o.prefill_window > 2048) return p.reject("--window");
+        if (o.prefill_window > 8192) return p.reject("--window");
         if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
         const rows = try maxBatchRows(o);
         const call_rows = @min(@max(o.window, prefillWindow(o)), o.capacity);

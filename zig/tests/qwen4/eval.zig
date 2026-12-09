@@ -12,13 +12,9 @@ const D = F.metal_draw.Drawer(M, tf.lanes, B);
 
 const usage =
     \\usage:
-    \\  tf-qwen4-eval logits    <model_dir> <tokens.json> <out_logits.bin>
-    \\  tf-qwen4-eval bench     <model_dir> <tokens.json> <decode_steps>
-    \\  tf-qwen4-eval calib     <model_dir> <tokens.json> <out_hessians_dir> [streams]
-    \\  tf-qwen4-eval selftest
+    \\  tf-qwen4-eval logits|bench|calib|selftest ...
     \\
 ;
-
 const Loader = struct {
     pub fn load(_: @This(), a: std.mem.Allocator, b: *B, c: *const F.Config, p: *F.Problem) !G {
         var g = try G.load(a, b, c, p, .hf);
@@ -33,19 +29,16 @@ const Loader = struct {
         return g;
     }
 };
-
 fn nowNs() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
-
 fn bf16Argmax(bytes: []const u8, vocab: usize) u32 {
     var best_i: usize = 0;
     var best_v: f32 = -std.math.inf(f32);
     for (0..vocab) |i| {
-        const w = std.mem.readInt(u16, bytes[2 * i ..][0..2], .little);
-        const v: f32 = @bitCast(@as(u32, w) << 16);
+        const v: f32 = @bitCast(@as(u32, std.mem.readInt(u16, bytes[2 * i ..][0..2], .little)) << 16);
         if (v > best_v) {
             best_v = v;
             best_i = i;
@@ -169,10 +162,10 @@ fn runBench(a: std.mem.Allocator, io: std.Io, dir: []const u8, tok_path: []const
     const prefill_window: usize = blk: {
         if (std.c.getenv("TF_QWEN4_PREFILL_ROWS")) |raw| {
             if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
-                if (v >= 1 and v <= 2048) break :blk v;
+                if (v >= 1 and v <= 8192) break :blk v;
             } else |_| {}
         }
-        break :blk 2048;
+        break :blk 8192;
     };
     const s = try Session.initOpts(a, io, dir, @max(tokens.len + steps + 16, 64), window, prefill_window, 1);
     defer s.deinit(a);
@@ -542,7 +535,6 @@ fn verifySyntheticModel(a: std.mem.Allocator, io: std.Io, exl3: bool) !void {
     try std.Io.Dir.cwd().createDirPath(io, tmp_path);
     defer std.Io.Dir.cwd().deleteTree(io, tmp_path) catch {};
     try buildSyntheticCheckpoint(arena.allocator(), io, tmp_path, exl3);
-
     const pool = M.objc.Pool.push();
     defer pool.pop();
     const s = try Session.init(a, io, tmp_path, 32, 16);
@@ -550,16 +542,12 @@ fn verifySyntheticModel(a: std.mem.Allocator, io: std.Io, exl3: bool) !void {
     const vocab = s.engine.c.vocab;
     const toks = [_]u32{ 1, 5, 9, 13 };
     var p: F.Problem = .{};
-
-    // Pass 1: all 4 tokens in one chunk
     const slot1 = try s.engine.lease();
     try s.engine.forward(&.{.{ .state = &slot1.state, .tokens = &toks }}, E.NoDraw{}, &p);
     try s.storage.drain();
     const chunk_last = try a.dupe(u8, slot1.last.contents()[0 .. vocab * 2]);
     defer a.free(chunk_last);
     try s.engine.release(slot1);
-
-    // Pass 2: 1 token at a time
     const slot2 = try s.engine.lease();
     for (toks) |tok| {
         const one = [_]u32{tok};

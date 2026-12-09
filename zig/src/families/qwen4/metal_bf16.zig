@@ -169,7 +169,7 @@ pub fn Kernels(comptime M: type) type {
                 enc.setBuffer(y_buf, y_off, 2);
                 enc.setBytes(std.mem.asBytes(&args), 3);
                 if (small_n) {
-                    enc.dispatchGroups(M.Size.of((@as(usize, n) + 63) / 64, (@as(usize, rows) + 31) / 32, 1), M.Size.of(128, 1, 1));
+                    enc.dispatchGroups(M.Size.of((@as(usize, n) + 63) / 64, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
                 } else {
                     enc.dispatchGroups(M.Size.of((@as(usize, n) + 127) / 128, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
                 }
@@ -213,7 +213,7 @@ pub fn Kernels(comptime M: type) type {
                 enc.setBuffer(wu_buf, 0, 2);
                 enc.setBuffer(act_buf, act_off, 3);
                 enc.setBytes(std.mem.asBytes(&args), 4);
-                enc.dispatchGroups(M.Size.of((@as(usize, n) + 63) / 64, (@as(usize, rows) + 31) / 32, 1), M.Size.of(128, 1, 1));
+                enc.dispatchGroups(M.Size.of((@as(usize, n) + 63) / 64, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
                 if (with_barrier) enc.barrier();
                 return;
             };
@@ -266,7 +266,7 @@ pub fn Kernels(comptime M: type) type {
                 enc.setBuffer(y_down, y_down_off, 3);
                 enc.setBuffer(y_inj, y_inj_off, 4);
                 enc.setBytes(std.mem.asBytes(&args), 5);
-                enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 63) / 64 + 1, (@as(usize, rows) + 31) / 32, 1), M.Size.of(128, 1, 1));
+                enc.dispatchGroups(M.Size.of((@as(usize, n_down) + 63) / 64 + 1, (@as(usize, rows) + 63) / 64, 1), M.Size.of(128, 1, 1));
                 enc.barrier();
                 return;
             };
