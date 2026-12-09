@@ -223,7 +223,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 .uniform_k2 = u_all,
                 .uniform_k2_gu = u_gu,
                 .uniform_k2_d = ud,
-                .shared_input = std.mem.eql(u8, suh_g, suh_u),
+                .shared_input = sharedInput(suh_g, suh_u, e_cnt, d * 2),
                 .gu_stride = 0,
                 .limit = 0,
                 .act_mode = 1, // standard FP32 SiLU/SwiGLU (matches Qwen4 BF16/NVFP4)
@@ -350,6 +350,24 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 if (std.mem.endsWith(u8, name, suffix)) return true;
             }
             return false;
+        }
+
+        /// True only when gate and up share identical input rotations across every expert (one vector for all experts).
+        fn sharedInput(suh_g: []const u8, suh_u: []const u8, experts: usize, row_bytes: usize) bool {
+            if (experts == 0 or row_bytes == 0 or !std.mem.eql(u8, suh_g, suh_u)) return false;
+            const first = suh_g[0..row_bytes];
+            for (1..experts) |e| {
+                if (!std.mem.eql(u8, first, suh_g[e * row_bytes ..][0..row_bytes])) return false;
+            }
+            return true;
+        }
+
+        test "sharedInput requires every expert to match expert 0 as well as gate matching up" {
+            const same = [_]u8{ 1, 2, 3, 4, 1, 2, 3, 4 };
+            const per_expert = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+            try std.testing.expect(sharedInput(&same, &same, 2, 4));
+            try std.testing.expect(!sharedInput(&per_expert, &per_expert, 2, 4));
+            try std.testing.expect(!sharedInput(&same, &per_expert, 2, 4));
         }
 
         test "isExl3Json detects top-level and text_config exl3 quantization_config" {
