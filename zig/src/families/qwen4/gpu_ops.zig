@@ -516,16 +516,15 @@ pub fn Ops(comptime G: type) type {
             if (comptime @hasDecl(G, "routedFused")) {
                 if (l.dense) |dense| if (l.router) |rw| if (l.shared_router) |srw| {
                     const mark = o.scratch.used;
-                    const logits = try o.take(x.rows, o.model.c.experts);
-                    const shared_gate = try o.take(x.rows, 1);
-                    const shared_act = try o.take(x.rows, o.model.c.intermediate);
-                    const shared = try o.take(x.rows, x.width);
-                    const y = try o.take(x.rows, x.width);
-                    const top = o.model.c.top_k;
-                    const picks = try o.scratch.take(x.rows, top, .i32);
-                    const weights = try o.take(x.rows, top);
+                    const logits, const shared_gate = .{ try o.take(x.rows, o.model.c.experts), try o.take(x.rows, 1) };
+                    const streaming = (comptime @hasDecl(G, "isStreamingExl3")) and o.gpu.isStreamingExl3();
+                    const shared_g: ?Tensor = if (streaming) try o.take(x.rows, o.model.c.intermediate) else null;
+                    const shared_u: ?Tensor = if (streaming) try o.take(x.rows, o.model.c.intermediate) else null;
+                    const shared_act, const shared = .{ try o.take(x.rows, o.model.c.intermediate), try o.take(x.rows, x.width) };
+                    const y, const top = .{ try o.take(x.rows, x.width), o.model.c.top_k };
+                    const picks, const weights = .{ try o.scratch.take(x.rows, top, .i32), try o.take(x.rows, top) };
                     try o.at(.experts);
-                    if (try o.gpu.routedFused(layer, rw, srw, dense, x, logits, shared_gate, shared_act, shared, picks, weights, y)) return y;
+                    if (try o.gpu.routedFused(layer, rw, srw, dense, x, logits, shared_gate, shared_g, shared_u, shared_act, shared, picks, weights, y)) return y;
                     try o.scratch.rewind(mark);
                 };
             }
@@ -591,8 +590,11 @@ pub fn Ops(comptime G: type) type {
             o.ane = null;
             try o.scratch.rewind(o.layer_mark);
             o.finished += 1;
-            // A commit every few layers starts the device while later layers encode; the profile makes its own splits.
-            if (comptime @hasDecl(G, "flush_every")) if (o.profile == null and o.finished % G.flush_every == 0) try o.gpu.flush();
+            // A commit every few layers starts the device while later layers encode; streaming EXL3 flushes per layer.
+            if (comptime @hasDecl(G, "flush_every")) {
+                const streaming = (comptime @hasDecl(G, "isStreamingExl3")) and o.gpu.isStreamingExl3();
+                if (!streaming and o.profile == null and o.finished % G.flush_every == 0) try o.gpu.flush();
+            }
         }
     };
 }

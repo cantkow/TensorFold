@@ -45,6 +45,8 @@ pub const Options = struct {
     mapped: ?@import("mapped_admission.zig").Request = null,
     loops: ?u32 = null,
     ane_columns: u32 = 0,
+    unmapped: bool = false,
+    expert_cache_bytes: u64 = 0,
 };
 pub fn prefillWindow(o: Options) usize {
     return if (o.prefill_window > 0) @min(o.prefill_window, o.capacity) else o.window;
