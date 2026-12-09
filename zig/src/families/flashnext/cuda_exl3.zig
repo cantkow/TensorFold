@@ -120,6 +120,16 @@ fn uniformK2(k2s: []const i32) u32 {
     return @intCast(k2s[0]);
 }
 
+/// True only when gate and up share one identical input scale vector across every expert.
+fn sharedInput(suh_g: []const u8, suh_u: []const u8, experts: usize, row_bytes: usize) bool {
+    if (experts == 0 or suh_g.len != experts * row_bytes or !std.mem.eql(u8, suh_g, suh_u)) return false;
+    const first = suh_g[0..row_bytes];
+    for (1..experts) |i| {
+        if (!std.mem.eql(u8, suh_g[i * row_bytes ..][0..row_bytes], first)) return false;
+    }
+    return true;
+}
+
 /// Loads one layer's EXL3 routed experts and BF16/MXFP8 shared expert for rank `rank` of `world`.
 pub fn loadMixedRank(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.Store, mlp_prefix: []const u8, world: usize, rank: usize, split: bool) !mixed.Owned {
     const own = try routed.Experts.init(wt.experts_n, world, rank);
@@ -227,7 +237,7 @@ pub fn loadMixedRank(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.St
         .uniform_k2 = u_all,
         .uniform_k2_gu = u_gu,
         .uniform_k2_d = ud,
-        .shared_input = std.mem.eql(u8, suh_g, suh_u),
+        .shared_input = sharedInput(suh_g, suh_u, e_cnt, d * 2),
         .gu_stride = 0,
         .limit = 0,
         .act_mode = 1, // standard FP32 SiLU/SwiGLU (matches Qwen4 BF16/NVFP4)
@@ -379,4 +389,13 @@ test "mismatch accepts mul1/mcg/3inst EXL3 configs and refuses unknown codebooks
     }
     try q.put(a, "codebook", .{ .string = "bad_cb" });
     try std.testing.expectEqualStrings("quantization_config.codebook", mismatch(q).?);
+}
+
+test "sharedInput requires every expert's gate and up scales to match expert 0" {
+    const same = [_]u8{ 1, 2, 1, 2 };
+    const per_expert = [_]u8{ 1, 2, 3, 4 };
+    const other = [_]u8{ 1, 2, 1, 9 };
+    try std.testing.expect(sharedInput(&same, &same, 2, 2));
+    try std.testing.expect(!sharedInput(&per_expert, &per_expert, 2, 2));
+    try std.testing.expect(!sharedInput(&same, &other, 2, 2));
 }
