@@ -888,9 +888,9 @@ export fn tf_qwen4_generate_multimodal(
             return -14;
         }
 
-        // On iOS or tight ceilings, suspend mmap-backed LRU chunks while the streamed ~120 MiB vision pass runs.
+        // Suspend mmap-backed LRU chunks only when headroom is tight (< 480 MiB) so iPad Pro keeps its warm cache on photos.
         const avail_now = procAvailableMemory();
-        const yield_lru = (comptime builtin.os.tag == .ios) or (avail_now > 0 and avail_now < 1600 * 1024 * 1024);
+        const yield_lru = if (avail_now > 0) (avail_now < 480 * 1024 * 1024) else (comptime builtin.os.tag == .ios);
         if (yield_lru) {
             h.storage.drain() catch {};
             h.engine.gpu.suspendExl3Lru();
@@ -898,9 +898,11 @@ export fn tf_qwen4_generate_multimodal(
             releaseHeapPressure();
         }
         defer {
-            if (comptime M.metal4.enabled) M.metal4.purgeDropped();
-            releaseHeapPressure();
-            h.engine.gpu.resumeExl3Lru() catch {};
+            if (yield_lru) {
+                if (comptime M.metal4.enabled) M.metal4.purgeDropped();
+                releaseHeapPressure();
+                h.engine.gpu.resumeExl3Lru() catch {};
+            }
         }
 
         const prefixes = [_][]const u8{ "model.visual.", vl.weights.prefix };

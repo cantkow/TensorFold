@@ -302,35 +302,63 @@ pub fn Gpu(comptime M: type) type {
             }
         }
         pub fn projectPair(g: *Self, w0: Model.Matrix, w1: Model.Matrix, x: Tensor, y0: Tensor, y1: Tensor) !bool {
-            const fast = if (g.bf16) |*f| f else return false;
             var p0 = w0.params;
             var p1 = w1.params;
             p0.rows = @intCast(x.rows);
             p1.rows = @intCast(x.rows);
-            if (!Bf16.canHandle(p0, x.offset) or !Bf16.canHandle(p1, x.offset)) return false;
+            if (g.bf16) |*fast| if (Bf16.canHandle(p0, x.offset) and Bf16.canHandle(p1, x.offset)) {
+                if (y0.rows != x.rows or y0.width != w0.params.n or y1.rows != x.rows or y1.width != w1.params.n) return error.Qwen4ProjectionShape;
+                const enc = try g.encoder();
+                fast.encode(enc, p0, x.buffer, x.offset, w0.weight, y0.buffer, y0.offset, y0.width, 0, false);
+                fast.encode(enc, p1, x.buffer, x.offset, w1.weight, y1.buffer, y1.offset, y1.width, 0, false);
+                enc.barrier();
+                return true;
+            };
+            const proj = if (g.projection) |*pr| pr else return false;
+            if (x.rows == 0 or x.rows > core.weight_only.max_rows) return false;
+            const xv = try view(Projection.View, x);
+            if (!Projection.Kernels.canFastMlx4(p0, xv, raw(Projection.View, w0.weight), raw(Projection.View, w0.scales), raw(Projection.View, w0.biases))) return false;
+            if (!Projection.Kernels.canFastMlx4(p1, xv, raw(Projection.View, w1.weight), raw(Projection.View, w1.scales), raw(Projection.View, w1.biases))) return false;
             if (y0.rows != x.rows or y0.width != w0.params.n or y1.rows != x.rows or y1.width != w1.params.n) return error.Qwen4ProjectionShape;
             const enc = try g.encoder();
-            fast.encode(enc, p0, x.buffer, x.offset, w0.weight, y0.buffer, y0.offset, y0.width, 0, false);
-            fast.encode(enc, p1, x.buffer, x.offset, w1.weight, y1.buffer, y1.offset, y1.width, 0, false);
+            try proj.encodeOpt(enc, p0, xv, raw(Projection.View, w0.weight), raw(Projection.View, w0.scales), raw(Projection.View, w0.biases), try view(Projection.View, y0), 0, 0, false);
+            try proj.encodeOpt(enc, p1, xv, raw(Projection.View, w1.weight), raw(Projection.View, w1.scales), raw(Projection.View, w1.biases), try view(Projection.View, y1), 0, 0, false);
             enc.barrier();
             return true;
         }
         pub fn projectPacked(g: *Self, matrices: []const Model.Matrix, x: Tensor, out: Tensor) !bool {
-            const fast = if (g.bf16) |*f| f else return false;
             if (x.rows == 0 or x.rows > projection_rows) return false;
             var total_n: usize = 0;
+            var all_bf16 = g.bf16 != null;
+            var all_mlx4 = g.projection != null and x.rows <= core.weight_only.max_rows;
+            const xv = try view(Projection.View, x);
             for (matrices) |m| {
-                if (!Bf16.canHandle(m.params, x.offset) or m.params.k != @as(c_int, @intCast(x.width))) return false;
+                if (m.params.k != @as(c_int, @intCast(x.width))) return false;
+                if (all_bf16 and !Bf16.canHandle(m.params, x.offset)) all_bf16 = false;
+                if (all_mlx4 and !Projection.Kernels.canFastMlx4(m.params, xv, raw(Projection.View, m.weight), raw(Projection.View, m.scales), raw(Projection.View, m.biases))) all_mlx4 = false;
                 total_n += @intCast(m.params.n);
             }
+            if (!all_bf16 and !all_mlx4) return false;
             if (out.rows != x.rows or out.width != total_n) return error.Qwen4ProjectionShape;
             const enc = try g.encoder();
             var col: usize = 0;
-            for (matrices) |m| {
-                var p = m.params;
-                p.rows = @intCast(x.rows);
-                fast.encode(enc, p, x.buffer, x.offset, m.weight, out.buffer, out.offset, out.width, col, false);
-                col += @intCast(m.params.n);
+            if (all_bf16) {
+                const fast = &(g.bf16.?);
+                for (matrices) |m| {
+                    var p = m.params;
+                    p.rows = @intCast(x.rows);
+                    fast.encode(enc, p, x.buffer, x.offset, m.weight, out.buffer, out.offset, out.width, col, false);
+                    col += @intCast(m.params.n);
+                }
+            } else {
+                const proj = &(g.projection.?);
+                const ov = try view(Projection.View, out);
+                for (matrices) |m| {
+                    var p = m.params;
+                    p.rows = @intCast(x.rows);
+                    try proj.encodeOpt(enc, p, xv, raw(Projection.View, m.weight), raw(Projection.View, m.scales), raw(Projection.View, m.biases), ov, @intCast(out.width), @intCast(col), false);
+                    col += @intCast(m.params.n);
+                }
             }
             enc.barrier();
             return true;

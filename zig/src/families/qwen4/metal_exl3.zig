@@ -356,27 +356,30 @@ pub fn Experts(comptime M: type) type {
         const NaxPipes = struct {
             bucket: M.Pipeline,
             route_bucket: M.Pipeline,
-            gu: [3][5]M.Pipeline,
-            down: [3][5]M.Pipeline,
-            gu_fused: ?[3][2]M.Pipeline = null,
+            gu: [4][5]M.Pipeline,
+            down: [4][5]M.Pipeline,
+            gu_fused: ?[4][2]M.Pipeline = null,
             fn load(device: M.Device) ?NaxPipes {
                 if (!device.tensorUnits()) return null;
                 const lib = M.Library.fromSourceNoLog(device, nax_source, M.CompileOptions.mlx()) catch return null;
                 defer lib.deinit();
-                const gu_names = [3][5][]const u8{
+                const gu_names = [4][5][]const u8{
                     .{ "qwen4_moe_exl3_nax_gu_m1_mcg", "qwen4_moe_exl3_nax_gu_m8_mcg", "qwen4_moe_exl3_nax_gu_m16_mcg", "qwen4_moe_exl3_nax_gu_p32_mcg", "qwen4_moe_exl3_nax_gu_p64_mcg" },
                     .{ "qwen4_moe_exl3_nax_gu_m1_mul1", "qwen4_moe_exl3_nax_gu_m8_mul1", "qwen4_moe_exl3_nax_gu_m16_mul1", "qwen4_moe_exl3_nax_gu_p32_mul1", "qwen4_moe_exl3_nax_gu_p64_mul1" },
                     .{ "qwen4_moe_exl3_nax_gu_m1_mul1_8bpw", "qwen4_moe_exl3_nax_gu_m8_mul1_8bpw", "qwen4_moe_exl3_nax_gu_m16_mul1_8bpw", "qwen4_moe_exl3_nax_gu_p32_mul1_8bpw", "qwen4_moe_exl3_nax_gu_p64_mul1_8bpw" },
+                    .{ "qwen4_moe_exl3_nax_gu_m1_mul1_2p5bpw", "qwen4_moe_exl3_nax_gu_m8_mul1_2p5bpw", "qwen4_moe_exl3_nax_gu_m16_mul1_2p5bpw", "qwen4_moe_exl3_nax_gu_p32_mul1_2p5bpw", "qwen4_moe_exl3_nax_gu_p64_mul1_2p5bpw" },
                 };
-                const dn_names = [3][5][]const u8{
+                const dn_names = [4][5][]const u8{
                     .{ "qwen4_moe_exl3_nax_down_m1_mcg", "qwen4_moe_exl3_nax_down_m8_mcg", "qwen4_moe_exl3_nax_down_m16_mcg", "qwen4_moe_exl3_nax_down_p32_mcg", "qwen4_moe_exl3_nax_down_p64_mcg" },
                     .{ "qwen4_moe_exl3_nax_down_m1_mul1", "qwen4_moe_exl3_nax_down_m8_mul1", "qwen4_moe_exl3_nax_down_m16_mul1", "qwen4_moe_exl3_nax_down_p32_mul1", "qwen4_moe_exl3_nax_down_p64_mul1" },
                     .{ "qwen4_moe_exl3_nax_down_m1_mul1_8bpw", "qwen4_moe_exl3_nax_down_m8_mul1_8bpw", "qwen4_moe_exl3_nax_down_m16_mul1_8bpw", "qwen4_moe_exl3_nax_down_p32_mul1_8bpw", "qwen4_moe_exl3_nax_down_p64_mul1_8bpw" },
+                    .{ "qwen4_moe_exl3_nax_down_m1_mul1_2p5bpw", "qwen4_moe_exl3_nax_down_m8_mul1_2p5bpw", "qwen4_moe_exl3_nax_down_m16_mul1_2p5bpw", "qwen4_moe_exl3_nax_down_p32_mul1_2p5bpw", "qwen4_moe_exl3_nax_down_p64_mul1_2p5bpw" },
                 };
-                const gf_names = [3][2][]const u8{
+                const gf_names = [4][2][]const u8{
                     .{ "qwen4_moe_exl3_nax_gu_p32_mcg_fused", "qwen4_moe_exl3_nax_gu_p64_mcg_fused" },
                     .{ "qwen4_moe_exl3_nax_gu_p32_mul1_fused", "qwen4_moe_exl3_nax_gu_p64_mul1_fused" },
                     .{ "qwen4_moe_exl3_nax_gu_p32_mul1_8bpw_fused", "qwen4_moe_exl3_nax_gu_p64_mul1_8bpw_fused" },
+                    .{ "qwen4_moe_exl3_nax_gu_p32_mul1_2p5bpw_fused", "qwen4_moe_exl3_nax_gu_p64_mul1_2p5bpw_fused" },
                 };
                 var out: NaxPipes = undefined;
                 out.gu_fused = null;
@@ -385,20 +388,20 @@ pub fn Experts(comptime M: type) type {
                 out.route_bucket = M.Pipeline.initOptional(device, lib, "qwen4_moe_exl3_route_bucket", false) catch return null;
                 var loaded: usize = 0;
                 errdefer {
-                    for (0..loaded) |i| if (i < 15) out.gu[i / 5][i % 5].deinit() else out.down[(i - 15) / 5][(i - 15) % 5].deinit();
+                    for (0..loaded) |i| if (i < 20) out.gu[i / 5][i % 5].deinit() else out.down[(i - 20) / 5][(i - 20) % 5].deinit();
                     out.route_bucket.deinit();
                 }
-                for (0..30) |i| {
-                    const name = if (i < 15) gu_names[i / 5][i % 5] else dn_names[(i - 15) / 5][(i - 15) % 5];
+                for (0..40) |i| {
+                    const name = if (i < 20) gu_names[i / 5][i % 5] else dn_names[(i - 20) / 5][(i - 20) % 5];
                     const pipe = M.Pipeline.initOptional(device, lib, name, false) catch return null;
-                    if (i < 15) out.gu[i / 5][i % 5] = pipe else out.down[(i - 15) / 5][(i - 15) % 5] = pipe;
+                    if (i < 20) out.gu[i / 5][i % 5] = pipe else out.down[(i - 20) / 5][(i - 20) % 5] = pipe;
                     loaded += 1;
-                    if (pipe.maxThreads() < (if (i < 15 and i % 5 < 3) @as(usize, 256) else 128)) return null;
+                    if (pipe.maxThreads() < (if (i < 20 and i % 5 < 3) @as(usize, 256) else 128)) return null;
                 }
                 if (out.bucket.maxThreads() < 256 or out.route_bucket.maxThreads() < 256) return null;
-                var gf: [3][2]M.Pipeline = undefined;
+                var gf: [4][2]M.Pipeline = undefined;
                 var lgf: usize = 0;
-                for (0..6) |i| {
+                for (0..8) |i| {
                     gf[i / 2][i % 2] = M.Pipeline.initOptional(device, lib, gf_names[i / 2][i % 2], false) catch break;
                     lgf += 1;
                     if (gf[i / 2][i % 2].maxThreads() < 128) break;
@@ -410,8 +413,8 @@ pub fn Experts(comptime M: type) type {
                 return out;
             }
             fn deinit(n: *NaxPipes) void {
-                if (n.gu_fused) |*f| for (0..3) |c| for (0..2) |m| f[c][m].deinit();
-                for (0..3) |c| for (0..5) |m| {
+                if (n.gu_fused) |*f| for (0..4) |c| for (0..2) |m| f[c][m].deinit();
+                for (0..4) |c| for (0..5) |m| {
                     n.down[c][m].deinit();
                     n.gu[c][m].deinit();
                 };
@@ -735,6 +738,8 @@ pub fn Experts(comptime M: type) type {
                                 @intCast(info.codebook)
                             else if (pair_repack and info.halves == 16 and info.codebook == 2)
                                 3
+                            else if (pair_repack and info.halves == 5 and info.codebook == 2)
+                                4
                             else
                                 0;
                             if (cb_slot == 0 or (nax_cb != 0 and nax_cb != cb_slot)) nax_ok = false else nax_cb = cb_slot;
@@ -871,6 +876,8 @@ pub fn Experts(comptime M: type) type {
                             @intCast(info.codebook)
                         else if (pair_repack and info.halves == 16 and info.codebook == 2)
                             3
+                        else if (pair_repack and info.halves == 5 and info.codebook == 2)
+                            4
                         else
                             0;
                         if (cb_slot == 0 or (nax_cb != 0 and nax_cb != cb_slot)) nax_ok = false else nax_cb = cb_slot;
