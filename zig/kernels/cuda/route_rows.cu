@@ -115,3 +115,58 @@ extern "C" __global__ void __launch_bounds__(NT) tf_route_topk(const float* __re
         WTS[static_cast<long long>(r) * SLOTS + TOPK] = rbf(tf_sigmoid(rbf(row[NE])));
     }
 }
+
+// Single-warp top-k for NE <= 256 and TOPK <= 32: zero barriers, exact same tie-breaking and exp/sum order.
+extern "C" __global__ void __launch_bounds__(32) tf_route_topk_256(const float* __restrict__ L, int NL, int NE, int TOPK,
+                                                                   int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS,
+                                                                   int shared) {
+    const int r = blockIdx.x, lane = threadIdx.x;
+    const float* row = L + static_cast<long long>(r) * NL;
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = lane + j * 32;
+        v[j] = i < NE ? row[i] : -INFINITY;
+    }
+    float top = 0.0f, total = 0.0f, mine = 0.0f;
+    int pick = 0;
+    for (int k = 0; k < TOPK; ++k) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = lane + j * 32;
+            if (v[j] > bv || (v[j] == bv && i < bi)) {
+                bv = v[j];
+                bi = i;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (k == 0) top = bv;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (lane + j * 32 == bi) v[j] = -INFINITY;
+        const float ex = tf_exp(__fsub_rn(bv, top));
+        total = __fadd_rn(total, ex);
+        if (lane == k) {
+            mine = ex;
+            pick = bi;
+        }
+    }
+    if (lane < TOPK) {
+        PICK[static_cast<long long>(r) * SLOTS + lane] = pick;
+        WTS[static_cast<long long>(r) * SLOTS + lane] = rbf(__fdiv_rn(mine, total));
+    }
+    if (shared && lane == 0) {
+        PICK[static_cast<long long>(r) * SLOTS + TOPK] = NE;
+        WTS[static_cast<long long>(r) * SLOTS + TOPK] = rbf(tf_sigmoid(rbf(row[NE])));
+    }
+}

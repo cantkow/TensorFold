@@ -257,10 +257,37 @@ pub fn Pass(comptime Tri: type) type {
                 try self.copy(keep.hist, self.seq.conv[li].ptr, (gdn.taps - 1) * cd * 2);
             }
             // every row's conv, norms and gates, the recurrence, then the gated norm: the one-block chain's bits
-            const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
+            const wy_bytes = 2 * gdn.value_dim * 4 + gdn.nv * 4;
+            const fast_wy = self.lanes.len == 0 and n >= 64 and !marks.inPass(self) and keep.log == 0 and h.nv == gdn.nv and self.k.gdn_wy_prep != null and s.slots * dims * 4 >= wy_bytes;
+            const fast_gdn = !fast_wy and self.lanes.len == 0 and n >= 64 and !marks.inPass(self) and keep.log == 0 and h.nv == gdn.nv and self.k.gdn_prompt != null;
+            const fused = !fast_wy and !fast_gdn and self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
             const cuts = try marks.cuts(self, li, fused);
             if (fused and keep.log != 0) return error.UnexpectedTensor;
-            if (fused) {
+            if (fast_wy) {
+                try self.gdnFront(g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                const w_buf = s.y;
+                const u_buf = w_buf + n * gdn.value_dim * 4;
+                const g_buf = u_buf + n * gdn.value_dim * 4;
+                var pa: cuda.Args = .{};
+                for ([_]u64{ s.gk, s.gv, s.ggb }) |v| pa.add(v);
+                pa.add(cint(n));
+                for ([_]u64{ w_buf, u_buf, g_buf }) |v| pa.add(v);
+                try cuda.launch.launch(self.k.gdn_wy_prep.?, .{ .grid = .{ .x = @intCast(cdiv(n, 32)), .y = h.nv }, .block = .{ .x = 256 } }, self.stream, &pa);
+                var ra: cuda.Args = .{};
+                const st = self.seq.state[li].ptr;
+                for ([_]u64{ s.gq, s.gk, w_buf, u_buf, g_buf, st, if (keep.state_out != 0) keep.state_out else st }) |v| ra.add(v);
+                ra.add(cint(n));
+                ra.add(s.ys);
+                try cuda.launch.launch(self.k.gdn_wy_recur.?, .{ .grid = .{ .x = h.nv, .y = 4 }, .block = .{ .x = 256 }, .shared = 3 * 32 * 132 * 4 + 2 * 32 * 36 * 4 + 32 * 4 }, self.stream, &ra);
+            } else if (fast_gdn) {
+                try self.gdnFront(g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
+                var a: cuda.Args = .{};
+                const st = self.seq.state[li].ptr;
+                for ([_]u64{ s.gq, s.gk, s.gv, s.ggb, st, if (keep.state_out != 0) keep.state_out else st }) |v| a.add(v);
+                a.add(cint(n));
+                a.add(s.ys);
+                try cuda.launch.launch(self.k.gdn_prompt.?, .{ .grid = .{ .x = h.nv, .y = 4 }, .block = .{ .x = 512 } }, self.stream, &a);
+            } else if (fused) {
                 // the three in one kernel a value head: the same per-row op sequences, no fp32 rows through memory
                 const st = self.seq.state[li].ptr;
                 const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
@@ -448,13 +475,15 @@ pub fn Pass(comptime Tri: type) type {
             const n = self.rows;
             const pairs = n * s.slots;
             try self.copy(keep.moe_x, s.mixed, n * dims * 2);
+            const pre_side = if (lw.native_experts) |*native| try moe_native.markShared(self, native) else null;
             try self.tri.routerMany(s.mixed, lw.router.ptr, s.router_l, dims, n);
+            if (pre_side) |x| try moe_native.launchShared(self, x, &lw.native_experts.?, n);
             try self.tri.topkMany(s.router_l, s.picks, s.wts, n, s.slots);
             try self.copy(keep.moe_ids, s.picks, pairs * 4);
             try self.copy(keep.moe_wts, s.wts, pairs * 4);
             const e = experts_n + 1;
             const plan: cuda.grouped.Plan = .{ .members = s.members, .items = s.items, .counts = s.counts, .rank = s.rank, .hist = s.hist };
-            if (lw.native_experts) |*native| return moe_native.run(self, native, n, pairs, plan);
+            if (lw.native_experts) |*native| return moe_native.run(self, native, n, pairs, plan, pre_side);
             if (n >= 64) {
                 // prompt rows on 64-pair factored tiles, expert_rows' bits
                 try self.k.router.route(self.stream, s.picks, pairs, e, tk.fexp_tile, plan);

@@ -225,6 +225,8 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to(
     gdn_rows<16, 32>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
 }
 
+#include "flashnext_gdn_prompt.cuh"
+
 // A window's chain after its stream's pending rows: those first (state only), then its rows read out; fn_gdn_rows' sums
 static __device__ __forceinline__ void gdn_rows_late(
         const float* __restrict__ qn, const float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows,

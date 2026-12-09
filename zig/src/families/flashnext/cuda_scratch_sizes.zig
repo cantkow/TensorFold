@@ -11,7 +11,15 @@ const att_rows = @import("cuda_batch_state.zig").att_rows;
 pub const head_rows_one: usize = 32;
 
 /// head_local rows, lane K-slice reduce, expert slots, widest shared expert, kept rows, EXL3 scratch.
-pub const Sizes = struct { head_rows: usize = head_rows_one, lane_reduce: bool = true, slots: usize = wt.slots, shared: usize = wt.moe_w, keep_rows: usize = 0, exl3: bool = false };
+pub const Sizes = struct { head_rows: usize = head_rows_one, lane_reduce: bool = true, slots: usize = wt.slots, shared: usize = wt.moe_w, keep_rows: usize = 0, exl3: bool = false, exl3_prompt: bool = false };
+
+/// True when EXL3 is loaded and every EXL3 layer satisfies exl3_prompt.eligible (so n >= 64 needs no split-K z buffer).
+pub fn allExl3Prompt(has_exl3: bool, layers: anytype) bool {
+    if (!has_exl3) return false;
+    const prompt = @import("cuda").exl3_experts.prompt;
+    for (layers) |lw| if (lw.native_experts) |native| if (native.exl3) |el| if (!prompt.eligible(el.layer)) return false;
+    return true;
+}
 
 /// hc_part's rows of (low + 4) floats: hc_sk slices below 64 rows, <= 8 below 256, one beyond; hc_sk of each kept row.
 pub fn hcPartRows(cap: usize, keep_rows: usize) usize {

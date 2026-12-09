@@ -39,7 +39,7 @@ fn cint(v: usize) c_int {
 const scratch_fields = [_][]const u8{
     "ids",  "meta", "resid", "x",  "xc",   "dyn", "q_raw", "k_raw",  "v_raw", "q",    "kb",  "vb",  "part",
     "attn", "y",    "yc",    "gate", "up",  "act",   "logits", "hid",   "tval", "tid", "seq", "fcx",
-    "hctx", "ck",   "cv",
+    "hctx", "ck",   "cv",    "tpv",  "tpi", "tpnf",  "inv_pow",
 };
 
 fn scratchSizes() [scratch_fields.len]usize {
@@ -76,6 +76,10 @@ fn scratchSizes() [scratch_fields.len]usize {
         a * cfg.hidden * bf,
         a * cfg.kv_width * bf,
         a * cfg.kv_width * bf,
+        d * ops.topk_splits * cfg.top_k * 4,
+        d * ops.topk_splits * cfg.top_k * 4,
+        d * ops.topk_splits * 4,
+        64 * 8,
     };
 }
 
@@ -126,6 +130,10 @@ const Scratch = struct {
     hctx: cuda.DeviceBuffer,
     ck: cuda.DeviceBuffer,
     cv: cuda.DeviceBuffer,
+    tpv: cuda.DeviceBuffer,
+    tpi: cuda.DeviceBuffer,
+    tpnf: cuda.DeviceBuffer,
+    inv_pow: cuda.DeviceBuffer,
 
     fn init(d: *const cuda.Driver) !Scratch {
         @setEvalBranchQuota(10_000);
@@ -234,6 +242,8 @@ pub const Drafter = struct {
         errdefer kernels.unload();
         var scratch = try Scratch.init(driver);
         errdefer scratch.deinit();
+        try ops.ropeInit(&kernels, e.stream.*, config.theta, scratch.inv_pow.ptr);
+        try e.stream.synchronize();
         var verify_mod = try cuda.Module.load(driver, cuda.kernels.flashnext_mtp);
         errdefer verify_mod.unload();
         const best_fn = try verify_mod.function("fn_row_best");
@@ -324,14 +334,20 @@ pub const Drafter = struct {
         try e.batch_k.nativeMatmul(stream, x, w.k, rows, w, out, part, .bf16);
     }
 
+    fn linearGroup(e: *const prompt.Engine, stream: cuda.Stream, ws: []const cuda.qmmf.Weight, x: u64, outs: []const u64, rows: usize) !void {
+        if (cuda.qmmf_group.plan(e.batch_k.native_lane, ws, outs, rows)) |sh| {
+            return e.batch_k.native_group.launch(stream, x, rows, ws[0].k, sh, e.batch_k.native_lane.pdl);
+        }
+        for (ws, outs) |w, o| try linear(e, stream, w, x, o, rows);
+    }
+
     fn absorbRows(self: *const Drafter, e: *const prompt.Engine, stream: cuda.Stream, lane: *Lane, taps_ptr: u64, start: u64, rows: usize) !void {
         const s = &self.scratch;
         try linear(e, stream, self.loaded.fc.native.?, taps_ptr, s.fcx.ptr, rows);
         try ops.norm16(&self.kernels, stream, s.fcx.ptr, self.loaded.hidden_norm, s.hctx.ptr, rows, &self.config);
         for (self.loaded.layers, 0..) |layer, i| {
-            try linear(e, stream, layer.k_proj.native.?, s.hctx.ptr, s.ck.ptr, rows);
-            try linear(e, stream, layer.v_proj.native.?, s.hctx.ptr, s.cv.ptr, rows);
-            try ops.ctxKv(&self.kernels, stream, s.ck.ptr, s.cv.ptr, layer.k_norm, lane.k[i].ptr, lane.v[i].ptr, rows, start, &self.config);
+            try linearGroup(e, stream, &.{ layer.k_proj.native.?, layer.v_proj.native.? }, s.hctx.ptr, &.{ s.ck.ptr, s.cv.ptr }, rows);
+            try ops.ctxKv(&self.kernels, stream, s.ck.ptr, s.cv.ptr, layer.k_norm, s.inv_pow.ptr, lane.k[i].ptr, lane.v[i].ptr, rows, start, &self.config);
         }
     }
 
@@ -416,6 +432,11 @@ pub const Drafter = struct {
         return true;
     }
 
+    fn bestHook(ctx: *const anyopaque, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, out: u64) anyerror!void {
+        const self: *const Drafter = @ptrCast(@alignCast(ctx));
+        return self.best(stream, scores, v, ld, rows, out);
+    }
+
     /// Lone target verify pass over `ids` capturing rollback state + 5-layer taps into `lane.taps`.
     pub fn verify(self: *const Drafter, comptime Tri: type, tri: Tri, e: *prompt.Engine, stream: cuda.Stream, seq: *prompt.Seq, d: *mtp.Draft, lane: *Lane, ids: []const u32) !void {
         e.round_graph.clear();
@@ -429,16 +450,33 @@ pub const Drafter = struct {
         d.rows = n;
         d.history = seq.history;
         @memcpy(d.ids[0..n], ids);
+        const ahead = d.best_ahead;
+        d.best_ahead = false;
+        d.best_queued = false;
+        const graph_tail = @import("cuda_graph_tail.zig");
+        var tail: graph_tail.Tail = .{};
+        if (keeps) {
+            tail.before = .{ .dst = d.saved.ptr + d.layout.tail_at, .src = seq.tail.ptr, .n = wt.ple_tail_n * wt.wide * 2 };
+            tail.after = .{ .dst = d.saved.ptr + d.layout.nrow_at, .n = n * wt.wide * 2 };
+        }
+        if (ahead) {
+            tail.best_ctx = self;
+            tail.best_fn = bestHook;
+            tail.scores = d.logits.ptr;
+            tail.vocab = cfg.vocab;
+            tail.rows = n;
+            tail.best = d.best.ptr;
+        }
         const hooks: batch.Hooks = .{
             .logits = .all,
             .logits_out = d.logits.ptr,
             .keep = if (keeps) &d.keep else null,
             .taps = self.config.tapSpec(lane.taps.ptr),
             .host_logits = parts.verifyHostLogits(),
+            .tail = if (keeps or ahead) &tail else null,
         };
-        if (keeps) try copyAsync(stream, d.saved.ptr + d.layout.tail_at, seq.tail.ptr, wt.ple_tail_n * wt.wide * 2);
         try e.forward(Tri, tri, seq, ids, hooks);
-        if (keeps) try copyAsync(stream, d.saved.ptr + d.layout.nrow_at, e.batch_s.?.ple_nrow, n * wt.wide * 2);
+        d.best_queued = ahead;
         d.open = keeps;
     }
 
@@ -532,18 +570,20 @@ pub const Drafter = struct {
             try ops.norm(&self.kernels, stream, s.resid.ptr, s.yc.ptr, layer.in_norm, s.x.ptr, cfg.block_size, i > 0, &self.config);
             try linear(e, stream, layer.attn_conv.proj.native.?, s.x.ptr, s.dyn.ptr, cfg.block_size);
             try ops.conv(&self.kernels, stream, s.x.ptr, s.dyn.ptr, layer.attn_conv.base, s.xc.ptr, cfg.block_size, 0);
-            try linear(e, stream, layer.q_proj.native.?, s.xc.ptr, s.q_raw.ptr, cfg.block_size);
-            try linear(e, stream, layer.k_proj.native.?, s.xc.ptr, s.k_raw.ptr, cfg.block_size);
-            try linear(e, stream, layer.v_proj.native.?, s.xc.ptr, s.v_raw.ptr, cfg.block_size);
-            try ops.blockQkv(&self.kernels, stream, s.q_raw.ptr, s.k_raw.ptr, s.v_raw.ptr, layer.q_norm, layer.k_norm, s.meta.ptr, s.q.ptr, s.kb.ptr, s.vb.ptr, &self.config);
+            if (cuda.qmmf_group.plan(e.batch_k.native_lane, &.{ layer.q_proj.native.?, layer.k_proj.native.?, layer.v_proj.native.? }, &.{ s.q_raw.ptr, s.k_raw.ptr, s.v_raw.ptr }, cfg.block_size)) |sh| {
+                try e.batch_k.native_group.launch(stream, s.xc.ptr, cfg.block_size, cfg.hidden, sh, e.batch_k.native_lane.pdl);
+            } else {
+                try linear(e, stream, layer.q_proj.native.?, s.xc.ptr, s.q_raw.ptr, cfg.block_size);
+                try linearGroup(e, stream, &.{ layer.k_proj.native.?, layer.v_proj.native.? }, s.xc.ptr, &.{ s.k_raw.ptr, s.v_raw.ptr }, cfg.block_size);
+            }
+            try ops.blockQkv(&self.kernels, stream, s.q_raw.ptr, s.k_raw.ptr, s.v_raw.ptr, layer.q_norm, layer.k_norm, s.inv_pow.ptr, s.meta.ptr, s.q.ptr, s.kb.ptr, s.vb.ptr, &self.config);
             try ops.attend(&self.kernels, stream, s.q.ptr, s.kb.ptr, s.vb.ptr, lane.k[i].ptr, lane.v[i].ptr, s.meta.ptr, s.part.ptr, s.attn.ptr, a);
             try linear(e, stream, layer.o_proj.native.?, s.attn.ptr, s.y.ptr, cfg.block_size);
             try ops.conv(&self.kernels, stream, s.y.ptr, s.dyn.ptr, layer.attn_conv.base, s.yc.ptr, cfg.block_size, 1);
             try ops.norm(&self.kernels, stream, s.resid.ptr, s.yc.ptr, layer.post_norm, s.x.ptr, cfg.block_size, true, &self.config);
             try linear(e, stream, layer.mlp_conv.proj.native.?, s.x.ptr, s.dyn.ptr, cfg.block_size);
             try ops.conv(&self.kernels, stream, s.x.ptr, s.dyn.ptr, layer.mlp_conv.base, s.xc.ptr, cfg.block_size, 0);
-            try linear(e, stream, layer.gate_proj.native.?, s.xc.ptr, s.gate.ptr, cfg.block_size);
-            try linear(e, stream, layer.up_proj.native.?, s.xc.ptr, s.up.ptr, cfg.block_size);
+            try linearGroup(e, stream, &.{ layer.gate_proj.native.?, layer.up_proj.native.? }, s.xc.ptr, &.{ s.gate.ptr, s.up.ptr }, cfg.block_size);
             try ops.silu(&self.kernels, stream, s.gate.ptr, s.up.ptr, s.act.ptr, cfg.block_size * cfg.intermediate);
             try linear(e, stream, layer.down_proj.native.?, s.act.ptr, s.y.ptr, cfg.block_size);
             try ops.conv(&self.kernels, stream, s.y.ptr, s.dyn.ptr, layer.mlp_conv.base, s.yc.ptr, cfg.block_size, 1);
@@ -552,7 +592,7 @@ pub const Drafter = struct {
         const x_draft = s.x.ptr + cfg.hidden * 2;
         try linear(e, stream, e.head_q.native.?, x_draft, s.logits.ptr, cfg.draft_rows);
         try linear(e, stream, self.loaded.hidden_proj.native.?, x_draft, s.hid.ptr, cfg.draft_rows);
-        try ops.topk(&self.kernels, stream, s.logits.ptr, s.tval.ptr, s.tid.ptr, cfg.draft_rows);
+        try ops.topk(&self.kernels, stream, s.logits.ptr, s.tpv.ptr, s.tpi.ptr, s.tpnf.ptr, s.tval.ptr, s.tid.ptr, cfg.draft_rows);
         try ops.walk(&self.kernels, stream, s.tval.ptr, s.tid.ptr, s.hid.ptr, self.loaded.pred_cb, self.loaded.succ_cb, s.seq.ptr, &self.config);
     }
 
@@ -648,6 +688,7 @@ pub const Drafter = struct {
             var best_ms: f64 = std.math.inf(f64);
             for (0..4) |run| {
                 const t0 = nowMs(e.io);
+                d.best_ahead = true;
                 try self.verify(Tri, tri, e, stream, &seq, &d, &lane, probe_ids[0..w]);
                 try self.draws(stream, &d, null, &.{}, sampled[0..w]);
                 const dt = nowMs(e.io) - t0;

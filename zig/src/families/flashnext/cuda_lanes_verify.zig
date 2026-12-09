@@ -34,6 +34,7 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
             if (self.dflash) |df| {
                 const tri = self.tri();
                 if (n == 1 or cap <= 1) {
+                    for (drafted[at..][0..n], ds[0..n]) |wi, d| d.best_ahead = @import("cuda_mtp_draw.zig").bestFirst(wins[wi].stream.sampling, wins[wi].masks);
                     for (seqs[0..n], ds[0..n], dls[0..n], idss[0..n]) |q, d, dl, ids| try df.verify(@TypeOf(tri), tri, self.engine, self.stream, q, d, dl, ids);
                 } else try df.verifyMany(@TypeOf(tri), tri, self.engine, self.stream, seqs[0..n], ds[0..n], dls[0..n], idss[0..n], self.logits.ptr);
                 if (n > 1 and cap > 1) {

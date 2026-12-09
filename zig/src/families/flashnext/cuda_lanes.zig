@@ -176,6 +176,7 @@ pub fn Namespace(comptime Tri: type) type {
             parts: Parts = .{},
             /// A round's scores, every row [round_streams, vocab] bf16.
             logits: cuda.DeviceBuffer,
+            greedy_best: ?@import("cuda_greedy_best.zig").Best = null,
             drawn: [ring]u32 = undefined,
             next: u64 = 0,
             /// --slide: the pocket's layout, from config.json at load.
@@ -384,6 +385,7 @@ pub fn Namespace(comptime Tri: type) type {
             own.lanes.deinit(own.gpa);
             own.parts.deinit(own.gpa);
             own.engine.round_graph.clear();
+            if (own.greedy_best) |*gb| gb.deinit();
             own.logits.free();
             if (own.dflash) |df| df.deinit();
             if (own.head) |h| h.deinit();
@@ -502,12 +504,37 @@ pub fn Namespace(comptime Tri: type) type {
             const env_rows = try @import("sys").environment.read(usize, "TF_FLASHNEXT_WINDOW_ROWS", mtp.round_rows);
             const cap = @min(@min(env_rows, mtp.round_rows), self.engine.chunk);
             try @import("cuda_lanes_verify.zig").windows(self, windows, out, drafted[0..held], row_ids, cap);
-            var at: usize = 0;
-            while (at < plain) : (at += round_streams) {
-                const n = @min(round_streams, plain - at);
-                if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
+            if (plain == 1 and self.ranks == null and seqs[0].media == null and self.engine.pockets.mask() == 0) {
+                const wi = at_window[0];
+                const q = seqs[0];
+                const greedy = windows[wi].stream.sampling == null and windows[wi].masks.len == 0;
+                if (greedy) {
+                    if (self.greedy_best == null) self.greedy_best = try @import("cuda_greedy_best.zig").Best.init(self.gpa, self.engine.driver);
+                    const gb = &self.greedy_best.?;
+                    const tail: @import("cuda_graph_tail.zig").Tail = .{
+                        .best_ctx = gb,
+                        .best_fn = @import("cuda_greedy_best.zig").Best.launch,
+                        .scores = self.logits.ptr,
+                        .vocab = prompt.vocabulary,
+                        .rows = 1,
+                        .best = gb.out.ptr,
+                    };
+                    try self.engine.forward(Tri, self.tri(), q, ids[0..1], .{ .logits = .all, .logits_out = self.logits.ptr, .host_logits = false, .tail = &tail });
+                    out[wi].sampled[0] = try gb.read(self.stream);
+                } else {
+                    try self.engine.forward(Tri, self.tri(), q, ids[0..1], .{ .logits = .all, .logits_out = self.logits.ptr, .host_logits = false });
+                    try self.engine.complete();
+                    try cuda.memory.download(self.stream.d, self.logits.ptr, std.mem.sliceAsBytes(q.logits)[0 .. prompt.vocabulary * 2]);
+                    out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
+                }
+            } else {
+                var at: usize = 0;
+                while (at < plain) : (at += round_streams) {
+                    const n = @min(round_streams, plain - at);
+                    if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
+                }
+                for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
             }
-            for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
         }
 
         /// Each window keeps its first rows (a chain's prefix): the DeltaNet states replayed over them alone.

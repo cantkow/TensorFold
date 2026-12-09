@@ -79,6 +79,8 @@ pub const Kernels = struct {
     tiles: tk.TileKernels,
     /// qmmf's lane, BF16 projections from qmmf.prompt_rows rows on its 128-row tile (TF_FLASHNEXT_PROMPT_BF16=0: off).
     native_lane: cuda.qmmf.Lane,
+    /// Same-input BF16/FP4/FP8 grouped projections on native_lane's module.
+    native_group: cuda.qmmf_group.Group,
     nvfp4: cuda.experts.Nvfp4Experts,
     /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
     fp8: cuda.experts.Fp8Experts,
@@ -94,6 +96,9 @@ pub const Kernels = struct {
     /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
     gdn: Gdn,
     gdn_h8: Gdn,
+    gdn_prompt: ?cuda.Function = null,
+    gdn_wy_prep: ?cuda.Function = null,
+    gdn_wy_recur: ?cuda.Function = null,
     /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a stream's pending-row log, the chain with them.
     front_log: cuda.Function,
     chain_late: cuda.Function,
@@ -123,6 +128,9 @@ pub const Kernels = struct {
         k.tfq5 = null;
         k.exl3 = null;
         k.expert_tile = null;
+        k.gdn_prompt = null;
+        k.gdn_wy_prep = null;
+        k.gdn_wy_recur = null;
         k.qmm = try cuda.Module.load(d, cuda.kernels.qmm);
         errdefer k.qmm.unload();
         k.experts = try cuda.Module.load(d, cuda.kernels.experts);
@@ -137,11 +145,19 @@ pub const Kernels = struct {
         errdefer k.tiles.unload();
         k.router = try cuda.grouped.Router.resolve(k.experts);
         k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
-        k.native_lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10); // the current device: its tiles
+        const cap_major = (try d.currentCapability()) / 10;
+        k.native_lane = try cuda.qmmf.Lane.load(d, cap_major); // the current device: its tiles
         errdefer k.native_lane.unload();
+        k.native_lane.pdl = cap_major >= 9;
+        k.native_group = try cuda.qmmf_group.Group.load(&k.native_lane);
         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
         const sms = try currentSmCount(d);
+        const sm_count: usize = @intCast(@max(sms, 1));
+        if (k.native_lane.half_below == cuda.qmmf.half_below_default and sm_count >= 96) {
+            k.native_lane.half_below = 200;
+            k.native_lane.quarter_below = 128;
+        }
         k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
         errdefer k.nvfp4.unload();
         k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
@@ -161,6 +177,11 @@ pub const Kernels = struct {
         k.gdn_h8 = try Gdn.load(k.batch, "_h8");
         k.front_log = try k.batch.function("fn_gdn_front_log");
         k.chain_late = try k.batch.function("fn_gdn_rows_late");
+        k.gdn_prompt = try k.batch.function("fn_gdn_rows_prompt");
+        k.gdn_wy_prep = try k.batch.function("fn_gdn_wy_prep");
+        const wy_recur = try k.batch.function("fn_gdn_wy_recur");
+        try wy_recur.allowDynamicShared(3 * 32 * 132 * 4 + 2 * 32 * 36 * 4 + 32 * 4);
+        k.gdn_wy_recur = wy_recur;
         k.lanes_keep = try k.batch.function("fn_gdn_lanes_keep");
         k.lanes_front = try k.batch.function("fn_gdn_lanes_front");
         k.lanes_chain = try k.batch.function("fn_gdn_lanes_chain");

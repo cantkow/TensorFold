@@ -248,6 +248,7 @@ pub fn Staging(comptime Q: type) type {
 const sizes = @import("cuda_scratch_sizes.zig");
 pub const head_rows_one = sizes.head_rows_one;
 pub const Sizes = sizes.Sizes;
+pub const allExl3Prompt = sizes.allExl3Prompt;
 const hcPartBytes = sizes.hcPartBytes;
 const partRows = sizes.partRows;
 
@@ -393,7 +394,7 @@ pub const Scratch = struct {
         return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
     }
 
-    fn exl3Bytes(cap: usize, slot_n: usize) usize {
+    fn exl3Bytes(cap: usize, slot_n: usize, prompt_ok: bool) usize {
         const shape: cuda.exl3_experts.Layer = .{
             .gate = 0,
             .up = 0,
@@ -411,7 +412,15 @@ pub const Scratch = struct {
             .dims = dims,
             .width = moe_w,
             .codebook = .mul1,
+            .uniform_k2 = 8,
+            .uniform_k2_gu = 8,
+            .uniform_k2_d = 8,
         };
+        if (prompt_ok and cap >= 64) {
+            const pb = cuda.exl3_experts.prompt.bytes(shape, cap, slot_n) catch unreachable;
+            const fb = cuda.exl3_experts.fusedBytes(shape, @min(cap, 63), slot_n) catch unreachable;
+            return @max(pb, fb);
+        }
         return cuda.exl3_experts.fusedBytes(shape, cap, slot_n) catch unreachable;
     }
 
@@ -433,8 +442,9 @@ pub const Scratch = struct {
         n += fused_rows * (idw + 2) * 4 + lanes_bytes;
         n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
         n += cap * z.shared * 6 + cap * dims * 4;
-        n += pairs * moe_w * 2 + (pairs + z.slots) * dims * 4 + cap * dims * 2;
-        if (z.exl3) n += exl3Bytes(cap, z.slots);
+        const moe_act_pairs = if (z.exl3_prompt) @min(pairs, 64 * z.slots) else pairs;
+        n += moe_act_pairs * moe_w * 2 + (pairs + z.slots) * dims * 4 + cap * dims * 2;
+        if (z.exl3) n += exl3Bytes(cap, z.slots, z.exl3_prompt);
         n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
         n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
         n += (cap + 1) * dims * 4 + cap * pocket_stride * 4;
@@ -509,8 +519,9 @@ pub const Scratch = struct {
         s.shared_up = try s.add(gpa, d, cap * z.shared * 2);
         s.shared_act = try s.add(gpa, d, cap * z.shared * 2);
         s.shared_out = try s.add(gpa, d, cap * dims * 4);
-        s.moe_act = try s.add(gpa, d, pairs * moe_w * 2);
-        if (z.exl3) s.exl3_scratch = try s.add(gpa, d, exl3Bytes(cap, z.slots));
+        const moe_act_pairs = if (z.exl3_prompt) @min(pairs, 64 * z.slots) else pairs;
+        s.moe_act = try s.add(gpa, d, moe_act_pairs * moe_w * 2);
+        if (z.exl3) s.exl3_scratch = try s.add(gpa, d, exl3Bytes(cap, z.slots, z.exl3_prompt));
         s.y = try s.add(gpa, d, (pairs + z.slots) * dims * 4); // a spare row: the exchange's odd-row pad
         s.branch = try s.add(gpa, d, cap * dims * 2);
         s.moe_f32 = try s.add(gpa, d, (cap + 1) * dims * 4);

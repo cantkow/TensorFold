@@ -26,12 +26,20 @@ pub const RouteRows = struct {
     few_fn: Function,
     wide_fn: Function,
     topk_fn: Function,
+    topk256_fn: Function,
 
     pub fn load(d: *const Driver) !RouteRows {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.route_rows);
         errdefer mod.unload();
-        const r: RouteRows = .{ .mod = mod, .logits_fn = try mod.function("tf_route_logits"), .few_fn = try mod.function("tf_route_logits_few"), .wide_fn = try mod.function("tf_route_logits_wide"), .topk_fn = try mod.function("tf_route_topk") };
+        const r: RouteRows = .{
+            .mod = mod,
+            .logits_fn = try mod.function("tf_route_logits"),
+            .few_fn = try mod.function("tf_route_logits_few"),
+            .wide_fn = try mod.function("tf_route_logits_wide"),
+            .topk_fn = try mod.function("tf_route_topk"),
+            .topk256_fn = try mod.function("tf_route_topk_256"),
+        };
         try r.few_fn.allowDynamicShared(few_shared);
         try r.wide_fn.allowDynamicShared(wide_shared);
         return r;
@@ -53,7 +61,7 @@ pub const RouteRows = struct {
         for ([_]usize{ rows, d, e }) |v| a.add(@as(i32, @intCast(v)));
         // up to 16 rows, deeper staging (the same sums: the router rows' reads set the time)
         const few = rows <= 16;
-        if (rows >= 64) {
+        if (rows >= 64 and ((e + 63) / 64) * ((rows + 127) / 128) >= 64) {
             // 128 rows and 64 experts a block (the same sums); x walks the expert blocks: a row tile's run together
             try launch_.launch(g.wide_fn, .{ .grid = .{ .x = @intCast((e + 63) / 64), .y = @intCast((rows + 127) / 128), .z = 1 }, .block = .{ .x = 256 }, .shared = wide_shared }, s, &a);
             return;
@@ -73,6 +81,10 @@ pub const RouteRows = struct {
         a.add(wts);
         a.add(@as(i32, @intCast(slots)));
         a.add(@as(i32, @intFromBool(shared)));
+        if (experts <= 256 and top_k <= 32) {
+            try launch_.launch(g.topk256_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 32 } }, s, &a);
+            return;
+        }
         try launch_.launch(g.topk_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
     }
 };

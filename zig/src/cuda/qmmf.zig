@@ -18,7 +18,6 @@ const threads = 128; // WM 1 x WN 4 warps
 
 /// The packed formats (qmmf.cu Mode): FP4 with e4m3 scales a 16, e4m3 with one scale or fp32 a 64, and bf16.
 pub const Mode = enum(u3) { fp4 = 0, fp8 = 1, mxfp8 = 2, fp8g = 3, bf16 = 4 };
-
 const modes = [_]Mode{ .fp4, .fp8, .mxfp8, .fp8g, .bf16 };
 
 fn modeIndex(mode: Mode) usize {
@@ -187,6 +186,8 @@ pub const Lane = struct {
     half: [2][2][2]Function, // by halfModeIndex, Out, then plain / cluster
     half_n: ?@import("qmmf_half.zig").Set = null, // TF_QMMF_HALF_BN: FP4, FP8 and FP8G half tiles too
     half_below: usize = half_below_default,
+    quarter: [2][2]Function = undefined, // BF16 16-col quarter tiles: Out, then plain / cluster
+    quarter_below: usize = 0, // 0: off; >0: take 16-col BF16 tiles when 32-col blocks < quarter_below
     shared_down: [4]Function = undefined,
     /// Output columns from which this lane fuses a split-K cluster call; 0 keeps its original schedule.
     fuse_split_n: usize = 0,
@@ -220,6 +221,7 @@ pub const Lane = struct {
             try f.allowDynamicShared(halfShared(mode));
             l.half[mi][oi][ci] = f;
         };
+        l.quarter = try @import("qmmf_quarter.zig").load(mod);
         for (@import("qmmf_shared.zig").symbols, &l.shared_down) |name, *f| {
             f.* = try mod.function(name);
             try f.allowDynamicShared(sharedBytes(.bf16, 64));
@@ -305,30 +307,28 @@ pub const Lane = struct {
         const hm = halfModeIndex(w.mode);
         // fuse_split_n: a cluster call this wide on the fused form (row tile 64: the fused instance), one block a tile
         const fs = l.fuse_split_n != 0 and p.cluster and w.n >= l.fuse_split_n and hm != null;
+        const base_blocks = rows_t * ((w.n + bn - 1) / bn);
+        const unfuse = l.clusters and l.half_below != 0 and p.fused and !prompt and p.sk <= 8 and base_blocks <= 128;
+        const eff_sk: u32 = if (unfuse) @import("qmmf_quarter.zig").promptSplitK(base_blocks, p.sk) else p.sk;
+        const use_fused = (p.fused or fs) and !unfuse;
+        const use_cluster = (p.cluster and !fs) or unfuse;
         const hn = if (l.half_n != null) @import("qmmf_half.zig").index(w.mode) else null;
-        const half = (hm != null or hn != null) and p.bm == 16 and !p.fused and !fs and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
-        const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(p.cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[hm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
-        const cols: usize = if (prompt) 128 else if (half) 32 else bn;
+        const quarter = w.mode == .bf16 and p.bm == 16 and !use_fused and l.half_below != 0 and l.quarter_below != 0 and rows_t * ((w.n + 31) / 32) * p.sk < l.quarter_below;
+        const half = !quarter and (hm != null or hn != null) and p.bm == 16 and !use_fused and base_blocks * p.sk < l.half_below;
+        const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (quarter) l.quarter[@backingInt(out)][@intFromBool(use_cluster)] else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(use_cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[hm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (use_fused) set[6] else set[ti * 2 + @intFromBool(use_cluster)];
+        const cols: usize = if (prompt) 128 else if (quarter) 16 else if (half) 32 else bn;
         const band = @max(1, @min(rows_t, (12 << 20) / (bm * w.k * 2)));
         var args: launch_.Args = .{};
-        args.add(x);
-        args.add(w.codes);
-        args.add(w.scales);
+        for ([_]u64{ x, w.codes, w.scales }) |v| args.add(v);
         args.add(w.scale);
         args.add(y);
         args.add(if (p.reduce) part else @as(u64, 0));
-        args.add(@as(i32, @intCast(m)));
-        args.add(@as(i32, @intCast(w.n)));
-        args.add(@as(i32, @intCast(w.k)));
-        args.add(@as(i32, @intCast(p.sk)));
-        args.add(@as(i32, @intCast(w.npad)));
-        args.add(@as(i32, @intCast(if (m == 1) w.k else ldx)));
-        args.add(@as(i32, @intCast(band)));
+        for ([_]usize{ m, w.n, w.k, eff_sk, w.npad, if (m == 1) w.k else ldx, band }) |v| args.add(@as(i32, @intCast(v)));
         try launch_.launch(f, .{
-            .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = if (p.fused or fs) 1 else p.sk },
-            .block = .{ .x = if (prompt) 256 else threads, .y = 1, .z = 1 },
-            .shared = if (k32) prompt_k32_shared else if (prompt) prompt_shared else if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
-            .cluster = if (p.cluster and !fs) .{ .x = 1, .y = 1, .z = p.sk } else null,
+            .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = if (use_fused) 1 else eff_sk },
+            .block = .{ .x = if (prompt) 256 else if (quarter) @import("qmmf_quarter.zig").threads else threads, .y = 1, .z = 1 },
+            .shared = if (k32) prompt_k32_shared else if (prompt) prompt_shared else if (quarter) @import("qmmf_quarter.zig").shared else if (half) halfShared(w.mode) else sharedBytes(w.mode, p.bm),
+            .cluster = if (use_cluster) .{ .x = 1, .y = 1, .z = eff_sk } else null,
             .pdl = l.pdl and !prompt, // the prompt entries do not wait
         }, s, &args);
         if (p.reduce) {
