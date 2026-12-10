@@ -263,20 +263,29 @@ inline void ergo_hadamard128(thread float (&v)[4], uint lane) {
 
 struct ErgoExl3FuseArgs { uint pairs, local_count, inter, pad; };
 
-// Fused 0-ULP EXL3 up rotate_out -> BF16 -> ReLU^2 -> BF16 -> down rotate_in; skips remote EP pairs.
-kernel void ergo_exl3_up_relu2_down_rot(const device float* up_sums [[buffer(0)]],
-                                        const device ErgoExl3Desc* up_descs [[buffer(1)]],
-                                        const device ErgoExl3Desc* dn_descs [[buffer(2)]],
-                                        const device uint* routes [[buffer(3)]],
-                                        device half* dn_rot [[buffer(4)]],
-                                        constant ErgoExl3FuseArgs& a [[buffer(5)]],
-                                        uint2 tg [[threadgroup_position_in_grid]],
-                                        uint lane [[thread_index_in_simdgroup]]) {
+inline float ergo_fp16_pow2_inv_scale(float row_max) {
+  if (row_max <= 65504.0f) return 1.0f;
+  const uint e = (as_type<uint>(row_max) >> 23) & 0xFFu;
+  return (e < 255u) ? as_type<float>((268u - e) << 23) : 1.0f;
+}
+
+// Fused 0-ULP EXL3 up rotate_out -> ReLU^2 -> down rotate_in with FP16 power-of-2 overflow guard (1 TG/pair).
+[[kernel, max_total_threads_per_threadgroup(1024)]]
+void ergo_exl3_up_relu2_down_rot(const device float* up_sums [[buffer(0)]],
+                                 const device ErgoExl3Desc* up_descs [[buffer(1)]],
+                                 const device ErgoExl3Desc* dn_descs [[buffer(2)]],
+                                 const device uint* routes [[buffer(3)]],
+                                 device half* dn_rot [[buffer(4)]],
+                                 constant ErgoExl3FuseArgs& a [[buffer(5)]],
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float sh[32];
   const uint row = tg.y;
   if (row >= a.pairs) return;
   const uint le = routes[row];
   if (le >= a.local_count) return;
-  const uint base = tg.x * 128u;
+  const uint blocks = a.inter >> 7, base = uint(sg) * 128u;
   const device ErgoExl3Desc* ud = up_descs + le;
   const device ErgoExl3Desc* dd = dn_descs + le;
   float v[4];
@@ -290,22 +299,36 @@ kernel void ergo_exl3_up_relu2_down_rot(const device float* up_sums [[buffer(0)]
     v[j] = float(bfloat(r * r)) * ergo_exl3_scale(dd->su, n, dd->su_signs);
   }
   ergo_hadamard128(v, lane);
+  float mx = 0.0f;
+  for (uint j = 0u; j < 4u; ++j) {
+    v[j] *= 0.08838834764831845f;
+    mx = max(mx, abs(v[j]));
+  }
+  const float sg_mx = simd_max(mx);
+  if (lane == 0u) sh[sg] = sg_mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_s = ergo_fp16_pow2_inv_scale(simd_max((lane < blocks) ? sh[lane] : 0.0f));
   for (uint j = 0u; j < 4u; ++j)
-    dn_rot[ulong(row) * a.inter + base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
+    dn_rot[ulong(row) * a.inter + base + lane + 32u * j] = half(v[j] * inv_s);
 }
 
-// Fused dense/shared EXL3 up rotate_out + ReLU^2 + down rotate_in (grid=(inter/128, rows), 32 th).
+// Fused dense/shared EXL3 up rotate_out -> ReLU^2 -> down rotate_in with optional FP16 overflow guard (1 TG/row).
 struct ErgoDenseFuseArgs { uint rows, inter, sv_signs, su_signs; };
-kernel void ergo_exl3_dense_up_relu2_dn_rot(const device float* up_sums [[buffer(0)]],
-                                            const device ushort* up_sv [[buffer(1)]],
-                                            const device ushort* dn_su [[buffer(2)]],
-                                            device half* dn_rot [[buffer(3)]],
-                                            constant ErgoDenseFuseArgs& a [[buffer(4)]],
-                                            uint2 tg [[threadgroup_position_in_grid]],
-                                            uint lane [[thread_index_in_simdgroup]]) {
+[[kernel, max_total_threads_per_threadgroup(1024)]]
+void ergo_exl3_dense_up_relu2_dn_rot(const device float* up_sums [[buffer(0)]],
+                                     const device ushort* up_sv [[buffer(1)]],
+                                     const device ushort* dn_su [[buffer(2)]],
+                                     device half* dn_rot [[buffer(3)]],
+                                     constant ErgoDenseFuseArgs& a [[buffer(4)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     ushort sg [[simdgroup_index_in_threadgroup]],
+                                     ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float sh[32];
   const uint row = tg.y;
   if (row >= a.rows) return;
-  const uint base = tg.x * 128u;
+  const uint blocks = a.inter >> 7, base = uint(sg) * 128u;
+  const uint su_signs = a.su_signs & 1u;
+  const bool allow_rescale = (a.su_signs & 2u) != 0u;
   float v[4];
   for (uint j = 0u; j < 4u; ++j) v[j] = up_sums[ulong(row) * a.inter + base + lane + 32u * j];
   ergo_hadamard128(v, lane);
@@ -313,11 +336,23 @@ kernel void ergo_exl3_dense_up_relu2_dn_rot(const device float* up_sums [[buffer
     const uint n = base + lane + 32u * j;
     const float out = (v[j] * 0.08838834764831845f) * ergo_exl3_scale(up_sv, n, a.sv_signs);
     const float r = max(float(bfloat(out)), 0.0f);
-    v[j] = float(bfloat(r * r)) * ergo_exl3_scale(dn_su, n, a.su_signs);
+    v[j] = float(bfloat(r * r)) * ergo_exl3_scale(dn_su, n, su_signs);
   }
   ergo_hadamard128(v, lane);
+  float mx = 0.0f;
+  for (uint j = 0u; j < 4u; ++j) {
+    v[j] *= 0.08838834764831845f;
+    mx = max(mx, abs(v[j]));
+  }
+  float inv_s = 1.0f;
+  if (allow_rescale) {
+    const float sg_mx = simd_max(mx);
+    if (lane == 0u) sh[sg] = sg_mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    inv_s = ergo_fp16_pow2_inv_scale(simd_max((lane < blocks) ? sh[lane] : 0.0f));
+  }
   for (uint j = 0u; j < 4u; ++j)
-    dn_rot[ulong(row) * a.inter + base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
+    dn_rot[ulong(row) * a.inter + base + lane + 32u * j] = half(v[j] * inv_s);
 }
 
 // Fused EXL3 down rotate_out + per-expert RMSNorm + weighted combine + optional Block-128 INT16 pack (1024 th/row).

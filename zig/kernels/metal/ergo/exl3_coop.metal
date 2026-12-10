@@ -86,22 +86,29 @@ void ergo_exl3_rotate_in_sorted(const device bfloat* x [[buffer(0)]], const devi
   for (uint j = 0u; j < 4u; ++j) dst[ulong(sp) * a.dim + base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
 }
 
-// CSR-sorted fused up rotate_out -> BF16 -> ReLU^2 -> BF16 -> down rotate_in (4 rows/TG = 128 th/TG).
-[[kernel, max_total_threads_per_threadgroup(128)]]
+inline float ergo_coop_fp16_pow2_inv_scale(float row_max) {
+  if (row_max <= 65504.0f) return 1.0f;
+  const uint e = (as_type<uint>(row_max) >> 23) & 0xFFu;
+  return (e < 255u) ? as_type<float>((268u - e) << 23) : 1.0f;
+}
+
+// CSR-sorted fused up rotate_out -> ReLU^2 -> down rotate_in with FP16 power-of-2 overflow guard (1 TG/sp).
+[[kernel, max_total_threads_per_threadgroup(1024)]]
 void ergo_exl3_up_relu2_down_rot_sorted(const device float* up_sums [[buffer(0)]],
                                         const device ErgoCoopDesc* up_descs [[buffer(1)]],
                                         const device ErgoCoopDesc* dn_descs [[buffer(2)]],
                                         const device uint* local_ids [[buffer(3)]],
                                         const device uint* gbuf [[buffer(4)]], device half* dn_rot [[buffer(5)]],
                                         constant ErgoCoopRotArgs& a [[buffer(6)]],
-                                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                                        uint lane [[thread_index_in_simdgroup]]) {
-  const uint sp = tg.y * 4u + sg;
+                                        uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                                        ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float sh[32];
+  const uint sp = tg.y;
   if (sp >= gbuf[15u]) return;
   const uint pair = gbuf[2832u + sp];
   const uint le = local_ids[pair];
   if (le >= a.local_count) return;
-  const uint base = tg.x * 128u;
+  const uint blocks = a.dim >> 7, base = uint(sg) * 128u;
   const device ErgoCoopDesc *ud = up_descs + le, *dd = dn_descs + le;
   float v[4];
   for (uint j = 0u; j < 4u; ++j) v[j] = up_sums[ulong(sp) * a.dim + base + lane + 32u * j];
@@ -114,7 +121,16 @@ void ergo_exl3_up_relu2_down_rot_sorted(const device float* up_sums [[buffer(0)]
     v[j] = float(bfloat(r * r)) * ergo_coop_scale(dd->su, n, dd->su_signs);
   }
   ergo_coop_h128(v, lane);
-  for (uint j = 0u; j < 4u; ++j) dn_rot[ulong(sp) * a.dim + base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
+  float mx = 0.0f;
+  for (uint j = 0u; j < 4u; ++j) {
+    v[j] *= 0.08838834764831845f;
+    mx = max(mx, abs(v[j]));
+  }
+  const float sg_mx = simd_max(mx);
+  if (lane == 0u) sh[sg] = sg_mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_s = ergo_coop_fp16_pow2_inv_scale(simd_max((lane < blocks) ? sh[lane] : 0.0f));
+  for (uint j = 0u; j < 4u; ++j) dn_rot[ulong(sp) * a.dim + base + lane + 32u * j] = half(v[j] * inv_s);
 }
 
 // Parallel zero-barrier-topk router + 256-thread prefix-sum CSR grouping for decode (rows <= 16, 256 th).

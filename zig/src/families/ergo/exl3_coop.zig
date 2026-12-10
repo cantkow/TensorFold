@@ -329,7 +329,7 @@ pub const Pipelines = struct {
         enc.setBuffer(gbuf, 0, 4);
         enc.setBuffer(dn_rot, 0, 5);
         enc.setValue(CoopRotArgs{ .pairs = pairs, .local_count = local_count, .dim = inter, .top_k = top_k }, 6);
-        enc.dispatchGroups(.{ .width = inter / 128, .height = (pairs + 3) / 4 }, .{ .width = 128 });
+        enc.dispatchGroups(.{ .width = 1, .height = pairs }, .{ .width = (inter / 128) * 32 });
     }
 
     pub fn encodeRouterGroup(

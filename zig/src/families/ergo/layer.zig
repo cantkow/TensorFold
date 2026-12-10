@@ -47,6 +47,7 @@ pub fn encode(
         const bf: u32 = 1 | (@as(u32, @intFromBool(l.wo.exl3.matrix.svh_format == .packed_signs)) << 1);
         const can_sh_rot = l.is_moe and rows <= 16 and l.routed == .exl3 and l.ffn_up == .exl3 and l.ffn_down == .exl3 and
             c.sharedCols(world, rank).len() <= c.hidden_size and
+            c.sharedCols(world, rank).len() <= 4096 and
             K.exl3_dense_fast.select(l.ffn_up.exl3.fast_kind, rows) != null and
             K.exl3_dense_fast.select(l.ffn_down.exl3.fast_kind, rows) != null;
         const nx_su_buf = if (can_sh_rot) l.ffn_up.exl3.matrix.suh.buffer else sv.buffer;
@@ -536,7 +537,7 @@ fn encodeFfnEx(
             .up_n = inter,
             .dn_n = H,
         });
-        if (sh_overlap) exl3_dense.encodeFusedUpRelu2DnRot(K.exl3_dense_up_relu2_dn_rot, enc, l.ffn_up.exl3, l.ffn_down.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, sh_w);
+        if (sh_overlap) exl3_dense.encodeFusedUpRelu2DnRot(K.exl3_dense_up_relu2_dn_rot, enc, l.ffn_up.exl3, l.ffn_down.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, sh_w, sh_w == c.shared_intermediate_size);
     } else {
         enc.setPipeline(K.router);
         enc.setBuffer(s.router_logits, 0, 0);

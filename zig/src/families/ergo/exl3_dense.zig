@@ -400,7 +400,7 @@ pub fn encodeRotateOut(pipes: *const exl3.Pipelines, enc: mtl.ComputeEncoder, m:
     enc.dispatchGroups(.{ .width = out_n / 128, .height = rows }, .{ .width = 32 });
 }
 
-pub fn encodeFusedUpRelu2DnRot(pipe: mtl.Pipeline, enc: mtl.ComputeEncoder, up: Exl3Dense, dn: Exl3Dense, scratch: mtl.Buffer, up_sums_off: usize, rows: u32, inter: u32) void {
+pub fn encodeFusedUpRelu2DnRot(pipe: mtl.Pipeline, enc: mtl.ComputeEncoder, up: Exl3Dense, dn: Exl3Dense, scratch: mtl.Buffer, up_sums_off: usize, rows: u32, inter: u32, allow_rescale: bool) void {
     enc.setPipeline(pipe);
     enc.setBuffer(scratch, up_sums_off, 0);
     enc.setBuffer(up.matrix.svh.buffer, up.matrix.svh.offset, 1);
@@ -410,9 +410,9 @@ pub fn encodeFusedUpRelu2DnRot(pipe: mtl.Pipeline, enc: mtl.ComputeEncoder, up: 
         .rows = rows,
         .inter = inter,
         .sv_signs = @intFromBool(up.matrix.svh_format == .packed_signs),
-        .su_signs = @intFromBool(dn.matrix.suh_format == .packed_signs),
+        .su_signs = @as(u32, @intFromBool(dn.matrix.suh_format == .packed_signs)) | (@as(u32, @intFromBool(allow_rescale)) << 1),
     }, 4);
-    enc.dispatchGroups(.{ .width = inter / 128, .height = rows }, .{ .width = 32 });
+    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = (inter / 128) * 32 });
 }
 
 pub fn encodeFast(
