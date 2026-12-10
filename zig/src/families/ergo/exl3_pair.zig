@@ -152,7 +152,7 @@ pub fn encode(
         enc.setBuffer(s.router_local_ids, 0, 3);
         enc.setBuffer(s.exl3_scratch, 0, 4);
         enc.setValue(kn.Exl3FuseArgs{ .pairs = pairs, .local_count = xm.local_count, .inter = inter }, 5);
-        enc.dispatchGroups(.{ .width = 1, .height = pairs }, .{ .width = (inter / 128) * 32 });
+        enc.dispatchGroups(.{ .width = 1, .height = pairs }, .{ .width = @min(@as(u32, 256), (inter / 128) * 32) });
         if (!shared_ready_down) {
             if (shared_fast) {
                 exl3_dense.encodeFusedUpRelu2DnRot(K.exl3_dense_up_relu2_dn_rot, enc, l.ffn_up.exl3, l.ffn_down.exl3, s.dense_exl3_scratch, sh_up_sums_off, rows, sh_w, sh_allow_rescale);

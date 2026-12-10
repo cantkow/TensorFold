@@ -58,9 +58,28 @@ pub const KvCache = struct {
         };
     }
 
-    pub fn init(device: mtl.Device, c: *const cfg.Config, world: u32, rank: u32, slots: u32, context: u32) !KvCache {
+    pub fn estimateBytes(c: *const cfg.Config, world: u32, rank: u32, slots: u32, context: u32, wide_prefill: bool) u64 {
         const kvh = c.kvHeads(world, rank).len();
-        const ring_rows: u32 = if (context >= 524288) work_rows else prompt_rows;
+        const ring: u64 = c.local_attention_window + @as(u64, if (wide_prefill) prompt_rows else work_rows);
+        const local_b: u64 = 2 * @as(u64, slots) * ring * kvh * c.head_dim * 2 * c.localLayerCount();
+        const k_row_b: u64 = switch (c.kv_quant) {
+            .bf16 => @as(u64, kvh) * c.head_dim * 2,
+            .i8, .k8v4 => @as(u64, kvh) * c.head_dim,
+            .i4 => (@as(u64, kvh) * c.head_dim) / 2,
+        };
+        const v_row_b: u64 = switch (c.kv_quant) {
+            .bf16 => @as(u64, kvh) * c.head_dim * 2,
+            .i8 => @as(u64, kvh) * c.head_dim,
+            .k8v4, .i4 => (@as(u64, kvh) * c.head_dim) / 2,
+        };
+        const sc_row_b: u64 = if (c.kv_quant != .bf16) @as(u64, kvh) * 16 else 0;
+        const global_b: u64 = @as(u64, slots) * context * (k_row_b + v_row_b + sc_row_b) * c.globalLayerCount();
+        return local_b + global_b;
+    }
+
+    pub fn init(device: mtl.Device, c: *const cfg.Config, world: u32, rank: u32, slots: u32, context: u32, wide_prefill: bool) !KvCache {
+        const kvh = c.kvHeads(world, rank).len();
+        const ring_rows: u32 = if (wide_prefill) prompt_rows else work_rows;
         const ring: u32 = c.local_attention_window + ring_rows;
         const local_layers = c.localLayerCount();
         const global_layers = c.globalLayerCount();
@@ -165,7 +184,7 @@ pub const Scratch = struct {
     picks_u32: mtl.Buffer,
     taps_bf16: mtl.Buffer,
 
-    pub fn init(device: mtl.Device, c: *const cfg.Config, world: u32, rank: u32, max_r: u32, context: u32, need_dense_exl3: bool) !Scratch {
+    pub fn init(device: mtl.Device, c: *const cfg.Config, world: u32, rank: u32, max_r: u32, wide_prefill: bool, need_dense_exl3: bool) !Scratch {
         const opts = mtl.ResourceOptions.shared;
         const H: usize = c.hidden_size;
         const qh: usize = c.qHeads(world, rank).len();
@@ -173,7 +192,7 @@ pub const Scratch = struct {
         const hd: usize = c.head_dim;
         const qkv_dim = (qh + 2 * kvh) * hd;
         const dense_w = @max(c.denseCols(world, rank).len(), c.sharedCols(world, rank).len());
-        const w_r: usize = @min(max_r, if (world == 1 and context < 524288) prompt_rows else work_rows);
+        const w_r: usize = @min(max_r, if (wide_prefill) prompt_rows else work_rows);
         const pairs = w_r * c.num_experts_per_tok;
         const vocab_part = c.vocabRange(world, rank).len();
         const exl3_up = try exl3.scratchBytes(H, c.moe_intermediate_size, pairs);

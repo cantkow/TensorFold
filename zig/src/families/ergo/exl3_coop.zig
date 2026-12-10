@@ -170,7 +170,7 @@ pub const Pipelines = struct {
     }
 
     pub fn selectRoutedPrefill(p: *const Pipelines, kind: Exl3FastKind, rows: u32, k: u32, n: u32) ?RoutedSelection {
-        if (kind == .none or rows <= 512 or (k % 128) != 0 or (n % 64) != 0) return null;
+        if (kind == .none or rows < 256 or (k % 128) != 0 or (n % 64) != 0) return null;
         const set = p.routed[@backingInt(kind) - 1];
         if (set.pf64) |pipe| return .{ .pipe = pipe, .tg = 128, .bm = 64, .bn = 64 };
         return null;
@@ -329,7 +329,7 @@ pub const Pipelines = struct {
         enc.setBuffer(gbuf, 0, 4);
         enc.setBuffer(dn_rot, 0, 5);
         enc.setValue(CoopRotArgs{ .pairs = pairs, .local_count = local_count, .dim = inter, .top_k = top_k }, 6);
-        enc.dispatchGroups(.{ .width = 1, .height = pairs }, .{ .width = (inter / 128) * 32 });
+        enc.dispatchGroups(.{ .width = 1, .height = pairs }, .{ .width = @min(@as(u32, 256), (inter / 128) * 32) });
     }
 
     pub fn encodeRouterGroup(

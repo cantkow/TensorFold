@@ -289,7 +289,7 @@ inline half2 ergo_fq_pair_ext(uint w0, uint w1, uint w2, uint w3) {
   const uint lo = (wi == 0u) ? w1 : (wi == 1u ? w2 : w3);
   uint win;
   if constexpr (bo + W <= 32u) win = hi >> (32u - W - bo);
-  else win = (hi << (bo + W - 32u)) | (lo >> (64u - W - bo));
+  else win = uint(((ulong(hi) << 32) | ulong(lo)) >> (64u - W - bo));
   const uint sa = (win >> O1) & 0xFFFFu, sb = win & 0xFFFFu;
   if constexpr (IS_MCG) return half2(ergo_fq_mcg_half(sa), ergo_fq_mcg_half(sb));
   else if constexpr (RAW) return ergo_fq_mul1_raw_h2(sa, sb);
@@ -358,7 +358,7 @@ inline void ergo_exl3_fast_small(const device half* X, const device ErgoFastDesc
   #pragma clang loop unroll(full)
   for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
   if (MAX_M <= 8u) { left[4] = half(0.0); left[5] = half(0.0); left[6] = half(0.0); left[7] = half(0.0); }
-  constexpr bool RAW = IS_DENSE && !IS_MCG;
+  constexpr bool RAW = false;
   float xsum0 = 0.0f, xsum1 = 0.0f;
   if constexpr (USE_L1) {
     const device uint* rpu = reinterpret_cast<const device uint*>(r0);
@@ -556,6 +556,10 @@ inline void ergo_exl3_fast_prefill_impl(const device half* X, const device ErgoF
   [[kernel, max_total_threads_per_threadgroup(256)]] void ergo_exl3_dense_##NAME##_m4(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoFastMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*4u*32u]; } sh; ergo_exl3_fast_small<(H),(MCG),4u,true,false,8u>(X,nullptr,nullptr,t,s,a,tg,sg,ln,sh.pt,sh.sm); } \
   [[kernel, max_total_threads_per_threadgroup(256)]] void ergo_exl3_dense_##NAME##_m8(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoFastMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*8u*32u]; } sh; ergo_exl3_fast_small<(H),(MCG),8u,true,false,8u>(X,nullptr,nullptr,t,s,a,tg,sg,ln,sh.pt,sh.sm); } \
   [[kernel, max_total_threads_per_threadgroup(256)]] void ergo_exl3_dense_##NAME##_m16(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoFastMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*8u*32u]; } sh; ergo_exl3_fast_small<(H),(MCG),16u,true,false,8u>(X,nullptr,nullptr,t,s,a,tg,sg,ln,sh.pt,sh.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_s4_m1(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoFastMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[4u*16u*(H)]; float pt[4u*32u]; } sh; ergo_exl3_fast_small<(H),(MCG),1u,true,false,4u>(X,nullptr,nullptr,t,s,a,tg,sg,ln,sh.pt,sh.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_s4_m4(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoFastMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[4u*16u*(H)]; float pt[4u*4u*32u]; } sh; ergo_exl3_fast_small<(H),(MCG),4u,true,false,4u>(X,nullptr,nullptr,t,s,a,tg,sg,ln,sh.pt,sh.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_s4_m8(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoFastMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[4u*16u*(H)]; float pt[4u*8u*32u]; } sh; ergo_exl3_fast_small<(H),(MCG),8u,true,false,4u>(X,nullptr,nullptr,t,s,a,tg,sg,ln,sh.pt,sh.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_s4_m16(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoFastMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[4u*16u*(H)]; float pt[4u*8u*32u]; } sh; ergo_exl3_fast_small<(H),(MCG),16u,true,false,4u>(X,nullptr,nullptr,t,s,a,tg,sg,ln,sh.pt,sh.sm); } \
   [[kernel, max_total_threads_per_threadgroup(128)]] void ergo_exl3_dense_##NAME##_prefill(const device half* X [[buffer(0)]], const device uchar* t [[buffer(1)]], device float* s [[buffer(2)]], constant ErgoFastMatArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup uint sm[4u*16u*(H)]; threadgroup float pt[4u*8u*32u]; ergo_exl3_fast_prefill_impl<(H),(MCG),true>(X,nullptr,nullptr,t,s,a,tg,sg,ln,pt,sm); }
 
 ERGO_EXL3_SET(mul1_4,   4u, false)

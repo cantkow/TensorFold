@@ -47,6 +47,10 @@ pub const Exl3FastSet = struct {
     m4: ?mtl.Pipeline = null,
     m8: ?mtl.Pipeline = null,
     m16: ?mtl.Pipeline = null,
+    s4_m1: ?mtl.Pipeline = null,
+    s4_m4: ?mtl.Pipeline = null,
+    s4_m8: ?mtl.Pipeline = null,
+    s4_m16: ?mtl.Pipeline = null,
     prefill: ?mtl.Pipeline = null,
 
     pub fn deinit(s: *Exl3FastSet) void {
@@ -54,6 +58,10 @@ pub const Exl3FastSet = struct {
         if (s.m4) |p| p.deinit();
         if (s.m8) |p| p.deinit();
         if (s.m16) |p| p.deinit();
+        if (s.s4_m1) |p| p.deinit();
+        if (s.s4_m4) |p| p.deinit();
+        if (s.s4_m8) |p| p.deinit();
+        if (s.s4_m16) |p| p.deinit();
         if (s.prefill) |p| p.deinit();
     }
 };
@@ -79,15 +87,32 @@ pub const DenseFastTable = struct {
                     .m4 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_m4", false) catch null,
                     .m8 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_m8", false) catch null,
                     .m16 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_m16", false) catch null,
+                    .s4_m1 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_s4_m1", false) catch null,
+                    .s4_m4 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_s4_m4", false) catch null,
+                    .s4_m8 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_s4_m8", false) catch null,
+                    .s4_m16 = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_s4_m16", false) catch null,
                     .prefill = mtl.Pipeline.init(device, lib, "ergo_exl3_dense_" ++ nm ++ "_prefill", false) catch null,
                 };
             }
         }
     }
 
-    pub fn select(t: *const DenseFastTable, kind: Exl3FastKind, rows: u32) ?struct { pipe: mtl.Pipeline, tg: usize, prefill: bool } {
+    pub const Selection = struct { pipe: mtl.Pipeline, tg: usize, prefill: bool };
+
+    pub fn select(t: *const DenseFastTable, kind: Exl3FastKind, rows: u32) ?Selection {
+        return t.selectForN(kind, rows, 0);
+    }
+
+    pub fn selectForN(t: *const DenseFastTable, kind: Exl3FastKind, rows: u32, out_n: u32) ?Selection {
         if (kind == .none) return null;
         const set = t.sets[@backingInt(kind) - 1];
+        // SK=4 (128 th/TG) saturates DRAM on wide dense projections (N >= 8192) uniformly across m1..m16 for 0-ULP parity.
+        if (out_n >= 8192) {
+            if (rows == 1) if (set.s4_m1) |p| return .{ .pipe = p, .tg = 128, .prefill = false };
+            if (rows <= 4) if (set.s4_m4) |p| return .{ .pipe = p, .tg = 128, .prefill = false };
+            if (rows <= 8) if (set.s4_m8) |p| return .{ .pipe = p, .tg = 128, .prefill = false };
+            if (rows <= 16) if (set.s4_m16) |p| return .{ .pipe = p, .tg = 128, .prefill = false };
+        }
         if (rows == 1) if (set.m1) |p| return .{ .pipe = p, .tg = 256, .prefill = false };
         if (rows <= 4) if (set.m4) |p| return .{ .pipe = p, .tg = 256, .prefill = false };
         if (rows <= 8) if (set.m8) |p| return .{ .pipe = p, .tg = 256, .prefill = false };
@@ -371,7 +396,7 @@ pub fn encodeRotateIn(pipes: *const exl3.Pipelines, enc: mtl.ComputeEncoder, m: 
 }
 
 pub fn encodeMatmulFast(dense_fast: *const DenseFastTable, enc: mtl.ComputeEncoder, m: Exl3Dense, scratch: mtl.Buffer, sums_off: usize, rows: u32, in_k: u32, out_n: u32) bool {
-    const sel = dense_fast.select(m.fast_kind, rows) orelse return false;
+    const sel = dense_fast.selectForN(m.fast_kind, rows, out_n) orelse return false;
     enc.setPipeline(sel.pipe);
     enc.setBuffer(scratch, 0, 0);
     enc.setBuffer(m.matrix.trellis.buffer, m.matrix.trellis.offset, 1);
@@ -412,7 +437,7 @@ pub fn encodeFusedUpRelu2DnRot(pipe: mtl.Pipeline, enc: mtl.ComputeEncoder, up: 
         .sv_signs = @intFromBool(up.matrix.svh_format == .packed_signs),
         .su_signs = @as(u32, @intFromBool(dn.matrix.suh_format == .packed_signs)) | (@as(u32, @intFromBool(allow_rescale)) << 1),
     }, 4);
-    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = (inter / 128) * 32 });
+    enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = @min(@as(u32, 256), (inter / 128) * 32) });
 }
 
 pub fn encodeFast(

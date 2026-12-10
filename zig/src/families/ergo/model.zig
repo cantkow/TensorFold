@@ -163,11 +163,15 @@ pub const Model = struct {
         }
         K.prepareExl3Fast(device, fast_mask, dense_fast_mask);
 
-        var kv = try gpu.KvCache.init(device, &c, world, rank, slots, context);
+        const load_limit: u64 = if (mtl.ResidencySet.totalRam()) |ram| (ram * 88) / 100 else 0;
+        const est_8k = total_bytes + gpu.KvCache.estimateBytes(&c, world, rank, slots, context, true) + (@as(u64, 12) << 30);
+        const wide_prefill = world == 1 and (context < 524288 or (load_limit != 0 and est_8k <= load_limit));
+
+        var kv = try gpu.KvCache.init(device, &c, world, rank, slots, context, wide_prefill);
         errdefer kv.deinit();
         total_bytes += kv.bytes();
 
-        var scratch = try gpu.Scratch.init(device, &c, world, rank, gpu.prompt_rows, context, has_dense_exl3);
+        var scratch = try gpu.Scratch.init(device, &c, world, rank, gpu.prompt_rows, wide_prefill, has_dense_exl3);
         errdefer scratch.deinit();
 
         const gpu_hold: ?*GpuHold = if (pair != null) GpuHold.start(gpa, device, K.gpu_hold) else null;
