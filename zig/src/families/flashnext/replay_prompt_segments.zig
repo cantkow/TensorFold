@@ -51,6 +51,7 @@ pub fn bindMarks(p: *Prompt, m: *const Model, mk: [MARKS]i32, li: usize, rows_at
 }
 
 pub fn prep(p: *Prompt, m: *Model, gpa: std.mem.Allocator, tokens: []const u32, pos: usize, hist: [2]i64) !void {
+    if (!Model.inVocab(tokens)) return error.TokenOutsideVocabulary;
     const b = &p.b;
     const rows = tokens.len;
     @memcpy(b.ids.b.slice(u32, rows), tokens);
@@ -303,14 +304,17 @@ pub const Hooks = struct {
     }
     pub fn begin(h: *Hooks, l: *segments.Lane) !void {
         const s = h.at(l);
+        // Only the first lane's prompt stream drives the model's one share: a second lane would race its planes.
+        s.p.ane = if (l.k == 0) h.m.ane else null;
+        s.p.lane = l;
         const b = &s.p.b;
         const m = h.m;
         var ce: [2]variants.Const = undefined;
         const ev = try variants.oneRow(s.p.r, "qa_embed_rows@embed", variants.width(&ce, "BITS", "GS", m.embed_w));
         try s.p.r.callRows("qa_embed_rows@embed", s.rows, &.{ b.ids, m.embed[0], m.embed[1], m.embed[2] }, &.{b.h[0]}, ev);
-        if (m.vis) |v| for (v.spans) |sp| if (vis_prompt.VisPrompt.overlap(sp, s.pos, s.rows)) |o| { // the image rows
+        if (m.vis) |v| if (v.rows) |rows_buf| for (v.spans) |sp| if (vis_prompt.VisPrompt.overlap(sp, s.pos, s.rows)) |o| { // the image rows
             const row = s.p.r.shape.wide() * 2; // the embedding's row: a copy for each of the four streams
-            s.p.copyWords(.{ .b = v.rows, .off = o[1] * row }, b.h[0].at(o[0] * row), o[2] * row / 4);
+            s.p.copyWords(.{ .b = rows_buf, .off = o[1] * row }, b.h[0].at(o[0] * row), o[2] * row / 4);
         };
     }
     pub fn wait(_: *Hooks, i: usize) segments.Wait {

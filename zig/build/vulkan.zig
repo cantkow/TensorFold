@@ -111,6 +111,8 @@ pub const stage2_variants = [_]ShaderVariant{
     .{ .name = "norm_bf16", .src = "zig/kernels/vulkan/fast_norm.comp", .defines = &.{ "-DUSE_BF16", "-DORACLE_QWEN35" } },
     .{ .name = "add_bf16", .src = "zig/kernels/vulkan/binary_vec.comp", .defines = &.{} },
     .{ .name = "add_preserve_bf16", .src = "zig/kernels/vulkan/binary_vec.comp", .defines = &.{"-DPRESERVE_F32"} },
+    .{ .name = "add_fix_bf16", .src = "zig/kernels/vulkan/binary_vec.comp", .defines = &.{"-DBF16_ADD_FIX"} },
+    .{ .name = "add_fix_preserve_bf16", .src = "zig/kernels/vulkan/binary_vec.comp", .defines = &.{ "-DPRESERVE_F32", "-DBF16_ADD_FIX" } },
     .{ .name = "swiglu_bf16", .src = "zig/kernels/vulkan/swiglu.comp", .defines = &.{ "-DUSE_BF16", "-DORACLE_QWEN35" } },
     .{ .name = "norm_f32", .src = "zig/kernels/vulkan/fast_norm.comp", .defines = &.{ "-DUSE_BF16", "-DORACLE_QWEN35", "-DACT_IN_F32", "-DACT_OUT_F32" } },
     .{ .name = "norm_f32_in", .src = "zig/kernels/vulkan/fast_norm.comp", .defines = &.{ "-DUSE_BF16", "-DORACLE_QWEN35", "-DACT_IN_F32", "-DACT_OUT_BF16" } },
@@ -125,6 +127,8 @@ pub const stage2_shaders_src =
     \\pub const norm_bf16 align(4) = @embedFile("norm_bf16.spv").*;
     \\pub const add_bf16 align(4) = @embedFile("add_bf16.spv").*;
     \\pub const add_preserve_bf16 align(4) = @embedFile("add_preserve_bf16.spv").*;
+    \\pub const add_fix_bf16 align(4) = @embedFile("add_fix_bf16.spv").*;
+    \\pub const add_fix_preserve_bf16 align(4) = @embedFile("add_fix_preserve_bf16.spv").*;
     \\pub const swiglu_bf16 align(4) = @embedFile("swiglu_bf16.spv").*;
     \\pub const norm_f32 align(4) = @embedFile("norm_f32.spv").*;
     \\pub const norm_f32_in align(4) = @embedFile("norm_f32_in.spv").*;
@@ -264,7 +268,7 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     m.addImport("stage1_params", b.createModule(.{ .root_source_file = b.path("zig/src/vulkan/params.zig"), .target = target, .optimize = optimize }));
     // Host-test-only .comp sources: flag-pin tests match push flags against literal masks; shipped ELFs embed SPIR-V.
     const comp_files = b.addWriteFiles();
-    inline for (.{ "gated_delta_decode", "gated_delta_prefill_oracle", "fast_rope", "gdn_conv_decode", "gdn_split" }) |name|
+    inline for (.{ "gated_delta_decode", "gated_delta_prefill_oracle", "fast_rope", "gdn_conv_decode", "gdn_split", "qwen4_hc" }) |name|
         _ = comp_files.addCopyFile(b.path("zig/kernels/vulkan/" ++ name ++ ".comp"), name ++ ".comp");
     m.addImport("vulkan_comp_sources", b.createModule(.{ .root_source_file = comp_files.add("comp_sources.zig",
         \\pub const gated_delta_decode = @embedFile("gated_delta_decode.comp");
@@ -272,6 +276,7 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         \\pub const fast_rope = @embedFile("fast_rope.comp");
         \\pub const gdn_conv_decode = @embedFile("gdn_conv_decode.comp");
         \\pub const gdn_split = @embedFile("gdn_split.comp");
+        \\pub const qwen4_hc = @embedFile("qwen4_hc.comp");
         \\
     ) }));
     return m;

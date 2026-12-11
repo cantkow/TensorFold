@@ -35,7 +35,7 @@ test "contract image: every registered DeepSeek image selects distinct matching 
         try std.testing.expectEqualStrings(r.launch.image, try resolve(r.launch.image));
         try names.put(std.testing.allocator, r.launch.image, {});
     }
-    try std.testing.expectEqual(@as(usize, 32), names.count());
+    try std.testing.expectEqual(@as(usize, 35), names.count());
 }
 
 test "contract image: all Qwen4 launches select their own embedded images" {
@@ -49,15 +49,17 @@ test "contract image: all Qwen4 launches select their own embedded images" {
         try names.put(std.testing.allocator, r.launch.image, {});
         count += 1;
     }
-    // 32 existing launches and the two routed kernels with four controls each.
-    try std.testing.expectEqual(@as(usize, 42), count);
+    // 52 existing launches plus 105 fast controls and six argmax entries share four images.
+    try std.testing.expectEqual(@as(usize, 163), count);
     try std.testing.expectEqual(@as(usize, 4), names.count());
 }
 
 test "contract image: every registered CUDA launch and control selects its own image" {
-    const registry = @import("core").contract.registry;
-    for (registry.all_cuda ++ registry.cuda_controls) |r|
+    const core_contract = @import("core").contract;
+    const registry = core_contract.registry;
+    for (registry.all_cuda ++ registry.cuda_controls ++ core_contract.volta_cuda_records.sm70) |r|
         try std.testing.expectEqualStrings(r.launch.image, try resolve(r.launch.image));
+    try std.testing.expectEqualStrings("contract_volta_controls", try resolve("contract_volta_controls"));
 }
 
 test "contract image: EXLR8 projection and dense launches select distinct matching bytes" {

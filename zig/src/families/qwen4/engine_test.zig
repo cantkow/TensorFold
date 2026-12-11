@@ -9,13 +9,17 @@ pub const B = struct {
     held: usize = 0,
     allocs: usize = 0,
     fail_drain: bool = false,
+    fail_alloc: usize = 0, // tests: the allocation that would be number `fail_alloc` fails (0: none)
+    copies: usize = 0,
     writes: usize = 0,
     mapped_bytes: usize = 0,
     maps: usize = 0,
+    reads: usize = 0, // host reads: each waits for queued device work on a real backend
     pub fn allocationBytes(n: usize) !u64 {
         return n;
     }
     pub fn allocate(b: *B, n: usize) !Buffer {
+        if (b.fail_alloc == b.allocs + 1) return error.PlantedAllocation;
         const out = try a.alignedAlloc(u8, .@"16", n);
         b.held += n;
         b.allocs += 1;
@@ -46,10 +50,12 @@ pub const B = struct {
     pub fn zero(_: *B, to: Buffer, off: usize, n: usize) !void {
         @memset(to[off..][0..n], 0);
     }
-    pub fn copy(_: *B, to: Buffer, to_off: usize, from: Buffer, from_off: usize, n: usize) !void {
+    pub fn copy(b: *B, to: Buffer, to_off: usize, from: Buffer, from_off: usize, n: usize) !void {
+        b.copies += 1;
         @memcpy(to[to_off..][0..n], from[from_off..][0..n]);
     }
-    pub fn read(_: *B, from: Buffer, off: usize, out: []u8) !void {
+    pub fn read(b: *B, from: Buffer, off: usize, out: []u8) !void {
+        b.reads += 1;
         @memcpy(out, from[off..][0..out.len]);
     }
     pub fn write(b: *B, to: Buffer, off: usize, bytes: []const u8) !void {
@@ -78,6 +84,7 @@ pub fn RecordingGpu(comptime backend: @import("native_admission.zig").Backend) t
         cuts: [64]@import("profile.zig").Group = undefined,
         cut_count: usize = 0,
         clock: f64 = 0,
+        flushes: usize = 0,
         /// Each queued operation folds its kind into an order hash, so a split forward must repeat the same sequence.
         fn op(g: *@This(), id: u64) void {
             g.ops += 1;
@@ -92,12 +99,16 @@ pub fn RecordingGpu(comptime backend: @import("native_admission.zig").Backend) t
             g.cut_count += 1;
             return 0.5;
         }
+        pub const flush_every = 1;
+        pub fn flush(g: *@This()) !void {
+            g.flushes += 1;
+        }
         pub fn deinitDrained(_: *@This()) void {}
         // Routed fixtures: packed experts read nothing and add nothing; only the shared graph around them runs.
         pub fn usesTfp6(_: std.mem.Allocator, _: std.Io, _: []const u8) bool {
             return true;
         }
-        pub fn tfp6Bytes(_: std.mem.Allocator, _: std.Io, _: []const u8, _: *const cfg.Config, _: usize, _: *cfg.Problem) !usize {
+        pub fn tfp6Bytes(_: anytype, _: std.mem.Allocator, _: std.Io, _: []const u8, _: *const cfg.Config, _: usize, _: *cfg.Problem) !usize {
             return 0;
         }
         pub fn loadTfp6(_: *@This(), _: std.mem.Allocator, _: std.Io, _: []const u8, _: usize, _: usize, _: *cfg.Problem) !void {}

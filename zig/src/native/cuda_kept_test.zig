@@ -362,9 +362,11 @@ test "CUDA kept: Flash Next's permit takes a state at its served window whole, w
         defer parts.deinit(t.allocator);
         try W.image.parts(&target, 1 << 18, &parts, t.allocator);
         const whole = rows.image.imageBytes(parts.items);
+        const charge = try rows.write.coldCharge(r, W.longest(&target));
         try t.expect(whole > 1 << 30);
+        try t.expect(charge > 0 and charge < whole);
         try t.expectEqual(options.staging_bytes, r.staging_bytes); // sliced cap stays at default
-        if (budget > whole) try t.expect(rows.write.slice.evictionAllowance(r) > whole) else try t.expectEqual(budget, rows.write.slice.evictionAllowance(r));
+        try t.expectEqual(@max(options.staging_bytes, @min(charge, budget)), rows.write.slice.evictionAllowance(r));
     }
 }
 
@@ -374,6 +376,8 @@ const Probed = struct {
     pub const State = View.State;
     pub const probe_seed = View.probe_seed;
     pub const buffers = View.buffers;
+    pub const parts = View.parts;
+    pub const blank = View.blank;
     pub var window: usize = 0;
     pub var passes: usize = 0;
     pub var kept_at: u32 = 0;

@@ -63,7 +63,7 @@ pub fn extend(c: *Config, o: std.json.ObjectMap, why: *Why) !void {
         }
         c.kv_from[i] = @intCast(s);
     }
-    // the longest context: one scoring stage over every key, index_pool_size (indexed.zig; two stages not wired yet)
+    // the longest context: the model's 262,144, the range the two-stage gates ran (pool.zig), refused by name past it
     c.index = .{
         .topk = try positive(o, "index_topk", why),
         .local = try positive(o, "index_num_local_tokens", why),
@@ -88,13 +88,21 @@ pub fn extend(c: *Config, o: std.json.ObjectMap, why: *Why) !void {
         why.set("index_topk + local + sink {d} past index_pool_size {d}", .{ c.index.topk + c.index.local + c.index.sink, c.index.pool });
         return error.BadConfig;
     }
-    // index_compression: the second stage's, past index_pool_size keys, where this engine's context stops
-    c.max_context = c.index.pool;
+    if (c.index.pool % c.index.compression != 0) { // the first stage keeps whole blocks (pool.keptBlocks, T2 L146)
+        why.set("index_compression {d} does not divide index_pool_size {d}: this engine keeps whole blocks", .{ c.index.compression, c.index.pool });
+        return error.UnsupportedLayer;
+    }
+    c.max_context = @max(c.index.pool, gated_context);
     if (o.get("kv_cache_qat")) |v| if (v != .bool or !v.bool) {
         why.set("kv_cache_qat {f}: this engine keeps indexed layers' K and V as NVFP4, as the checkpoint was trained", .{std.json.fmt(v, .{})});
         return error.UnsupportedQuantization;
     };
 }
+
+/// The longest context the two-stage indexer's gates covered: the model's max_position_embeddings, no RoPE scaling.
+pub const gated_context = 262144;
+/// The window without --context: #5796's 32,768 (its speed rows); --context takes it to gated_context.
+pub const default_context = 32768;
 
 /// Kolibri 1.1's config.json at e9515166 (indexed layers every fifth), its module list cut to two entries.
 pub const pinned =
@@ -136,7 +144,7 @@ fn refused(text: []const u8, err: anyerror, word: []const u8) !void {
     }
 }
 
-test "kolibri1_1: dense layers, the shared caches and the 16,384-token cap from the pinned config" {
+test "kolibri1_1: dense layers, the shared caches and the 262,144-token cap (two stages)" {
     var why: Why = .{};
     const c = try config.parse(std.testing.allocator, pinned, &why);
     try config.checkShapes(c, &why);
@@ -145,7 +153,7 @@ test "kolibri1_1: dense layers, the shared caches and the 16,384-token cap from 
     try std.testing.expect(c.full[4] and c.full[49] and !c.full[5]);
     const want = [_]struct { usize, ?u8 }{ .{ 4, null }, .{ 9, 4 }, .{ 14, 4 }, .{ 19, null }, .{ 24, null }, .{ 29, null }, .{ 34, 29 }, .{ 39, 29 }, .{ 44, 29 }, .{ 49, 4 }, .{ 0, null } };
     for (want) |x| try std.testing.expectEqual(x[1], c.kv_from[x[0]]);
-    try std.testing.expectEqual(@as(usize, 16384), c.max_context);
+    try std.testing.expectEqual(@as(usize, 262144), c.max_context);
 }
 
 test "kolibri1_1 activation scratch: 3,584-wide dense layers fit, a 3,712-wide one is sized for (no overrun)" {
@@ -157,7 +165,7 @@ test "kolibri1_1 activation scratch: 3,584-wide dense layers fit, a 3,712-wide o
     try std.testing.expect(c.actWidth() >= c.dense_width);
 }
 
-test "kolibri1_1 refusals: a sliding or later source, a source that borrows, bad dense lists, 1.1 fields on kolibri1, bf16 K/V" {
+test "kolibri1_1 refusals: a sliding or later source, a source that borrows, bad dense lists, 1.1 fields on kolibri1, a partial block, bf16 K/V" {
     const sliding = try replaced("[0, 1, 2, 3, 4,", "[0, 0, 2, 3, 4,");
     defer std.testing.allocator.free(sliding);
     try refused(sliding, error.UnsupportedLayer, "layer 1 reads layer 0");
@@ -194,6 +202,9 @@ test "kolibri1_1 refusals: a sliding or later source, a source that borrows, bad
     const wide = try replaced("\"index_topk\": 2048", "\"index_topk\": 16300");
     defer std.testing.allocator.free(wide);
     try refused(wide, error.BadConfig, "past index_pool_size 16384");
+    const block = try replaced("\"index_compression\": 16", "\"index_compression\": 24"); // parse: before any load
+    defer std.testing.allocator.free(block);
+    try refused(block, error.UnsupportedLayer, "index_compression 24 does not divide index_pool_size 16384");
     const bf16 = try replaced("\"kv_cache_qat\": true", "\"kv_cache_qat\": false");
     defer std.testing.allocator.free(bf16);
     try refused(bf16, error.UnsupportedQuantization, "kv_cache_qat false");

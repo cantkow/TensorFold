@@ -91,3 +91,27 @@ Host checks are `test-exlr8`, `test-exl3`, `test-exl3-cuda-host`, `check-exlr8-c
 `check-exlr8-metal-host`. The backend contract runners register EXLR8 v4 codebooks and new dense layouts with
 FP64 bounds, fixed-order FP32 byte comparisons and planted controls. GPU execution and compiler resource
 measurements require separate receipts; unmeasured records remain pending.
+
+## Qwen3.8-27B family placement
+
+The bit235 release has a shared, strict tensor plan for the native Metal and CUDA Qwen paths.
+It retains PMCGX k2/k3 payloads and BF16 plain weights, including the MTP head and image tower.
+See the [Qwen3.8-27B recipe](recipes/qwen3.8-27b.md#kindling-ai-exlr8-bit235) for its current
+options and pending device qualification. The host pack diagnostic supplements the generic
+reference dumper; neither is a whole-model inference receipt.
+
+## Ornith-1.5-9B placement
+
+The `kindlingai/ornith-1.5-9b-exlr8-k2-k3-k4` release stores each of its 200 text matrices at K2, K3 and K4,
+each width with its own PMCGX trellis, record, checksum and side vectors (`M.kK.` names, FORMAT's dense widths).
+The shared Qwen plan reads it on the same Metal and CUDA paths as Qwen3.8-27B. `--variant k2|k3|k4` picks
+`manifests/exlr8-manifest-NAME.json` (default `k4`; a folder with `bit235` keeps it). Only the selected width is
+read, record-checked and checksum-verified; the other widths are header-checked and left unread. MTP and image
+tensors stay BF16. See the [Qwen3.8-27B recipe](recipes/qwen3.8-27b.md#kindling-ai-exlr8-ornith-15-9b) for options and
+pending device checks.
+
+## Gemma 4 E4B family placement
+
+The Gemma adapter binds all three text profiles, including recorded BF16 projections and the K4 per-layer
+row table. See the [Gemma 4 E4B recipe](recipes/gemma-4-e4b-exlr8.md) for selection, file validation,
+unbound towers and pending device qualification.

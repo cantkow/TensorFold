@@ -21,6 +21,9 @@ pub const block_tokens = 256; // 256 rows of every row part (the 27B's keys and 
 
 /// What a family gives the store: its kept states' image as parts, and copies out of and into kept states.
 pub const Image = struct {
+    pub const Header = struct { bytes: usize, check: *const fn ([]const u8) anyerror!void };
+    /// An optional pure header check before any state payload or target storage is readied, including read ahead.
+    header: ?Header = null,
     /// A state's image at `at`, its parts in order, appended to `out`.
     parts: *const fn (ptr: *anyopaque, at: u32, out: *std.ArrayList(image.Part), a: Allocator) anyerror!void,
     /// Copy into owned `out`; all GPU producers and copies must complete before returning.
@@ -137,6 +140,7 @@ pub const Rows = struct {
     second_sight: @import("rows_second_sight.zig").SecondSight = .{},
     cadence: cadence.Cadence = .{},
     read_cache: @import("rows_read_cache.zig").Cache = .{},
+    pinned_disk: ?Name = null, // disk state being restored: skipped by disk eviction while making RAM room
 
     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
@@ -346,7 +350,7 @@ pub const Rows = struct {
         var out: ?usize = null;
         if (r.spill == .evicted) { // --spill-gib alone: the least recently used first
             for (r.states.items, 0..) |s, i| {
-                if (r.flush_clock) |cut| if (s.used > cut) continue;
+                if (@import("rows_pin.zig").diskProtected(r, &s)) continue;
                 if (out == null or s.used < r.states.items[out.?].used) out = i;
             }
             return out;
@@ -355,7 +359,7 @@ pub const Rows = struct {
         var wants: std.ArrayList(write.Want) = .empty;
         defer wants.deinit(r.gpa);
         for (r.states.items, 0..) |*s, i| {
-            if (r.flush_clock) |cut| if (s.used > cut) continue;
+            if (@import("rows_pin.zig").diskProtected(r, s)) continue;
             wants.clearRetainingCapacity();
             r.wantsOf(r.gpa, s, &wants) catch {};
             var only = s.own;

@@ -20,12 +20,14 @@ pub const hc = @import("hc.zig");
 pub const glue_k = @import("glue_k.zig");
 pub const fold = @import("fold.zig");
 pub const exl3 = @import("exl3_lane.zig");
+pub const gate_fast = @import("gate_fast.zig");
 
 /// Rows a decode launch carries at most (the row kernels' widest tier).
 pub const max_rows = 16;
 
 /// The shapes the kernels fix at compile time: a config that differs is refused before anything is built.
 pub fn check(c: *const Config) !void {
+    try attn.checkPromptHeads(c.heads);
     if (c.head_dim != attn.head_dim or c.rope_dim != attn.rope_dims or c.window != attn.window) return error.UnsupportedAttention;
     if (c.index_heads != index.heads or c.index_dim != index.dim or c.index_topk != attn.max_selected) return error.UnsupportedIndexer;
     if (c.candidate_block_size != index.block) return error.UnsupportedIndexer;
@@ -61,6 +63,7 @@ pub const Pipelines = struct {
     gate_plan: mtl.Pipeline,
     /// the DSpark blocks' fused gate matvec, route and experts' plan (null without blocks)
     gate_plan_dspark: ?mtl.Pipeline = null,
+    gate_plan_256: ?mtl.Pipeline,
     topk512: mtl.Pipeline,
     cand: mtl.Pipeline,
     cand_segs: mtl.Pipeline,
@@ -71,8 +74,20 @@ pub const Pipelines = struct {
     /// an EXL3 pack's projections, gate/up and routed experts; null for the release's format
     x3: ?exl3.Pipes,
     fold: fold.Pipelines,
+    gate_fast: gate_fast.Pipelines,
+
+    pub const LoadOptions = struct {
+        exl3_fast: bool = false,
+        exl3_moe128: ?bool = null,
+        /// TF_EXL3_ROW_SPLIT_K: K slices for the opt-in Split-K Compensated TwoSum; 0 keeps the default.
+        split_k: u32 = 0,
+    };
 
     pub fn load(a: std.mem.Allocator, device: mtl.Device, c: *const Config) !Pipelines {
+        return loadWith(a, device, c, .{});
+    }
+
+    pub fn loadWith(a: std.mem.Allocator, device: mtl.Device, c: *const Config, opts: LoadOptions) !Pipelines {
         try check(c);
         var p: Pipelines = undefined;
         p.fp8 = try fp8.Pipelines.load(device);
@@ -81,8 +96,9 @@ pub const Pipelines = struct {
         errdefer p.tile.deinit();
         p.mma = try fp8_mma.Pipelines.load(device);
         errdefer p.mma.deinit();
-        p.attn = try attn.Pipelines.load(device);
+        p.attn = if (c.mtp_layers > 0) try attn.Pipelines.loadWithDspark(device) else try attn.Pipelines.load(device);
         errdefer p.attn.deinit();
+        if (try @import("sys").environment.read(bool, "TF_DSV41_CSA2_SGMM", false)) try p.attn.enableSgmm(device);
         p.index = try index.Pipelines.load(device);
         errdefer p.index.deinit();
         p.experts = try experts.Pipelines.load(a, device);
@@ -103,6 +119,8 @@ pub const Pipelines = struct {
         errdefer p.gate_plan.deinit();
         p.gate_plan_dspark = if (c.mtp_layers > 0 and c.dspark_experts > 0) try routeAt(a, device, c.dspark_experts, c.dspark_topk, "tf_dsv41_route_gate_plan") else null;
         errdefer if (p.gate_plan_dspark) |gp| gp.deinit();
+        p.gate_plan_256 = if (c.experts <= 512) try routeAt(a, device, c.experts, c.topk, "tf_dsv41_route_gate_plan_256") else null;
+        errdefer if (p.gate_plan_256) |r| r.deinit();
         p.topk512 = try one(device, sources.dsv41.topk512, "tf_topk512");
         errdefer p.topk512.deinit();
         p.cand = try cand.load(device);
@@ -119,7 +137,9 @@ pub const Pipelines = struct {
         errdefer p.glue_k.deinit();
         p.fold = try fold.Pipelines.load(device);
         errdefer p.fold.deinit();
-        p.x3 = if (c.format == .exl3) try exl3.Pipes.load(device) else null;
+        p.gate_fast = try gate_fast.Pipelines.load(device);
+        errdefer p.gate_fast.deinit();
+        p.x3 = if (c.format == .exl3) try exl3.Pipes.loadWith(device, .{ .fast_moe = opts.exl3_fast, .moe128 = opts.exl3_moe128, .split_k = opts.split_k }) else null;
         return p;
     }
 
@@ -138,6 +158,7 @@ pub const Pipelines = struct {
         if (p.route_dspark) |r| r.deinit();
         p.gate_plan.deinit();
         if (p.gate_plan_dspark) |gp| gp.deinit();
+        if (p.gate_plan_256) |r| r.deinit();
         p.topk512.deinit();
         p.cand.deinit();
         p.cand_segs.deinit();
@@ -147,6 +168,7 @@ pub const Pipelines = struct {
         if (p.x3) |*x| x.deinit();
         p.glue_k.deinit();
         p.fold.deinit();
+        p.gate_fast.deinit();
     }
 };
 

@@ -1,4 +1,4 @@
-//! Opening and stepping a prompt: the whole pass feeds as main does, a stepped one a chunk a call.
+//! Prompt filling with main's image and snapshot handling, and text chunks that yield between calls.
 const std = @import("std");
 const mtl = @import("metal");
 const lanes = @import("lanes");
@@ -7,11 +7,17 @@ const fwd = @import("forward.zig");
 const img = @import("images.zig");
 const SavedSnap = @import("drafter_snap.zig").Saved;
 
-/// Feeds one chunk of `ids`, the prompt's rows from `cache.len` on; `prefill_widths` counts a chunk once it has run.
-pub fn feedChunk(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows) !usize {
+pub fn feed(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows) !void {
+    // TF_INKLING2_PREFILL_CHUNKS=1 keeps main's queued chunks with stable inputs, as it is on main.
+    if (self.prefill_chunks) return @import("prefill_feed.zig").feed(self, cache, ids, stream, pictures);
+    var at: usize = 0;
+    while (at < ids.len) at += try feedChunk(self, cache, ids[at..], stream, pictures, 0);
+}
+
+pub fn feedChunk(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows, cap: u32) !usize {
     const base = cache.len;
     if (stream) |sm| std.debug.assert(sm.prompt().len >= base + ids.len);
-    var end: usize = @min(ids.len, st.prompt_rows);
+    var end: usize = @min(ids.len, if (cap > 0) @min(self.prefill_rows, cap) else self.prefill_rows);
     if (stream) |sm| {
         if (sm.isCancelled()) return error.Cancelled;
         for (sm.chunks) |x| if (x > base and x < base + end) {
@@ -27,7 +33,7 @@ pub fn feedChunk(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*la
     if (capture) _ = self.nextTapGeneration();
     const taps: ?st.Ref = if (capture) .{ .buf = s.taps.? } else null;
     const rows_of: []const fwd.ImageRows = if (pictures) |p| p.chunk(base, base + end) else &.{};
-    try fwd.run(self.model, s, cache, ids[0..end], .{ .taps = taps, .images = rows_of });
+    try fwd.run(self.model, s, cache, ids[0..end], .{ .taps = taps, .images = rows_of, .prompt = true });
     if (capture) {
         const rows = end;
         if (self.sink) |k| try k.take(k.ptr, stream.?, .{
@@ -100,7 +106,6 @@ pub fn drop(self: anytype, stream: *lanes.Stream) void {
     self.held -= st.cacheBytes(entry.value.capacity);
     entry.value.deinit();
     self.gpa.destroy(entry.value);
-    if (self.room) |r| r.fit(r.ctx, self.options.budget - self.held, null, &.{});
 }
 
 pub fn whole(self: anytype, stream: *lanes.Stream) !void {
@@ -108,12 +113,10 @@ pub fn whole(self: anytype, stream: *lanes.Stream) !void {
     errdefer drop(self, stream);
     var pictures = try img.Rows.init(self.gpa, self.options.images, stream, cache.len);
     defer pictures.deinit();
-    try self.feed(cache, stream.prompt()[cache.len..], stream, &pictures);
-    stream.fill_at.store(@intCast(cache.len), .monotonic);
+    try feed(self, cache, stream.prompt()[cache.len..], stream, &pictures);
 }
 
-/// One chunk a call. `max_rows` is ignored on purpose, so the cuts and the bits stay the whole pass's.
-pub fn step(self: anytype, stream: *lanes.Stream, _: u32) !bool {
+pub fn step(self: anytype, stream: *lanes.Stream, max_rows: u32) !bool {
     if (stream.images.len > 0) {
         try whole(self, stream);
         return true;
@@ -122,7 +125,10 @@ pub fn step(self: anytype, stream: *lanes.Stream, _: u32) !bool {
     const cache = self.caches.get(stream) orelse try opening(self, stream);
     errdefer drop(self, stream);
     const ids = stream.prompt();
-    _ = try feedChunk(self, cache, ids[cache.len..], stream, null);
+    // Beside other streams a chunk is at most 256 rows, so their rounds wait no longer than a short chunk.
+    const busy: u32 = if (self.caches.count() > 1) 256 else 0;
+    const cap = if (max_rows > 0 and busy > 0) @min(max_rows, busy) else @max(max_rows, busy);
+    _ = try feedChunk(self, cache, ids[cache.len..], stream, null, cap);
     return cache.len == ids.len;
 }
 

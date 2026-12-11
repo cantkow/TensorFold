@@ -3,6 +3,7 @@ const std = @import("std");
 const api = @import("engine_api");
 
 pub const Args = struct {
+    remote_prefill: api.LaneHost.Remote.Flags = .{}, // --prefill-from and --mcdma-link
     admission: @import("request_admission.zig").Limits = .{},
     connections: @import("connection_cli.zig").Args = .{},
     model: []const u8 = "",
@@ -15,6 +16,7 @@ pub const Args = struct {
     chat_template: ?[]const u8 = null,
     voices: ?[]const u8 = null,
     default_voice: []const u8 = "default",
+    zonos: @import("zonos_steer.zig").Paths = .{},
     alias: []const []const u8 = &.{},
     name_priority: []const []const u8 = &.{},
     api_key: []const []const u8 = &.{},
@@ -26,6 +28,8 @@ pub const Args = struct {
     metrics_open: bool = false,
     dashboard: bool = false,
     log_json: bool = false, // --log-json: access, ended and refused lines as one JSON object each
+    stall_ns: u64 = 0,
+    stall_exit: bool = false,
     context: ?i64 = null,
     profile: api.profile.Profile = .stable,
     max_frames: ?u32 = null,
@@ -57,12 +61,14 @@ pub const Args = struct {
     recall_gib: f64 = 1.0 / 16.0, // the record's disk; its RAM is about twice as much once full
     recall_read_only: bool = false, // read the record, add nothing: what gates and benchmarks run with
     max_tokens: i64 = 4096,
+    clamp_max_tokens: bool = false, // cap explicit max_tokens to remaining context room when a reply fits
     temperature: ?f64 = null,
     prompt_seed: bool = false,
     cache_salt_per_key: bool = false,
     top_p: ?f64 = null,
     top_k: ?i64 = null,
     min_p: ?f64 = null,
+    variant: ?[]const u8 = null,
     instruct_sampling: ?[]const u8 = null, // none, card or name=value pairs: thinking-off sampled chats' set
     thinking: bool = true,
     reasoning_effort: ?[]const u8 = null,
@@ -70,15 +76,21 @@ pub const Args = struct {
     thinking_reserve: i64 = 0,
     loop_guard: bool = false,
     loop_guard_stop: bool = false, // the reply ends where the loop guard fires (implies --loop-guard)
-    tool_think_close: bool = false, // a required or named tool call closes thinking in time for the call
+    tool_think_close: bool = false,
+    responses_strict: bool = false, // a required or named tool call closes thinking in time for the call
     no_drafts: bool = false,
     keep_warm: i64 = 900, // seconds the idle keepalive runs after the last request ends (0: off)
     // Seconds idle past the last request before closing (0: never; next request reloads).
     idle_unload: i64 = 0,
+    /// --allow-switch NAME_OR_DIR, repeatable: the targets a switch may go to (the startup model is always one).
+    allow_switch: []const []const u8 = &.{},
     compact_auto: bool = false,
     compact_fraction: ?f64 = null,
     compact_keep: ?u32 = null,
     compact_memory: ?[]const u8 = null,
+    media_jobs_dir: ?[]const u8 = null,
+    workspace: ?[]const u8 = null,
+    workspace_state: ?[]const u8 = null,
     drafter: ?[]const u8 = null,
     drafter_name: ?[]const u8 = null, // retained before hub resolution for the engine's serving line
     drafter_bits: u8 = 4,
@@ -96,6 +108,12 @@ pub const Args = struct {
     device: ?u32 = null,
     segments: ?u32 = null,
     loops: ?u32 = null, // passes over a looped model's recurrent block (null: the checkpoint's own)
+    loop_adapter: ?[]const u8 = null, // a Looped overlay's ckpt .safetensors: Flash Next's with --loop-passes, Qwen3.8-27B's with --loops
+    loop_passes: ?u32 = null, // its passes over the core layers (null: 2 with an adapter)
+    loop_cd_ref_first: ?bool = null, // its LoopCD reference: true first (m_0), false prev (m_{T-2}); null: the sidecar's loop_cd_ref
+    loop_cd_omega: ?f32 = null, // its LoopCD-Hidden weight (null: the sidecar's loop_cd_omega, 0 without one)
+    hc_cascade: ?[]const u8 = null, // standalone HC-Cascade v4.0 adapter file/dir, or "off"/"none"
+    hc_cascade_phase_gated: ?bool = null, // true: phase-gated inside <think> (default), false: uniform cascade
     precision: ?api.Precision = null, // an NVFP4 checkpoint's math on CUDA: NVIDIA's own (checkpoint) or full precision
     embedding_residency: ?api.EmbeddingResidency = null,
     mtp_drafts: ?u32 = null,
@@ -111,6 +129,7 @@ pub const Args = struct {
     policy: []const u8 = "", // every --policy joined by commas
     execution_witness: bool = false, // a read-scoped snapshot of the engine, binary, text and settings that serve
     confidential: bool = false, // refuse every setting that keeps or exposes request content (confidential.zig)
+    confidential_keep_seconds: i64 = 0, // with --confidential: the most a request's keep_seconds may ask
     // Cortheon's program, pre-build research, and server-run cortheon_search/cortheon_fetch.
     cortheon: bool = false,
     vision: bool = false, // image input (GLM-5.3-Flash): data-URL image_url parts in user messages
@@ -123,6 +142,7 @@ pub const Args = struct {
     vision_image_share: api.ImageShare = .request, // --vision-image-share: the request's own count, or the fixed share
     vision_video_tokens: u32 = 16384, // the visual tokens a request's videos share (the processor's max_image_tokens)
     vision_video_tokens_set: bool = false, // --vision-video-tokens given: a missing video library no longer lowers it
+    vision_image_cache_mib: u32 = 0, // MiB of prepared images kept across requests; 0: off
     video_store_mib: u64 = 512, // retained finished clips' bytes
     video_ttl_seconds: u64 = 3600, // how long a finished clip stays readable
     video_max_jobs: u32 = 32, // finished jobs retained beside the store budget
@@ -132,4 +152,9 @@ pub const Args = struct {
     myelin_cache_dir: ?[]const u8 = null, // --myelin-cache-dir: persisted evolved schedule directory
     myelin_no_cache: bool = false, // --myelin-no-cache: start cold without reading or writing disk cache
     myelin_day0: bool = false, // --myelin-day0: Day-0 for a model type no Metal engine claims (off: main's refusal)
+
+    /// Whether `--allow-switch` was given at all: its presence publishes `POST /v1/switch`, its values where it may go.
+    pub fn switching(a: Args) bool {
+        return a.allow_switch.len > 0;
+    }
 };

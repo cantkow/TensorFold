@@ -193,11 +193,16 @@ pub const Ops = struct {
         try o.k.tree.run(o.s, q, kn, vn, rows, sc, out, n, h, hk, d, ng, scale);
     }
 
-    /// x [m, D] bf16 times rows [n, D] bf16 into fp32 [m, n] (the router and the head).
+    /// x [m, D] bf16 times rows [n, D] bf16 into fp32 [m, n] (the router and the head), the same bits at any m.
     pub fn dense(o: Ops, x: u64, x_stride: usize, rows: u64, out: u64, m: usize, d: usize, n: usize) !void {
         audit.note(if (audit.counts.layer == @import("config.zig").max_layers) .head else .router, m);
-        try o.k.dense.rows(o.s, x, x_stride, rows, out, n, m, n, d);
+        if (m <= tile) return o.k.dense.rows(o.s, x, x_stride, rows, out, n, m, n, d);
+        // past a 16-row tile the tiled launch reads the 128k-row head once: 17..64 rows x1.2-2.3 (micro, GB10)
+        return o.k.dense.rowsTiled(o.s, x, x_stride, rows, out, n, m, n, d);
     }
+
+    /// Rows a narrow round launches in one tile; dense_rows.cu sums each row in one order whatever the launch.
+    pub const tile = 16;
 
     /// Each row's top-k experts by sigmoid logit + bias, unnormalised sigmoid weights, then the shared expert's slot.
     pub fn topk(o: Ops, logits: u64, bias: u64, pick: u64, wts: u64, rows: usize, ne: usize, k: usize) !void {
@@ -220,15 +225,15 @@ pub const Ops = struct {
     }
 
     /// The grouped plan over `pairs` picks.
-    pub fn route(o: Ops, pick: u64, pairs: usize, count: usize, tile: usize, p: grouped.Plan) !void {
+    pub fn route(o: Ops, pick: u64, pairs: usize, count: usize, tile_rows: usize, p: grouped.Plan) !void {
         audit.note(.route, pairs);
-        try o.k.router.route(o.s, pick, pairs, count, tile, p);
+        try o.k.router.route(o.s, pick, pairs, count, tile_rows, p);
     }
 
     /// The grouped experts' up or down pass over the plan's items, prompt or decode tiles.
-    pub fn experts(o: Ops, prompt: bool, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: grouped.Plan, out: u64, items: usize, pairs: usize, tile: usize) !void {
+    pub fn experts(o: Ops, prompt: bool, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: grouped.Plan, out: u64, items: usize, pairs: usize, tile_rows: usize) !void {
         audit.note(if (epi == .up) .experts_up else .experts_down, pairs);
         const gx: cuda.experts.Grouped = .{ .fp8g = &o.k.fp8x };
-        try (if (prompt) gx.prompt(o.s, epi, in, l, p, out, items, pairs, tile, -1) else gx.decode(o.s, epi, in, l, p, out, items, pairs, tile, -1));
+        try (if (prompt) gx.prompt(o.s, epi, in, l, p, out, items, pairs, tile_rows, -1) else gx.decode(o.s, epi, in, l, p, out, items, pairs, tile_rows, -1));
     }
 };

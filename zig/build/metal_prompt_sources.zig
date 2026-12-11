@@ -6,7 +6,11 @@ fn inventoryModule(b: *std.Build, metal: *std.Build.Module, engine: *std.Build.M
     const assembly = b.createModule(.{ .root_source_file = b.path("zig/runtime_sources/assembly_metal.zig"), .imports = &.{.{ .name = "real_metal", .module = metal }} });
     const inventory = b.createModule(.{ .root_source_file = b.path("zig/metal_runtime_inventory.zig"), .target = target, .optimize = .debug, .link_libc = true });
     var imports = engine.import_table.iterator();
-    while (imports.next()) |entry| inventory.addImport(entry.key_ptr.*, entry.value_ptr.*);
+    while (imports.next()) |entry| {
+        // one file one module: inventory path-imports tensorfold.zig, so the dflash module bound to it stays out
+        if (!std.mem.eql(u8, entry.key_ptr.*, "dflash") and entry.value_ptr.*.import_table.get("core") != engine) inventory.addImport(entry.key_ptr.*, entry.value_ptr.*);
+    }
+    inventory.addImport("dflash", b.createModule(.{ .root_source_file = b.path("zig/src/families/dflash/root.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = &.{ .{ .name = "core", .module = inventory }, .{ .name = "metal", .module = assembly } } }));
     if (!inventory.import_table.contains("engine_api")) {
         const api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = target, .link_libc = true });
         api.addImport("lanes", engine.import_table.get("lanes").?);
@@ -14,6 +18,7 @@ fn inventoryModule(b: *std.Build, metal: *std.Build.Module, engine: *std.Build.M
     }
     inventory.addImport("metal", assembly);
     inventory.addImport("core", inventory);
+    inventory.addImport("exl3_quant", @import("exl3_quant.zig").engineModule(b, target, .debug, assembly, engine.import_table.get("kernel_sources").?, inventory));
     if (inventory.import_table.contains("exl3_proj")) inventory.addImport("exl3_proj", inventory);
     inline for (.{ "bf16_topk_gpu", "tree_round_gpu", "tree_commit_gpu", "draft_ops" }, .{ "bf16_topk_sources", "tree_round_sources", "tree_commit_sources", "draft_ops_sources" }) |owner, name| {
         inventory.addImport(name, engine.import_table.get(owner).?.import_table.get(name).?);

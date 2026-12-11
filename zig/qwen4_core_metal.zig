@@ -5,6 +5,10 @@ pub const checkpoint = owner.checkpoint_host;
 pub const Checkpoint = checkpoint.Checkpoint;
 pub const safetensors = owner.safetensors;
 pub const quant = owner.quant;
+pub const exl3_format = owner.exl3_format;
+pub const exl3_load = owner.exl3_load;
+pub const exl3_ngram = owner.exl3_ngram;
+pub const exl3_projection = owner.exl3_projection;
 pub const weight_only = owner.weight_only;
 pub const weight_only_metal_adapter = owner.weight_only_metal_adapter;
 pub const hc_activation = owner.hc_activation;
@@ -20,3 +24,6 @@ pub const tfq5_store = owner.tfq5_metal_store;
 
 pub const tfq6_format = owner.tfq6_format;
 pub const tfq6_moe_layout = owner.tfq6_moe_layout;
+
+pub const exlr8 = owner.exlr8;
+pub const bf16_topk = owner.bf16_topk;

@@ -8,6 +8,7 @@ const recipient_reply = @import("recipient_reply.zig");
 const tool_stream = @import("tool_stream.zig");
 const tool_parse = @import("tool_parse.zig");
 const tool_lfm2 = @import("tool_lfm2.zig");
+const tool_ernie = @import("tool_ernie.zig");
 const log = @import("log.zig");
 const cached_tokens = @import("cached_tokens.zig");
 const clock = @import("clock.zig");
@@ -59,6 +60,7 @@ pub const Generation = struct {
     required: bool = false, // tool_choice "required" or a named function: the reply must call a tool
     call_end: bool = false, // Inkling 2's required call grammar: its end of message after a complete call ends the turn
     token_ids: bool, // "return_token_ids": the response's tensorfold block carries the reply's token ids
+    keep_s: u32 = 0, // the request's keep_seconds under --confidential-keep-seconds (0: none asked)
     return_progress: bool = false, // the engine sends prompt progress and the sink shows it
     progress_done: u32 = 0, // the rows of the last progress shown
     tools: []const Value,
@@ -98,7 +100,7 @@ pub const Generation = struct {
     /// Whether the route's own tool parser would find a call, or a refused envelope, in `text` taken as the answer.
     fn callIn(g: *const Generation, text: []const u8) Allocator.Error!bool {
         if (g.tools.len == 0) return false;
-        const parsed = try tool_parse.parse(g.a, try tool_lfm2.dsml(g.a, text, g.tools, true), g.tools, null);
+        const parsed = try tool_parse.parse(g.a, try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, text, g.tools, true), g.tools, true), g.tools, null);
         return parsed.calls != null or parsed.rejected_envelopes > 0;
     }
 
@@ -197,7 +199,8 @@ pub const Generation = struct {
             if (thought.len > 0) try g.streamed_reasoning.set(g.a, reply_text.pyStrip(split.reasoning), thought);
             answer = split.answer;
         }
-        answer = try tool_lfm2.dsml(g.a, answer, g.tools, false); // the answer only, so a call the reasoning mentions is not made
+        // the answer only, so a call the reasoning mentions is not made
+        answer = try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, answer, g.tools, false), g.tools, false);
         const shown = if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
         const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown, g.calls != null);
         const copied = @intFromPtr(vis.ptr) >= @intFromPtr(g.hidden.items.ptr) and @intFromPtr(vis.ptr) <= @intFromPtr(g.hidden.items.ptr) + g.hidden.items.len;
@@ -365,7 +368,7 @@ pub const Generation = struct {
         const raw_visible = g.stops.visible(raw, false);
         const visible = if (native) |n| n.content else try @import("tool_minimax.zig").dsml(a, raw_visible, g.tools);
         const close_at: ?reply_text.Close = if (native == null and g.thinking)
-            try @import("tool_minimax.zig").closeAfterRewrite(a, raw_visible, g.tools, try reply_text.closeWhere(a, reply_text.decodeText, g.srv.text, content_tokens, g.srv.close_id))
+            try @import("tool_minimax.zig").closeAfterRewrite(a, raw_visible, g.tools, try reply_text.closeWhere(a, reply_text.decodeText, g.srv.text, content_tokens, g.srv.close_id, 0))
         else
             null;
         const call_tail = answerTail(visible, g.srv.markers, close_at);
@@ -388,7 +391,7 @@ pub const Generation = struct {
             content = h.content;
             reasoning = h.reasoning;
         }
-        if (native == null) content = try tool_lfm2.dsml(a, content, g.tools, true);
+        if (native == null) content = try tool_lfm2.dsml(a, try tool_ernie.dsmlFor(g.srv, a, content, g.tools, true), g.tools, true);
         // Recovery only when reasoning was asked: no tools, no grammar; the unclosed-think EOS text becomes content.
         const recovered = g.recover and g.thinking and reasons and reasoning != null and
             reply_text.pyStrip(content).len == 0 and
@@ -445,6 +448,7 @@ pub const Generation = struct {
             g.srv.metrics.keptToolCalls(g.srv.io, kept.kept_unoffered, kept.kept_malformed);
             try runtime.put(a, "kept_tool_calls", try @import("openai_calls.zig").keptBlock(a, kept));
         };
+        try @import("remote_tokens.zig").put(a, runtime, m.stats.remote_prefix, m.stats.pulled_prefix); // #1594 step 2b
         try runtime.put(a, "prefill_seconds", if (m.stats.prefill_seconds) |p| .{ .float = p } else .null);
         const widths = try a.alloc(Value, m.widths.len);
         for (m.widths, widths) |w, *slot| slot.* = try json.intValue(a, w);
@@ -469,6 +473,12 @@ pub const Generation = struct {
         try runtime.put(a, "min_rows", try json.intValue(a, m.stats.min_rows));
         if (m.stats.prompt_cache) |w| g.srv.metrics.noteCache(g.srv.io, w);
         if (g.srv.config.cache_why) if (m.stats.prompt_cache) |w| try runtime.put(a, "prompt_cache", try @import("cache_why.zig").value(a, w, g.message_starts, g.chat));
+        if (g.keep_s > 0) {
+            const conf = try json.newObject(a);
+            try conf.put(a, "keep_seconds", try json.intValue(a, g.keep_s));
+            if (m.stats.prompt_cache) |w| try conf.put(a, "resumed", try json.intValue(a, w.resumed));
+            try runtime.put(a, "confidential", .{ .object = conf });
+        }
         if (m.stats.loop_period) |period| {
             const loop_field = try json.newObject(a);
             try loop_field.put(a, "period", try json.intValue(a, period));
@@ -503,6 +513,7 @@ pub const Generation = struct {
             .cached_tokens = cached_tokens.within(m.cached, prompt_len),
             .completion_tokens = g.collected.items.len,
             .reasoning_tokens = if (native) |n| n.reasoning_tokens else reply_text.reasoningCount(g.collected.items, think_end),
+            .remote_prefix = m.stats.remote_prefix > 0,
             .runtime = .{ .object = runtime },
             .speculative = .{ .object = spec },
             .thinking = thinking,

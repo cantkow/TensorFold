@@ -11,6 +11,7 @@ For agent-assisted contributions, read the [TensorFold contributor skill](SKILL.
 | dots.mocr | [Native CUDA, images and text, BF16, one GPU](dots-mocr-cuda.md) |
 | GLM-OCR | [Native HIP OCR, BF16, one GPU](glm-ocr-hip.md) |
 | LightOnOCR-3 | [Native HIP OCR, BF16, 0.8B, 1B and 4B; native CUDA, 0.8B and 4B](lighton-ocr.md) |
+| Cosmos3 | [Host operator groundwork: typed geometry and FP64 spatial projector](cosmos3.md) |
 | GigaChat 4 | [Host admission only: config, weight map, layer plan](gigachat4.md) |
 | Kimi K3 / K3.1 | [Native Metal bring-up, synthetic only, resident budget refusal](kimi-k3-metal.md) |
 | Nemotron 3.5 Lightning | [MLX](nemotron-3.5.md), [Intel Arc, experimental](xpu-arc.md) |
@@ -23,7 +24,9 @@ For agent-assisted contributions, read the [TensorFold contributor skill](SKILL.
 | Qwen3.8 Flash Next | [MLX prefill and CUDA](qwen3.8-flash-next.md), [native CUDA](flash-next-cuda.md), [native HIP](flash-next-hip.md), [CUDA images](flash-next-vision.md), [exact SSD residency on Metal](fluid-subgraph-residency.md) |
 | Qwen4 dense | [Native preparation, device qualification pending](qwen4-dense.md) |
 | Ternary Bonsai 2 27B | [MLX](ternary-bonsai-2.md) |
+| GLM-5.3 (MLX 4-bit) | [Host admission only: config, weight map, named refusals](glm-5.3-mlx.md) |
 | GLM-5.3-Flash | [MLX on a 256 GB Mac, two-rank CUDA](glm-5.3-flash.md), [native CUDA](glm-5.3-flash-cuda.md) |
+| ERNIE 5.5 Flash Preview | [Native CUDA on two GB10s: the FP8/MXFP4 release and TFQ v6 routed experts](ernie-5.5-flash-cuda.md) |
 | Gemma 4 26B-A4B | [MLX, fused one-row decode](gemma-4.md) |
 | Gemma 4 31B | [Native Metal and CUDA, affine 4-bit](gemma-4-native.md) |
 | Gemma 4 12B | [Native Metal, affine 4-bit, MTP assistant](gemma-4-12b-native.md) |
@@ -39,7 +42,7 @@ For agent-assisted contributions, read the [TensorFold contributor skill](SKILL.
 | Recursive Flint | [Native Metal, the publisher's affine 4-bit export, reasoning and tool calls](flint.md) |
 | Unlimited-OCR-2 | [Native Metal, the bf16 release: page images to structured text, 131k context](unlimited-ocr-metal.md) |
 | Muse Spark Open | [EXL3 on CUDA, two-rank DGX Spark, plain decode](muse-spark.md) |
-| Ripple-65B-Preview | [Native CUDA, the publisher's NVFP4 release](ripple-65b-cuda.md), [native Metal, the publisher's NVFP4 and bf16 releases](ripple-65b-metal.md) |
+| Ripple-65B-Preview | [Native CUDA, the publisher's NVFP4 release](ripple-65b-cuda.md), [native CUDA, the 5.0 bpw EXL3 pack](ripple-65b-cuda.md#exl3-pack), [native Metal, the publisher's NVFP4 and bf16 releases](ripple-65b-metal.md) |
 | Ling-3.0-tiny | [Native CPU on aarch64 Linux, the Q4_K_M GGUF, exact greedy decode from token IDs](ling-3.0-tiny-cpu.md) |
 | SenseNova-Loop-9B | [Native Metal with BF16/AWQ and images; CUDA BF16 text with opt-in MTP](sensenova-loop-9b.md) |
 
@@ -53,7 +56,8 @@ For agent-assisted contributions, read the [TensorFold contributor skill](SKILL.
 tensorfold info --hexagon ./gemma-4-E4B_q4_0-it.gguf
 ```
 
-This host-only command checks the GGUF version, selected architecture and geometry metadata, and the names,
+You can also pass a directory containing the export under its original file name: `gemma-4-E4B_q4_0-it.gguf`.
+The loader opens the weights read-only. This host-only command checks the GGUF version, selected architecture and geometry metadata, and the names,
 shapes, kinds and file ranges of all 666 text tensors in
 [Google's Gemma 4 E4B IT Q4_0 export](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf/blob/4b4a2c1d584be7264f87aac328a1bc739ce81b6c/gemma-4-E4B_q4_0-it.gguf).
 The expected kinds are Q4_0 for the block matrices, Q6_K for the embeddings, F16 for the per-layer input

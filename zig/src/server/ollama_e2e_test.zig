@@ -39,6 +39,8 @@ const Allocator = std.mem.Allocator;
 pub const Engine = struct {
     embed: bool = false,
     fail_after_tokens: bool = false,
+    reply_text: ?[]const u8 = null,
+    chunk_size: usize = 0,
     fn engine(e: *Engine) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
     }
@@ -65,7 +67,20 @@ pub const Engine = struct {
             return;
         }
         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
-        sink.event(sink.ctx, id, &.{ .tokens = replyTokens(request.prompt) });
+        if (e.reply_text) |txt| {
+            var buf: [512]u32 = undefined;
+            const n = @min(txt.len, buf.len);
+            for (txt[0..n], buf[0..n]) |b, *slot| slot.* = b;
+            const step = if (e.chunk_size > 0) e.chunk_size else n;
+            var off: usize = 0;
+            while (off < n) {
+                const end = @min(n, off + step);
+                sink.event(sink.ctx, id, &.{ .tokens = buf[off..end] });
+                off = end;
+            }
+        } else {
+            sink.event(sink.ctx, id, &.{ .tokens = replyTokens(request.prompt) });
+        }
         if (e.fail_after_tokens) return error.Closed;
         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
     }
@@ -171,7 +186,7 @@ pub fn statusIs(reply: []const u8, code: u16) bool {
     return std.mem.startsWith(u8, reply, want);
 }
 
-fn lines(a: Allocator, body: []const u8) ![]json.Value {
+pub fn lines(a: Allocator, body: []const u8) ![]json.Value {
     var out: std.ArrayList(json.Value) = .empty;
     var it = std.mem.splitScalar(u8, body, '\n');
     while (it.next()) |line| {
@@ -366,7 +381,7 @@ test "ollama HTTP: two requests on one kept-alive connection both answer" {
     );
     const reply = try h.exchange(a, raw);
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, reply, "HTTP/1.1 200"));
-    try t.expect(std.mem.indexOf(u8, reply, "501") == null);
+    try t.expect(std.mem.indexOf(u8, reply, "HTTP/1.1 501") == null); // a status line: a random id may hold the digits
 }
 
 test "ollama HTTP: GET /api/show with a body drops it once and leaves the next request whole" {

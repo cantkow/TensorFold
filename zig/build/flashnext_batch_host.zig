@@ -10,13 +10,13 @@ pub fn tests(b: *std.Build, all: *std.Build.Step) void {
     }), .filters = &.{"Flash Next grouped shared:"} }));
     b.step("test-flashnext-gx-shared-settings-host", "M3-only grouped shared defaults, strict overrides and loader policy").dependOn(&gx_shared.step);
     all.dependOn(&gx_shared.step);
-    const admission = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/flashnext_load_admission_cases.zig"), .target = b.graph.host, .link_libc = true }) }));
-    b.step("test-flashnext-load-admission", "CPU-only Flash Next runtime quantization admission").dependOn(&admission.step);
-    all.dependOn(&admission.step);
+    const admission_mod = b.createModule(.{ .root_source_file = b.path("zig/flashnext_load_admission_cases.zig"), .target = b.graph.host, .link_libc = true });
+    const admission_step = b.step("test-flashnext-load-admission", "CPU-only Flash Next runtime quantization admission");
+    for (@import("shard_helper.zig").attach(b, admission_step, b.addTest(.{ .root_module = admission_mod }), 4)) |r| all.dependOn(&r.step);
     const review = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/flashnext_ssd_review_test.zig"), .target = b.graph.host, .link_libc = true }) }));
     b.step("test-flashnext-ssd-review-host", "SSD startup, cache and ownership regressions without a device").dependOn(&review.step);
     all.dependOn(&review.step);
-    const metadata = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/flashnext_ssd_review_test.zig"), .target = b.graph.host, .link_libc = true }), .filters = &.{"REV99 slot metadata"} }));
+    const metadata = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/flashnext_ssd_review_test.zig"), .target = b.graph.host, .link_libc = true }), .filters = &.{"SSD regression: slot metadata"} }));
     b.step("test-flashnext-ssd-metadata-host", "Forecast accounting preserves legacy pool receipt bytes").dependOn(&metadata.step);
     const rope = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/rope_refusal_test.zig"), .target = b.graph.host }) }));
     b.step("test-flashnext-rope-host", "The Metal/HIP config reader refuses scaled RoPE and keeps plain configs' rotary").dependOn(&rope.step);
@@ -94,8 +94,19 @@ pub fn tests(b: *std.Build, all: *std.Build.Step) void {
     const gx_env = b.createModule(.{ .root_source_file = b.path("zig/src/platform/environment.zig"), .target = b.graph.host, .link_libc = true });
     gx_mb2_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gx_env })).step);
     all.dependOn(gx_mb2_step);
+    const ane_policy = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/ane_policy.zig"), .target = b.graph.host });
+    const ane_policy_run = b.addRunArtifact(b.addTest(.{ .root_module = ane_policy }));
+    const ane_default_off = b.addRunArtifact(b.addTest(.{ .root_module = root, .filters = &.{ "Flash Next ANE default-off:", "Flash Next ANE handoff:", "Flash Next ANE maker:", "Flash Next ANE contract:" } }));
+    const ane_step = b.step("test-flashnext-ane-policy-host", "Flash Next ANE opt-in gating, default-off path, handoff, maker scratch and pack/merge contract cases without devices");
+    ane_step.dependOn(&ane_policy_run.step);
+    ane_step.dependOn(&ane_default_off.step);
+    all.dependOn(ane_step);
     const plan = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_mtp_plan_test.zig"), .target = b.graph.host });
     const plan_step = b.step("test-flashnext-mtp-plan-host", "The batched MTP head's requests fit the admitted capacity, without a device");
     plan_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = plan })).step);
     all.dependOn(plan_step);
+    const geometry = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/geometry.zig"), .target = b.graph.host });
+    const geometry_step = b.step("test-flashnext-geometry-host", "Flash Next's shape from a checkpoint config: today's compiled shapes and the 35B-A3B's own");
+    geometry_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = geometry })).step);
+    all.dependOn(geometry_step);
 }

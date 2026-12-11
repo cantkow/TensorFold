@@ -58,6 +58,7 @@ pub const Config = struct {
     ple_eos: u32 = 0,
     tie_embeddings: bool,
     quant: q.Config,
+    tfq_v2b: bool = false,
 
     pub fn deinit(c: *Config) void {
         c.doc.deinit();
@@ -84,7 +85,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
     const root = try f.object(doc.value, "config.json", p);
     const text = if (root.get("text_config")) |v| try f.object(v, "text_config", p) else root;
     const tag = root.get("model_type") orelse return p.reject("model_type");
-    const moe = f.word(tag, "qwen4_moe");
+    const moe = f.word(tag, "qwen4_moe") or f.word(tag, "qwen4_moe_text");
     if (!moe and !f.word(tag, "qwen4") and !f.word(tag, "qwen4_text")) return p.reject("model_type");
     if (root.get("text_config") != null) {
         const t = text.get("model_type") orelse return p.reject("text_config.model_type");
@@ -103,7 +104,8 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
         "quantization",         "quantization_config", "eos_token_id",
         "bos_token_id",         "pad_token_id",        "tie_word_embeddings",
         "image_token_id",       "video_token_id",      "vision_start_token_id",
-        "vision_end_token_id",  "language_model_only",
+        "vision_end_token_id",  "language_model_only", "loop4hc",
+        "hc_cascade",
     }, p);
     try f.known(text, &.{
         "model_type",                      "architectures",                "torch_dtype",           "dtype",                              "transformers_version",    "_name_or_path",         "_commit_hash",
@@ -116,8 +118,12 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
         "bos_token_id",                    "pad_token_id",                 "tie_word_embeddings",   "initializer_range",                  "num_experts",             "num_experts_per_tok",   "moe_intermediate_size",
         "shared_expert_intermediate_size", "decoder_sparse_step",          "mlp_only_layers",       "mlp_layer_types",                    "mtp_num_hidden_layers",   "mtp",                   "quantization",
         "norm_topk_prob",                  "mtp_use_dedicated_embeddings", "partial_rotary_factor", "router_aux_loss_coef",               "output_router_logits",    "quantization_config",   "vision_config",
-        "norm_weight_mode",
+        "norm_weight_mode",                "loop4hc",                      "hc_cascade",            "mtp_layer_types",                    "num_mtp_layers",          "number_of_conv_states",
     }, p);
+    if (root.get("loop4hc")) |v| if (v != .null and v != .object) return p.reject("loop4hc");
+    if (wrapped) if (text.get("loop4hc")) |v| if (v != .null) return p.reject("loop4hc");
+    if (root.get("hc_cascade")) |v| if (v != .null and v != .object) return p.reject("hc_cascade");
+    if (wrapped) if (text.get("hc_cascade")) |v| if (v != .null) return p.reject("hc_cascade");
 
     const router_fields = [_][]const u8{ "num_experts", "num_experts_per_tok", "moe_intermediate_size", "shared_expert_intermediate_size" };
     const intermediate = try f.int(text, if (moe) "moe_intermediate_size" else "intermediate_size", p);
@@ -182,6 +188,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, p: *Problem) !Config {
     if (text.get("tie_word_embeddings") != null and root.get("tie_word_embeddings") != null and tied != root_tied)
         return p.reject("tie_word_embeddings");
     var c: Config = .{
+        .tfq_v2b = @import("tfq_release.zig").v2b(bytes),
         .doc = doc,
         .root = root,
         .text = text,

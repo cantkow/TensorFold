@@ -4,6 +4,7 @@ const cfg = @import("config.zig");
 const qsa = @import("cuda_attention.zig");
 pub const Backend = enum { metal, cuda, vulkan };
 pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geometry {
+    if (c.quant.mode == .exl3 and backend != .cuda and backend != .metal) return p.reject("EXL3 backend");
     if (c.streams < 2 or c.streams > 8) return p.reject("hc_count");
     if (c.hidden == 0 or c.hidden % 256 != 0 or c.hidden > std.math.maxInt(i32) / (128 * c.streams)) return p.reject("hidden_size");
     if (c.key_dim != 128) return p.reject("linear_key_head_dim");
@@ -27,9 +28,13 @@ pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geome
     }
     return g;
 }
+/// The lane host steps 16 rows a stream; the engine and the draft charge size rings from it.
+pub const serving_window: usize = 16;
 pub const Options = struct {
+    variant: ?[]const u8 = null,
     capacity: usize,
-    window: usize = 16,
+    window: usize = serving_window,
+    prefill_window: usize = 0,
     streams: usize = 1,
     budget: u64,
     config_digest: ?[32]u8 = null,
@@ -37,11 +42,24 @@ pub const Options = struct {
     embedding: @import("input_embedding.zig").Bytes = .{},
     pinned_budget: u64 = std.math.maxInt(u64),
     shared_pool: bool = false,
+    mapped: ?@import("mapped_admission.zig").Request = null,
+    loops: ?u32 = null,
+    hc_cascade: ?[]const u8 = null,
+    hc_cascade_phase_gated: ?bool = null,
+    ane_columns: u32 = 0,
 };
-pub fn maxBatchRows(o: Options) !usize {
+pub fn prefillWindow(o: Options) usize {
+    return if (o.prefill_window > 0) @min(o.prefill_window, o.capacity) else o.window;
+}
+pub fn verifyRows(o: Options) !usize {
     return @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
 }
+pub fn maxBatchRows(o: Options) !usize {
+    return @max(prefillWindow(o), try verifyRows(o));
+}
 pub const Plan = struct {
+    /// fp16 program weights plus input/output planes for the opted-in ANE share.
+    ane: u64 = 0,
     rows: usize,
     scratch: usize,
     state: usize,
@@ -51,13 +69,22 @@ pub const Plan = struct {
     device: u64,
     embedding: @import("input_embedding.zig").Bytes = .{},
     pub fn make(c: *const cfg.Config, backend: Backend, weights: u64, o: Options, p: *cfg.Problem) !Plan {
+        return makeInternal(c, backend, weights, null, 0, o, p);
+    }
+    pub fn makeWithLayout(c: *const cfg.Config, backend: Backend, weights: u64, layout: @import("state_layout.zig").Layout, extra_scratch: usize, o: Options, p: *cfg.Problem) !Plan {
+        return makeInternal(c, backend, weights, layout, extra_scratch, o, p);
+    }
+    fn makeInternal(c: *const cfg.Config, backend: Backend, weights: u64, layout_opt: ?@import("state_layout.zig").Layout, extra_scratch: usize, o: Options, p: *cfg.Problem) !Plan {
         const g = try check(c, backend, p);
         if (o.capacity == 0 or o.capacity > c.context or o.capacity > std.math.maxInt(i32)) return p.reject("--context");
         if (o.window == 0 or o.window > 16) return p.reject("--window");
+        if (o.prefill_window > 8192) return p.reject("--window");
         if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
         const rows = try maxBatchRows(o);
-        const scratch = try scratchBytes(c, g, backend, .{ .rows = rows, .call_rows = @min(o.window, o.capacity), .logit_rows = rows, .streams = o.streams, .capacity = o.capacity });
-        const layout = try @import("state_layout.zig").Layout.of(c, o.capacity);
+        const call_rows = @min(@max(o.window, prefillWindow(o)), o.capacity);
+        const logit_rows = try verifyRows(o);
+        const scratch = try std.math.add(usize, extra_scratch, try scratchBytes(c, g, backend, .{ .rows = rows, .call_rows = call_rows, .logit_rows = logit_rows, .streams = o.streams, .capacity = o.capacity }));
+        const layout = layout_opt orelse try @import("state_layout.zig").Layout.of(c, o.capacity);
         const state = try layout.deviceBytes(o.window);
         const logits = try std.math.mul(usize, c.vocab, 2);
         const slots = try std.math.mul(u64, o.streams, try std.math.add(usize, state, logits));
@@ -65,13 +92,14 @@ pub const Plan = struct {
             if (kind == .indexed_attention) break true;
         } else false;
         const auxiliary: usize = if (indexed) try std.math.mul(usize, 3 + c.rotary / 2, 4) else 0;
-        const total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
+        const ane: u64 = if (backend == .metal and o.ane_columns != 0) try @import("ane_share.zig").totalBytes(c, o.ane_columns, @import("ane_policy.zig").build_runtime_overhead) else 0;
+        const total = try std.math.add(u64, auxiliary, try std.math.add(u64, ane, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots))));
         const admitted = try std.math.add(u64, total, if (o.shared_pool) o.embedding.pinned else 0);
         if (admitted > o.budget or o.embedding.pinned > o.pinned_budget) {
             @import("input_embedding.zig").refusal(p, o.embedding, admitted, o.budget, o.pinned_budget);
             return error.Qwen4PathDoesNotFit;
         }
-        return .{ .rows = rows, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total, .embedding = o.embedding };
+        return .{ .ane = ane, .rows = rows, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total, .embedding = o.embedding };
     }
 };
 
@@ -100,7 +128,8 @@ pub fn scratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s: 
         const count = try std.math.mul(usize, try std.math.mul(usize, @min(s.streams, s.rows), tail), c.wide());
         scratch = try std.math.add(usize, scratch, try std.math.mul(usize, count, 2));
     }
-    const call: qsa.Call = .{ .rows = s.call_rows, .start = 0, .capacity = s.capacity, .eps = c.eps };
+    // Reserve the largest live-context workspace; an early short prompt must not undercharge later decode.
+    const call: qsa.Call = .{ .rows = s.call_rows, .start = s.capacity -| s.call_rows, .capacity = s.capacity, .eps = c.eps };
     if (backend != .cuda) {
         const z = try @import("metal_attention.zig").sizes(g, call);
         for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));

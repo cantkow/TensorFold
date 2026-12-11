@@ -55,6 +55,7 @@ test "execution witness: each flag outside the first path names itself, and the 
         .{ .flag = "--vision", .argv = &.{"--vision"} },
         .{ .flag = "--kv-cache", .argv = &.{ "--kv-cache", "fp8" } },
         .{ .flag = "--prompt-precision", .argv = &.{ "--prompt-precision", "int8" } },
+        .{ .flag = "--variant", .argv = &.{ "--variant", "k2" } },
     };
     for (cases) |c| {
         const argv = try std.mem.concat(a, []const u8, &.{ &.{ "m", "--execution-witness" }, c.argv });
@@ -65,6 +66,26 @@ test "execution witness: each flag outside the first path names itself, and the 
         try t.expectEqualStrings(c[0], witness.excluded(c[1]).?);
     try t.expectEqualStrings("--embedding-residency", witness.excluded(.{ .embedding_residency = .host }).?);
     try t.expectEqual(@as(?[]const u8, null), witness.excluded(.{ .mtp_drafts = 0, .spill_gib = 0 }));
+    const drafted = try parse(a, &.{ "m", "--execution-witness", "--drafter", "/tmp/drafter" });
+    try t.expectEqualStrings("--drafter", witness.excludedFor(drafted, false).?);
+    try t.expectEqual(@as(?[]const u8, null), witness.excludedFor(drafted, true));
+    const drafted_mtp: cli.Args = .{ .drafter = "/tmp/drafter", .mtp_drafts = 2 };
+    try t.expectEqualStrings("--mtp-drafts", witness.excludedFor(drafted_mtp, true).?);
+    const drafted_glp: cli.Args = .{ .drafter = "/tmp/drafter", .glp = .{ .path = "v.glp" } };
+    const drafted_slide = try parse(a, &.{ "m", "--execution-witness", "--drafter", "/tmp/drafter", "--slide" });
+    try t.expectEqualStrings("--slide", witness.excludedFor(drafted_slide, true).?);
+    try t.expectEqualStrings("--glp", witness.excludedFor(drafted_glp, true).?);
+}
+
+test "execution witness: --variant reaches the engine request for qwen3_5; unset is null" {
+    const a = t.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_][]const u8{ "k2", "k3", "k4" }) |v| {
+        const args = try parse(arena.allocator(), &.{ "m", "--variant", v });
+        try t.expectEqualStrings(v, (try cli.request(arena.allocator(), "d", "qwen3_5", args)).variant.?);
+    }
+    try t.expectEqual(@as(?[]const u8, null), (try cli.request(arena.allocator(), "d", "qwen3_5", try parse(arena.allocator(), &.{"m"}))).variant);
 }
 
 test "execution witness: a changed template or tokenizer file changes the text part, a change after loading is unknown" {
@@ -209,8 +230,10 @@ test "execution witness: the snapshot names --confidential only when it is on, k
         const shown = [_]witness.Snapshot{
             .{ .instance = @splat(9), .epoch = 1, .confidential = on, .result = .{ .known = known } },
             .{ .instance = @splat(9), .epoch = 1, .confidential = on, .result = .{ .unknown = .{ .reason = .pending } } },
+            .{ .instance = @splat(9), .epoch = 1, .confidential = on, .keep_seconds = 60, .result = .{ .unknown = .{ .reason = .pending } } },
         };
-        for (shown) |snap| try t.expectEqual(on, std.mem.indexOf(u8, try witness.render(a, snap), "\"confidential\":true") != null);
+        const wants = [_][]const u8{ "\"confidential\":true", "\"confidential\":true", "\"confidential\":{\"keep_seconds\":60}" };
+        for (shown, wants) |snap, want| try t.expectEqual(on, std.mem.indexOf(u8, try witness.render(a, snap), want) != null);
     }
 }
 

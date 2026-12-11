@@ -7,6 +7,7 @@ const kern = @import("kernels.zig");
 const tree = @import("tree.zig");
 const paging = @import("paging.zig");
 const indexed = @import("indexed.zig");
+const exit = @import("exit.zig");
 
 const grouped = cuda.grouped;
 const experts = cuda.experts;
@@ -32,8 +33,8 @@ pub fn ringSize(rows: usize, window: usize) usize {
     return (rows + window + 63) / 64 * 64; // 64: the window kernels' key tile
 }
 
-/// A stream's rows in one forward: its cache slot, first position, tokens.
-pub const Chain = struct { slot: usize, p0: usize, tokens: []const u32 };
+/// A stream's rows in one forward: its cache slot, first position, tokens; a prompt chunk's `late`: exit.zig's `from`.
+pub const Chain = struct { slot: usize, p0: usize, tokens: []const u32, late: usize = 0 };
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
@@ -62,6 +63,8 @@ pub const Model = struct {
     s: Scratch,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     planned: ?usize = null, // a plan: the bytes counted, nothing allocated
+    taps: []const u32 = &.{},
+    tap_rows: u64 = 0,
     routes: ?Routes = null, // checks only: each layer's picks copied out after its route
     ix: ?indexed.Indexed = null, // 1.1 past every-key attention: indexed layers attend their owner's selection
     tap: ?@import("audit.zig").Tap = null, // a check's hook between a forward's stages (audit.zig); null serving
@@ -256,33 +259,7 @@ pub const Model = struct {
         m.gpa.free(m.caps);
     }
 
-    /// RoPE tables: angle p / theta^(2j / D) in float64, cos and sin rounded to fp32, the halves repeated (neox).
-    fn rope(m: *Model, s: cuda.Stream) !void {
-        const dh = m.c.head_dim;
-        if (m.planned != null) {
-            m.cos = try m.alloc(m.context * dh * 4);
-            m.sin = try m.alloc(m.context * dh * 4);
-            return;
-        }
-        const cos = try m.gpa.alloc(f32, m.context * dh);
-        defer m.gpa.free(cos);
-        const sin = try m.gpa.alloc(f32, m.context * dh);
-        defer m.gpa.free(sin);
-        const theta: f64 = m.c.rope_theta;
-        for (0..m.context) |p| for (0..dh / 2) |j| {
-            const frac = @as(f64, @floatFromInt(2 * j)) / @as(f64, @floatFromInt(dh));
-            const ang = @as(f64, @floatFromInt(p)) / std.math.pow(f64, theta, frac);
-            for ([_]usize{ j, j + dh / 2 }) |col| {
-                cos[p * dh + col] = @floatCast(@cos(ang));
-                sin[p * dh + col] = @floatCast(@sin(ang));
-            }
-        };
-        m.cos = try m.alloc(cos.len * 4);
-        m.sin = try m.alloc(sin.len * 4);
-        try m.upload(s, m.cos, std.mem.sliceAsBytes(cos));
-        try m.upload(s, m.sin, std.mem.sliceAsBytes(sin));
-        try s.synchronize(); // the host tables are freed on return
-    }
+    const rope = @import("rope.zig").tables;
 
     pub fn upload(m: *Model, s: cuda.Stream, dst: u64, bytes: []const u8) !void {
         try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(dst, bytes.ptr, bytes.len, s.handle), "cuMemcpyHtoDAsync");
@@ -414,7 +391,7 @@ pub const Model = struct {
         defer gpa.free(host);
         var at: usize = 0;
         for (chains) |ch| for (ch.tokens, 0..) |t, i| {
-            host[at] = @intCast(t);
+            host[at] = if (t < m.c.vocab) @intCast(t) else return error.TokenOutsideVocabulary; // embed reads w[id] unchecked
             host[n + at] = @intCast(ch.p0 + i);
             host[2 * n + at] = @intCast(ch.slot);
             at += 1;
@@ -457,10 +434,13 @@ pub const Model = struct {
     const offsets = paging.offsets;
 
     /// The layers over staged inputs, no host copies (a graph can hold them); `prompt_chain` set: a prompt chunk.
-    pub fn launch(m: *Model, o: kern.Ops, n: usize, prompt_chain: ?Chain, t: ?cuda.tree_attention.Rows, streams: usize, ng: usize, cap: usize, pick: []const usize, out: u64) !void {
+    pub fn launch(m: *Model, o: kern.Ops, n_in: usize, chain_in: ?Chain, t: ?cuda.tree_attention.Rows, streams: usize, ng: usize, cap: usize, pick: []const usize, out: u64) !void {
         const c = m.c;
         const s = o.s;
-        const prompt = prompt_chain != null;
+        const prompt = chain_in != null;
+        var n = n_in;
+        var prompt_chain = chain_in;
+        var cut: usize = 0; // prompt rows that left at the exit layer (exit.zig)
         const w = m.w;
         const h = c.heads;
         const hk = c.kv_heads;
@@ -470,10 +450,16 @@ pub const Model = struct {
         try o.embed(w.embed, m.s.ids, n, c.hidden, m.s.x, m.s.res);
         try o.rms(m.s.res, w.layers[0].input_norm, m.s.x, n, c.hidden, c.eps);
         const slots_e = c.top_k + 1;
-        const pairs = n * slots_e;
         const tile = if (prompt) experts.promptTile(.fp8g) else 16;
-        const items = grouped.maxItems(pairs, c.experts + 1, tile);
         for (w.layers, 0..) |L, i| {
+            if (prompt_chain) |ch| if (i == exit.layer(c) and ch.late > ch.p0) {
+                cut = @min(ch.late - ch.p0, n);
+                if (cut == n) return; // no row this chunk reaches the late layers: no logits either
+                prompt_chain = try exit.cut(m, s, ch, n, cut);
+                n -= cut;
+            };
+            const pairs = n * slots_e;
+            const items = grouped.maxItems(pairs, c.experts + 1, tile);
             try @import("audit.zig").at(m, i, n, .input);
             try o.proj(.proj_qkv, prompt, L.qkv, .{ .x = m.s.x, .part = m.s.part }, m.s.qkv, n);
             const len = if (c.full[i]) m.context else m.ring;
@@ -484,6 +470,8 @@ pub const Model = struct {
                 try o.qOnly(m.s.qkv, m.norms[i], m.s.pos, m.s.q, n, h, dh, c.eps);
             } else {
                 try o.qkv(.{ .rows = m.s.qkv, .norms = m.norms[i], .cos = m.cos, .sin = m.sin, .pos = m.s.pos, .slots = m.s.slot, .q = m.s.q, .k = kn, .v = vn, .kc = if (paged) 0 else m.k[i], .vc = if (paged) 0 else m.v[i], .len = len }, n, h, hk, dh, c.eps, !c.full[i]);
+                // past index_pool_size: block summaries average the keys before NVFP4 (T2 L134 before L332)
+                if (m.ix) |*x| if (x.pool) |*p| try p.write(s, m, i, n, kn);
                 // Kolibri 1.1: an indexed layer keeps its K and V as NVFP4 (the reference, at every length)
                 if (c.v11 and c.full[i]) try o.fp4(kn, vn, if (paged) 0 else m.k[i], if (paged) 0 else m.v[i], m.s.slot, m.s.pos, n, hk * dh, len);
                 if (paged) {
@@ -536,9 +524,11 @@ pub const Model = struct {
             try o.combine(m.s.y, prompt, wt, m.s.mo, n, sl, c.hidden);
             const after = if (i + 1 < w.layers.len) w.layers[i + 1].input_norm else w.norm;
             try o.addRms(m.s.mo, m.s.res, L.post_moe_norm, after, m.s.x, n, c.hidden, c.eps);
+            if (std.mem.indexOfScalar(u32, m.taps, @intCast(i))) |j| try @import("forward_taps.zig").capture(m, s, j, n);
             try @import("audit.zig").at(m, i, n, .out);
         }
-        for (pick, 0..) |r, j| try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.s.sel + j * c.hidden * 2, m.s.x + r * c.hidden * 2, c.hidden * 2, s.handle), "cuMemcpyDtoDAsync");
+        for (pick) |r| if (r < cut) return error.RowLeftAtExit;
+        for (pick, 0..) |r, j| try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.s.sel + j * c.hidden * 2, m.s.x + (r - cut) * c.hidden * 2, c.hidden * 2, s.handle), "cuMemcpyDtoDAsync");
         try o.dense(m.s.sel, c.hidden, w.head, out, pick.len, c.hidden, c.vocab);
     }
 
@@ -590,7 +580,6 @@ pub const Model = struct {
         try g.exec.launchOn(s);
     }
 };
-
 test {
     _ = @import("forward_offsets_test.zig");
     _ = @import("forward_rope_test.zig");

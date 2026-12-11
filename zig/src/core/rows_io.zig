@@ -3,6 +3,10 @@ const std = @import("std");
 const platform = @import("sys");
 const file = @import("rows_file.zig");
 const chain = @import("rows_chain.zig");
+const verify = @import("rows_io_verify.zig");
+const image = @import("rows_image.zig");
+pub const chunk_bytes = 4 << 20;
+
 const Span = @import("cache_modes.zig").Span;
 const Want = @import("rows_write_sync.zig").Want;
 pub const allocator = std.heap.page_allocator;
@@ -11,11 +15,21 @@ pub const max_jobs = 8;
 pub const File = struct {
     trailer: file.Trailer,
     payload: []u8 = &.{},
+    payload_len: u64 = 0,
+    ranges: []const image.Range = &.{},
     meta: []const []const u8 = &.{},
     writer: ?file.Writer = null,
     bytes: u64 = 0,
     charge: u64 = 0,
     ready: std.atomic.Value(bool) = .init(false),
+};
+
+const Chunk = struct {
+    bytes: []u8,
+    len: usize = 0,
+    file: usize = 0,
+    offset: u64 = 0,
+    state: std.atomic.Value(u8) = .init(0),
 };
 
 pub const Job = struct {
@@ -27,6 +41,7 @@ pub const Job = struct {
     at: u32,
     shared: bool,
     sliced: bool = false,
+    streamed: bool = false,
     eviction: bool = false,
     tokens: []u32,
     spans: []Span,
@@ -35,6 +50,12 @@ pub const Job = struct {
     files: []File,
     bytes: u64,
     staged: u64,
+    chunks: [2]Chunk = .{ .{ .bytes = &.{} }, .{ .bytes = &.{} } },
+    put: usize = 0,
+    get: usize = 0,
+    failed: std.atomic.Value(bool) = .init(false),
+    failure_mutex: std.atomic.Mutex = .unlocked,
+    producer_done: std.atomic.Value(bool) = .init(true),
     verify: bool = false,
     began: i128 = 0,
     abandoned: std.atomic.Value(bool) = .init(false),
@@ -63,6 +84,27 @@ pub const Job = struct {
         }
         j.arena.deinit();
         allocator.destroy(j);
+    }
+
+    /// Either side's first failure wakes the other; only the worker publishes `done` and releases ownership.
+    pub fn fail(j: *Job, err: anyerror) void {
+        while (!j.failure_mutex.tryLock()) std.atomic.spinLoopHint();
+        defer j.failure_mutex.unlock();
+        if (j.failure == null) j.failure = err;
+        j.failed.store(true, .release);
+    }
+
+    pub fn failedError(j: *Job) ?anyerror {
+        return if (j.failed.load(.acquire)) j.failure else null;
+    }
+    /// Publish only completely gathered bytes, then advance the producer sequence.
+    pub fn sendChunk(j: *Job, c: *Chunk, index: usize, offset: u64, len: usize) void {
+        std.debug.assert(c == &j.chunks[j.put % j.chunks.len] and len <= c.bytes.len);
+        c.file = index;
+        c.offset = offset;
+        c.len = len;
+        c.state.store(1, .release);
+        j.put += 1;
     }
 };
 
@@ -204,6 +246,29 @@ pub const Worker = struct {
             return;
         };
         unreachable;
+    }
+
+    /// Probe the next producer slot so the engine can advance an earlier sliced gather while it is occupied.
+    pub fn tryFreeChunk(w: *Worker, j: *Job) !?*Chunk {
+        if (j.failedError()) |err| return err;
+        if (!w.valid(j)) return error.Cancelled;
+        const c = &j.chunks[j.put % j.chunks.len];
+        return if (c.state.load(.acquire) == 0) c else null;
+    }
+
+    /// The producer waits for a free fixed slot; neither side can overtake the other or reuse live bytes.
+    pub fn freeChunk(w: *Worker, j: *Job) !*Chunk {
+        var spins: u8 = 0;
+        while (true) {
+            if (try w.tryFreeChunk(j)) |c| return c;
+            if (spins == 32) {
+                std.Thread.yield() catch nap();
+                spins = 0;
+            } else {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            }
+        }
     }
 
     /// Completed jobs stay owned here until the engine takes them, oldest first, retaining their permits meanwhile.
@@ -350,7 +415,7 @@ pub const Worker = struct {
         return !w.stopped.load(.acquire) and j.generation == w.generation.load(.acquire);
     }
 
-    fn next(w: *Worker) ?*Job {
+    pub fn next(w: *Worker) ?*Job {
         w.lock();
         defer w.mutex.unlock();
         const j = (w.oldest(untaken) orelse return null).*.?;
@@ -365,12 +430,16 @@ pub const Worker = struct {
                 continue;
             };
             w.write(j) catch |err| {
-                j.failure = err;
+                j.fail(err);
                 abortWriters(j);
             };
+            while (!j.producer_done.load(.acquire)) nap();
             j.done.store(true, .release);
         }
-        for (w.slots) |s| if (s) |j| j.destroy();
+        for (w.slots) |s| if (s) |j| {
+            while (!j.producer_done.load(.acquire)) nap();
+            j.destroy();
+        };
         w.exited.store(true, .release);
         w.release();
     }
@@ -402,8 +471,10 @@ pub const Worker = struct {
         }
     }
 
-    fn write(w: *Worker, j: *Job) !void {
-        for (j.files) |*f| {
+    pub fn write(w: *Worker, j: *Job) !void {
+        if (j.failedError()) |err| return err;
+        for (j.files, 0..) |*f, index| {
+            if (j.failedError()) |err| return err;
             if (j.sliced) {
                 // Blocks per check and holds no lock, so the engine's charges and gathers keep running.
                 while (!f.ready.load(.acquire)) {
@@ -421,22 +492,54 @@ pub const Worker = struct {
             f.writer = file.Writer.openUnique(w.dir, &chain.hex(f.trailer.name), ext, j.id) catch |err| return ioFailure(j, err);
             const out = &f.writer.?;
             out.io = w.io;
-            var off: usize = 0;
-            while (off < f.payload.len) {
+            var off: u64 = 0;
+            const length = if (j.streamed) f.payload_len else f.payload.len;
+            while (off < length) {
                 if (!w.valid(j)) return error.Cancelled;
                 if (j.abandoned.load(.acquire)) return j.abandon_err orelse error.Cancelled;
-                const end = @min(f.payload.len, off + (4 << 20));
-                out.append(f.payload[off..end]) catch |err| return ioFailure(j, err);
-                off = end;
+                if (j.streamed) {
+                    const c = try w.takeChunk(j, index, off);
+                    const payload = c.bytes[0..c.len];
+                    out.append(payload) catch |err| return ioFailure(j, err);
+                    if (j.verify) verify.chunk(f, payload, off) catch |err| return ioFailure(j, err);
+                    off += c.len;
+                    c.state.store(0, .release);
+                    j.get += 1;
+                } else {
+                    const end = @min(length, off + chunk_bytes);
+                    const payload = f.payload[@intCast(off)..@intCast(end)];
+                    out.append(payload) catch |err| return ioFailure(j, err);
+                    if (j.verify) verify.chunk(f, payload, off) catch |err| return ioFailure(j, err);
+                    off = end;
+                }
             }
             if (!w.valid(j)) return error.Cancelled;
             if (j.abandoned.load(.acquire)) return j.abandon_err orelse error.Cancelled;
             f.bytes = out.seal(f.trailer, f.meta, true) catch |err| return ioFailure(j, err);
-            if (j.verify) verifyFile(f) catch |err| return ioFailure(j, err);
+            if (j.verify) verify.sealed(f, length) catch |err| return ioFailure(j, err);
             if (j.sliced) w.freeFile(j, f);
         }
         if (!w.valid(j)) return error.Cancelled;
         if (j.abandoned.load(.acquire)) return j.abandon_err orelse error.Cancelled;
+    }
+
+    pub fn takeChunk(w: *Worker, j: *Job, index: usize, offset: u64) !*Chunk {
+        const c = &j.chunks[j.get % j.chunks.len];
+        var spins: u8 = 0;
+        while (c.state.load(.acquire) != 1) {
+            if (j.failedError()) |err| return err;
+            if (!w.valid(j)) return error.Cancelled;
+            if (spins == 32) {
+                std.Thread.yield() catch nap();
+                spins = 0;
+            } else {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            }
+        }
+        if (j.failedError()) |err| return err;
+        std.debug.assert(c.file == index and c.offset == offset and c.len > 0);
+        return c;
     }
 
     /// A blocked syscall may outlive the deadline; an idle or waiting worker joins briefly to unlink `.part` files.
@@ -474,118 +577,13 @@ pub fn wallMs() i64 {
     return @as(i64, @intCast(t.sec)) * 1000 + @divTrunc(@as(i64, @intCast(t.nsec)), 1_000_000);
 }
 
-fn verifyFile(f: *const File) !void {
-    const w = &f.writer.?;
-    const path = w.tmp[0..w.tmp_len :0];
-    var o = file.open(path, if (f.trailer.kind == @backingInt(file.Kind.state)) .state else .block, f.trailer.name) catch return error.VerifyFailed;
-    defer o.close();
-    var expected = f.trailer;
-    expected.payload = f.payload.len;
-    expected.payload_hash = std.hash.Wyhash.hash(0, f.payload);
-    var hash = std.hash.Wyhash.init(1);
-    for (f.meta) |m| {
-        expected.meta += m.len;
-        hash.update(m);
-    }
-    expected.meta_hash = hash.final();
-    if (!std.mem.eql(u8, std.mem.asBytes(&expected), std.mem.asBytes(&o.trailer))) return error.VerifyFailed;
-    const fd = platform.c.open(path, .{ .ACCMODE = .RDONLY }, @as(platform.c.mode_t, 0));
-    if (fd < 0) return error.VerifyFailed;
-    defer _ = platform.c.close(fd);
-    var offset: u64 = 0;
-    try compare(fd, f.payload, &offset);
-    for (f.meta) |m| try compare(fd, m, &offset);
+/// Monotonic clock, ms: deadlines measure this — a wall clock set back would postpone a confidential keep's expiry.
+pub fn monoMs() i64 {
+    var t: platform.c.timespec = undefined;
+    _ = platform.c.clock_gettime(platform.c.CLOCK.MONOTONIC, &t);
+    return @as(i64, @intCast(t.sec)) * 1000 + @divTrunc(@as(i64, @intCast(t.nsec)), 1_000_000);
 }
 
-fn compare(fd: c_int, bytes: []const u8, offset: *u64) !void {
-    var buf: [64 << 10]u8 = undefined;
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const n = platform.c.pread(fd, &buf, @min(buf.len, bytes.len - done), @intCast(offset.*));
-        if (n < 0 and platform.c.errno(n) == .INTR) continue;
-        if (n <= 0) return error.VerifyFailed;
-        const got: usize = @intCast(n);
-        if (!std.mem.eql(u8, bytes[done..][0..got], buf[0..got])) return error.VerifyFailed;
-        done += got;
-        offset.* += got;
-    }
-}
-
-const testing = std.testing;
-
-fn named(b: u8) chain.Name {
-    return @splat(b);
-}
-
-fn fileOf(b: u8, kind: file.Kind) File {
-    return .{ .trailer = .{ .kind = @backingInt(kind), .payload = 0, .payload_hash = 0, .name = named(b) }, .payload = &.{} };
-}
-
-/// A job as the worker's slots see it: an id, the blocks its state names and the files it writes (the last is its own).
-fn job(id: u64, wants: []Want, files: []File) Job {
-    return .{ .arena = undefined, .id = id, .generation = 1, .name = undefined, .at = 0, .shared = false, .tokens = &.{}, .spans = &.{}, .starts = &.{}, .wants = wants, .files = files, .bytes = 0, .staged = 1 };
-}
-
-fn threadless() Worker {
-    return .{ .dir = undefined, .io = .{}, .limit = 1 << 20, .thread = undefined };
-}
-
-test "rows io: jobs are run and taken in the order they were staged, whatever slot each holds" {
-    var w = threadless();
-    var jobs = [_]Job{ job(1, &.{}, &.{}), job(2, &.{}, &.{}), job(3, &.{}, &.{}), job(4, &.{}, &.{}) };
-    for (jobs[0..3]) |*j| w.submit(j);
-    try testing.expectEqual(&jobs[0], w.next().?);
-    jobs[0].done.store(true, .release);
-    try testing.expectEqual(&jobs[0], w.take().?);
-    w.submit(&jobs[3]); // the slot job 1 left: the lowest, though the newest
-    for (jobs[1..]) |*j| try testing.expectEqual(j, w.next().?);
-    try testing.expectEqual(@as(?*Job, null), w.next());
-    for (jobs[1..]) |*j| j.done.store(true, .release);
-    for (jobs[1..]) |*j| try testing.expectEqual(j, w.take().?);
-    try testing.expectEqual(@as(?*Job, null), w.take());
-}
-
-test "rows io: only the blocks a job that can still publish writes are promised" {
-    var w = threadless();
-    var wants = [_]Want{ .{ .name = named(1), .window = 0, .k = 0, .bytes = 1 }, .{ .name = named(2), .window = 0, .k = 1, .bytes = 1 } };
-    var writes = [_]File{ fileOf(1, .block), fileOf(2, .block), fileOf(8, .state) };
-    var skips = [_]File{ fileOf(3, .block), fileOf(9, .state) }; // it names blocks 1 and 2 and leaves them to the first job
-    var jobs = [_]Job{ job(1, &wants, &writes), job(2, &wants, &skips) };
-    for (&jobs) |*j| w.submit(j);
-    var set: Promised = .empty;
-    defer set.deinit(testing.allocator);
-    try w.promised(testing.allocator, &set);
-    try testing.expectEqual(@as(u32, 3), set.count());
-    for ([_]u8{ 1, 2, 3 }) |b| try testing.expect(set.contains(chain.stem(named(b))));
-    jobs[0].failure = error.NoSpaceLeft;
-    jobs[0].done.store(true, .release);
-    try w.promised(testing.allocator, &set);
-    try testing.expectEqual(@as(u32, 1), set.count());
-    try testing.expect(set.contains(chain.stem(named(3))));
-    w.fence();
-    try w.promised(testing.allocator, &set);
-    try testing.expectEqual(@as(u32, 0), set.count());
-}
-
-test "rows io: an eviction's promises leave out the job it cannot trust" {
-    var w = threadless();
-    var wants = [_]Want{ .{ .name = named(1), .window = 0, .k = 0, .bytes = 1 }, .{ .name = named(2), .window = 0, .k = 1, .bytes = 1 } };
-    var writes = [_]File{ fileOf(1, .block), fileOf(2, .block), fileOf(8, .state) };
-    var skips = [_]File{ fileOf(3, .block), fileOf(9, .state) };
-    var jobs = [_]Job{ job(1, &wants, &writes), job(2, &wants, &skips) };
-    for (&jobs) |*j| w.submit(j);
-    var set: Promised = .empty;
-    defer set.deinit(testing.allocator);
-    try w.promisedExcept(testing.allocator, &set, &jobs[0]);
-    try testing.expectEqual(@as(u32, 1), set.count());
-    try testing.expect(set.contains(chain.stem(named(3))));
-    try w.promisedExcept(testing.allocator, &set, null);
-    try testing.expectEqual(@as(u32, 3), set.count());
-}
-
-test "rows io: the idle nap blocks instead of spinning a core" {
-    const began = nowNs();
-    for (0..5) |_| nap();
-    // Five 1 ms sleeps cannot finish this fast unless nap yields instead of sleeping.
-    try testing.expect(nowNs() - began >= 2 * std.time.ns_per_ms);
+test {
+    _ = @import("rows_io_test.zig");
 }

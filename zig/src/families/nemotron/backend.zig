@@ -64,6 +64,7 @@ pub const Metal = struct {
     caches: std.AutoHashMapUnmanaged(*lanes.Stream, *st.Cache) = .empty,
     steps: @import("prefill_steps.zig").Steps = .{}, // prompt passes a chunk a call (prefill_step), by stream
     passes: std.AutoHashMapUnmanaged(*lanes.Stream, prompt_pages.Pass) = .empty, // TF_KV_SHARE: open passes
+    wipe_kept: bool = false, // --confidential-keep-seconds: every dropped kept state is zeroed first (#6460)
     tokens: mtl.Buffer, // u32 [ring]: drawn tokens and host-fed ones
     prompt: mtl.Buffer, // u32 [capacity]
     fence: Fence,
@@ -267,10 +268,11 @@ pub const Metal = struct {
     }
 
     /// A host token into a fresh ring slot (no command in flight reads a fresh slot).
-    fn feedSlot(self: *Metal, feed: be.Feed) u64 {
+    fn feedSlot(self: *Metal, feed: be.Feed) !u64 {
         return switch (feed) {
             .handle => |h| h,
             .value => |v| blk: {
+                if (v >= self.m.config.vocab) return error.TokenOutsideVocabulary;
                 const h = self.take(1);
                 self.tokens.slice(u32, ring)[h % ring] = v;
                 break :blk h;
@@ -282,7 +284,7 @@ pub const Metal = struct {
         const self: *Metal = @ptrCast(@alignCast(ptr));
         const c = try self.cacheOf(s);
         self.settle(c);
-        const in = self.feedSlot(feed);
+        const in = try self.feedSlot(feed);
         const out = self.take(1);
         if (c.len + 1 > c.kv[0].capacity) return error.ContextFull;
         try kv_pages.grow(c, c.len + 1);
@@ -443,7 +445,7 @@ pub const Metal = struct {
                 jobs[i].path = rows;
                 @memcpy(c.follow.slice(u32, rows.len), r.follow[0..rows.len]);
             } else {
-                jobs[i].token = self.feedSlot(r.first orelse return error.NoFirstToken);
+                jobs[i].token = try self.feedSlot(r.first orelse return error.NoFirstToken);
             }
         }
         const All = struct {

@@ -24,11 +24,12 @@ pub const Options = struct {
     dup: tree.Dup = .{}, // sibling pricing: TF_DSV41_TREE_DUP_MS a sibling, its pending row counted
     slots: u32 = 4, // streams at once
     spec: spec_mod.Settings = .{}, // the speculative pass (TF_DSV41_SPEC_DRAFT / _SPEC_NUCLEUS)
+    draft_temp_scale: f64 = 1.0, // TF_DSV41_DRAFT_TEMP_SCALE: scale for draft proposal temperature
     plain_streams_default: usize = 0, // depth.plain_streams when TF_DSV41_DRAFT_PLAIN_STREAMS is unset
+    lane_alloc: bool = false, // measured width and priced copy windows (TF_DSV41_LANE_ALLOC, CUDA serving)
     steps: bool = false, // prompts a step at a time between rounds (lane_steps.zig), for a target with pieces
     step_rows: u32 = 0, // a step's rows when the host sets no cap (the target's prompt chunk)
 };
-
 /// A stream's slot and what the backend holds for it between rounds.
 pub const St = struct {
     slot: u32,
@@ -72,6 +73,7 @@ pub const Lanes = struct {
     conf: []f32,
     cand: []i32,
     base: []f32,
+    draft_temp_scale: f64 = 1.0,
     /// the speculative pass (null: off)
     spec: ?spec_mod.Spec = null,
     /// each slot's stream state (null: free)
@@ -120,11 +122,10 @@ pub const Lanes = struct {
         std.debug.print("dsv41 spec: {s}\n", .{sp.describe(&buf)});
     }
 
-    /// Put the DSpark depth in charge of the engine's rows.
+    /// Put the DSpark depth in charge of the engine's rows, unless the core's measured allocator is opted in.
     pub fn attach(x: *Lanes, e: *lanes.Engine) void {
-        e.trim = x.policy.rows();
+        if (!x.opts.lane_alloc) e.trim = x.policy.rows();
     }
-
     /// What the engine's Config reads of this model: 16 rows a slot, `batch_rows` a shared forward, the table's costs.
     pub fn model(x: *Lanes, arena: Allocator, batch_rows: u32) !lanes.Model {
         x.policy.depth.forward_rows = batch_rows;
@@ -133,7 +134,8 @@ pub const Lanes = struct {
         for (window, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = v[i] };
         const shared = try arena.alloc(lanes.config.Cost, @min(v.len, batch_rows));
         for (shared, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = v[i] };
-        return .{ .exact_width = costs_mod.slot_rows, .mtp = true, .speculate = true, .speculate_early = false, .drafts = x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try joinTail(), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") };
+        const alloc = x.opts.lane_alloc;
+        return .{ .fixed_draft_block = alloc, .learn_row_costs = alloc, .allocate_shared_drafts = alloc, .root_copies = alloc, .own_copy_rates = alloc, .lone_cost_tile = if (alloc) 4 else 0, .plain_guard = alloc, .exact_width = costs_mod.slot_rows, .mtp = true, .speculate = true, .speculate_early = false, .drafts = x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try joinTail(), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") };
     }
 
     /// TF_DSV41_TAIL_JOIN=1: a prompt in pieces leaves its last token to its first round's shared window (default off).
@@ -224,6 +226,7 @@ pub const Lanes = struct {
         x.pass.reset(slot);
         x.policy.depth.reset(slot);
         x.target.admit(slot, s.max_new);
+        if (s.images.len > 0) try x.target.setImages(slot, s.images);
         const b = try x.target.begin(slot, s.prompt());
         try x.streams.put(x.gpa, s, st);
         x.by_slot[slot] = st;
@@ -384,7 +387,7 @@ pub const Lanes = struct {
             if (!dsparkRound(st, w) or !sp.wouldWant(st.slot)) continue;
             // keyed rows: the sampler's device choice (vsample.choose); a nucleus row's statistics stay on the host
             const sampled = if (w.stream.sampling) |smp| smp.temperature > 0 else false;
-            if (sampled and spec_mod.isNucleus(w.stream.sampling)) continue;
+            if (sampled and spec_mod.isNucleus(w.stream.sampling) and !sp.settings.nucleus) continue;
             arm(x.pass.ptr, st.slot, g.start, @intCast(g.tokens.len), sampled);
         }
     }
@@ -500,7 +503,7 @@ pub const Lanes = struct {
             st.start = at;
             if (!asks_now) continue; // no drafts asked, or the plain switch: a round this wide drafts none
             if (n == x.opts.slots) return error.TooManySlots;
-            asks[n] = .{ .slot = st.slot, .anchor = anchor, .start = at, .params = dspark.Params.of(r.stream.sampling, at) };
+            asks[n] = .{ .slot = st.slot, .anchor = anchor, .start = at, .params = dspark.Params.ofScaled(r.stream.sampling, at, x.draft_temp_scale) };
             whose[n] = st;
             depths[n] = r.depth;
             n += 1;

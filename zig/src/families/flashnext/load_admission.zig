@@ -23,6 +23,10 @@ pub fn problemFor(err: anyerror) ?[]const u8 {
         error.NgramTableScale => scale_problem,
         error.UnsupportedFlashShape => shape_problem,
         error.UnsupportedFlashShapeRuntime => runtime_shape_problem,
+        error.BareTextSsdExpertsUnsupported => "--ssd-experts is not supported for the bare text tensor layout; serve without --ssd-experts",
+        error.BareTextFsrTraceUnsupported => "--fsr-route-trace is not supported for the bare text tensor layout; serve without --fsr-route-trace",
+        error.FlashNext35BSsdExpertsUnsupported => "--ssd-experts is not supported for Qwen4-35B-A3B; serve without --ssd-experts",
+        error.FlashNext35BFsrTraceUnsupported => "--fsr-route-trace is not supported for Qwen4-35B-A3B; serve without --fsr-route-trace",
         error.FsrNeedsSingleMetalDevice => "FSR SSD residency requires one Metal device; --speed-up and TF_FLASHNEXT_TP are unsupported",
         error.ExpertPoolTooSmall, error.ActiveUnionExceedsPool => "--ssd-experts must hold a complete layer union; raise its GiB budget",
         error.CacheBypassFailed => "FSR requires F_NOCACHE; the checkpoint could not enable page-cache-bypassing reads",
@@ -43,8 +47,8 @@ pub fn checkAdmitted(gpa: std.mem.Allocator, io: std.Io, directory: []const u8) 
     };
 }
 
-/// What host admission learned from the metadata alone: the matched geometry and whether the index lists an MTP head.
-pub const Admitted = struct { shape: shape_mod.Shape, has_mtp: bool };
+/// What host admission learned from metadata: geometry, text layout and whether the index lists an MTP head.
+pub const Admitted = struct { shape: shape_mod.Shape, has_mtp: bool, bare_text: bool = false };
 
 /// Config and index admission for either supported shape; reads no weight shard and opens no pack directory.
 pub fn inspect(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, refusal: *index.Refusal) !Admitted {
@@ -67,7 +71,19 @@ pub fn inspect(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, refusa
     defer gpa.free(bytes);
     const tfq3 = try tfq3_files.scan(io, directory, c.layers);
     const inv = try index.admitRuntimeTfq3(gpa, bytes, &c, &w, refusal, &tfq3);
-    return .{ .shape = s, .has_mtp = inv.has_mtp };
+    return .{ .shape = s, .has_mtp = inv.has_mtp, .bare_text = inv.bare_text };
+}
+
+/// Reject unsupported FSR residency and trace options for bare-text or 35B checkpoints before device creation.
+pub fn checkFsr(admitted: Admitted, settings: @import("window_config.zig").Settings) !void {
+    if (admitted.bare_text) {
+        if (settings.ssd_experts != null) return error.BareTextSsdExpertsUnsupported;
+        if (settings.fsr_trace != null) return error.BareTextFsrTraceUnsupported;
+    }
+    if (admitted.shape.id == .qwen4_35b) {
+        if (settings.ssd_experts != null) return error.FlashNext35BSsdExpertsUnsupported;
+        if (settings.fsr_trace != null) return error.FlashNext35BFsrTraceUnsupported;
+    }
 }
 
 /// Admits both supported Flash Next checkpoint geometries (125B and Qwen4-35B-A3B).
@@ -80,9 +96,8 @@ pub fn checkWithAdmitted(gpa: std.mem.Allocator, io: std.Io, directory: []const 
 }
 
 /// Pre-load option refusals for an admitted checkpoint shape before opening any weight shard or device.
-pub fn openRefusal(admitted: Admitted, has_vision: bool, paired: bool, has_learn: bool, mtp_drafts: ?u32, mtp_confidence: ?f64) ?[]const u8 {
+pub fn openRefusal(admitted: Admitted, paired: bool, has_learn: bool, mtp_drafts: ?u32, mtp_confidence: ?f64) ?[]const u8 {
     if (admitted.shape.id == .qwen4_35b) {
-        if (has_vision) return "--vision is not supported for Qwen4-35B-A3B on Metal yet; serve plain text without --vision";
         if (paired) return "--speed-up (two Macs) is not supported for Qwen4-35B-A3B on Metal; serve on one Mac";
         if (has_learn) return "--learn is not supported for Qwen4-35B-A3B on Metal yet; serve without --learn or --learn-conversations";
     }

@@ -14,10 +14,21 @@ pub const Options = struct {
     test_step: *std.Build.Step,
     lighton_gpu: *std.Build.Module,
     lighton_host: *std.Build.Module,
+    prefill_negative: bool = false,
 };
+
+fn prefillHost(b: *std.Build, all: *std.Build.Step, old: bool) void {
+    const root = b.createModule(.{ .root_source_file = b.path("zig/tests/hip/prefill_nonfinite_host.zig"), .target = b.graph.host, .link_libc = true, .link_libcpp = true });
+    root.addIncludePath(b.path("zig/kernels/hip"));
+    root.addCSourceFile(.{ .file = b.path("zig/tests/hip/prefill_nonfinite_host.cpp"), .flags = if (old) &.{ "-std=c++17", "-ffp-contract=off", "-DTF_PREFILL_OLD" } else &.{ "-std=c++17", "-ffp-contract=off" } });
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = root }));
+    b.step("test-hip-prefill-nonfinite-host", "HIP prompt underflow and FP64 exceptional classes without a device").dependOn(&run.step);
+    all.dependOn(&run.step);
+}
 
 /// hip-kernel-contract (gates 1-5 on this GPU), hip-kernel-contract-objects and hip-kernel-contract-limits (no GPU).
 pub fn steps(b: *std.Build, o: Options) void {
+    prefillHost(b, o.test_step, o.prefill_negative);
     const pair_host = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/hip/contract_relu2_pair.zig"),
         .target = b.graph.host,
@@ -38,6 +49,15 @@ pub fn steps(b: *std.Build, o: Options) void {
     o.test_step.dependOn(&select_host.step);
     const select_what = "Which entry and records `image <group>` runs, and its exit status, on fixtures without a GPU";
     b.step("test-hip-contract-select-host", select_what).dependOn(&select_host.step);
+    const index_host = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/contract_flashnext_index.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "hip", .module = o.host }, .{ .name = "core", .module = o.host.import_table.get("core").? } },
+    }), .filters = &.{"index select oracle:"} }));
+    o.test_step.dependOn(&index_host.step);
+    b.step("test-flashnext-index-contract-hip-host", "The index select contract's oracle on tie and order fixtures without a GPU").dependOn(&index_host.step);
     const lighton_ref = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/hip/contract_lighton_ref_test.zig"),
         .target = b.graph.host,

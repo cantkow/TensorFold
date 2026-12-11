@@ -28,6 +28,25 @@ pub fn schemaPrompt(value: ?[]const u8) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_SCHEMA_PROMPT", value, true);
 }
 
+/// Shared model/generation EOS plus the tokenizer's declared chat end, the tokens a reply stops on.
+pub fn eosIdsFor(a: Allocator, tok: *const tokenizer.Tokenizer, model: std.json.Value, generation: std.json.Value, config: std.json.Value, vocab: usize) ![]const u32 {
+    const bound = try tokenizer.eos.vocabulary(model, vocab);
+    const ids = try tokenizer.eos.resolve(a, model, generation, bound);
+    defer a.free(ids);
+    var out: std.ArrayList(u32) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, ids);
+    if (config == .object) if (config.object.get("eos_token")) |e| {
+        const piece = switch (e) {
+            .string => |value| value,
+            .object => |o| if (o.get("content")) |c| (if (c == .string) c.string else "") else "",
+            else => "",
+        };
+        if (tok.specialTokenId(piece)) |id| try tokenizer.eos.appendId(a, &out, id, bound);
+    };
+    return out.toOwnedSlice(a);
+}
+
 pub const HfText = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
@@ -173,57 +192,14 @@ pub const HfText = struct {
 
     /// chat_template.jinja, else chat_template.json, else tokenizer_config.json's (named: "default", and "tool_use").
     fn readTemplates(t: *HfText, io: std.Io, a: Allocator, dir: []const u8, config: std.json.Value) !void {
-        const jinja = try std.fs.path.join(a, &.{ dir, "chat_template.jinja" });
-        if (std.Io.Dir.cwd().readFileAlloc(io, jinja, a, .limited(16 << 20))) |s| {
-            t.source = s;
-            return;
-        } else |_| {}
-        const sidecar = readJson(io, a, dir, "chat_template.json");
-        if (sidecar == .object) if (sidecar.object.get("chat_template")) |s| if (s == .string) {
-            t.source = s.string;
-            return;
-        };
-        if (config != .object) return;
-        const found = config.object.get("chat_template") orelse return;
-        switch (found) {
-            .string => |s| t.source = s,
-            .array => |list| for (list.items) |entry| {
-                if (entry != .object) continue;
-                const name = entry.object.get("name") orelse continue;
-                const body = entry.object.get("template") orelse continue;
-                if (name != .string or body != .string) continue;
-                if (std.mem.eql(u8, name.string, "default")) t.source = body.string;
-                if (std.mem.eql(u8, name.string, "tool_use")) t.tool_source = body.string;
-            },
-            .object => |o| {
-                if (o.get("default")) |d| if (d == .string) {
-                    t.source = d.string;
-                };
-                if (o.get("tool_use")) |d| if (d == .string) {
-                    t.tool_source = d.string;
-                };
-            },
-            else => {},
-        }
+        const found = files.templates(io, a, dir, config);
+        t.source = found.source;
+        t.tool_source = found.tool_source;
     }
 
     /// Shared model/generation EOS, plus the tokenizer's chat end when declared.
     fn eosIds(t: *HfText, a: Allocator, model: std.json.Value, generation: std.json.Value, config: std.json.Value, vocab: usize) ![]const u32 {
-        const bound = try tokenizer.eos.vocabulary(model, vocab);
-        const ids = try tokenizer.eos.resolve(a, model, generation, bound);
-        defer a.free(ids);
-        var out: std.ArrayList(u32) = .empty;
-        errdefer out.deinit(a);
-        try out.appendSlice(a, ids);
-        if (config == .object) if (config.object.get("eos_token")) |e| {
-            const piece = switch (e) {
-                .string => |value| value,
-                .object => |o| if (o.get("content")) |c| (if (c == .string) c.string else "") else "",
-                else => "",
-            };
-            if (t.tok.specialTokenId(piece)) |id| try tokenizer.eos.appendId(a, &out, id, bound);
-        };
-        return out.toOwnedSlice(a);
+        return eosIdsFor(a, &t.tok, model, generation, config, vocab);
     }
 
     /// The tokens ``add_special_tokens`` adds: TemplateProcessing's single template, or Bert and Roberta's cls and sep.
@@ -277,7 +253,7 @@ pub const HfText = struct {
 
     pub fn text(t: *HfText) model_text.Text {
         if (t.native_kimi) |kimi| return kimi.text();
-        return .{ .native_deepseek = t.native_deepseek and t.compiled == null, .native_inkling2 = t.native_inkling2, .deferred_native = @import("deferred_tools.zig").native(if (t.tool_source.len > 0) t.tool_source else t.source), .ctx = t, .vtable = &.{
+        return .{ .native_deepseek = t.native_deepseek and t.compiled == null, .native_inkling2 = t.native_inkling2, .native_ernie = @import("hf_marks.zig").ernieActive(&t.tok), .deferred_native = @import("deferred_tools.zig").native(if (t.tool_source.len > 0) t.tool_source else t.source), .ctx = t, .vtable = &.{
             .encode = encodeFn,
             .decode = decodeFn,
             .token_id = tokenIdFn,
@@ -287,6 +263,7 @@ pub const HfText = struct {
             .added = addedFn,
             .render = renderFn,
             .template_source = sourceFn,
+            .template_parts = partsFn,
             .special = specialFn,
             .token_bytes = tokenBytesFn,
             .token_piece = tokenPieceFn,
@@ -315,7 +292,7 @@ pub const HfText = struct {
 
     fn encodeFn(ctx: *anyopaque, a: Allocator, s: []const u8, add_special: bool) model_text.Error![]u32 {
         const t = self(ctx);
-        const ids = t.tok.encode(a, @import("hf_ergo.zig").mapPiece(&t.tok, s)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Template;
+        const ids = t.tok.encode(a, @import("hf_marks.zig").spelled(&t.tok, s)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Template;
         if (!add_special or (t.prefix.len == 0 and t.suffix.len == 0)) return ids;
         return std.mem.concat(a, u32, &.{ t.prefix, ids, t.suffix });
     }
@@ -338,11 +315,11 @@ pub const HfText = struct {
     }
 
     fn decodeFn(ctx: *anyopaque, a: Allocator, ids: []const u32) Allocator.Error![]u8 {
-        return @import("hf_ergo.zig").mapped(&self(ctx).tok, a, self(ctx).tok.decode(a, ids, false) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}"));
+        return @import("hf_marks.zig").mapped(&self(ctx).tok, a, self(ctx).tok.decode(a, ids, false) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}"));
     }
 
     fn tokenIdFn(ctx: *anyopaque, piece: []const u8) ?u32 {
-        return self(ctx).tok.specialTokenId(@import("hf_ergo.zig").mapPiece(&self(ctx).tok, piece));
+        return self(ctx).tok.specialTokenId(@import("hf_marks.zig").spelled(&self(ctx).tok, piece));
     }
 
     fn tokenStringFn(ctx: *anyopaque, a: Allocator, id: u32) Allocator.Error![]u8 {
@@ -367,8 +344,13 @@ pub const HfText = struct {
 
     fn sourceFn(ctx: *anyopaque) []const u8 {
         const t = self(ctx);
-        const source = if (t.native_deepseek and t.compiled == null) "enable_thinking thinking_mode reasoning_effort [\"none\", \"minimal\", \"low\", \"medium\", \"high\", \"xhigh\", \"max\"] " ++ dsv41.BOS ++ dsv41.USER ++ dsv41.ASSISTANT ++ dsv41.CALLS_OPEN else t.source;
+        const source = partsFn(ctx)[0];
         return if (t.tool_source.len > 0) std.mem.concat(t.arena.allocator(), u8, &.{ source, " ", t.tool_source }) catch source else source;
+    }
+    /// Every template a render may choose, default then tool_use, as held: nothing allocated.
+    fn partsFn(ctx: *anyopaque) [2][]const u8 {
+        const t = self(ctx);
+        return .{ if (t.native_deepseek and t.compiled == null) "enable_thinking thinking_mode reasoning_effort [\"none\", \"minimal\", \"low\", \"medium\", \"high\", \"xhigh\", \"max\"] " ++ dsv41.BOS ++ dsv41.USER ++ dsv41.ASSISTANT ++ dsv41.CALLS_OPEN else t.source, t.tool_source };
     }
 
     /// What renders chat, for the start-up line: an operator sees when a checkpoint's own Jinja goes unused.

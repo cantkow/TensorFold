@@ -6,11 +6,11 @@ const api = @import("engine_api");
 const be = lanes.backend;
 
 /// Drawn tokens a handle can still name (the prompt's first draw, then one a round).
-const ring = 1024;
+pub const ring = 1024;
 pub const Error = error{ PromptTooLong, PositionMismatch, WindowTooWide, NotPipelined, NoSuchToken, NoDraftHead, ShuttingDown, TreesNotBuilt, NoFirstToken, EmptyPath, NoHeldDrafts };
 
 /// Rows of a drafted window at most (the pending token and up to 15 drafts).
-const max_rows = 16;
+pub const max_rows = 16;
 
 /// The top_k largest logits (all if 0, ties to the lower id) are the candidates; the keyed sampler picks one.
 pub fn draw(gpa: std.mem.Allocator, logits: []const f32, s: lanes.Sampling, position: u64) !u32 {
@@ -48,6 +48,7 @@ pub fn Xpu(comptime S: type) type {
         /// The family's engine has drafted rounds (Nemotron: verifyRows, keepRows, draftKept, draftFirst).
         const has_head = @hasDecl(S.Engine, "verifyRows");
         const has_probs = @hasDecl(S.Engine, "draftFirstProbs");
+        const has_df2_async = @hasDecl(S.Engine, "df2AsyncOn");
         pub const Log = @import("xpu_lane_logrows.zig").Rows(Self, @hasDecl(S, "logprobs") and S.logprobs);
         const has_solo = @hasDecl(S, "soloRows");
         /// A stream's sequence, its held drafts, its last window's unkept rows and where that window started.
@@ -150,15 +151,10 @@ pub fn Xpu(comptime S: type) type {
         /// What the round loop reads at setup: one stream; with a head, drafted windows of up to 16 rows.
         pub fn facts(self: *const Self) lanes.Model {
             if (comptime @hasDecl(S.Engine, "copy_only")) return .{ .exact_width = max_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .speculate_early = false, .plain_guard = true, .window_costs = self.costs[0..max_rows], .hidden_rows = self.streams > 1, .batch_rows = max_rows, .draft_step_ms = self.mtp_ms, .max_streams = self.streams, .copy_match = self.copy_match };
-            if (self.plainSequences()) return .{
-                .exact_width = 1,
-                .gpu_tokens = false,
-                .plain_share = self.streams > 1,
-                .hidden_rows = self.streams > 1,
-                .batch_rows = max_rows,
-                .max_streams = self.streams,
-            };
+            if (self.plainSequences()) return .{ .exact_width = 1, .gpu_tokens = false, .plain_share = self.streams > 1, .hidden_rows = self.streams > 1, .batch_rows = max_rows, .max_streams = self.streams };
             if (!self.drafting()) return .{ .exact_width = 1, .gpu_tokens = false, .mtp = false, .speculate = false, .speculate_early = false, .max_streams = 1 };
+            const fixed_block = if (comptime @hasDecl(S.Engine, "fixedDraftBlock")) S.Engine.fixedDraftBlock(self.e) else false;
+            const max_drafts = if (comptime @hasDecl(S.Engine, "maxDrafts")) S.Engine.maxDrafts(self.e) else max_rows - 1;
             return .{
                 .exact_width = max_rows,
                 .gpu_tokens = false,
@@ -166,7 +162,7 @@ pub fn Xpu(comptime S: type) type {
                 .speculate = true,
                 .speculate_early = false,
                 .plain_guard = true, // a round drafts only when its depth beats the decode step on the measured costs
-                .drafts = if (@hasDecl(S.Engine, "maxDrafts")) S.Engine.maxDrafts(self.e) else max_rows - 1,
+                .drafts = max_drafts,
                 .draft_probabilities = has_probs,
                 .plain_streams = if (has_probs) 16 else 0,
                 .window_costs = self.costs[0..max_rows],
@@ -174,6 +170,10 @@ pub fn Xpu(comptime S: type) type {
                 .hidden_rows = self.streams > 1, // a round's windows of several streams, one after another
                 .batch_rows = if (@hasDecl(S.Engine, "verifyMulti")) max_rows else max_rows * self.streams,
                 .max_streams = self.streams,
+                .fixed_draft_block = fixed_block,
+                .allocate_shared_drafts = fixed_block,
+                .granted_depth = if (fixed_block) has_probs else false,
+                .draft_slack = if (fixed_block and has_probs) max_drafts else 0,
             };
         }
 
@@ -217,7 +217,7 @@ pub fn Xpu(comptime S: type) type {
         }
 
         /// The stream's lane with its sequence bound to the model.
-        fn bound(self: *Self, s: *const lanes.Stream) !*Lane {
+        pub fn bound(self: *Self, s: *const lanes.Stream) !*Lane {
             if (comptime !has_head) unreachable;
             const l = self.lane_of.getPtr(s) orelse return error.UnknownStream;
             self.e.bind(l.seq);
@@ -225,7 +225,7 @@ pub fn Xpu(comptime S: type) type {
         }
 
         /// Commit the lane's last window's kept rows if a keep has not yet (its sequence bound).
-        fn settle(self: *Self, l: *Lane, kept: ?usize) !void {
+        pub fn settle(self: *Self, l: *Lane, kept: ?usize) !void {
             if (comptime !has_head) return;
             const rows = l.pending orelse return;
             l.pending = null;
@@ -503,6 +503,7 @@ pub fn Xpu(comptime S: type) type {
             const self = of(ptr);
             if (comptime !has_head) return error.NoDraftHead;
             if (!self.drafting()) return error.NoDraftHead;
+            if (comptime has_df2_async) if (self.e.df2AsyncOn()) return @import("xpu_lane_async.zig").draftAsyncBatch(Self, self, requests);
             for (requests) |r| {
                 const l = try self.bound(r.stream);
                 try self.settle(l, if (r.rows) |path| path.len else null);

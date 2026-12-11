@@ -1,7 +1,7 @@
 //! Standalone CLI runner and verifier for Qwen3.8 Flash Next (qwen4_exp) on Intel Xe2 GPUs (TP={1,2,4} + PLE + MTP).
 const std = @import("std");
-const eng = @import("xpu_engine.zig");
 const checkpoint = @import("xpu_checkpoint.zig");
+const eng = @import("xpu_engine.zig");
 const Engine = eng.Engine;
 
 const gpa = std.heap.c_allocator;
@@ -25,6 +25,19 @@ pub fn main(init: std.process.Init) !void {
     const chunk: u32 = try env.read(u32, "XPU_CHUNK", @intCast(eng.ld.default_solo_rows));
     const mtp_depth: u32 = try env.read(u32, "XPU_MTP_DEPTH", 6);
     const mtp_conf: f64 = try env.read(f64, "XPU_MTP_CONF", -0.4);
+    const host_cache: bool = try env.read(bool, "XPU_HOST_CACHE", false);
+    const host_cache_fast: bool = try env.read(bool, "XPU_HOST_CACHE_FAST", false);
+    const drafter: ?[]const u8 = try env.path("XPU_DRAFTER", @import("sys").getenv("XPU_DRAFTER"));
+    const tap_mixed = (try env.read(u32, "XPU_DFLASH2_TAP_MODE", 1)) == 1;
+    const df2_shortlist: bool = try env.read(bool, "XPU_DF2_SHORTLIST", false);
+    const df2_tp_topk: bool = try env.read(bool, "XPU_DF2_TP_TOPK", false);
+    const df2_async: bool = try env.read(bool, "XPU_DF2_ASYNC", false);
+    const ctrl_fast: bool = try env.read(bool, "XPU_CTRL_FAST", false);
+    const tp_spin: bool = try env.read(bool, "XPU_TP_SPIN", false);
+    const tp_hc_fuse: bool = try env.read(bool, "XPU_TP_HC_FUSE", false);
+    const gdn_chunk: bool = try env.read(bool, "XPU_GDN_CHUNK", false);
+    const tp_sp_hc: bool = try env.read(bool, "XPU_TP_SP_HC", false);
+    const ple_async: bool = try env.read(bool, "XPU_PLE_ASYNC", false);
 
     var bench_lens: std.ArrayList(usize) = .empty;
     defer bench_lens.deinit(gpa);
@@ -49,17 +62,30 @@ pub fn main(init: std.process.Init) !void {
     const e = try Engine.init(gpa, io, argv[1], .{
         .context = ctx,
         .tp = tp,
-        .mtp = want_mtp,
+        .mtp = want_mtp and drafter == null,
         .solo_rows = chunk,
         .mtp_drafts = mtp_depth,
         .mtp_conf = mtp_conf,
+        .host_cache = host_cache,
+        .host_cache_fast = host_cache_fast,
+        .drafter = drafter,
+        .dflash2_tap_mixed = tap_mixed,
+        .df2_shortlist = df2_shortlist,
+        .df2_tp_topk = df2_tp_topk,
+        .df2_async = df2_async,
+        .ctrl_fast = ctrl_fast,
+        .tp_spin = tp_spin,
+        .tp_hc_fuse = tp_hc_fuse,
+        .gdn_chunk = gdn_chunk,
+        .tp_sp_hc = tp_sp_hc,
+        .ple_async = ple_async,
     });
     defer e.deinit();
     e.r.ngram.waitWarm();
 
     std.debug.print(
-        "loaded {s} (tp={d}, chunk={d}, mtp={}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
-        .{ if (e.r.shp.model.fp8) "Qwen4-35B-A3B-FP8 W8A16" else "Qwen3.8-Flash-Next", tp, e.solo_rows, e.head != null, @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
+        "loaded {s} (tp={d}, chunk={d}, mtp={}, draft={s}, vram/rank={d:.2} GiB, ple_ram={d:.2} GiB) in {d:.1} s\n",
+        .{ e.r.shp.model.name(), tp, e.solo_rows, e.head != null, e.draftName(), @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), @as(f64, @floatFromInt(e.r.ngram.total_bytes)) / (1 << 30), e.load_seconds },
     );
 
     if (teacher) {
@@ -94,7 +120,8 @@ fn checkCheckpoint(io: std.Io, dir: []const u8) !void {
         if (why.len > 0) std.debug.print("checkpoint refused: {s}\n", .{why.text()});
         return err;
     };
-    if (r.model.fp8) {
+    if (r.model.format == .tfq) std.debug.print("{s} pass: 40 pinned sidecars, 30,840 routed and shared expert projections\n", .{r.model.pack.name()});
+    if (r.model.format == .fp8) {
         std.debug.print("FP8 pass: {d} expert matrices and FP32 block-scale headers\n", .{r.experts});
         for ([_]usize{ 2, 4 }) |tp| {
             const plan = try eng.ld.TpShape.forModel(r.model, tp);
@@ -125,6 +152,7 @@ fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize) !void {
     const step_cap: usize = e.solo_rows;
     for (lens, 0..) |target_n, idx| {
         std.debug.print("\n=== Bench prompt_len={d} ===\n", .{target_n});
+        e.draftPromptLen(target_n);
         var t = prev_n;
         while (t + step_cap < target_n) {
             const n = @min(step_cap, target_n - t);
@@ -160,6 +188,7 @@ fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize) !void {
         }
         std.debug.print(")\n", .{});
 
+        e.draftPromptLen(0);
         const first_tok = try e.argmax();
         const sn = try e.snapSave(@intCast(target_n));
 
@@ -203,6 +232,8 @@ fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize) !void {
 
 fn prefillPlain(e: *Engine, prompt_ids: []const u32) !void {
     const step: usize = e.solo_rows;
+    e.draftPromptLen(prompt_ids.len);
+    defer e.draftPromptLen(0);
     var t: usize = 0;
     while (t < prompt_ids.len) {
         const n = @min(step, prompt_ids.len - t);
@@ -338,7 +369,7 @@ fn runMtpBench(e: *Engine, prompt: []const u32, serial: []const u32) !void {
 }
 
 fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
-    const depth = e.mtp_drafts;
+    const depth = e.maxDrafts();
     const conf = e.mtp_conf;
 
     var got: std.ArrayList(u32) = .empty;
@@ -404,8 +435,9 @@ fn runMtpFromReady(e: *Engine, first_tok: u32, serial: []const u32) !void {
     const gen_n = got.items.len - 1;
     const same = std.mem.eql(u32, got.items[0..serial.len], serial);
     std.debug.print(
-        "decode (MTP depth={d}, conf={d:.2}): {d} tokens in {d} rounds ({d:.2} tok/round, accepted {d}/{d}), {d:.1} tok/s (draft {d:.2} ms + verify {d:.2} ms/round), equal to serial: {}\n",
+        "decode ({s} depth={d}, conf={d:.2}): {d} tokens in {d} rounds ({d:.2} tok/round, accepted {d}/{d}), {d:.1} tok/s (draft {d:.2} ms + verify {d:.2} ms/round), equal to serial: {}\n",
         .{
+            e.draftName(),
             depth,
             conf,
             gen_n,

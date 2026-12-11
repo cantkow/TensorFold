@@ -26,10 +26,13 @@ pub const Given = struct { tp: bool = false, rank: bool = false };
 pub const Open = struct {
     pub const slideRefusal = @import("engine_slide.zig").refusal;
     pub const fsrRefusal = @import("engine_fsr.zig").refusal;
+    pub const hcCascadeRefusal = @import("engine_hc_cascade.zig").refusal;
     dir: []const u8,
     model_type: []const u8,
     context: ?i64 = null,
     max_frames: ?u32 = null,
+    /// ZONOS3's audio decoders served (--decoders), comma-separated ids; null: every one the release holds.
+    decoders: ?[]const u8 = null,
     silence: speech_guard.Config = .{},
     /// Allocate an independent backbone state per speech lane; Metal Drama only.
     cfg_enabled: bool = false,
@@ -51,9 +54,11 @@ pub const Open = struct {
     speed_up: ?[]const u8 = null,
     prompt_cache_gib: ?f64 = null,
     prompt_cache_over_cap: bool = false,
+    confidential_keep_seconds: u32 = 0, // --confidential-keep-seconds: the most a request's keep_seconds may ask
     ssd_experts_gib: ?f64 = null,
     ple_on_ssd: bool = false,
     fsr_trace: ?[]const u8 = null,
+    remote_prefill: @import("lane_remote.zig").Flags = .{}, // --prefill-from and --mcdma-link (#1594 step 2b)
     /// --learn: where shared prompt states are kept on disk for later sessions and servers (null: off).
     learn: ?[]const u8 = null,
     /// --learn-min-free-gib: filesystem space kept free before any learned-state write.
@@ -74,6 +79,7 @@ pub const Open = struct {
     slide_forget: bool = false,
     /// --recall: the server attaches Recall's record once the engine loads; an engine that reads none refuses first.
     recall: bool = false,
+    variant: ?[]const u8 = null, // --variant: a named EXLR8 manifest; null keeps the checkpoint default.
     kv8: bool = false, // --kv-cache fp8: e4m3 attention caches, an fp32 scale a row (families whose Options take kv8)
     prompt_int8: bool = false, // --prompt-precision int8: prompt matmuls on int8 activations (Options taking prompt_int8)
     /// --device and --segments (CUDA); null: the backend's environment fallback, then its default.
@@ -106,11 +112,20 @@ pub const Open = struct {
     vision: ?VisionOpen = null,
     /// --loops: passes over a looped model's recurrent block (Dory's; null: the checkpoint's own count).
     loops: ?u32 = null,
+    /// --loop-adapter: a Looped Qwen3.8-Flash-Next overlay (Flash Next on CUDA); --loop-passes its passes (null: 2).
+    loop_adapter: ?[]const u8 = null,
+    loop_passes: ?u32 = null,
     /// --myelin: live self-evolving Metal 4 kernel synthesis, 0-ULP verification, and hot-swap runtime.
     myelin: bool = false,
     myelin_cache_dir: ?[]const u8 = null,
     myelin_no_cache: bool = false,
     /// --myelin-day0: Day-0 serves a model type no Metal engine claims, if its config and tensors pass day0_admit.zig.
     myelin_day0: bool = false,
-    loop_adapter: ?[]const u8 = null, // a looped adapter file, its .json beside it; only the memory preflight reads it
+    /// --loop-cd-omega: the overlay's LoopCD-Hidden weight after its last pass (null: the sidecar's loop_cd_omega).
+    loop_cd_omega: ?f32 = null,
+    /// --loop-cd-ref: true "first" (m_0), false "prev" (m_{T-2}); null: the sidecar's loop_cd_ref.
+    loop_cd_ref_first: ?bool = null,
+    /// --hc-cascade: standalone HC-Cascade v4.0 adapter file/dir, "off"/"none", or null for auto-detection.
+    hc_cascade: ?[]const u8 = null,
+    hc_cascade_phase_gated: ?bool = null,
 };

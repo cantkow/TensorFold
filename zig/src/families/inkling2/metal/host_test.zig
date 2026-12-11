@@ -18,6 +18,7 @@ test {
     _ = @import("dspark_fold.zig");
     _ = @import("dspark_weights.zig");
     _ = @import("dspark_state.zig");
+    _ = @import("dspark_units.zig");
     _ = @import("dspark.zig");
     _ = @import("draw.zig");
     _ = @import("flight.zig");
@@ -31,14 +32,20 @@ test {
     _ = @import("drafter_snap.zig");
     _ = @import("dflash2.zig");
     _ = @import("dflash2_snap_test.zig");
+    _ = @import("affine4_ref.zig");
+    _ = @import("affine4_pack_test.zig");
+    _ = @import("affine4_test.zig");
     _ = @import("backend.zig");
     _ = @import("images.zig");
     _ = @import("vision_image_test.zig");
     _ = @import("tree_test.zig");
     _ = @import("tfq3.zig");
     _ = @import("tfq3_test.zig");
+    _ = @import("visit_dense_test.zig");
+    _ = @import("gate_roles_test.zig");
 }
 
 test {
     if (builtin.os.tag.isDarwin()) _ = @import("relbias_gpu_test.zig");
+    if (builtin.os.tag.isDarwin()) _ = @import("argmax_gpu_test.zig");
 }

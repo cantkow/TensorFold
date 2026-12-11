@@ -71,7 +71,11 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "shaders", .module = shaders_mod }},
     });
     const bounds_test = b.addTest(.{ .root_module = bounds_mod, .filters = &.{"TFP5 header:"} });
-    b.step("test-tfq5-bounds-host", "Run TFQ5 header bounds tests without a GPU").dependOn(&b.addRunArtifact(bounds_test).step);
+    const bounds_step = b.step("test-tfq5-bounds-host", "Run TFQ header and shard bounds tests without a GPU");
+    bounds_step.dependOn(&b.addRunArtifact(bounds_test).step);
+    const tfpn_mod = b.createModule(.{ .root_source_file = b.path("src/tfq3.zig"), .target = b.graph.host, .optimize = .Debug, .link_libc = true });
+    const tfpn_test = b.addTest(.{ .root_module = tfpn_mod, .filters = &.{"tfpnShardSpans refuses"} });
+    bounds_step.dependOn(&b.addRunArtifact(tfpn_test).step);
 
     const test_filter = b.option([]const u8, "test-filter", "Only tests containing this text");
     const mla_fixture = b.createModule(.{ .root_source_file = b.path("../../zig/mla_published_fixture.zig") });
@@ -186,6 +190,16 @@ pub fn build(b: *std.Build) void {
     const host_config_run = b.addRunArtifact(host_config);
     test_step.dependOn(&host_config_run.step);
     b.step("test-config-host", "Check model configuration without Metal").dependOn(&host_config_run.step);
+
+    const host_tok = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/tokenizer_ergo_test.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+    }) });
+    const host_tok_run = b.addRunArtifact(host_tok);
+    test_step.dependOn(&host_tok_run.step);
+    b.step("test-tokenizer-host", "Check mlx_tf tokenizer without Metal").dependOn(&host_tok_run.step);
 
     const test_tfq5_mod = b.createModule(.{
         .root_source_file = b.path("src/tfq5.zig"),

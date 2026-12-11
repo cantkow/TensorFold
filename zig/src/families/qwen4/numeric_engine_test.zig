@@ -160,7 +160,8 @@ test "Qwen4 native numeric: PLE stages one complete window per independent strea
         try left.state.reset();
         f.b.writes = 0;
         _ = try f.run(left, tokens[0..count]);
-        try t.expectEqual(count * f.e.c.streams + f.e.c.ple_count, f.b.writes);
+        // One write for every stream's embedding rows, one for each PLE layer's window.
+        try t.expectEqual(1 + f.e.c.ple_count, f.b.writes);
         try f.e.keep(left, count);
     }
     try left.state.reset();
@@ -177,7 +178,31 @@ test "Qwen4 native numeric: PLE stages one complete window per independent strea
         .{ .state = &left.state, .tokens = tokens[0..3] },
         .{ .state = &right.state, .tokens = tokens[3..8] },
     }, Capture{ .out = together }, &problem);
-    try t.expectEqual(8 * f.e.c.streams + 2 * f.e.c.ple_count, f.b.writes);
+    try t.expectEqual(1 + 2 * f.e.c.ple_count, f.b.writes);
     try t.expectEqualSlices(u16, first, together[0..first.len]);
     try t.expectEqualSlices(u16, second, together[first.len..]);
+}
+
+test "Qwen4 requested head rows: last and interior windows equal all-row logits word for word" {
+    var f = try Fixture.open();
+    defer f.deinit();
+    const slot = try f.e.lease();
+    const tokens = f.doc.value.tokens;
+    const baseline = try f.run(slot, tokens);
+    const vocab = f.e.c.vocab;
+    var p: cfg.Problem = .{};
+    for ([_]@import("arena.zig").HeadRows{ .last, .{ .window = .{ .start = 2, .count = 3 } }, .all }) |selection| {
+        try slot.state.reset();
+        const rows = try selection.range(tokens.len);
+        const out = try f.arena.allocator().alloc(u16, rows.count * vocab);
+        try f.e.forwardRows(&.{.{ .state = &slot.state, .tokens = tokens }}, selection, Capture{ .out = out }, &p);
+        try t.expectEqualSlices(u16, baseline[rows.start * vocab ..][0..out.len], out);
+        try t.expectEqual(rows.start + rows.count == tokens.len, slot.has_logits);
+        if (slot.has_logits) try t.expectEqualSlices(u16, baseline[baseline.len - vocab ..], std.mem.bytesAsSlice(u16, slot.last));
+    }
+    try slot.state.reset();
+    const used = f.e.scratch.used;
+    try t.expectError(error.Qwen4HeadRows, f.e.forwardRows(&.{.{ .state = &slot.state, .tokens = tokens }}, .{ .window = .{ .start = tokens.len, .count = 1 } }, E.NoDraw{}, &p));
+    try t.expectEqual(used, f.e.scratch.used);
+    try t.expect(slot.state.phase != .poisoned);
 }

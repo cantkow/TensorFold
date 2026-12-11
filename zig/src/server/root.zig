@@ -19,9 +19,16 @@ pub const Config = server.Config;
 
 test {
     _ = @import("cache_flush.zig");
+    _ = @import("qwen4_release_assets_test.zig");
+    _ = @import("qwen4_release_assets.zig");
     _ = @import("cli_video_test.zig");
     _ = @import("keyless_destructive_test.zig");
+    _ = @import("workspace_test.zig");
     _ = @import("drafter_test.zig");
+    _ = @import("fitq_drafter_test.zig");
+    _ = @import("media_job.zig");
+    _ = @import("media_job_routes.zig");
+    _ = @import("media_job_routes_test.zig");
     _ = @import("startup_receipt.zig");
     _ = @import("kimi_prompt_test.zig");
     _ = @import("kimi_text_test.zig");
@@ -33,13 +40,16 @@ test {
     _ = @import("inkling2_template_override_test.zig");
     _ = @import("inkling2_reply_test.zig");
     _ = @import("inkling2_boundary_test.zig");
-    _ = @import("inkling2_ks51_test.zig");
+    _ = @import("inkling2_utf8_test.zig");
     _ = @import("inkling2_required_test.zig");
-    _ = @import("inkling2_ks53_test.zig");
+    _ = @import("inkling2_stop_bytes_test.zig");
     _ = @import("profile_line.zig");
     _ = @import("auth_scope_test.zig");
     _ = @import("family_sampling.zig");
     _ = @import("auth_scope_http_test.zig");
+    _ = @import("request_id.zig");
+    _ = @import("request_id_test.zig");
+    _ = @import("responses_count_test.zig");
     _ = @import("admission_cli.zig");
     _ = @import("connection_cli.zig");
     _ = @import("request_admission_test.zig");
@@ -53,7 +63,11 @@ test {
     _ = @import("done_times_test.zig");
     _ = @import("unread_test.zig");
     _ = @import("drain_test.zig");
+    _ = @import("model_switch.zig");
+    _ = @import("model_switch_http_test.zig");
+    _ = @import("model_switch_diagnostics_test.zig");
     _ = @import("keepalive_test.zig");
+    _ = @import("keepalive_delta.zig");
     _ = @import("request_deadline_test.zig");
     _ = @import("request_deadline_http_test.zig");
     _ = @import("gpu_turn.zig");
@@ -80,6 +94,9 @@ test {
     _ = @import("recipient_reply_test.zig");
     _ = @import("recipient_cut_test.zig");
     _ = @import("tool_parse.zig");
+    _ = @import("tool_protocol_security_test.zig");
+    _ = @import("tool_parse_bounds_test.zig");
+    _ = @import("tool_json_close.zig");
     _ = @import("tool_lfm2.zig");
     _ = @import("tool_lfm2_stream_test.zig");
     _ = @import("tool_minimax.zig");
@@ -98,6 +115,7 @@ test {
     _ = @import("structural_tag.zig");
     _ = @import("cache_salt.zig");
     _ = @import("cache_salt_test.zig");
+    _ = @import("share_served_test.zig");
     _ = @import("pyrepr.zig");
     _ = @import("metrics.zig");
     _ = @import("load_metrics.zig");
@@ -114,6 +132,8 @@ test {
     _ = @import("toml_flat_test.zig");
     _ = @import("cli_config_test.zig");
     _ = @import("cli_backend_test.zig");
+    _ = @import("cli_loop_cd_test.zig");
+    if (comptime @import("builtin").os.tag != .windows) _ = @import("router/router_test.zig"); // spawns /bin/sh children
     _ = @import("unix_socket_cli_test.zig");
     _ = @import("listen_fd_test.zig");
     _ = @import("effort_cli_audit_test.zig");
@@ -127,6 +147,14 @@ test {
     _ = @import("request_limits.zig");
     _ = @import("request_limits_test.zig");
     _ = @import("speech.zig");
+    _ = @import("speech_encode.zig");
+    _ = @import("speech_encode_page_test.zig");
+    _ = @import("zonos_textnorm.zig");
+    _ = @import("zonos_textnorm_test.zig");
+    _ = @import("zonos_steer.zig");
+    _ = @import("zonos_laci.zig");
+    _ = @import("zonos_short.zig");
+    _ = @import("zonos_tokens.zig");
     _ = @import("images_generations.zig");
     _ = @import("video_jobs.zig");
     _ = @import("videos_generations.zig");
@@ -137,6 +165,7 @@ test {
     if (comptime @import("builtin").os.tag != .windows) _ = @import("images_progress_test.zig"); // the same
     if (comptime @import("builtin").os.tag != .windows) _ = @import("images_sequence_progress_test.zig"); // the same
     _ = @import("drama_cfg.zig");
+    _ = @import("hc_cascade_cli.zig");
     if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_cfg_test.zig");
     if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_stream_test.zig"); // over a Unix socket pair
     if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_tempo_http_test.zig");
@@ -175,8 +204,10 @@ test {
     _ = @import("pdf_measure_test.zig");
     _ = @import("jpeg_out.zig");
     _ = @import("images.zig");
+    _ = @import("image_cache.zig");
     _ = @import("audio.zig");
     _ = @import("images_video_marker_test.zig");
+    _ = @import("handoff_param.zig");
     _ = @import("chat_ocr_test.zig");
     _ = @import("memory_off_test.zig");
     _ = @import("slide_memory_honest_test.zig");
@@ -222,6 +253,7 @@ test {
     _ = @import("warm_reasoning_test.zig");
     _ = @import("warm_hidden_tools_test.zig");
     _ = @import("warm_structured_test.zig");
+    _ = @import("warm_tool_turn_test.zig");
     _ = @import("stream_scan_stages.zig");
     _ = @import("think_tool_tail_test.zig");
     _ = @import("deepseek_reply_test.zig");
@@ -317,9 +349,14 @@ test {
     _ = @import("message_starts_proof_test.zig");
     _ = @import("message_starts_resume_test.zig");
     _ = @import("message_marks_test.zig");
+    _ = @import("ernie5_5_chat_test.zig");
+    _ = @import("hf_marks.zig");
+    _ = @import("tool_ernie.zig");
     _ = @import("responses_namespace_translate_test.zig");
     _ = @import("responses_namespace_output_test.zig");
     _ = @import("responses_store.zig");
+    _ = @import("responses_durable.zig");
+    _ = @import("responses_render.zig");
     _ = @import("responses_owner_test.zig");
     _ = @import("responses_owner_socket_test.zig");
     _ = @import("cortheon/cortheon.zig");
@@ -334,6 +371,7 @@ test {
         _ = @import("benchmark_receipt_test.zig");
         _ = @import("benchmark_group_test.zig");
         _ = @import("benchmark_stop_test.zig");
+        _ = @import("lane_stall_exit_test.zig");
         _ = @import("benchmark_sse_test.zig");
         _ = @import("benchmark_stream_test.zig");
         _ = @import("chat_cli_key_test.zig");
@@ -365,9 +403,9 @@ test {
     if (comptime @import("builtin").os.tag != .windows) {
         _ = @import("chat_cli_child.zig");
         _ = @import("chat_cli_test.zig");
-        _ = @import("chat_cli_kr67_test.zig");
-        _ = @import("chat_cli_kia68_test.zig");
-        _ = @import("chat_cli_kr69_test.zig");
+        _ = @import("chat_cli_sanitization_test.zig");
+        _ = @import("chat_cli_legacy_keys_test.zig");
+        _ = @import("chat_cli_serialization_test.zig");
     }
 }
 
@@ -405,15 +443,21 @@ test {
 test {
     _ = @import("models_idle_audit_test.zig");
     _ = @import("stop_bytes_test.zig");
+    _ = @import("http_body_oom_test.zig");
+    _ = @import("slide_graph_lease_test.zig");
+    _ = @import("audit_api_regressions_test.zig");
     _ = @import("penalty_request_test.zig");
     _ = @import("choices_test.zig");
     _ = @import("cors_test.zig");
+    _ = @import("lane_stall_test.zig");
     _ = @import("deepseek_fixture_test.zig");
     _ = @import("uocr_chat_test.zig");
 }
 
 test {
     _ = @import("request_starts_turns_test.zig");
+    _ = @import("prompt_memo_test.zig");
+    _ = @import("glm_warm_cuts_test.zig");
     _ = @import("thinking_request_test.zig");
     _ = @import("multipart_test.zig");
     _ = @import("query_test.zig");
@@ -446,6 +490,7 @@ test {
     _ = @import("ocr/paddlex_test.zig");
     _ = @import("ocr/prompt_ids_test.zig");
     _ = @import("ollama_e2e_test.zig");
+    _ = @import("ollama_tool_calls_property_test.zig");
     _ = @import("ollama_log_test.zig");
     _ = @import("open_connections_route_test.zig");
 }
@@ -469,4 +514,10 @@ test {
 test {
     _ = @import("slide_usage_live_test.zig");
     _ = @import("copy_codec.zig");
+}
+
+test {
+    _ = @import("responses_strict_compat_test.zig");
+    _ = @import("responses_strict_test.zig");
+    _ = @import("clamp_max_tokens_test.zig");
 }

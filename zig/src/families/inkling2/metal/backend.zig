@@ -41,6 +41,8 @@ pub const Metal = struct {
     values: []f32,
     prepared: bool = false,
     prefill_chunks: bool = false,
+    /// Rows a prompt chunk takes: main's 256 unless TF_INK2_PREFILL_1024=1.
+    prefill_rows: u32 = st.prefill_rows.default_rows,
     sink: ?be.FeatureSink = null,
     /// A forward's ms by window width, timed by `warm` / `measure`: the depth rule prices rounds with them.
     costs: [st.window_rows]lanes.config.Cost = undefined,
@@ -59,6 +61,7 @@ pub const Metal = struct {
 
     pub fn init(gpa: std.mem.Allocator, model: *Model, options: Options) !*Metal {
         const prefill_chunks = try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_CHUNKS", false);
+        const prefill_rows = st.prefill_rows.step(try @import("sys").environment.read(bool, st.prefill_rows.env, false));
         const profiling = try profilingEnabled();
         const out = try gpa.create(Metal);
         errdefer gpa.destroy(out);
@@ -69,7 +72,7 @@ pub const Metal = struct {
         var ring_state = try flight.Ring.init(gpa, model.device);
         errdefer ring_state.deinit();
         const values = try gpa.alloc(f32, model.config.text.unpadded_vocab);
-        out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = scratch, .prompt = prompt, .ring = ring_state, .values = values, .profile = if (profiling) .{ .queue = model.queue } else null, .prefill_chunks = prefill_chunks };
+        out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = scratch, .prompt = prompt, .ring = ring_state, .values = values, .profile = if (profiling) .{ .queue = model.queue } else null, .prefill_chunks = prefill_chunks, .prefill_rows = prefill_rows };
         return out;
     }
 
@@ -150,7 +153,7 @@ pub const Metal = struct {
     }
 
     pub fn backend(self: *Metal) be.Backend {
-        return .{ .keep_full_lone = true, .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .reports_fill = true, .prepare_features = prepareFn, .features = featuresFn, .prefill_features = prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn } };
+        return .{ .keep_full_lone = true, .chunk_invariant = self.model.experts.units != null, .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .reports_fill = true, .prepare_features = prepareFn, .features = featuresFn, .prefill_features = prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn } };
     }
 
     fn cast(ptr: *anyopaque) *Metal {
@@ -174,7 +177,9 @@ pub const Metal = struct {
         return draws.draw(self.gpa, l, self.values, sampling, position, mask);
     }
 
-    pub const feed = @import("prefill_feed.zig").feed;
+    pub fn feed(self: *Metal, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows) !void {
+        return prefill.feed(self, cache, ids, stream, pictures);
+    }
 
     fn prefillFn(ptr: *anyopaque, stream: *lanes.Stream) !void {
         return prefill.whole(cast(ptr), stream);

@@ -2,6 +2,7 @@
 const std = @import("std");
 const contract = @import("contract");
 const c = contract.spec;
+const add_bits = @import("stage2_add_bits.zig");
 
 /// Poisoned elements after each binding's data, so an overrun reads poison rather than past the buffer.
 pub const tail = 16;
@@ -60,7 +61,7 @@ pub const AddCase = struct { name: []const u8, elems: usize, at: Offsets = .{}, 
 pub const add_cases = [_]AddCase{
     .{ .name = "random 512", .elems = 512, .at = .{ .a = 128, .b = 256, .out = 384 } },
     .{ .name = "cancel 512", .elems = 512, .at = .{ .a = 128, .b = 256, .out = 384 }, .fill = .cancel },
-    .{ .name = "classes 31", .elems = 31, .at = .{ .a = 128, .b = 256, .out = 384 }, .fill = .classes },
+    .{ .name = "classes 40", .elems = 40, .at = .{ .a = 128, .b = 256, .out = 384 }, .fill = .classes },
 };
 
 /// Planted classes-case inputs; every pair is exercised (elems == len).
@@ -85,65 +86,31 @@ pub const class_pairs = [_][2]u16{
     .{ 0x4f00, 0xb080 }, // 2^31 - 2^-29, huge spread: f32 rounds to 2^31
     .{ 0x42f6, 0xc2f6 }, // ±123 -> +0
     .{ 0x3f00, 0xc000 }, // 0.5 + -2 -> -1.5 exact
-    // Pin the exponent-8/9 bound: before it, the shader's 0x0500 + 0x0500 wrapped to +0 instead of 0x0580.
-    .{ 0x0400, 0x0400 }, // exponent 8 same-sign at the integer window's top -> 0x0480
-    .{ 0x047f, 0x047f }, // exponent 8, full significands: the old i32 sum wrapped -> 0x04ff
-    .{ 0x0480, 0x0480 }, // exponent 9 doubled: the first pair above the bound -> 0x0500
-    .{ 0x0500, 0x0500 }, // the reported overflow pair: exponent 10 doubled -> 0x0580
-    .{ 0x04ff, 0x04ff }, // exponent 9, full significands doubled -> 0x057f
-    .{ 0x0400, 0x0040 }, // exponent 8 + exactly half an ulp -> tie keeps 0x0400
-    .{ 0x0400, 0x0041 }, // exponent 8 + just over half an ulp -> 0x0401
-    .{ 0x0400, 0x8040 }, // exponent 8 - half an ulp -> 127.5 ties to even -> 0x0400
-    .{ 0x0400, 0x8041 }, // exponent 8 - just over half an ulp -> 0x03ff
-    .{ 0x0400, 0x83ff }, // exponent 8 near-cancel -> bf16 subnormal 0x0040 (flush loses it)
-    .{ 0x0400, 0x03ff }, // exponent 8 + exponent 7 top -> a 255.5-ulp tie carries -> 0x0480
+    // Large against tiny, opposite signs, both orders: the larger exponent is above 8, so these take the fp path.
+    .{ 0x4f00, 0x8080 }, // +2^31 + -min-normal -> 0x4f00
+    .{ 0x8080, 0x4f00 }, // same, swapped -> 0x4f00
+    .{ 0xcf00, 0x0080 }, // -2^31 + +min-normal -> 0xcf00
+    .{ 0x0080, 0xcf00 }, // same, swapped -> 0xcf00
+    // The integer path carries every pair whose nonzero exact sum can be F32-subnormal (FTZ would corrupt it).
+    .{ 0x0400, 0x83ff }, // exp 8 - exp 7*(255/256): exact sum 2^-127 -> 0x0040
+    .{ 0x83ff, 0x0400 }, // same, swapped -> 0x0040
+    .{ 0x8400, 0x03ff }, // both signs reversed: -2^-127 -> 0x8040
+    .{ 0x03ff, 0x8400 }, // same, swapped -> 0x8040
+    .{ 0x0380, 0x0380 }, // exp 7 doubled, integer path -> 0x0400
+    .{ 0x0400, 0x0400 }, // exp 8 doubled, fp path -> 0x0480
+    .{ 0x0480, 0x0480 }, // exp 9 doubled, shift would hit bit 31 -> 0x0500
+    .{ 0x0500, 0x0500 }, // exp 10 doubled, wrapped to +0 pre-fix -> 0x0580
+    .{ 0x0500, 0x8500 }, // exp 10 cancellation -> +0
+    .{ 0x0600, 0x0200 }, // exp 12 + exp 4: half-ulp tie rounds to even -> 0x0600
+    // Mixed normal/subnormal in both orders: the exact sum needs the subnormal term a flushing add loses.
+    .{ 0x0400, 0x0041 }, // exp 8 + subnormal 65 ulp -> 0x0401
+    .{ 0x0041, 0x0400 }, // same, operands swapped -> 0x0401
+    // Min normal plus min subnormal, both signs and orders: exact sums are 129/128 of the minimum normal.
+    .{ 0x0080, 0x0001 }, // +min-normal + +min-subnormal -> 0x0081
+    .{ 0x0001, 0x0080 }, // same, swapped -> 0x0081
+    .{ 0x8080, 0x8001 }, // -min-normal + -min-subnormal -> 0x8081
+    .{ 0x8001, 0x8080 }, // same, swapped -> 0x8081
 };
-
-/// Mirrors bf16_add_bits: exponent <= 8 uses integers below bit 31; above uses normal f32 sums. Returns f32 bits.
-pub fn addBits(ha: u16, hb: u16) u32 {
-    const ua: u32 = ha;
-    const ub: u32 = hb;
-    const ea = (ua >> 7) & 0xff;
-    const eb = (ub >> 7) & 0xff;
-    if (ea > 8 or eb > 8) {
-        return @bitCast(c.fromBf16(ha) + c.fromBf16(hb));
-    }
-    const siga: u32 = if (ea == 0) ua & 0x7f else 0x80 | (ua & 0x7f);
-    const sigb: u32 = if (eb == 0) ub & 0x7f else 0x80 | (ub & 0x7f);
-    const va = siga << @intCast(if (ea == 0) @as(u32, 16) else ea + 15);
-    const vb = sigb << @intCast(if (eb == 0) @as(u32, 16) else eb + 15);
-    var sgn: u32 = undefined;
-    var mag: u32 = undefined;
-    if ((ua ^ ub) & 0x8000 == 0) {
-        sgn = (ua & 0x8000) << 16;
-        mag = va + vb;
-    } else {
-        sgn = ((if (va >= vb) ua else ub) & 0x8000) << 16;
-        mag = if (va > vb) va - vb else vb - va;
-    }
-    if (mag == 0) {
-        // -0 + -0 -> -0; every other exact-zero sum is +0.
-        return (ua & ub & 0x8000) << 16;
-    }
-    const p: u5 = @intCast(31 - @clz(mag));
-    if (p < 23) {
-        // F32 subnormal: the micro-unit value IS the mantissa field.
-        return sgn | mag;
-    }
-    var efield: u32 = @as(u32, p) - 22;
-    const drop: u5 = p - 23;
-    var keep = mag >> drop;
-    const rem = mag & ((@as(u32, 1) << drop) - 1);
-    const halfway = if (drop == 0) 0 else @as(u32, 1) << (drop - 1);
-    if (rem > halfway or (drop > 0 and rem == halfway and keep & 1 != 0)) {
-        keep += 1;
-        if (keep == 1 << 24) {
-            keep >>= 1;
-            efield += 1;
-        }
-    }
-    return sgn | (efield << 23) | (keep & 0x7fffff);
-}
 
 pub const Add = struct {
     a: std.mem.Allocator,
@@ -157,6 +124,11 @@ pub const Add = struct {
     allow_subnormal_flush: bool = false,
 
     pub fn init(a: std.mem.Allocator, case: AddCase, seed: u64) !Add {
+        return initFor(a, case, seed, true);
+    }
+
+    /// `fix` false (TF_VULKAN_BF16_ADD_FIX unset or 0): want is main's add arithmetic, not the corrected oracle.
+    pub fn initFor(a: std.mem.Allocator, case: AddCase, seed: u64, fix: bool) !Add {
         const a_bits = try poisonedShell(a, case.at.a, case.elems);
         errdefer a.free(a_bits);
         const b_bits = try poisonedShell(a, case.at.b, case.elems);
@@ -183,7 +155,7 @@ pub const Add = struct {
             a_bits[case.at.a + i] = pair[0];
             b_bits[case.at.b + i] = pair[1];
             // The shader's own pipeline, evaluated on the host: f32 add, one RNE bf16 store.
-            want[i] = c.toBf16(c.fromBf16(pair[0]) + c.fromBf16(pair[1]));
+            want[i] = if (fix) c.toBf16(c.fromBf16(pair[0]) + c.fromBf16(pair[1])) else add_bits.store(add_bits.mainAdd(pair[0], pair[1], false));
         }
         return .{ .a = a, .case = case, .a_bits = a_bits, .b_bits = b_bits, .out = out, .want = want };
     }

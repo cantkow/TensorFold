@@ -6,6 +6,8 @@ const checkpoint_config = @import("checkpoint_config");
 
 pub const Kind = enum { linear_attention, sparse_attention };
 pub const Gate = enum { sigmoid, silu };
+/// Checkpoint quantization family: MLX group affine (all backends) or HF ModelOpt NVFP4 (HIP).
+pub const QuantFormat = enum { mlx, modelopt_nvfp4 };
 pub const max_layers = 512;
 pub const Mtp = struct { layers: usize = 0, kinds: [16]Kind = @splat(.sparse_attention), hybrid: bool = false, dedicated_embeddings: bool = false, source_layer: ?usize = null, rope_theta: f64 = 10_000_000 };
 
@@ -57,6 +59,7 @@ pub const Config = struct {
     eos: [16]u32 = @splat(0),
     eos_count: usize = 0,
     global_affine: affine.Spec,
+    quant_format: QuantFormat = .mlx,
     /// A widths.Widths set by a tensor reader; widths.quantization reads it, so this file imports no core.
     widths: ?*const anyopaque = null,
 
@@ -66,11 +69,20 @@ pub const Config = struct {
     }
 
     pub fn read(gpa: std.mem.Allocator, io: std.Io, directory: []const u8) !Config {
+        return readWith(gpa, io, directory, false);
+    }
+
+    /// Reads `config.json` allowing HIP-supported ModelOpt NVFP4 quantization configs in addition to MLX affine.
+    pub fn readHip(gpa: std.mem.Allocator, io: std.Io, directory: []const u8) !Config {
+        return readWith(gpa, io, directory, true);
+    }
+
+    fn readWith(gpa: std.mem.Allocator, io: std.Io, directory: []const u8, allow_modelopt: bool) !Config {
         const path = try std.fs.path.join(gpa, &.{ directory, "config.json" });
         defer gpa.free(path);
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 24));
         defer gpa.free(bytes);
-        return parse(gpa, bytes);
+        return parseWith(gpa, bytes, allow_modelopt);
     }
 
     pub fn wide(c: *const Config) !usize {
@@ -194,7 +206,89 @@ fn quantBlock(root: std.json.ObjectMap, text: std.json.ObjectMap) !std.json.Obje
     return error.MissingAffineConfig;
 }
 
+fn isVisualTarget(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "model.visual.") or std.mem.startsWith(u8, name, "visual.");
+}
+
+fn isTextExpertTarget(name: []const u8) bool {
+    return !isVisualTarget(name) and (std.mem.endsWith(u8, name, ".mlp.experts") or std.mem.indexOf(u8, name, ".mlp.experts.") != null);
+}
+
+fn isTextPleTarget(name: []const u8) bool {
+    return !isVisualTarget(name) and std.mem.indexOf(u8, name, "ngram_embedding") != null;
+}
+
+fn isWeightKind(w: std.json.ObjectMap, want_bits: i64, want_group: ?i64) bool {
+    const bits = w.get("num_bits") orelse return false;
+    const ty = w.get("type") orelse return false;
+    if (bits != .integer or bits.integer != want_bits or ty != .string or !std.mem.eql(u8, ty.string, "float")) return false;
+    if (want_group) |g| {
+        const gs = w.get("group_size") orelse return false;
+        if (gs != .integer or gs.integer != g) return false;
+    }
+    return true;
+}
+
+fn isModeloptNvfp4(quant: std.json.ObjectMap) bool {
+    const method = quant.get("quant_method") orelse return false;
+    if (method != .string or !std.mem.eql(u8, method.string, "modelopt")) return false;
+    if (quant.get("quant_algo")) |algo| {
+        if (algo != .string or (!std.mem.eql(u8, algo.string, "MIXED_PRECISION") and !std.mem.eql(u8, algo.string, "NVFP4")))
+            return false;
+    }
+    const groups = quant.get("config_groups") orelse return false;
+    if (groups != .object) return false;
+    var has_text_nvfp4 = false;
+    var it = groups.object.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* != .object) return false;
+        const w = entry.value_ptr.object.get("weights") orelse return false;
+        const targets = entry.value_ptr.object.get("targets") orelse return false;
+        if (w != .object or targets != .array) return false;
+        const nv4 = isWeightKind(w.object, 4, 16);
+        const fp8 = isWeightKind(w.object, 8, null);
+        for (targets.array.items) |tv| {
+            if (tv != .string) return false;
+            if (isVisualTarget(tv.string)) continue;
+            if (nv4 and isTextExpertTarget(tv.string)) {
+                has_text_nvfp4 = true;
+            } else if (fp8 and isTextPleTarget(tv.string)) {
+                continue;
+            } else return false;
+        }
+    }
+    if (!has_text_nvfp4) return false;
+    if (quant.get("quantized_layers")) |ql| {
+        if (ql != .object) return false;
+        var seen_nvfp4 = false;
+        var qit = ql.object.iterator();
+        while (qit.next()) |entry| {
+            if (isVisualTarget(entry.key_ptr.*)) continue;
+            if (entry.value_ptr.* != .object) return false;
+            const algo = entry.value_ptr.object.get("quant_algo") orelse return false;
+            if (algo != .string) return false;
+            if (isTextExpertTarget(entry.key_ptr.*) and std.mem.eql(u8, algo.string, "NVFP4")) {
+                if (entry.value_ptr.object.get("group_size")) |gs| if (gs != .integer or gs.integer != 16) return false;
+                seen_nvfp4 = true;
+            } else if (isTextPleTarget(entry.key_ptr.*) and std.mem.eql(u8, algo.string, "FP8")) {
+                continue;
+            } else return false;
+        }
+        if (!seen_nvfp4) return false;
+    }
+    return true;
+}
+
 pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
+    return parseWith(gpa, bytes, false);
+}
+
+/// Parses `config.json` allowing HIP-supported ModelOpt NVFP4 quantization configs in addition to MLX affine.
+pub fn parseHip(gpa: std.mem.Allocator, bytes: []const u8) !Config {
+    return parseWith(gpa, bytes, true);
+}
+
+fn parseWith(gpa: std.mem.Allocator, bytes: []const u8, allow_modelopt: bool) !Config {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
     errdefer parsed.deinit();
     const root = try object(parsed.value);
@@ -204,7 +298,10 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
     // transformers' qwen4_moe is qwen4_exp renamed: the same classes and weight names
     if (!std.mem.eql(u8, checkpoint_config.canonicalModelType(tag.string), "qwen4_exp")) return error.NotFlashNext;
     const quant = try quantBlock(root, text);
-    if (quant.get("quant_method")) |v| if (v != .null and (v != .string or (!std.mem.eql(u8, v.string, "mlx") and !std.mem.eql(u8, v.string, "affine")))) return error.UnsupportedAffineMode;
+    const modelopt = allow_modelopt and isModeloptNvfp4(quant);
+    if (!modelopt) {
+        if (quant.get("quant_method")) |v| if (v != .null and (v != .string or (!std.mem.eql(u8, v.string, "mlx") and !std.mem.eql(u8, v.string, "affine")))) return error.UnsupportedAffineMode;
+    }
     const rope = (rope_config.params(text) catch return error.InvalidFlashConfig) orelse std.json.ObjectMap.empty;
     // `--context` sets Metal's YaRN factor, never the config
     if (rope_config.scaled(text, rope)) |key| {
@@ -260,7 +357,8 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
         .mtp = try mtpConfig(text),
         .mrope_interleaved = try boolean(rope, "mrope_interleaved", true),
         .mrope_section = .{ 11, 11, 10 },
-        .global_affine = try spec(quant, null),
+        .global_affine = if (modelopt) .{ .bits = 4, .group = 16 } else try spec(quant, null),
+        .quant_format = if (modelopt) .modelopt_nvfp4 else .mlx,
     };
     if (c.max_pos == 0) return error.InvalidFlashShape;
     if (c.layers > max_layers or c.heads % c.kv_heads != 0 or c.value_heads % c.key_heads != 0 or c.topk > c.experts) return error.InvalidFlashShape;
@@ -398,4 +496,88 @@ test "qwen4_moe: transformers' official name for qwen4_exp parses to the same Co
     const other = try std.mem.replaceOwned(u8, a, fixture, "\"qwen4_exp\"", "\"qwen4_moe_draft\"");
     defer a.free(other);
     try std.testing.expectError(error.NotFlashNext, parse(a, other));
+}
+
+test "qwen4_moe 35B-A3B root-level config with group-64 MLX quantization parses every dimension" {
+    const a = std.testing.allocator;
+    const cfg_35b =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "hidden_size": 2048,
+        \\  "num_hidden_layers": 40,
+        \\  "layer_types": [
+        \\    "linear_attention","linear_attention","linear_attention","full_attention",
+        \\    "linear_attention","linear_attention","linear_attention","full_attention",
+        \\    "linear_attention","linear_attention","linear_attention","full_attention",
+        \\    "linear_attention","linear_attention","linear_attention","full_attention",
+        \\    "linear_attention","linear_attention","linear_attention","full_attention",
+        \\    "linear_attention","linear_attention","linear_attention","full_attention",
+        \\    "linear_attention","linear_attention","linear_attention","full_attention",
+        \\    "linear_attention","linear_attention","linear_attention","full_attention",
+        \\    "linear_attention","linear_attention","linear_attention","full_attention",
+        \\    "linear_attention","linear_attention","linear_attention","full_attention"
+        \\  ],
+        \\  "rms_norm_eps": 1e-06,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 256,
+        \\  "linear_num_key_heads": 16,
+        \\  "linear_num_value_heads": 32,
+        \\  "linear_key_head_dim": 128,
+        \\  "linear_value_head_dim": 128,
+        \\  "linear_conv_kernel_dim": 4,
+        \\  "num_experts": 256,
+        \\  "num_experts_per_tok": 8,
+        \\  "moe_intermediate_size": 512,
+        \\  "shared_expert_intermediate_size": 512,
+        \\  "hc_count": 4,
+        \\  "hc_lowrank": 256,
+        \\  "ple_embed_dim": 2048,
+        \\  "ple_layer_ids": [2],
+        \\  "ngram_size": 3,
+        \\  "heads_per_ngram": 8,
+        \\  "vocab_size": 248320,
+        \\  "quantization": {"bits": 4, "group_size": 64, "mode": "affine"}
+        \\}
+    ;
+    var c = try parse(a, cfg_35b);
+    defer c.deinit();
+    try std.testing.expectEqual(@as(usize, 2048), c.hidden);
+    try std.testing.expectEqual(@as(usize, 40), c.layers);
+    try std.testing.expectEqual(@as(usize, 256), c.experts);
+    try std.testing.expectEqual(@as(usize, 8), c.topk);
+    try std.testing.expectEqual(@as(usize, 512), c.expert_width);
+    try std.testing.expectEqual(@as(usize, 512), c.shared_width);
+    try std.testing.expectEqual(@as(usize, 16), c.heads);
+    try std.testing.expectEqual(@as(usize, 2), c.kv_heads);
+    try std.testing.expectEqual(@as(usize, 256), c.head_dim);
+    try std.testing.expectEqual(@as(usize, 64), c.rotary_dim);
+    try std.testing.expectEqual(@as(usize, 16), c.key_heads);
+    try std.testing.expectEqual(@as(usize, 32), c.value_heads);
+    try std.testing.expectEqual(@as(usize, 256), c.hc_lowrank);
+    try std.testing.expectEqual(@as(usize, 2048), c.ple_dim);
+    try std.testing.expectEqual(@as(usize, 3), c.ngram);
+    try std.testing.expectEqual(@as(usize, 8), c.ngram_heads);
+    try std.testing.expectEqual(@as(usize, 16), try c.ngramHeadCount());
+    try std.testing.expectEqual(@as(usize, 248320), c.vocab);
+    try std.testing.expectEqual(@as(u8, 4), c.global_affine.bits);
+    try std.testing.expectEqual(@as(usize, 64), c.global_affine.group);
+    try std.testing.expectEqual(@as(usize, 0), c.mtp.layers);
+    try std.testing.expectEqual(@as(usize, 1), c.ple_count);
+    try std.testing.expect(c.ple[1] and !c.ple[0]);
+    try std.testing.expectEqual(@as(usize, 30), std.mem.count(Kind, c.kinds[0..c.layers], &.{.linear_attention}));
+    try std.testing.expectEqual(@as(usize, 10), std.mem.count(Kind, c.kinds[0..c.layers], &.{.sparse_attention}));
+
+    // Strict parse refuses modelopt; parseHip accepts NVFP4 text experts and refuses vision or dense targets
+    const mo_json = try std.mem.replaceOwned(u8, a, cfg_35b, "\"quantization\": {\"bits\": 4, \"group_size\": 64, \"mode\": \"affine\"}", "\"quantization_config\": {\"quant_method\": \"modelopt\", \"quant_algo\": \"MIXED_PRECISION\", \"config_groups\": {\"group_0\": {\"weights\": {\"num_bits\": 4, \"type\": \"float\", \"group_size\": 16}, \"targets\": [\"model.language_model.layers.0.mlp.experts\"]}, \"group_1\": {\"weights\": {\"num_bits\": 8, \"type\": \"float\"}, \"targets\": [\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding\"]}}, \"quantized_layers\": {\"model.language_model.layers.0.mlp.experts\": {\"quant_algo\": \"NVFP4\", \"group_size\": 16}, \"model.language_model.layers.1.ple.ple_embedding.ngram_embedding\": {\"quant_algo\": \"FP8\"}}}");
+    defer a.free(mo_json);
+    try std.testing.expectError(error.UnsupportedAffineMode, parse(a, mo_json));
+    var mo = try parseHip(a, mo_json);
+    defer mo.deinit();
+    try std.testing.expectEqual(QuantFormat.modelopt_nvfp4, mo.quant_format);
+    for ([_][]const u8{ "model.visual.blocks.0.mlp", "model.language_model.layers.0.self_attn" }) |bad_tgt| {
+        const bad_mo = try std.mem.replaceOwned(u8, a, mo_json, "model.language_model.layers.0.mlp.experts", bad_tgt);
+        defer a.free(bad_mo);
+        try std.testing.expectError(error.UnsupportedAffineMode, parseHip(a, bad_mo));
+    }
 }

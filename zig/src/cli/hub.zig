@@ -17,29 +17,31 @@ const titles = [_]struct { model_type: []const u8, title: []const u8 }{
     .{ .model_type = "lighton_ocr", .title = "LightOnOCR-3-1B" },
     .{ .model_type = "sensenova_loop", .title = "SenseNova Loop" },
     .{ .model_type = "qwen3_5", .title = "Qwen3.5-2B or Qwen3.8-27B" },
-    .{ .model_type = "qwen3_5_moe", .title = "Qwen3.5-MoE (Ornith-1.5-122B)" },
+    .{ .model_type = "qwen3_5_moe", .title = "Qwen3.5-MoE (Ornith-1.5-122B or Qwen3.6-35B-A3B)" },
     .{ .model_type = "gemma4", .title = "Gemma 4 31B" },
     .{ .model_type = "gemma4_unified", .title = "Gemma 4 12B" },
     .{ .model_type = "step5_vl", .title = "Step-5-Preview" },
     .{ .model_type = "spark2_5", .title = "Spark-X2.6-4B" },
     .{ .model_type = "minimax_m3_vl", .title = "MiniMax-M3.1-Flash" },
     .{ .model_type = "llama", .title = "Llama architecture (Nanbeige4.3-33B)" },
+    .{ .model_type = "mistral", .title = "Mistral architecture (the Llama family)" },
     .{ .model_type = "flint", .title = "Flint" },
     .{ .model_type = "ricursive", .title = "Ripple-65B (ricursive)" },
     .{ .model_type = "lfm2_moe", .title = "LFM2.5-24B-A2B" },
     .{ .model_type = "unlimited-ocr", .title = "Unlimited-OCR-2" },
+    .{ .model_type = "mistral_contrastive", .title = "Mistral Multimodal Embed 1B" },
 };
+
+fn displayTitle(model_type: []const u8) []const u8 {
+    for (titles) |t| if (std.mem.eql(u8, t.model_type, model_type)) return t.title;
+    return model_type;
+}
 
 /// The family that serves `model_type` from the engine registry, or null when Zig cannot serve it (the 0.6 line may).
 pub fn family(model_type: []const u8) ?Family {
     for (engines.families) |f| {
         if (!std.mem.eql(u8, f.model_type, model_type)) continue;
-        var title: []const u8 = f.model_type;
-        for (titles) |t| if (std.mem.eql(u8, t.model_type, model_type)) {
-            title = t.title;
-            break;
-        };
-        return .{ .model_type = f.model_type, .title = title, .formats = f.formats };
+        return .{ .model_type = f.model_type, .title = displayTitle(model_type), .formats = f.formats };
     }
     return null;
 }
@@ -342,6 +344,26 @@ pub fn ensureDirPath(io: std.Io, path: []const u8) !void {
     };
 }
 
+/// The cache's repos whose snapshot a Zig family serves, by id, as `tensorfold models` lists them; none without one.
+pub fn cachedRepos(a: Allocator, io: std.Io, env: ?*const std.process.Environ.Map) ![]const []const u8 {
+    const root = try cacheDir(a, env, null);
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return &.{};
+    defer dir.close(io);
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        // models--Org--Name: the first double dash after the prefix separates the owner from the name
+        if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, "models--")) continue;
+        const rest = entry.name["models--".len..];
+        const sep = std.mem.indexOf(u8, rest, "--") orelse continue;
+        if (sep == 0 or sep + 2 >= rest.len) continue;
+        const repo = try std.fmt.allocPrint(a, "{s}/{s}", .{ rest[0..sep], rest[sep + 2 ..] });
+        const snapshot = (try cachedSnapshot(a, io, root, repo)) orelse continue;
+        if (family(modelType(a, io, snapshot)) != null) try out.append(a, repo);
+    }
+    return out.items;
+}
+
 fn readSmall(a: Allocator, io: std.Io, path: []const u8) ?[]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)) catch null;
 }
@@ -372,6 +394,8 @@ test "security: negative quantization metadata is refused without a cast trap" {
 test "family detection matches the registry and refuses unknown types" {
     try std.testing.expectEqualStrings("Nemotron 3.5 Lightning", family("nemotron_h").?.title);
     try std.testing.expectEqualStrings("Qwen3.8 Flash Next", family("qwen4_exp").?.title);
+    try std.testing.expectEqualStrings("Nemotron 3.5 Super VL", displayTitle("nemotron_h_omni"));
+    try std.testing.expectEqualStrings("Qwen3.5-MoE (Ornith-1.5-122B or Qwen3.6-35B-A3B)", displayTitle("qwen3_5_moe"));
     // Every family the linked registry serves resolves; the titles are display names, so only their presence is fixed.
     for (engines.families) |f| try std.testing.expect(family(f.model_type) != null);
     try std.testing.expect(family("gemma3n") == null);
@@ -521,4 +545,26 @@ test "security: ensureDirPath follows symlinked cache and parent directories and
     try tmp.dir.symLink(io, "missing_target", "dangling_link", .{ .is_directory = true });
     try std.testing.expectError(error.NotDir, ensureDirPath(io, try std.fs.path.join(a, &.{ base, "dangling_link" })));
     try std.testing.expectError(error.NotDir, ensureDirPath(io, try std.fs.path.join(a, &.{ base, "dangling_link/sub" })));
+}
+
+test "hub: the cache's repos are the ones a Zig family serves, as models lists them, and none without a cache" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    const root = try std.fmt.allocPrint(a, ".tf-hub-repos-test-{d}", .{std.Io.Clock.awake.now(io).toNanoseconds()});
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const w = std.Io.Dir.cwd();
+    for ([_][2][]const u8{ .{ "models--Org--Flash", "qwen4_exp" }, .{ "models--Org--Draft", "gemma3n" } }) |repo| {
+        try w.createDirPath(io, try std.fs.path.join(a, &.{ root, repo[0], "snapshots/rev1" }));
+        try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, repo[0], "snapshots/rev1/config.json" }), .data = try std.fmt.allocPrint(a, "{{\"model_type\": \"{s}\"}}", .{repo[1]}) });
+    }
+    try w.createDirPath(io, try std.fs.path.join(a, &.{ root, "datasets--Org--Data/snapshots/rev1" }));
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("HF_HUB_CACHE", root);
+    const got = try cachedRepos(a, io, &env);
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    try std.testing.expectEqualStrings("Org/Flash", got[0]);
+    try env.put("HF_HUB_CACHE", try std.fs.path.join(a, &.{ root, "missing" }));
+    try std.testing.expectEqual(@as(usize, 0), (try cachedRepos(a, io, &env)).len);
 }

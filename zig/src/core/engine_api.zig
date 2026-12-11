@@ -10,12 +10,16 @@ pub const DraftSources = @import("draft_sources.zig").Sources;
 pub const glp = @import("glp.zig");
 /// The server's name for one request, unique while the process lives.
 pub const Id = u64;
+pub const stall = @import("lane_stall.zig");
 /// One request's sampling (Python's exact_sampling.Sampling); a request without one decodes greedily.
 pub const Sampling = lanes.Sampling;
-/// presence_penalty and frequency_penalty, applied where ``Info.penalties``.
-pub const Penalties = lanes.Penalties;
+pub const Penalties = lanes.Penalties; // Additive and repetition penalties need their engine's corresponding capability.
 pub const EmbeddingInfo = lanes.embedding.Info;
 pub const EmbeddingBatch = lanes.embedding.Batch;
+pub const EmbeddingItem = lanes.embedding.Item;
+pub const EmbeddingTextSpan = lanes.embedding.TextSpan;
+pub const EmbeddingImageItem = lanes.embedding.ImageItem;
+pub const EmbeddingVideoItem = lanes.embedding.VideoItem;
 pub const embedding_vector = @import("embedding_vector.zig");
 pub const load_ledger = @import("load_ledger.zig");
 pub const kv_ledger = @import("kv_ledger.zig");
@@ -25,11 +29,9 @@ pub const MyelinMode = myelin_api.MyelinMode;
 pub const MyelinInstallSpec = myelin_api.MyelinInstallSpec;
 pub const MyelinApi = myelin_api.MyelinApi;
 pub const MyelinHook = myelin_api.MyelinHook;
-
 /// One image of a request (``Request.images``): the tower's input and the placeholder rows its output replaces.
 pub const Image = lanes.stream.Image;
 pub const Audio = lanes.stream.Audio;
-
 /// A prompt's reproducible seed (``seed_for``), for requests that name none.
 pub const seedFor = lanes.sampling.seedFor;
 
@@ -38,7 +40,6 @@ pub const LogprobRow = lanes.LogprobRow;
 
 pub const CallGate = @import("engine_request_controls.zig").CallGate;
 pub const Structure = @import("engine_request_controls.zig").Structure;
-
 pub const grammar = lanes.grammar;
 pub const pocket_usage = lanes.pocket_usage;
 pub const Request = @import("engine_request.zig").Request;
@@ -54,6 +55,8 @@ pub const VideoSource = vision_types.VideoSource;
 pub const FrameSink = vision_types.FrameSink;
 pub const PreparedVideo = vision_types.PreparedVideo;
 pub const VideoOffer = vision_types.VideoOffer;
+pub const PreparedEmbeddingVideo = vision_types.PreparedEmbeddingVideo;
+pub const EmbeddingMedia = vision_types.EmbeddingMedia;
 pub const PreparedAudio = vision_types.PreparedAudio;
 pub const AudioOffer = vision_types.AudioOffer;
 pub const VisionOpen = vision_types.VisionOpen;
@@ -67,6 +70,9 @@ pub const ocr = @import("engine_ocr.zig");
 pub const SpeechRequest = @import("speech_api.zig").SpeechRequest;
 pub const SpeechResult = @import("speech_api.zig").SpeechResult;
 pub const SpeechInfo = @import("speech_api.zig").SpeechInfo;
+pub const SpeechSteering = @import("speech_api.zig").SpeechSteering;
+pub const SpeechLaci = @import("speech_api.zig").SpeechLaci;
+pub const SpeechEdit = @import("speech_api.zig").SpeechEdit;
 pub const SpeechSubmitError = error{ Closed, Busy, InvalidRequest, Unsupported };
 pub const EncodeVoiceError = error{ BadWav, Closed, Failed, OutOfMemory };
 pub const ImageRequest = @import("image_api.zig").ImageRequest;
@@ -118,7 +124,6 @@ pub const Benchmark = @import("benchmark_info.zig").Snapshot;
 /// A reranker's label tokens: a prompt's relevance score is sigmoid(yes - no) of their last-row logits.
 pub const Rerank = struct { yes: u32, no: u32 };
 pub const CudaPoolSizing = @import("cuda_pool_sizing.zig").CudaPoolSizing;
-
 pub const DraftKv = lanes.config.DraftKv;
 
 /// What the engine serves, fixed once it has loaded.
@@ -131,6 +136,7 @@ pub const Info = struct {
     name: []const u8 = "lanes",
     text_generation: bool = true,
     embeddings: ?lanes.embedding.Info = null,
+    embedding_media: ?EmbeddingMedia = null,
     readouts: ?lanes.readout.Info = null, // non-null: the engine answers readout requests and nothing else
     speech: ?SpeechInfo = null,
     /// The engine serves one picture a request through `submit_image`; null: no image capability.
@@ -164,16 +170,16 @@ pub const Info = struct {
     logprobs: bool = false,
     /// Requests' presence_penalty and frequency_penalty change the draws (false: nonzero is refused).
     penalties: bool = false,
+    repetition_penalty: bool = false, // Requests' Hugging Face repetition factor changes target draws.
     /// Requests may ask for ``prompt_logprobs`` (a prompt pass from 0 that reads every row).
     prompt_logprobs: bool = false,
     /// Prompt rows a prefill chunk at most, for the server's chunk starts (0: the engine cuts prompts itself).
     prefill_step: u32 = 0,
     /// The minimum distance between template message cuts; exact-start families may keep adjacent turns.
     prefill_min_chunk: u32 = 256,
-    /// The engine keeps prompt states between requests, so ``prefilled`` counts the tokens it restored.
-    prompt_cache: bool = false,
-    /// Requests may carry cache_salt: its prompt cache goes by Request.cacheKey() (the lane host's), apart per salt.
-    cache_salt: bool = false,
+    prompt_cache: bool = false, // the engine keeps prompt states between requests, so ``prefilled`` counts restored tokens
+    cache_salt: bool = false, // requests may carry cache_salt: the prompt cache goes by Request.cacheKey() (the lane host's), apart per salt
+    confidential_keep: bool = false, // --confidential-keep-seconds wires a bound, a wipe and a per-key salt into its kept states
     /// Startup cache budget and the smallest state admitted by the family's existing keep plan.
     prompt_cache_capacity: ?PromptCacheCapacity = null,
     /// The policy the engine runs under, one line (`/health` shows it); empty: none.
@@ -238,7 +244,6 @@ pub const Info = struct {
 
 pub const Admit = @import("engine_admission.zig").Admit;
 pub const Ledger = @import("engine_admission.zig").Ledger;
-
 pub const PromptCacheCapacity = @import("engine_cache_plan.zig").PromptCacheCapacity;
 pub const PromptCachePlan = @import("engine_cache_plan.zig").PromptCachePlan;
 
@@ -270,6 +275,11 @@ pub const MemorySource = @import("engine_status.zig").MemorySource;
 pub const Status = @import("engine_status.zig").Status;
 pub const retained_backing = &@import("engine_status.zig").retained_backing;
 
+/// A backend's non-loading admission plan, its per-domain readings and the process ledger a close is proven by.
+pub const Domain = @import("engine_plan.zig").Domain;
+pub const Plan = @import("engine_plan.zig").Plan;
+pub const Owned = @import("engine_plan.zig").Owned;
+pub const Release = @import("engine_plan.zig").Release;
 pub const SubmitError = error{ Closed, Busy, InvalidSpans, Stale, InvalidRequest, MemoryPressure }; // Stale: put-back has not reached the device
 
 /// What a request refused under critical memory pressure says (a 503).
@@ -300,11 +310,9 @@ pub const MemoryOp = memory_api.MemoryOp;
 pub const MemoryResult = memory_api.MemoryResult;
 pub const MemoryController = memory_api.MemoryController;
 pub const MemorySnapHandle = memory_api.SnapHandle;
-
 pub const Engine = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
-
     pub const VTable = struct {
         info: *const fn (ctx: *anyopaque) Info,
         submit: *const fn (ctx: *anyopaque, id: Id, request: *const Request, sink: Sink) SubmitError!void,
@@ -341,8 +349,8 @@ pub const Engine = struct {
         memory_op: ?*const fn (ctx: *anyopaque, op: *const MemoryOp) MemoryResult = null,
         /// TensorFold Myelin live telemetry and control API when opened with --myelin; null otherwise.
         myelin: ?*const fn (ctx: *anyopaque) ?MyelinApi = null,
+        configure_stall: ?*const fn (*anyopaque, stall.Config) anyerror!void = null, // --stall-seconds, once after open; null: refused
     };
-
     pub fn info(e: Engine) Info {
         var out = e.vtable.info(e.ctx);
         // A video advertisement is real only for a serving engine with usable bounds.
@@ -418,7 +426,6 @@ pub const Engine = struct {
         const f = e.vtable.score orelse return error.Unsupported;
         return f(e.ctx, prompt, labels, logits, mass);
     }
-
     pub fn decide(e: Engine, d: *Decision) error{ Failed, Refused, Unsupported }!void {
         const f = e.vtable.decide orelse return error.Unsupported;
         return f(e.ctx, d);
@@ -465,10 +472,13 @@ pub const Rounds = @import("lane_host.zig").Rounds;
 /// Exact prompt reuse between requests, for any family (prompt_cache.zig).
 pub const prompt_cache = @import("prompt_cache.zig");
 pub const cache_salt_key = @import("cache_salt_key.zig");
+pub const rows_peak_allocator = @import("rows_peak_allocator.zig");
 /// The same for a paged cache over the backend's own KV pages (prompt_radix.zig).
 pub const prompt_radix = @import("prompt_radix.zig");
 /// Decoded prompt rows as canonical spans, for a cache keyed by the arithmetic that made each row (cache_modes.zig).
 pub const cache_modes = @import("cache_modes.zig");
+/// Shared prompt-cache room callback and host-store regression fixtures (cache_room.zig).
+pub const cache_room = @import("cache_room.zig");
 
 /// Learned prompt-cache states on disk (prompt_imprint.zig), and when a shared cut goes there (prompt_learn.zig).
 pub const prompt_imprint = @import("prompt_imprint.zig");
@@ -485,13 +495,14 @@ pub const ImprintDisk = @import("rows_ask.zig").Disk;
 pub const recall_store = lanes.recall_store;
 /// The idle keepalive's ticker and target contract.
 pub const keepalive = @import("keepalive.zig");
-
 /// A model folder's original files kept before --slide first teaches it, its hold and its rollback (originals.zig).
 pub const originals = @import("originals.zig");
 pub const save_guard = @import("save_guard");
-
 test {
     _ = @import("engine_api_test.zig");
+    _ = @import("engine_hc_cascade.zig");
     _ = vision_types;
     _ = @import("engine_capabilities.zig");
+    _ = cache_room;
+    _ = @import("rows_header_test.zig");
 }

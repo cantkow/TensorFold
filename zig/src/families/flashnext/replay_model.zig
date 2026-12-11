@@ -55,6 +55,8 @@ pub const Model = struct {
     recs: ?[2]Buf = null, // GPU-side rounds with r.gdn_kept: each window's DeltaNet replay records, by round parity
     rec_slot: usize = 0, // the record this window writes (the other holds the previous window's)
     marks: ?Marks = null, // DeltaNet states at marks inside a prompt chunk, as a chunk ending there would leave them
+    /// The shared expert Neural Engine prompt share (opt-in): gate/up columns on the ANE, tail and merge on GPU.
+    ane: ?*@import("ane_share.zig").Share = null,
     vis: ?*const vis_prompt.VisPrompt = null, // an image prompt's rows and positions while its prompt pass runs
     bpos: ?Buf = null, // an image stream's indexer block positions [cap / 4 + 1, 3] (int32), the standard frame
     delta: i32 = 0, // and its rows past the last image rotate at their slot plus this
@@ -170,6 +172,12 @@ pub const Model = struct {
         }
         const kvm = t.kvmeta.b.slice(u32, 3);
         kvm[0], kvm[2] = .{ @intCast(m.pos), @intCast(rows) };
+    }
+
+    /// Whether every token names a row of the embedding table: the kernels read row id with no bound of their own.
+    pub fn inVocab(tokens: []const u32) bool {
+        for (tokens) |t| if (t >= VOCAB) return false;
+        return true;
     }
 
     /// One forward over `tokens` (a window of up to MAXR rows from the cache's position): each row's argmax.

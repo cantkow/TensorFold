@@ -260,6 +260,12 @@ pub const Methods = struct {
         }
         const avail_tokens: usize = @as(usize, max_ctx) - prompt_ids.len;
         const max_tokens_clamped: u32 = @intCast(@min(max_tokens, avail_tokens));
+        if (self.ctx) |ctx| ctx.requested_context = @intCast(prompt_ids.len);
+        if (self.backend == .inkling2) {
+            const ink2 = self.backend.inkling2;
+            if (ink2.global_pages == null and prompt_ids.len > ink2.global_ring)
+                try ink2.prepareGlobalKvCapacity(@intCast(prompt_ids.len));
+        }
 
         const EmitCtx = @import("server_emit.zig").Emitter.Context();
 
@@ -276,6 +282,7 @@ pub const Methods = struct {
         defer emit_ctx.deinit();
 
         if (stream) {
+            self.stream_started = true;
             _ = net.sendAll(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
         }
 
@@ -283,10 +290,12 @@ pub const Methods = struct {
             sampling.frequency_penalty != 0.0 or sampling.presence_penalty != 0.0;
         const is_greedy = (sampling.temperature <= 1e-6) and !has_penalties;
 
+        var think = @import("think_budget.zig").ofRequest(self.a, obj, self.tok, self.backend == .inkling2, self.backend == .inkling2 and self.backend.inkling2.hasDSpark());
         const gen_opts = model_mod.GenOptions{
             .max_tokens = max_tokens_clamped,
             .sampling = sampling,
             .stop_on_eos = true,
+            .think = if (think) |*b| b else null,
         };
 
         var stats: model_mod.GenStats = .{};
@@ -326,6 +335,22 @@ pub const Methods = struct {
                 }
             },
             .inkling2 => |ink2| {
+                var prev_tokens = &self.ink2_prev_tokens;
+                if (self.slots != null) {
+                    const session_id: ?[]const u8 = blk: {
+                        if (obj.get("session_id")) |v| {
+                            if (v == .string) break :blk v.string;
+                        }
+                        break :blk null;
+                    };
+                    prev_tokens = self.activateSlot(prompt_ids, session_id) catch |err| switch (err) {
+                        error.SlotsExhausted => {
+                            sendError(sock, 503, "engine_unavailable", "all context slots are bound to other sessions");
+                            return;
+                        },
+                        else => return err,
+                    };
+                }
                 const prefixes: Inkling2SystemPrefixes = .{
                     .shared = shared_prefix_end,
                     .full = findInkling2SystemPrefixEnd(self.tok, prompt_ids),
@@ -337,7 +362,7 @@ pub const Methods = struct {
                     gen_opts,
                     self.draft_depth,
                     self.enable_prefix_cache,
-                    &self.ink2_prev_tokens,
+                    prev_tokens,
                     &self.ink2_snaps,
                     prefixes,
                     EmitCtx.onTok,

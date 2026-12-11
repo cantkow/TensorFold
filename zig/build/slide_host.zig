@@ -8,6 +8,7 @@ pub fn metal(b: *std.Build, m: anytype) void {
     const native = b.createModule(.{ .root_source_file = b.path("zig/src/native/metal.zig"), .target = target, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = m.metal }, .{ .name = "tensorfold", .module = m.engine }, .{ .name = "engine_api", .module = api } } });
     native.addImport("living", m.living);
     native.addImport("lanes", m.lanes);
+    native.addImport("automatic_lanes", m.engine.import_table.get("automatic_lanes").?);
     @import("qwen4.zig").metalNative(b, target, native);
     const tokenizer = b.createModule(.{ .root_source_file = b.path("zig/src/core/tokenizer/tokenizer.zig"), .target = target, .link_libc = true });
     const rounds = b.createModule(.{ .root_source_file = b.path("zig/src/core/frame_rounds.zig"), .target = target });
@@ -21,6 +22,7 @@ pub fn metal(b: *std.Build, m: anytype) void {
     native.addImport("core", core);
     native.addImport("tokenizer", tokenizer);
     b.step("test-slide-metal-host", "Metal learning admission and registration without shaders or devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{ "slide admission:", "Metal learner:" } })).step);
+    b.step("test-dory-metal-refusal-host", "Dory Metal option refusals and single model release, without shaders or devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"dory Metal refusal"} })).step);
     const fixtures = b.createModule(.{ .root_source_file = b.path("zig/nemotron_living_host.zig"), .target = target, .link_libc = true, .imports = &.{.{ .name = "living", .module = m.living }} });
     b.step("test-living-metal-host", "Unchanged Nemotron lesson and pocket shard fixtures without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fixtures })).step);
 }

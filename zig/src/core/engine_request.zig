@@ -77,6 +77,7 @@ pub const Request = struct {
     audios: []const Audio = &.{},
     /// The prompt as the prompt cache matches it (each image's placeholders by its content); empty: ``prompt``.
     cache_key: []const u32 = &.{},
+    handoff: ?@import("lane_export.zig").Handoff = null, // kv_transfer_params.mcdma_handoff (#1594 step 2b)
     /// A streamed reply's tokens its client has not read yet (the server's mailbox counts them); null: not watched.
     unread: ?*const std.atomic.Value(u32) = null,
     /// ``cache_key`` is salted (cache_salt): the lane host neither drafts from nor adds to Recall's shared record.
@@ -85,6 +86,8 @@ pub const Request = struct {
     return_progress: bool = false,
     /// The full salt id that produced `cache_key`, compared separately from its non-injective masked words.
     cache_salt: u64 = 0,
+    /// --confidential-keep-seconds: seconds this request's kept states live (0: it neither keeps nor resumes).
+    keep_s: u32 = 0,
     /// #2349: a handover scope's private prompt store (0: the shared cache). Never falls back to the shared one.
     scope: u64 = 0,
     /// Folded Memory Weights v3: latest user-turn token ids for the neural gate (empty: skip memory gating).

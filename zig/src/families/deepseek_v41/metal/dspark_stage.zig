@@ -19,6 +19,68 @@ const cl = @import("calls.zig");
 const attn = pipelines.attn;
 const plus = ctx_.plus;
 
+/// Per-slot confidence-guided wide/narrow block state.
+pub const Adaptive = struct {
+    wide: []bool,
+    conf_tail: []f32,
+    last_n: []u32,
+
+    pub fn init(a: std.mem.Allocator, slots: u32) !Adaptive {
+        const wide = try a.alloc(bool, slots);
+        errdefer a.free(wide);
+        @memset(wide, false);
+        const conf_tail = try a.alloc(f32, slots);
+        errdefer a.free(conf_tail);
+        @memset(conf_tail, 0);
+        const last_n = try a.alloc(u32, slots);
+        @memset(last_n, 0);
+        return .{ .wide = wide, .conf_tail = conf_tail, .last_n = last_n };
+    }
+
+    pub fn deinit(ad: *Adaptive, a: std.mem.Allocator) void {
+        a.free(ad.wide);
+        a.free(ad.conf_tail);
+        a.free(ad.last_n);
+    }
+
+    pub fn reset(ad: *Adaptive, slot: u32) void {
+        if (slot >= ad.wide.len) return;
+        ad.wide[slot] = false;
+        ad.conf_tail[slot] = 0;
+        ad.last_n[slot] = 0;
+    }
+
+    pub fn note(ad: *Adaptive, slot: u32, rows: u32, narrow: u32, block: u32) void {
+        if (slot >= ad.wide.len) return;
+        if (narrow == 0 or narrow >= block) {
+            ad.wide[slot] = rows > narrow;
+            return;
+        }
+        if (rows > narrow) {
+            ad.wide[slot] = !(ad.last_n[slot] >= block and ad.conf_tail[slot] < 0.10);
+        } else {
+            ad.wide[slot] = rows == narrow and ad.conf_tail[slot] >= 0.50;
+        }
+    }
+
+    pub fn record(ad: *Adaptive, slot: u32, n: u32, narrow: u32, block: u32, conf: []const f32) void {
+        if (slot >= ad.conf_tail.len) return;
+        ad.last_n[slot] = n;
+        if (narrow == 0 or narrow >= block) {
+            ad.conf_tail[slot] = 0;
+            return;
+        }
+        var p: f32 = 1.0;
+        for (0..@min(n, narrow)) |i| p *= conf[i];
+        ad.conf_tail[slot] = p;
+    }
+
+    pub fn blockOf(ad: *const Adaptive, slot: u32, narrow: u32, block: u32) u32 {
+        if (narrow == 0 or narrow >= block) return block;
+        return if (slot < ad.wide.len and ad.wide[slot]) block else narrow;
+    }
+};
+
 /// Concurrent ingest scratch sized for up to `max(16, window)` rows across all stages plus a 4-slot ring plan.
 pub const IngestBuf = struct {
     buf: mtl.Buffer,
@@ -205,15 +267,18 @@ pub fn encodeIngestCb(cb: mtl.CommandBuffer, x: *const Ctx, d: *const dw.Weights
     e.end();
 }
 
-/// A draft launch's rows: their positions, and where their keys, attention records and selected keys are.
+/// A draft launch's rows: positions, key destinations, CSA2 meta/sel, and compact DSpark ask records.
 pub const Rows = struct {
     pos: Ref,
     dest: Ref,
     meta: Ref,
     sel: Ref,
+    asks: Ref,
+    n_asks: u32,
+    block: u32,
 };
 
-/// A stage's attention: q and the block's keys, then each row over its context and the block, barriers between.
+/// A stage's attention: q and the block's keys, then bidirectional DSpark block attention (or decode fallback).
 fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring: mtl.Buffer, rows: Rows) !void {
     const c = x.c;
     const s = x.s;
@@ -232,17 +297,21 @@ fn attention(x: *const Ctx, e: mtl.ComputeEncoder, w: *const weights.Layer, ring
     e.barrier();
     try g.rope(gp, e, s.q, s.qrope, rows.pos, table, R, c.heads, D, @intCast(x.tables.positions));
     e.barrier();
-    const b: attn.Bind = .{
-        .q = ctx_.cv(attn.Ref, s.qrope),
-        .w = .{ .buf = ring },
-        .c = .{ .buf = ring },
-        .i = ctx_.cv(attn.Ref, rows.sel),
-        .m = ctx_.cv(attn.Ref, rows.meta),
-        .sk = ctx_.cv(attn.Ref, w.sink),
-        .cs = ctx_.cv(attn.Ref, table),
-        .o = ctx_.cv(attn.Ref, s.o),
-    };
-    try attn.encodeDecode(&x.p.attn, e, b, .{ .rows = R, .heads = c.heads, .out = .bf16 });
+    if (x.p.attn.dspark != null) {
+        try attn.encodeDspark(&x.p.attn, e, ctx_.cv(attn.Ref, s.qrope), .{ .buf = ring }, ctx_.cv(attn.Ref, rows.asks), ctx_.cv(attn.Ref, w.sink), ctx_.cv(attn.Ref, table), ctx_.cv(attn.Ref, s.o), rows.n_asks, rows.block, c.heads, c.window);
+    } else {
+        const b: attn.Bind = .{
+            .q = ctx_.cv(attn.Ref, s.qrope),
+            .w = .{ .buf = ring },
+            .c = .{ .buf = ring },
+            .i = ctx_.cv(attn.Ref, rows.sel),
+            .m = ctx_.cv(attn.Ref, rows.meta),
+            .sk = ctx_.cv(attn.Ref, w.sink),
+            .cs = ctx_.cv(attn.Ref, table),
+            .o = ctx_.cv(attn.Ref, s.o),
+        };
+        try attn.encodeDecode(&x.p.attn, e, b, .{ .rows = R, .heads = c.heads, .out = .bf16 });
+    }
     e.barrier();
     try layer_attn.output(x, e, w);
 }

@@ -25,7 +25,7 @@ pub const Bounded = struct {
 
     pub const VTable = struct {
         nbytes: *const fn (ptr: *anyopaque) u64,
-        /// host copies of its pieces for a park (owned by the caller: name and bytes allocated with gpa)
+        /// blobs for a park; borrowed slices stay valid until settlement, and RAM release waits for its job
         blobs: *const fn (ptr: *anyopaque, gpa: std.mem.Allocator) anyerror![]disk_mod.Blob,
         release: *const fn (ptr: *anyopaque) void,
     };
@@ -219,7 +219,12 @@ pub const Store = struct {
         const e = s.index.get(id);
         if (!e.extra.file) return error.NotOnDisk;
         if (slot.len != 0) return error.SlotNotEmpty;
+        const over = slot.over;
         try slot.ensure(e.pos);
+        errdefer {
+            _ = slot.truncate(0) catch unreachable;
+            slot.over = over;
+        }
         const j = try s.gpa.create(Job);
         j.* = .{ .kind = .restore, .entry = id, .slot = slot.id };
         errdefer j.deinit(s.gpa);
@@ -380,6 +385,8 @@ pub const Store = struct {
     /// A RAM entry lets go of its pages and bounded state; it stays indexed if a file holds it.
     pub fn leaveRam(s: *Store, id: u32) !void {
         const e = s.index.get(id);
+        // A park may borrow bounded bytes; never free them while its disk thread still reads.
+        if (e.extra.job != null) return error.Busy;
         if (!e.ram) return;
         try s.pool.drop(e.extra.pages);
         s.gpa.free(e.extra.pages);
@@ -539,9 +546,10 @@ pub const Store = struct {
         return avail >= need;
     }
 
-    /// Rebuilds NVMe entries on restart (ranks then intersect them), deltas on their bases' paths; returns how many.
+    /// Rebuilds NVMe entries on restart (single rank); split tiers use reconcileSplit with rank agreement.
     pub fn reconcile(s: *Store) !u32 {
         const d = s.disk orelse return 0;
+        if (d.opts.world > 1) return error.SplitReconcileRequiresPeer;
         var found: std.ArrayList(Disk.Found) = .empty;
         defer {
             for (found.items) |f| s.gpa.free(f.ids);
@@ -559,6 +567,11 @@ pub const Store = struct {
             s.index.get(r.id).extra.used = s.clock;
         }
         return @intCast(found.items.len);
+    }
+
+    /// Rebuilds NVMe entries across split ranks: agrees on shards held by every rank in rank 0's canonical order.
+    pub fn reconcileSplit(s: *Store, peer: ?@import("reconcile_split.zig").Peer) !u32 {
+        return @import("reconcile_split.zig").reconcile(s, peer);
     }
 
     /// Idle resident chats and the pool bytes held by entries alone.

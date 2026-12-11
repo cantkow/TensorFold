@@ -6,6 +6,7 @@ fn record(comptime symbol: []const u8, threads: u32) registry.CudaRecord {
 }
 
 pub const cuda = [_]registry.CudaRecord{
+    .{ .launch = .{ .name = "qwen4_hc q4_exlr8_jobs", .symbol = "q4_exlr8_jobs", .image = "qwen4_hc", .threads = 32 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 36, .static = 0, .bound = 32 } }, .later_pending = true },
     record("q4_route", 1),
     record("q4_route_bad_nan", 1),
     record("q4_route_bad_repeat", 1),
@@ -16,4 +17,9 @@ pub const cuda = [_]registry.CudaRecord{
     record("q4_mix_bad_repeat", 128),
     record("q4_mix_bad_tail", 128),
     record("q4_mix_bad_sums", 128),
+    record("q4_mix_exl3", 128),
+    record("q4_mix_exl3_bad_nan", 128),
+    record("q4_mix_exl3_bad_repeat", 128),
+    record("q4_mix_exl3_bad_tail", 128),
+    record("q4_mix_exl3_bad_sums", 128),
 };

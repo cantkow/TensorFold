@@ -1,5 +1,6 @@
 //! The `info` command: one checkpoint's family, format, context, weights size and memory floor or startup budget.
 const std = @import("std");
+const info_qwen4 = @import("info_qwen4.zig");
 const Allocator = std.mem.Allocator;
 const hub = @import("hub.zig");
 const core = @import("core");
@@ -12,7 +13,7 @@ pub const GiB: u64 = 1 << 30;
 pub const runtime_margin = @import("sys").memory_policy.margin;
 
 /// A start `info` prices: --context and --parallel as `serve` reads them.
-pub const Start = struct { context: ?i64 = null, streams: u32 = 8, fixed: bool = false };
+pub const Start = struct { context: ?i64 = null, streams: u32 = 64, fixed: bool = false };
 
 /// `[--context N] [--parallel N|auto]`; null on anything else.
 pub fn parseStart(args: []const []const u8) ?Start {
@@ -26,7 +27,7 @@ pub fn parseStart(args: []const []const u8) ?Start {
         } else if (!std.mem.eql(u8, args[i], "--parallel")) {
             return null;
         } else if (std.ascii.eqlIgnoreCase(v, "auto")) {
-            s.streams = 8;
+            s.streams = 64;
             s.fixed = false;
         } else {
             const n = std.fmt.parseInt(i64, v, 10) catch return null;
@@ -59,19 +60,30 @@ pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.
         return 1;
     };
     if (try pipelineInfo(a, io, out, model, dir)) |code| return code;
+    var fitq_why: core.fitq.Why = .{};
+    var fitq_model = core.fitq.folder.detectModel(a, io, dir, .{ .why = &fitq_why }) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        const msg = if (fitq_why.len > 0) fitq_why.text() else @errorName(e);
+        try out.print("{s}: FITQ folder refused: {s}\n", .{ model, msg });
+        return 1;
+    };
+    defer if (fitq_model) |*m| m.deinit();
     var problem: []const u8 = "";
     const bytes = @import("checkpoint_config").read(a, io, dir, &problem) catch |e| {
         if (e == error.OutOfMemory) return e;
         try out.print("{s}: {s}\n", .{ model, problem });
         return 1;
     };
-    if (bytes) |b| a.free(b);
+    defer if (bytes) |b| a.free(b);
     const model_type = hub.modelType(a, io, dir);
+    if (std.mem.eql(u8, model_type, "qwen4_exp")) {
+        if (bytes) |b| if (try info_qwen4.report(a, io, out, dir, b)) |code| return code;
+    }
     const family = hub.family(model_type) orelse {
         try out.print("{s}: no registered Zig family serves model_type {s}; the 0.6 line may: tensorfold@0.6\n", .{ model, model_type });
         return 1;
     };
-    const flash_metal = @import("builtin").os.tag == .macos and std.mem.eql(u8, model_type, "qwen4_exp");
+    const flash_metal = fitq_model == null and flashMetal(model_type);
     const on_disk = if (flash_metal) try @import("flashnext_memory").weightBytes(checkpoint, a, io, dir) else try hub.sizeOf(a, io, dir);
     // Qwen4 reads its PLE lookup tables from the mapped files: price only what it holds in GPU memory.
     const weights = if (flash_metal) on_disk else try @import("resident.zig").residentBytes(a, io, dir, model_type, on_disk);
@@ -82,7 +94,22 @@ pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.
     };
     const title = if (details.is_bolt) "Nemotron 3.5 Bolt" else family.title;
     try out.print("family: {s} ({s})\n", .{ title, family.model_type });
-    if (hub.quantization(a, io, dir)) |q| {
+    if (fitq_model) |*fm| {
+        if (fm.default_code) |code|
+            try out.print("format: FITQ ({s})\n", .{code})
+        else
+            try out.writeAll("format: FITQ\n");
+        var dwhy: core.fitq.Why = .{};
+        var bundled = core.fitq.folder.discoverDrafter(a, io, fm, null, .{ .why = &dwhy }) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            const msg = if (dwhy.len > 0) dwhy.text() else @errorName(e);
+            try out.print("{s}: FITQ drafter refused: {s}\n", .{ model, msg });
+            return 1;
+        };
+        defer if (bundled) |*bd| bd.deinit();
+        if (bundled) |bd|
+            try out.print("drafter: FITQ ({s}, {s})\n", .{ bd.info.linear orelse "unknown", @tagName(bd.pairing) });
+    } else if (hub.quantization(a, io, dir)) |q| {
         try out.print("format: {d}-bit, group {d}\n", .{ q.bits, q.group });
     } else if (details.modelopt_formats) |formats| {
         if (formats.len == 1) {
@@ -98,6 +125,7 @@ pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.
     } else {
         try out.print("format: full precision\n", .{});
     }
+    try @import("info_row_signs.zig").report(io, out, dir);
     if (hub.configInt(a, io, dir, "max_position_embeddings")) |context| {
         try out.print("context: {d}\n", .{context});
     }
@@ -106,9 +134,7 @@ pub fn runStart(a: Allocator, io: std.Io, out: *std.Io.Writer, env: ?*const std.
         try out.print("on disk: {d:.2} GiB ({d} bytes); its PLE lookup tables ({d} bytes) stay on disk, read in place\n", .{ gib(on_disk), on_disk, on_disk - weights });
     } else try out.print("weights: {d:.2} GiB ({d} bytes)\n", .{ @as(f64, @floatFromInt(weights)) / GiB, weights });
     if (flash_metal) {
-        const memory = @import("flashnext_memory");
-        const inventory = try memory.weights_plan.read(core.Checkpoint, core.quant.mlx, a, io, dir);
-        const plan = try memory.budgetForShape(inventory.shape, inventory.has_mtp, weights, inventory.shape.defaultCapacity(), inventory, 0);
+        const plan = try flashBudget(a, io, dir, weights);
         try out.print("startup budget: {d:.2} GiB (conservative raw/packed text weights, both prompt planes/selectors, KV/state, keepalive and {d} GiB runtime reserve; trained window)\n", .{ @as(f64, @floatFromInt(plan.steady)) / GiB, runtime_margin >> 30 });
         try out.print("cold pack budget: {d:.2} GiB (source pages, one output phase and conversion scratch; skipped with a validated pack; vision and requested storage are additional at load)\n", .{@as(f64, @floatFromInt(plan.building)) / GiB});
     } else if (try qwen27(a, io, out, model_type, dir, weights, start)) |code| return code else try out.print("memory floor: {d:.2} GiB (weights plus a {d:.2} GiB runtime margin)\n", .{
@@ -175,6 +201,32 @@ fn qwen27(a: Allocator, io: std.Io, out: *std.Io.Writer, model_type: []const u8,
 
 fn gib(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / GiB;
+}
+
+/// Flash Next on Metal reports a startup budget in place of the floor.
+fn flashMetal(model_type: []const u8) bool {
+    return @import("builtin").os.tag == .macos and std.mem.eql(u8, model_type, "qwen4_exp");
+}
+
+/// The weights `run` prints for a checkpoint of `model_type`.
+fn weightBytes(a: Allocator, io: std.Io, dir: []const u8, model_type: []const u8) !u64 {
+    return if (flashMetal(model_type)) try @import("flashnext_memory").weightBytes(checkpoint, a, io, dir) else try hub.sizeOf(a, io, dir);
+}
+
+fn flashBudget(a: Allocator, io: std.Io, dir: []const u8, weights: u64) !@import("flashnext_memory").Budget {
+    const flash = @import("flashnext_memory");
+    const inventory = try flash.weights_plan.read(core.Checkpoint, core.quant.mlx, a, io, dir);
+    return flash.budgetForShape(inventory.shape, inventory.has_mtp, weights, inventory.shape.defaultCapacity(), inventory, 0);
+}
+
+/// What `run` prints as the floor (the startup budget for Flash Next on Metal) and the weights; null when unreadable.
+pub fn memory(a: Allocator, io: std.Io, dir: []const u8) ?struct { floor: u64, weights: u64 } {
+    const model_type = hub.modelType(a, io, dir);
+    const weights = weightBytes(a, io, dir, model_type) catch return null;
+    if (weights == 0) return null;
+    if (!flashMetal(model_type)) return .{ .floor = weights + runtime_margin, .weights = weights };
+    const plan = flashBudget(a, io, dir, weights) catch return null;
+    return .{ .floor = plan.steady, .weights = weights };
 }
 
 test "info prints family, format, context, weights and floor for a cached checkpoint" {
@@ -291,6 +343,7 @@ test "info prints family and a smaller startup budget for the 35B shape than the
     try std.testing.expect(has(small, "family: Qwen3.8 Flash Next (qwen4_exp)"));
     try std.testing.expect(has(small, "startup budget:"));
     try std.testing.expect(has(large, "startup budget:"));
+    const gibOf = @import("info_price_test.zig").gibOf;
     try std.testing.expect(gibOf(small) > 0);
     try std.testing.expect(gibOf(small) < gibOf(large));
 }
@@ -365,7 +418,7 @@ test "hub revisions: info refuses a missing full SHA despite a conflicting ref" 
     try checkPinnedInfo(false);
 }
 
-fn has(text: []const u8, needle: []const u8) bool {
+pub fn has(text: []const u8, needle: []const u8) bool {
     if (std.mem.indexOf(u8, text, needle) != null) return true;
     std.debug.print("missing \"{s}\" in:\n{s}\n", .{ needle, text });
     return false;
@@ -380,6 +433,27 @@ fn runConfig(a: Allocator, io: std.Io, config: []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     try std.testing.expectEqual(@as(u8, 0), try run(a, io, &out.writer, null, null, dir));
     return out.toOwnedSlice();
+}
+
+test "info prints family: the floor a router reads is the one info prints, and an empty folder has none" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try std.testing.expect(memory(a, io, dir) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\": \"llama\"}" });
+    const weights: [4096]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &weights });
+    const got = memory(a, io, dir).?;
+    try std.testing.expectEqual(try hub.sizeOf(a, io, dir), got.weights);
+    try std.testing.expectEqual(got.weights + runtime_margin, got.floor);
+    var out: std.Io.Writer.Allocating = .init(a);
+    if (hub.family("llama") == null) return; // a build without the family prints a refusal, not a floor
+    try std.testing.expectEqual(@as(u8, 0), try run(a, io, &out.writer, null, null, dir));
+    try std.testing.expect(has(out.written(), try std.fmt.allocPrint(a, "memory floor: {d:.2} GiB", .{@as(f64, @floatFromInt(got.floor)) / GiB})));
 }
 
 test "info names Bolt and its sorted modelopt formats" {
@@ -505,69 +579,14 @@ test "issue 934: info reads the same large config and reports an oversized confi
 
 test "info --context and --parallel parse as serve reads them" {
     const t = std.testing;
-    try t.expectEqualDeep(Start{}, parseStart(&.{}).?);
+    try t.expectEqualDeep(Start{ .streams = 64 }, parseStart(&.{}).?);
     try t.expectEqualDeep(Start{ .context = 65536 }, parseStart(&.{ "--context", "65536" }).?);
     try t.expectEqualDeep(Start{ .context = 8192, .streams = 2, .fixed = true }, parseStart(&.{ "--parallel", "2", "--context", "8192" }).?);
     try t.expectEqualDeep(Start{ .streams = 1, .fixed = true }, parseStart(&.{ "--parallel", "0" }).?);
-    try t.expectEqualDeep(Start{}, parseStart(&.{ "--parallel", "AUTO" }).?);
+    try t.expectEqualDeep(Start{ .streams = 64 }, parseStart(&.{ "--parallel", "AUTO" }).?);
     for ([_][]const []const u8{ &.{"--context"}, &.{ "--context", "lots" }, &.{ "--parallel", "two" }, &.{ "--drafter", "x" } }) |bad| try t.expect(parseStart(bad) == null);
 }
 
-/// Prices the 27B's config at `start` with the working set capped at `cap_gib`.
-fn price27(a: Allocator, io: std.Io, dir: []const u8, cap_gib: u64, start: Start) !struct { code: u8, text: []const u8 } {
-    const env = @import("sys").env;
-    const cap = try std.fmt.allocPrintSentinel(a, "{d}", .{cap_gib << 30}, 0);
-    _ = env.setenv("TF_QWEN27_WORKING_SET_BYTES", cap, 1);
-    defer _ = env.unsetenv("TF_QWEN27_WORKING_SET_BYTES");
-    var out: std.Io.Writer.Allocating = .init(a);
-    const code = try runStart(a, io, &out.writer, null, null, dir, start);
-    return .{ .code = code, .text = out.written() };
-}
-
-test "info prices a Qwen3.8-27B start from serve's charge: context, streams and the Mac's working set" {
-    if (comptime !@hasDecl(@import("native_engines"), "qwen27Budget")) return error.SkipZigTest;
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
-        \\{"model_type":"qwen3_5","hidden_size":5120,"intermediate_size":17408,"num_hidden_layers":64,"vocab_size":248320,"num_attention_heads":24,"num_key_value_heads":4,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"rms_norm_eps":0.000001,"partial_rotary_factor":0.25,"rope_theta":10000000,"full_attention_interval":4,"max_position_embeddings":262144,"eos_token_id":248046}
-    });
-    const small = try price27(a, io, dir, 4096, .{ .context = 8192, .streams = 1, .fixed = true });
-    try std.testing.expectEqual(@as(u8, 0), small.code);
-    try std.testing.expect(has(small.text, "startup budget: "));
-    try std.testing.expect(has(small.text, " at --context 8192: weights, 1 stream of KV and state, "));
-    try std.testing.expect(has(small.text, "this Mac: fits beside its "));
-    try std.testing.expect(std.mem.indexOf(u8, small.text, "memory floor") == null);
-    const big = try price27(a, io, dir, 4096, .{ .context = 262144, .streams = 1, .fixed = true });
-    // 16 attention layers of 4x256 K and V at 262,144 tokens
-    try std.testing.expect(gibOf(big.text) > gibOf(small.text) + 10);
-    const two = try price27(a, io, dir, 4096, .{ .context = 8192, .streams = 2, .fixed = true });
-    try std.testing.expect(has(two.text, "2 streams of KV and state"));
-    try std.testing.expect(gibOf(two.text) > gibOf(small.text));
-    const tight = try price27(a, io, dir, 2, .{ .context = 8192, .streams = 1, .fixed = true });
-    try std.testing.expect(has(tight.text, "not one stream fits its 2.0 GiB Metal working set with a 1.0 GiB margin; serve refuses"));
-    const auto = try price27(a, io, dir, 4096, .{ .context = 8192 });
-    try std.testing.expect(has(auto.text, "8 streams of KV and state"));
-    const past = try price27(a, io, dir, 4096, .{ .context = 300000 });
-    try std.testing.expectEqual(@as(u8, 1), past.code);
-    try std.testing.expect(has(past.text, "--context 300000 is outside this Qwen checkpoint's 1 to 262,144 tokens"));
-    // a shape the engine refuses (16 query heads over 2 KV heads) keeps the floor
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
-        \\{"model_type":"qwen3_5","hidden_size":5120,"intermediate_size":17408,"num_hidden_layers":64,"vocab_size":248320,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"rms_norm_eps":0.000001,"partial_rotary_factor":0.25,"rope_theta":10000000,"full_attention_interval":4,"max_position_embeddings":262144,"eos_token_id":248046}
-    });
-    const refused = try price27(a, io, dir, 4096, .{});
-    try std.testing.expectEqual(@as(u8, 0), refused.code);
-    try std.testing.expect(has(refused.text, "startup budget: not priced ("));
-    try std.testing.expect(has(refused.text, "memory floor: "));
-}
-
-/// The GiB figure of a "startup budget: X GiB" line.
-fn gibOf(text: []const u8) f64 {
-    const at = (std.mem.indexOf(u8, text, "startup budget: ") orelse return 0) + "startup budget: ".len;
-    const end = std.mem.indexOfScalarPos(u8, text, at, ' ') orelse return 0;
-    return std.fmt.parseFloat(f64, text[at..end]) catch 0;
+test {
+    _ = @import("info_price_test.zig");
 }

@@ -25,16 +25,19 @@ const tap_k = @import("contract_tap.zig");
 const draft_k = @import("contract_draft.zig");
 const exl3_k = @import("contract_exl3.zig");
 const topk512_k = @import("contract_dsv41_topk512.zig");
+const dsv41_route_k = @import("contract_dsv41_route.zig");
 const argmax_k = @import("contract_argmax.zig");
 const pair_k = @import("contract_relu2_pair.zig");
 const heads_rows_k = @import("contract_heads_rows.zig");
 const dense_k = @import("contract_dense.zig");
 const nvfp4_k = @import("contract_nvfp4.zig");
+const nvfp4_routed_k = @import("contract_nvfp4_routed.zig");
 const dense12_k = @import("contract_dense_wmma12.zig");
 const silu_k = @import("contract_silu_fuse.zig");
 const gate_k = @import("contract_moe_gate.zig");
 const router_k = @import("contract_router.zig");
 const route_k = @import("contract_route.zig");
+const index_k = @import("contract_flashnext_index.zig");
 const kit = @import("contract_kit.zig");
 const item_k = @import("contract_wmma_item.zig");
 const affine12_k = @import("contract_affine_wmma12.zig");
@@ -186,6 +189,10 @@ fn run(a: std.mem.Allocator, io: std.Io) !usize {
     for (&products, std.enums.values(nvfp4_k.Which)) |*p, w| p.* = .init(a, &r, s, &l, w);
     defer for (&products) |*p| p.deinit();
     for (&products) |*p| try kernels.append(a, p.kernel());
+    var nvfp4_routed: [std.enums.values(nvfp4_routed_k.Mode).len]nvfp4_routed_k.Routed = undefined;
+    for (&nvfp4_routed, std.enums.values(nvfp4_routed_k.Mode)) |*p, m| p.* = .init(a, &r, s, &l, m);
+    defer for (&nvfp4_routed) |*p| p.deinit();
+    for (&nvfp4_routed) |*p| try kernels.append(a, p.kernel());
     var wide = wide_k.Wide.init(a, &r, s, &l);
     defer wide.deinit();
     try kernels.append(a, wide.kernel());
@@ -289,6 +296,10 @@ fn run(a: std.mem.Allocator, io: std.Io) !usize {
     for (&topk512s, topk512_k.registrations) |*m, reg| m.* = .init(a, &r, s, &l, reg.fault);
     defer for (&topk512s) |*m| m.deinit();
     for (&topk512s, topk512_k.registrations) |*m, reg| try kernels.append(a, m.kernel(reg.name));
+    var dsv41_routes: [dsv41_route_k.registrations.len]dsv41_route_k.Case = undefined;
+    for (&dsv41_routes, dsv41_route_k.registrations) |*m, reg| m.* = .init(a, &r, s, &l, reg.v, reg.fault, reg.name);
+    defer for (&dsv41_routes) |*m| m.deinit();
+    for (&dsv41_routes) |*m| try kernels.append(a, m.kernel());
     var argmax = argmax_k.Argmax.init(a, &r, s, &l);
     defer argmax.deinit();
     try kernels.append(a, argmax.kernel());
@@ -298,13 +309,14 @@ fn run(a: std.mem.Allocator, io: std.Io) !usize {
     var heads_rows = heads_rows_k.HeadsRows.init(a, &r, s, &l);
     defer heads_rows.deinit();
     try kernels.append(a, heads_rows.kernel());
-    var dense: [2]dense_k.DenseGemm = undefined;
-    for (&dense, [_]bool{ true, false }) |*d, fp32_out| d.* = .init(a, &r, s, &l, fp32_out);
+    var dense: [std.enums.values(dense_k.Mode).len]dense_k.DenseGemm = undefined;
+    for (&dense, std.enums.values(dense_k.Mode)) |*d, mode| d.* = .init(a, &r, s, &l, mode);
     defer for (&dense) |*d| d.deinit();
     // the BF16 dense GEMM runs on BF16 builds only; an FP16 build keeps its trap body and serves no shape of it
     if (l.dense.bf16) {
+        dense[@backingInt(dense_k.Mode.ctl_dec1_fold64)].planted = try ctl.function("tf_ctl_dense_dec1_fold64");
         for (&dense) |*d| try kernels.append(a, d.kernel());
-    } else std.debug.print("N/A  hip dense_gemm_block: not served on this FP16 build\n", .{});
+    } else std.debug.print("N/A  hip dense_gemm_block / dense_decode_wave: not served on this FP16 build\n", .{});
     // 0-1 small, 2-3 big (fp32 then BF16 out), 4 the BF16-sum control (small), 5-6 the big block's controls (fp32 out)
     var dense12: [7]dense12_k.DenseWmma12 = undefined;
     const geos = [_]hip.launches.dense.Shape{ .w12_small, .w12_small, .w12_big, .w12_big, .w12_small, .w12_big, .w12_big };
@@ -342,6 +354,11 @@ fn run(a: std.mem.Allocator, io: std.Io) !usize {
     for (&routes, route_k.cases) |*x, case| x.* = .init(a, &r, s, &l, case);
     defer for (&routes) |*x| x.deinit();
     for (&routes) |*x| try kernels.append(a, x.kernel());
+    // series 6: tf_fn_idx_select's held and global cut branches, plus its planted control
+    var idx_select: [3]index_k.Select = undefined;
+    for (&idx_select, [_]index_k.Which{ .held, .global, .control }) |*m, w| m.* = .init(a, &r, s, &l, w);
+    defer for (&idx_select) |*m| m.deinit();
+    for (&idx_select) |*m| try kernels.append(a, m.kernel());
     // the few-row matrix-core tiles run on gfx11's matrix cores only
     const matrix = if (hip.Caps.of(arch)) |v| v.matrix == .wmma11 else false;
     // the last one is the few-row passes' control, on its case's geometry

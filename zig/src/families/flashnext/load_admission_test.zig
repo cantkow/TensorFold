@@ -12,6 +12,10 @@ const q35_config = @embedFile("fixtures/qwen4_35b_8bit_config.json");
 const q35_index = @embedFile("fixtures/qwen4_35b_8bit_index.json");
 const q35_config_sha = "a84b6e964281f06a112de6b7be4ac6d78a411fe13a7d31de7e114b0003f01f2a";
 const q35_index_sha = "692c0f8ec32a1f116c870bea15c98b15946b97ca008e8a7cb96efa250c039c15";
+const q35_4bit_config = @embedFile("fixtures/qwen4_35b_4bit_config.json");
+const q35_4bit_index = @embedFile("fixtures/qwen4_35b_4bit_index.json");
+const q35_4bit_config_sha = "437067504388d4462cf21df0ca2f9efea7109512146956791e0e3feeab4f50db";
+const q35_4bit_index_sha = "4bad7e8963ea62c61c6ac3d0d09c8368fbdb61a73e12d995fb76a29ae6b5712d";
 
 fn fixture(tmp: std.testing.TmpDir, bytes: []const u8, index: []const u8) ![:0]u8 {
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = bytes });
@@ -207,7 +211,97 @@ test "the pinned Qwen4-35B-A3B-8bit metadata is byte-identical to its public rev
     try std.testing.expectEqualStrings(q35_index_sha, &sha256Hex(q35_index));
 }
 
-test "inspect admits the pinned 35B metadata as text-only without touching any shard or pack directory" {
+test "the pinned Qwen4-35B-A3B-4bit metadata is byte-identical to its public revision" {
+    try std.testing.expectEqualStrings(q35_4bit_config_sha, &sha256Hex(q35_4bit_config));
+    try std.testing.expectEqualStrings(q35_4bit_index_sha, &sha256Hex(q35_4bit_index));
+}
+
+test "35B admits --ple-on-ssd across layouts while refusing --ssd-experts and --fsr-route-trace" {
+    const Settings = @import("window_config.zig").Settings;
+    const ple_only: Settings = .{ .ple_on_ssd = true };
+    const experts_only: Settings = .{ .ssd_experts = 8 << 30 };
+    const trace_only: Settings = .{ .fsr_trace = "route.jsonl" };
+    const ple_experts: Settings = .{ .ple_on_ssd = true, .ssd_experts = 8 << 30 };
+    const ple_trace: Settings = .{ .ple_on_ssd = true, .fsr_trace = "route.jsonl" };
+    const all_fsr: Settings = .{ .ple_on_ssd = true, .ssd_experts = 8 << 30, .fsr_trace = "route.jsonl" };
+    for ([_][]const u8{ q35_4bit_config, q35_config, checked_config }, [_][]const u8{ q35_4bit_index, q35_index, checked_index }, 0..) |cfg, idx, i| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try fixture(tmp, cfg, idx);
+        defer a.free(dir);
+        const admitted = try admission.checkAdmitted(a, io, dir);
+        try std.testing.expectEqual(i == 0, admitted.bare_text);
+        try admission.checkFsr(admitted, .{});
+        try admission.checkFsr(admitted, ple_only);
+        if (i == 2) {
+            for ([_]Settings{ experts_only, trace_only, ple_experts, ple_trace, all_fsr }) |opt|
+                try admission.checkFsr(admitted, opt);
+        } else {
+            const exp_err = if (i == 0) error.BareTextSsdExpertsUnsupported else error.FlashNext35BSsdExpertsUnsupported;
+            const tr_err = if (i == 0) error.BareTextFsrTraceUnsupported else error.FlashNext35BFsrTraceUnsupported;
+            const reason = if (i == 0) "bare text tensor layout" else "Qwen4-35B-A3B";
+            for ([_]Settings{ experts_only, ple_experts }) |opt| {
+                try std.testing.expectError(exp_err, admission.checkFsr(admitted, opt));
+                const msg = admission.problemFor(exp_err).?;
+                try std.testing.expect(std.mem.indexOf(u8, msg, "--ssd-experts") != null);
+                try std.testing.expect(std.mem.indexOf(u8, msg, reason) != null);
+            }
+            for ([_]Settings{ trace_only, ple_trace }) |opt| {
+                try std.testing.expectError(tr_err, admission.checkFsr(admitted, opt));
+                const msg = admission.problemFor(tr_err).?;
+                try std.testing.expect(std.mem.indexOf(u8, msg, "--fsr-route-trace") != null);
+                try std.testing.expect(std.mem.indexOf(u8, msg, reason) != null);
+            }
+        }
+        if (i == 0) try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "model-00001-of-00007.safetensors", .{}));
+        try expectNoPayload(tmp);
+    }
+}
+
+test "inspect and check admit the pinned 4-bit 35B metadata and refuse malformed variants" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try fixture(tmp, q35_4bit_config, q35_4bit_index);
+    defer a.free(dir);
+    var refusal: index_zig.Refusal = .{};
+    const admitted = try admission.inspect(a, io, dir, &refusal);
+    try std.testing.expectEqual(shape.Id.qwen4_35b, admitted.shape.id);
+    try std.testing.expect(!admitted.has_mtp);
+    try std.testing.expectEqual(admitted, try admission.checkAdmitted(a, io, dir));
+    try std.testing.expect(admission.openRefusal(admitted, false, false, null, null) == null);
+    try std.testing.expect(admission.openRefusal(admitted, true, false, null, null) != null);
+    try std.testing.expect(admission.openRefusal(admitted, false, true, null, null) != null);
+    try std.testing.expect(admission.openRefusal(admitted, false, false, 2, null) != null);
+    try std.testing.expect(admission.openRefusal(admitted, false, false, null, 0.5) != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "model-00001-of-00007.safetensors", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "zig-pack", .{}));
+
+    // Missing n-gram table, partial PLE constants, unquantized PLE table, or partial block_inject_weight refuse.
+    const missing_head = try std.mem.replaceOwned(u8, a, q35_4bit_index, "\"model.layers.1.ple.ple_embedding.ngram_embedding.15.weight\"", "\"model.layers.1.ple.ple_embedding.ngram_embedding.other\"");
+    defer a.free(missing_head);
+    const partial_ple = try std.mem.replaceOwned(u8, a, q35_4bit_index, "\"weight_map\": {", "\"weight_map\": {\"model.layers.1.ple.ple_embedding.layer_multipliers\": \"model-00001-of-00007.safetensors\",");
+    defer a.free(partial_ple);
+    const partial_inject = try std.mem.replaceOwned(u8, a, q35_4bit_index, "\"weight_map\": {", "\"weight_map\": {\"model.layers.0.attn_hyper_connection.block_inject_weight.scales\": \"model-00001-of-00007.safetensors\",");
+    defer a.free(partial_inject);
+    for ([_][]const u8{ missing_head, partial_ple, partial_inject }) |bad| {
+        var t = std.testing.tmpDir(.{});
+        defer t.cleanup();
+        const d = try fixture(t, q35_4bit_config, bad);
+        defer a.free(d);
+        try std.testing.expectError(error.MissingFlashTensor, admission.check(a, io, d));
+    }
+    const no_scales = try std.mem.replaceOwned(u8, a, q35_4bit_index, "\"model.layers.1.ple.ple_embedding.ngram_embedding.0.scales\"", "\"model.layers.1.ple.ple_embedding.ngram_embedding.0.other_s\"");
+    defer a.free(no_scales);
+    const unquant_ple = try std.mem.replaceOwned(u8, a, no_scales, "\"model.layers.1.ple.ple_embedding.ngram_embedding.0.biases\"", "\"model.layers.1.ple.ple_embedding.ngram_embedding.0.other_b\"");
+    defer a.free(unquant_ple);
+    var t2 = std.testing.tmpDir(.{});
+    defer t2.cleanup();
+    const d2 = try fixture(t2, q35_4bit_config, unquant_ple);
+    defer a.free(d2);
+    try std.testing.expectError(error.IncompleteFlashAffine, admission.check(a, io, d2));
+}
+
+test "inspect admits the pinned 35B metadata without touching any shard or pack directory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try fixture(tmp, q35_config, q35_index);
@@ -230,7 +324,7 @@ test "inspect reports the 125B fixture with its MTP head" {
     try std.testing.expect(admitted.has_mtp);
 }
 
-test "check admits the pinned 35B metadata as text-only without touching any shard or pack directory" {
+test "check admits the pinned 35B metadata without touching any shard or pack directory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try fixture(tmp, q35_config, q35_index);
@@ -243,16 +337,17 @@ test "check admits the pinned 35B metadata as text-only without touching any sha
 }
 
 test "openRefusal rejects unsupported 35B modes and missing MTP options before load" {
-    const s35: admission.Admitted = .{ .shape = shape.qwen4_35b, .has_mtp = false };
-    try std.testing.expect(admission.openRefusal(s35, false, false, false, null, null) == null);
-    try std.testing.expect(admission.openRefusal(s35, false, false, false, 0, null) == null);
-    try std.testing.expect(admission.openRefusal(s35, true, false, false, null, null) != null);
-    try std.testing.expect(admission.openRefusal(s35, false, true, false, null, null) != null);
-    try std.testing.expect(admission.openRefusal(s35, false, false, true, null, null) != null);
-    try std.testing.expect(admission.openRefusal(s35, false, false, false, 2, null) != null);
-    try std.testing.expect(admission.openRefusal(s35, false, false, false, null, 0.5) != null);
+    for ([_]bool{ false, true }) |bare| {
+        const s35: admission.Admitted = .{ .shape = shape.qwen4_35b, .has_mtp = false, .bare_text = bare };
+        try std.testing.expect(admission.openRefusal(s35, false, false, null, null) == null);
+        try std.testing.expect(admission.openRefusal(s35, false, false, 0, null) == null);
+        try std.testing.expect(admission.openRefusal(s35, true, false, null, null) != null);
+        try std.testing.expect(admission.openRefusal(s35, false, true, null, null) != null);
+        try std.testing.expect(admission.openRefusal(s35, false, false, 2, null) != null);
+        try std.testing.expect(admission.openRefusal(s35, false, false, null, 0.5) != null);
+    }
     const s125: admission.Admitted = .{ .shape = shape.flashnext_125b, .has_mtp = true };
-    try std.testing.expect(admission.openRefusal(s125, true, true, true, 2, 0.5) == null);
+    try std.testing.expect(admission.openRefusal(s125, true, true, 2, 0.5) == null);
 }
 
 test "a 35B index with a partial MTP head is refused for the missing tensors" {
@@ -328,11 +423,31 @@ fn admissionFirst(source: []const u8) bool {
     const startup = "try @import(\"env_validate.zig\").startup();";
     if (!std.mem.startsWith(u8, body, startup)) return false;
     body = std.mem.trimStart(u8, body[startup.len..], " \t\r\n");
+    const weights = "try @import(\"mtp_weights.zig\").refuse(\"Metal\", try @import(\"mtp_weights.zig\").format());";
+    if (!std.mem.startsWith(u8, body, weights)) return false;
+    body = std.mem.trimStart(u8, body[weights.len..], " \t\r\n");
     const admitted = "const admitted = try load_admission.checkAdmitted(gpa, io, model_dir);";
     if (!std.mem.startsWith(u8, body, admitted)) return false;
     body = std.mem.trimStart(u8, body[admitted.len..], " \t\r\n");
+    const fsr = "try load_admission.checkFsr(admitted, window);";
+    if (!std.mem.startsWith(u8, body, fsr)) return false;
+    body = std.mem.trimStart(u8, body[fsr.len..], " \t\r\n");
     const paired = "const paired = speed_up != null or platform.c.getenv(\"TF_FLASHNEXT_TP\") != null;";
     if (!std.mem.startsWith(u8, body, paired)) return false;
     body = std.mem.trimStart(u8, body[paired.len..], " \t\r\n");
     return std.mem.startsWith(u8, body, "try fz.window_config.validateForShape(admitted.shape, window, paired);");
+}
+
+test "the load's embedding row check names tensors both 35B index layouts hold" {
+    for ([_][]const u8{ q35_4bit_index, q35_index }) |bytes| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+        defer parsed.deinit();
+        const map = parsed.value.object.get("weight_map").?.object;
+        const root = try index_zig.textRoot(map);
+        for ([_][]const u8{ "weight", "scales", "biases" }) |part| {
+            const name = try index_zig.embedName(a, root, part);
+            defer a.free(name);
+            try std.testing.expect(map.get(name) != null);
+        }
+    }
 }
