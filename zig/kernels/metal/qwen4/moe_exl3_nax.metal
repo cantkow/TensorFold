@@ -1,4 +1,4 @@
-// Metal 4 NAX direct-L1 compact-TG bucketed EXL3 MoE matmul (4.0 bpw mcg/mul1, 1KB/512B m1 + bucketed m8).
+// Metal 4 NAX direct-L1 compact-TG bucketed EXL3 MoE matmul (4/5/6/8 bpw mcg/mul1, m1/m8/m16 + prefill p32/p64).
 #include <metal_stdlib>
 #pragma METAL fp contract(off)
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
@@ -303,7 +303,54 @@ inline void q4_nax_decode_8bpw_dev(
     decode_one(t1, 8u);
 }
 
-template <bool IS_MCG, bool IS_8BPW, uint SK, uint MAX_M>
+template <uint B>
+inline uint q4_nax_ext16(uint w0, uint w1, uint w2) {
+    constexpr uint wi = B >> 5, bo = B & 31u;
+    const uint hi = (wi == 0u) ? w0 : (wi == 1u ? w1 : w2);
+    const uint lo = (wi == 0u) ? w1 : w2;
+    if constexpr (bo <= 16u) return (hi >> (16u - bo)) & 0xFFFFu;
+    else return ((hi << (bo - 16u)) | (lo >> (48u - bo))) & 0xFFFFu;
+}
+
+// Direct-L1 32-bit 5.0/6.0 bpw (HALVES 10/12) NAX fragment decode (zero ulong shifts, zero TG-SRAM).
+template <uint HALVES, bool IS_MCG, typename R>
+inline void q4_nax_decode_mid_dev(const device uint* t0, uint hx, uint hy, thread R& right) {
+    constexpr uint W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1;
+    const uint p0 = (4u * hy + ((hx & 4u) >> 1)) * 8u + 2u * (hx >> 3);
+    const uint start0 = ((p0 >> 1) * HALVES + E0 + RING - 16u) % RING;
+    const uint s0 = start0 >> 5, sl = start0 & 31u, sr = (32u - sl) & 31u, cmask = 0u - uint(sl != 0u);
+    const uint s1 = (s0 + 1u == W32) ? 0u : (s0 + 1u);
+    const uint s2 = (s1 + 1u == W32) ? 0u : (s1 + 1u);
+    const uint s3 = (s2 + 1u == W32) ? 0u : (s2 + 1u);
+    auto pair = [&](uint sa, uint sb) -> half2 {
+        if constexpr (IS_MCG) return half2(q4_nax_mcg_half(sa), q4_nax_mcg_half(sb));
+        else return q4_nax_mul1_h2(sa, sb);
+    };
+    auto decode_one = [&](const device uint* tile, uint base) {
+        const uint a0 = tile[s0], a1 = tile[s1], a2 = tile[s2], a3 = tile[s3];
+        const uint w0 = (a0 << sl) | ((a1 >> sr) & cmask);
+        const uint w1 = (a1 << sl) | ((a2 >> sr) & cmask);
+        const uint w2 = (a2 << sl) | ((a3 >> sr) & cmask);
+        half2 h;
+        h = pair(q4_nax_ext16<0u>(w0, w1, w2), q4_nax_ext16<E0>(w0, w1, w2)); right[base + 0u] = h.x; right[base + 1u] = h.y;
+        h = pair(q4_nax_ext16<4u * HALVES>(w0, w1, w2), q4_nax_ext16<4u * HALVES + E0>(w0, w1, w2)); right[base + 2u] = h.x; right[base + 3u] = h.y;
+        h = pair(q4_nax_ext16<2u * HALVES>(w0, w1, w2), q4_nax_ext16<2u * HALVES + E0>(w0, w1, w2)); right[base + 4u] = h.x; right[base + 5u] = h.y;
+        h = pair(q4_nax_ext16<6u * HALVES>(w0, w1, w2), q4_nax_ext16<6u * HALVES + E0>(w0, w1, w2)); right[base + 6u] = h.x; right[base + 7u] = h.y;
+    };
+    decode_one(t0, 0u);
+    decode_one(t0 + W32, 8u);
+}
+
+template <uint HALVES, bool IS_MCG, typename R>
+inline void q4_nax_decode_tile(
+    const device uchar* r0, uint hx, uint hy, uint s0, uint s1, uint s2, uint sl, uint w0_8, bool hi_8, ushort wm8_src, thread R& right
+) {
+    if constexpr (HALVES == 16u) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, wm8_src, right);
+    else if constexpr (HALVES == 8u) q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
+    else q4_nax_decode_mid_dev<HALVES, IS_MCG>(reinterpret_cast<const device uint*>(r0), hx, hy, right);
+}
+
+template <bool IS_MCG, uint HALVES, uint SK, uint MAX_M>
 inline void q4_nax_moe_impl(
     const device half* X, const device Qwen4Exl3NaxExpert* desc, const device int* picks,
     const device Qwen4Exl3Bucket* buckets, const device uint* bucket_pairs, const device uint* bucket_count,
@@ -324,7 +371,7 @@ inline void q4_nax_moe_impl(
         }
         expert = uint(e);
     }
-    constexpr uint TILE_B = IS_8BPW ? 512u : 256u;
+    constexpr uint TILE_B = 32u * HALVES;
     const device Qwen4Exl3NaxExpert* d = desc + expert;
     const uint w0 = 32u * tg_x, k_tiles = k_dim >> 4;
     const uint kt0 = (k_tiles * uint(sg)) / SK, kt1 = (k_tiles * (uint(sg) + 1u)) / SK, steps = kt1 - kt0;
@@ -361,8 +408,7 @@ inline void q4_nax_moe_impl(
             x1 += 16u;
             left[4] = lx1[0]; left[5] = lx1[1]; left[6] = lx1[2]; left[7] = lx1[3];
         }
-        if constexpr (IS_8BPW) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, wm8_src, right);
-        else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
+        q4_nax_decode_tile<HALVES, IS_MCG>(r0, hx, hy, s0, s1, s2, sl, w0_8, hi_8, wm8_src, right);
         r0 += TILE_B;
         left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
         op.run(left, right, acc);
@@ -397,7 +443,7 @@ inline void q4_nax_moe_impl(
     }
 }
 
-#define Q4_NAX_GU_KERNEL(NAME, IS_MCG, IS_8BPW, MAX_M, NP) \
+#define Q4_NAX_GU_KERNEL(NAME, IS_MCG, HALVES, MAX_M, NP) \
 [[kernel, max_total_threads_per_threadgroup(256)]] void NAME( \
     const device half* x_rot_g [[buffer(0)]], const device half* x_rot_u [[buffer(1)]], \
     const device Qwen4Exl3NaxExpert* desc_g [[buffer(2)]], const device Qwen4Exl3NaxExpert* desc_u [[buffer(3)]], \
@@ -407,11 +453,11 @@ inline void q4_nax_moe_impl(
     constant Qwen4Exl3NaxArgs& a [[buffer(10)]], \
     uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) { \
     threadgroup float part[NP]; \
-    if (tg.z == 0u) q4_nax_moe_impl<IS_MCG, IS_8BPW, 8u, MAX_M>(x_rot_g, desc_g, picks, buckets, bucket_pairs, bucket_count, sums_g, a.hidden, a.moe_inter, a.num_experts, tg.x, tg.y, sg, lane, part); \
-    else q4_nax_moe_impl<IS_MCG, IS_8BPW, 8u, MAX_M>(x_rot_u, desc_u, picks, buckets, bucket_pairs, bucket_count, sums_u, a.hidden, a.moe_inter, a.num_experts, tg.x, tg.y, sg, lane, part); \
+    if (tg.z == 0u) q4_nax_moe_impl<IS_MCG, HALVES, 8u, MAX_M>(x_rot_g, desc_g, picks, buckets, bucket_pairs, bucket_count, sums_g, a.hidden, a.moe_inter, a.num_experts, tg.x, tg.y, sg, lane, part); \
+    else q4_nax_moe_impl<IS_MCG, HALVES, 8u, MAX_M>(x_rot_u, desc_u, picks, buckets, bucket_pairs, bucket_count, sums_u, a.hidden, a.moe_inter, a.num_experts, tg.x, tg.y, sg, lane, part); \
 }
 
-#define Q4_NAX_DOWN_KERNEL(NAME, IS_MCG, IS_8BPW, MAX_M, NP) \
+#define Q4_NAX_DOWN_KERNEL(NAME, IS_MCG, HALVES, MAX_M, NP) \
 [[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
     const device half* act_rot [[buffer(0)]], const device Qwen4Exl3NaxExpert* desc_d [[buffer(1)]], \
     const device int* picks [[buffer(2)]], const device Qwen4Exl3Bucket* buckets [[buffer(3)]], \
@@ -419,29 +465,24 @@ inline void q4_nax_moe_impl(
     device float* sums_d [[buffer(6)]], constant Qwen4Exl3NaxArgs& a [[buffer(7)]], \
     uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) { \
     threadgroup float part[NP]; \
-    q4_nax_moe_impl<IS_MCG, IS_8BPW, 4u, MAX_M>(act_rot, desc_d, picks, buckets, bucket_pairs, bucket_count, sums_d, a.moe_inter, a.hidden, a.num_experts, tg.x, tg.y, sg, lane, part); \
+    q4_nax_moe_impl<IS_MCG, HALVES, 4u, MAX_M>(act_rot, desc_d, picks, buckets, bucket_pairs, bucket_count, sums_d, a.moe_inter, a.hidden, a.num_experts, tg.x, tg.y, sg, lane, part); \
 }
 
-Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mcg, true, false, 1u, 256u)
-Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mcg, true, false, 8u, 2048u)
-Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mcg, true, false, 16u, 4096u)
-Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mcg, true, false, 1u, 128u)
-Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mcg, true, false, 8u, 1024u)
-Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mcg, true, false, 16u, 2048u)
-Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mul1, false, false, 1u, 256u)
-Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mul1, false, false, 8u, 2048u)
-Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mul1, false, false, 16u, 4096u)
-Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mul1, false, false, 1u, 128u)
-Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mul1, false, false, 8u, 1024u)
-Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mul1, false, false, 16u, 2048u)
-Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mul1_8bpw, false, true, 1u, 256u)
-Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mul1_8bpw, false, true, 8u, 2048u)
-Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mul1_8bpw, false, true, 16u, 4096u)
-Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mul1_8bpw, false, true, 1u, 128u)
-Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mul1_8bpw, false, true, 8u, 1024u)
-Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mul1_8bpw, false, true, 16u, 2048u)
+#define Q4_NAX_DECODE_SET(TAG, IS_MCG, H) \
+    Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_##TAG, IS_MCG, H, 1u, 256u) \
+    Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_##TAG, IS_MCG, H, 8u, 2048u) \
+    Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_##TAG, IS_MCG, H, 16u, 4096u) \
+    Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_##TAG, IS_MCG, H, 1u, 128u) \
+    Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_##TAG, IS_MCG, H, 8u, 1024u) \
+    Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_##TAG, IS_MCG, H, 16u, 2048u)
+
+Q4_NAX_DECODE_SET(mcg, true, 8u)
+Q4_NAX_DECODE_SET(mul1, false, 8u)
+Q4_NAX_DECODE_SET(mul1_8bpw, false, 16u)
+Q4_NAX_DECODE_SET(mul1_5bpw, false, 10u)
+Q4_NAX_DECODE_SET(mul1_6bpw, false, 12u)
 // Prefill grouped EXL3 NAX matmul (IS_P64: bmax=64 double-buffered Xs[2][64][36]; else bmax=32 Xs[32][20]).
-template <bool IS_MCG, bool IS_8BPW, bool IS_P64>
+template <bool IS_MCG, uint HALVES, bool IS_P64>
 static inline void q4_nax_moe_prefill_impl(
     const device half* X, const device Qwen4Exl3NaxExpert* desc, const device Qwen4Exl3Bucket* buckets,
     const device uint* bucket_pairs, const device uint* bucket_count, device float* sums,
@@ -453,7 +494,7 @@ static inline void q4_nax_moe_prefill_impl(
     const bool active_sg = w0 < n_dim;
     const Qwen4Exl3Bucket b = buckets[tg_y];
     const uint b_off = b.offset, count = b.count;
-    constexpr uint TILE_B = IS_8BPW ? 512u : 256u;
+    constexpr uint TILE_B = 32u * HALVES;
     constexpr uint XLD = IS_P64 ? 36u : 20u;
     const device Qwen4Exl3NaxExpert* d = desc + b.expert;
     const uint k_tiles = k_dim >> 4;
@@ -513,8 +554,7 @@ static inline void q4_nax_moe_prefill_impl(
                 #pragma unroll
                 for (uint sub = 0u; sub < 2u; ++sub) {
                     if (sub == 1u && !has_s1) break;
-                    if constexpr (IS_8BPW) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, wm8_src, right);
-                    else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
+                    q4_nax_decode_tile<HALVES, IS_MCG>(r0, hx, hy, s0, s1, s2, sl, w0_8, hi_8, wm8_src, right);
                     r0 += TILE_B;
                     run_m(Xcur, 0u, sub * 16u, acc0);
                     if (has_m1) run_m(Xcur, 16u, sub * 16u, acc1);
@@ -532,8 +572,7 @@ static inline void q4_nax_moe_prefill_impl(
             *(threadgroup half4*)(Xs + load_r * XLD + load_c) = load_ok ? *(const device half4*)(x_base + step * 16u) : half4(half(0.0));
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (active_sg) {
-                if constexpr (IS_8BPW) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, wm8_src, right);
-                else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
+                q4_nax_decode_tile<HALVES, IS_MCG>(r0, hx, hy, s0, s1, s2, sl, w0_8, hi_8, wm8_src, right);
                 r0 += TILE_B;
                 run_m(Xs, 0u, 0u, acc0);
                 if (has_m1) run_m(Xs, 16u, 0u, acc1);
@@ -556,42 +595,5 @@ static inline void q4_nax_moe_prefill_impl(
         if (has_m3) { store_pair(hy + 48u, acc3, 0, 8); store_pair(hy + 56u, acc3, 4, 12); }
     }
 }
-
-#define Q4_NAX_GU_P_KERNEL(NAME, IS_MCG, IS_8BPW, IS_P64, XS_N) \
-[[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
-    const device half* x_rot_g [[buffer(0)]], const device half* x_rot_u [[buffer(1)]], \
-    const device Qwen4Exl3NaxExpert* desc_g [[buffer(2)]], const device Qwen4Exl3NaxExpert* desc_u [[buffer(3)]], \
-    const device int* picks [[buffer(4)]], const device Qwen4Exl3Bucket* buckets [[buffer(5)]], \
-    const device uint* bucket_pairs [[buffer(6)]], const device uint* bucket_count [[buffer(7)]], \
-    device float* sums_g [[buffer(8)]], device float* sums_u [[buffer(9)]], constant Qwen4Exl3NaxArgs& a [[buffer(10)]], \
-    uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { \
-    (void)picks; threadgroup half Xs[XS_N]; \
-    if (tg.z == 0u) q4_nax_moe_prefill_impl<IS_MCG, IS_8BPW, IS_P64>(x_rot_g, desc_g, buckets, bucket_pairs, bucket_count, sums_g, a.hidden, a.moe_inter, tg.x, tg.y, sg, lane, tid, Xs); \
-    else q4_nax_moe_prefill_impl<IS_MCG, IS_8BPW, IS_P64>(x_rot_u, desc_u, buckets, bucket_pairs, bucket_count, sums_u, a.hidden, a.moe_inter, tg.x, tg.y, sg, lane, tid, Xs); \
-}
-
-#define Q4_NAX_DOWN_P_KERNEL(NAME, IS_MCG, IS_8BPW, IS_P64, XS_N) \
-[[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
-    const device half* act_rot [[buffer(0)]], const device Qwen4Exl3NaxExpert* desc_d [[buffer(1)]], \
-    const device int* picks [[buffer(2)]], const device Qwen4Exl3Bucket* buckets [[buffer(3)]], \
-    const device uint* bucket_pairs [[buffer(4)]], const device uint* bucket_count [[buffer(5)]], \
-    device float* sums_d [[buffer(6)]], constant Qwen4Exl3NaxArgs& a [[buffer(7)]], \
-    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { \
-    (void)picks; threadgroup half Xs[XS_N]; \
-    q4_nax_moe_prefill_impl<IS_MCG, IS_8BPW, IS_P64>(act_rot, desc_d, buckets, bucket_pairs, bucket_count, sums_d, a.moe_inter, a.hidden, tg.x, tg.y, sg, lane, tid, Xs); \
-}
-
-Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mcg, true, false, false, 32u * 20u)
-Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mcg, true, false, false, 32u * 20u)
-Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1, false, false, false, 32u * 20u)
-Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mul1, false, false, false, 32u * 20u)
-Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_8bpw, false, true, false, 32u * 20u)
-Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mul1_8bpw, false, true, false, 32u * 20u)
-Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_mcg, true, false, true, 2u * 64u * 36u)
-Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_mcg, true, false, true, 2u * 64u * 36u)
-Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1, false, false, true, 2u * 64u * 36u)
-Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_mul1, false, false, true, 2u * 64u * 36u)
-Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_8bpw, false, true, true, 2u * 64u * 36u)
-Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_mul1_8bpw, false, true, true, 2u * 64u * 36u)
 
 #endif

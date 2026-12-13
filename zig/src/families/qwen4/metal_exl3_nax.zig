@@ -285,12 +285,12 @@ pub fn Experts(comptime M: type) type {
                         const voff = off;
                         @memcpy(host_slab[voff..][0..tv.bytes.len], tv.bytes);
                         off = align16(voff + tv.bytes.len);
-                        const cb_slot: u8 = if (pair_repack and info.halves == 8 and (info.codebook == 1 or info.codebook == 2))
-                            @intCast(info.codebook)
-                        else if (pair_repack and info.halves == 16 and info.codebook == 2)
-                            3
-                        else
-                            0;
+                        const cb_slot: u8 = if (!pair_repack) 0 else if (info.halves == 8 and (info.codebook == 1 or info.codebook == 2)) @intCast(info.codebook) else if (info.codebook == 2) switch (info.halves) {
+                            16 => 3,
+                            10 => 4,
+                            12 => 5,
+                            else => 0,
+                        } else 0;
                         if (cb_slot == 0 or (nax_cb != 0 and nax_cb != cb_slot)) nax_ok = false else nax_cb = cb_slot;
                         spec[3].* = .{ .trellis = toff, .su = uoff, .sv = voff, .tile_k_stride = if (pair_repack) @as(u64, tile_b * 2) else info.tile_k_stride, .tile_n_stride = if (pair_repack) @as(u64, k_tiles * tile_b * 2) else info.tile_n_stride, .halves = info.halves, .codebook = info.codebook, .su_signs = info.su_signs, .sv_signs = info.sv_signs, .reserved = @intFromBool(pair_repack) };
                     }
@@ -524,7 +524,9 @@ pub fn Experts(comptime M: type) type {
         }
 
         pub fn canFusedR1(s: *const Self, g: anytype, layer: usize, rows: usize) bool {
-            return rows == 1 and s.nax != null and s.nax.?.r1_fused != null and s.layers.items[layer].nax_cb != 0 and g.c.top_k > 0 and g.c.top_k <= 16 and g.c.hidden >= 128 and g.c.hidden % 128 == 0 and g.c.intermediate >= 128 and g.c.intermediate % 128 == 0;
+            const r1 = (s.nax orelse return false).r1_fused orelse return false;
+            const cb = s.layers.items[layer].nax_cb;
+            return rows == 1 and cb != 0 and cb <= r1.gu_swiglu.len and g.c.top_k > 0 and g.c.top_k <= 16 and g.c.hidden >= 128 and g.c.hidden % 128 == 0 and g.c.intermediate >= 128 and g.c.intermediate % 128 == 0;
         }
         pub fn encodeGuSwigluR1(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, picks: anytype, with_barrier: bool) void {
             const l = s.layers.items[layer];

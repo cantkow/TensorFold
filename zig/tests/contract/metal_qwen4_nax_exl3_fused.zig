@@ -1,4 +1,4 @@
-//! Contract suite for Qwen4 Metal 4 fused EXL3 prefill Hadamard+NAX kernels (p32/p64 x mcg/mul1/8bpw) + red controls.
+//! Contract suite for Qwen4 Metal 4 fused EXL3 prefill Hadamard+NAX kernels (p32/p64 x mcg/mul1/5/6/8bpw) + controls.
 const std = @import("std");
 const mtl = @import("metal");
 const ct = @import("contract");
@@ -85,7 +85,7 @@ const Exl3FusedCase = struct {
     rig: rig.Rig,
     pipe: mtl.Pipeline,
     is_mcg: bool,
-    is_8bpw: bool,
+    halves: u32,
     is_p64: bool,
     control: FusedControl,
     shape: spec.Shape = p32_shapes[0],
@@ -121,8 +121,8 @@ const Exl3FusedCase = struct {
         const k_tiles = k / 16;
         const n_tiles = n / 16;
         const n_pairs = n_tiles / 2;
-        const halves: u32 = if (c.is_8bpw) 16 else 8;
-        const tile_b: usize = if (c.is_8bpw) 256 else 128;
+        const halves: u32 = c.halves;
+        const tile_b: usize = @as(usize, halves) * 16;
         const trellis = try c.a.alloc(u8, k_tiles * n_tiles * tile_b);
         defer c.a.free(trellis);
         c.w_full.clearRetainingCapacity();
@@ -133,7 +133,7 @@ const Exl3FusedCase = struct {
             const tile = trellis[off..][0..tile_b];
             if (fill == .stress) {
                 @memset(tile, 0);
-            } else if (c.is_8bpw) {
+            } else if (halves != 8) {
                 for (tile, 0..) |*byte, bi| byte.* = @truncate((kt * 17 + nt * 31 + bi * 13 + 7) & 255);
             } else {
                 const nib: u16 = @intCast((kt * 3 + nt * 5) & 15);
@@ -281,7 +281,7 @@ const Exl3FusedCase = struct {
 
 pub const Suite = struct {
     a: std.mem.Allocator,
-    cases: [8]Exl3FusedCase = undefined,
+    cases: [12]Exl3FusedCase = undefined,
     made: usize = 0,
 
     pub fn create(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, out: *std.ArrayList(g.Kernel), only: ?[]const u8) !*Suite {
@@ -289,16 +289,20 @@ pub const Suite = struct {
         s.* = .{ .a = a };
         errdefer s.destroy();
         if (!device.tensorUnits()) return s;
-        const Entry = struct { label: []const u8, fn_name: []const u8, is_mcg: bool, is_8bpw: bool, is_p64: bool, control: FusedControl };
+        const Entry = struct { label: []const u8, fn_name: []const u8, is_mcg: bool, halves: u32, is_p64: bool, control: FusedControl };
         const entries = [_]Entry{
-            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mcg production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mcg_fused", .is_mcg = true, .is_8bpw = false, .is_p64 = false, .control = .production },
-            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1 production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_fused", .is_mcg = false, .is_8bpw = false, .is_p64 = false, .control = .production },
-            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1_8bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_8bpw_fused", .is_mcg = false, .is_8bpw = true, .is_p64 = false, .control = .production },
-            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mcg production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mcg_fused", .is_mcg = true, .is_8bpw = false, .is_p64 = true, .control = .production },
-            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1 production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_fused", .is_mcg = false, .is_8bpw = false, .is_p64 = true, .control = .production },
-            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_8bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_8bpw_fused", .is_mcg = false, .is_8bpw = true, .is_p64 = true, .control = .production },
-            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1 bad_fp16_sums", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_fused", .is_mcg = false, .is_8bpw = false, .is_p64 = false, .control = .bad_fp16_sums },
-            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_8bpw bad_8bpw_shuffle", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_8bpw_fused", .is_mcg = false, .is_8bpw = true, .is_p64 = true, .control = .bad_8bpw_shuffle },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mcg production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mcg_fused", .is_mcg = true, .halves = 8, .is_p64 = false, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1 production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_fused", .is_mcg = false, .halves = 8, .is_p64 = false, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1_5bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_5bpw_fused", .is_mcg = false, .halves = 10, .is_p64 = false, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1_6bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_6bpw_fused", .is_mcg = false, .halves = 12, .is_p64 = false, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1_8bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_8bpw_fused", .is_mcg = false, .halves = 16, .is_p64 = false, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mcg production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mcg_fused", .is_mcg = true, .halves = 8, .is_p64 = true, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1 production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_fused", .is_mcg = false, .halves = 8, .is_p64 = true, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_5bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_5bpw_fused", .is_mcg = false, .halves = 10, .is_p64 = true, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_6bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_6bpw_fused", .is_mcg = false, .halves = 12, .is_p64 = true, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_8bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_8bpw_fused", .is_mcg = false, .halves = 16, .is_p64 = true, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1 bad_fp16_sums", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_fused", .is_mcg = false, .halves = 8, .is_p64 = false, .control = .bad_fp16_sums },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_8bpw bad_8bpw_shuffle", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_8bpw_fused", .is_mcg = false, .halves = 16, .is_p64 = true, .control = .bad_8bpw_shuffle },
         };
         const base = family.metal_exl3_nax.nax_source;
         for (entries) |item| {
@@ -326,7 +330,7 @@ pub const Suite = struct {
                 .rig = .{ .a = a, .device = device, .queue = queue },
                 .pipe = pipe,
                 .is_mcg = item.is_mcg,
-                .is_8bpw = item.is_8bpw,
+                .halves = item.halves,
                 .is_p64 = item.is_p64,
                 .control = item.control,
             };

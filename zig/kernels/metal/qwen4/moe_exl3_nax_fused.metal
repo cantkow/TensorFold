@@ -1,6 +1,42 @@
 // Fused raw-BF16 Hadamard input rotation + grouped EXL3 NAX gate/up prefill matmul (appended to moe_exl3_nax.metal).
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 
+#define Q4_NAX_GU_P_KERNEL(NAME, IS_MCG, HALVES, IS_P64, XS_N) \
+[[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
+    const device half* x_rot_g [[buffer(0)]], const device half* x_rot_u [[buffer(1)]], \
+    const device Qwen4Exl3NaxExpert* desc_g [[buffer(2)]], const device Qwen4Exl3NaxExpert* desc_u [[buffer(3)]], \
+    const device int* picks [[buffer(4)]], const device Qwen4Exl3Bucket* buckets [[buffer(5)]], \
+    const device uint* bucket_pairs [[buffer(6)]], const device uint* bucket_count [[buffer(7)]], \
+    device float* sums_g [[buffer(8)]], device float* sums_u [[buffer(9)]], constant Qwen4Exl3NaxArgs& a [[buffer(10)]], \
+    uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { \
+    (void)picks; threadgroup half Xs[XS_N]; \
+    if (tg.z == 0u) q4_nax_moe_prefill_impl<IS_MCG, HALVES, IS_P64>(x_rot_g, desc_g, buckets, bucket_pairs, bucket_count, sums_g, a.hidden, a.moe_inter, tg.x, tg.y, sg, lane, tid, Xs); \
+    else q4_nax_moe_prefill_impl<IS_MCG, HALVES, IS_P64>(x_rot_u, desc_u, buckets, bucket_pairs, bucket_count, sums_u, a.hidden, a.moe_inter, tg.x, tg.y, sg, lane, tid, Xs); \
+}
+
+#define Q4_NAX_DOWN_P_KERNEL(NAME, IS_MCG, HALVES, IS_P64, XS_N) \
+[[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
+    const device half* act_rot [[buffer(0)]], const device Qwen4Exl3NaxExpert* desc_d [[buffer(1)]], \
+    const device int* picks [[buffer(2)]], const device Qwen4Exl3Bucket* buckets [[buffer(3)]], \
+    const device uint* bucket_pairs [[buffer(4)]], const device uint* bucket_count [[buffer(5)]], \
+    device float* sums_d [[buffer(6)]], constant Qwen4Exl3NaxArgs& a [[buffer(7)]], \
+    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { \
+    (void)picks; threadgroup half Xs[XS_N]; \
+    q4_nax_moe_prefill_impl<IS_MCG, HALVES, IS_P64>(act_rot, desc_d, buckets, bucket_pairs, bucket_count, sums_d, a.moe_inter, a.hidden, tg.x, tg.y, sg, lane, tid, Xs); \
+}
+
+#define Q4_NAX_PREFILL_SET(TAG, IS_MCG, H) \
+    Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_##TAG, IS_MCG, H, false, 32u * 20u) \
+    Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_##TAG, IS_MCG, H, false, 32u * 20u) \
+    Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_##TAG, IS_MCG, H, true, 2u * 64u * 36u) \
+    Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_##TAG, IS_MCG, H, true, 2u * 64u * 36u)
+
+Q4_NAX_PREFILL_SET(mcg, true, 8u)
+Q4_NAX_PREFILL_SET(mul1, false, 8u)
+Q4_NAX_PREFILL_SET(mul1_8bpw, false, 16u)
+Q4_NAX_PREFILL_SET(mul1_5bpw, false, 10u)
+Q4_NAX_PREFILL_SET(mul1_6bpw, false, 12u)
+
 inline float q4_nax_su_scale(const device ushort* p, uint i, uint signs) {
     if (signs) return ((p[i >> 4] >> (i & 15u)) & 1u) ? -1.0f : 1.0f;
     return float(as_type<half>(p[i]));
@@ -22,7 +58,7 @@ inline void q4_nax_hadamard128(thread float (&v)[4], ushort lane) {
 }
 
 // Eliminates the separate rot_gu_in DRAM round-trip for rows >= 32 by rotating each 128-wide K-slice in TG SRAM.
-template <bool IS_MCG, bool IS_8BPW, bool IS_P64>
+template <bool IS_MCG, uint HALVES, bool IS_P64>
 static inline void q4_nax_moe_prefill_gu_fused_impl(
     const device ushort* x_raw, const device Qwen4Exl3NaxExpert* desc, const device Qwen4Exl3Bucket* buckets,
     const device uint* bucket_pairs, const device uint* bucket_count, device float* sums,
@@ -38,7 +74,7 @@ static inline void q4_nax_moe_prefill_gu_fused_impl(
     if (tid < count) row_ids[tid] = bucket_pairs[b_off + tid] / top_k;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    constexpr uint TILE_B = IS_8BPW ? 512u : 256u;
+    constexpr uint TILE_B = 32u * HALVES;
     constexpr uint XLD = 132u;
     const device Qwen4Exl3NaxExpert* d = desc + b.expert;
     const short2 home = q4_nax_frag_home(lane);
@@ -96,8 +132,7 @@ static inline void q4_nax_moe_prefill_gu_fused_impl(
         if (active_sg) {
             #pragma unroll
             for (uint sub = 0u; sub < 8u; ++sub) {
-                if constexpr (IS_8BPW) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, wm8_src, right);
-                else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
+                q4_nax_decode_tile<HALVES, IS_MCG>(r0, hx, hy, s0, s1, s2, sl, w0_8, hi_8, wm8_src, right);
                 r0 += TILE_B;
                 run_m(0u, sub * 16u, acc0);
                 if (has_m1) run_m(16u, sub * 16u, acc1);
@@ -123,7 +158,7 @@ static inline void q4_nax_moe_prefill_gu_fused_impl(
     }
 }
 
-#define Q4_NAX_GU_PFUSED_KERNEL(NAME, IS_MCG, IS_8BPW, IS_P64, MAX_M) \
+#define Q4_NAX_GU_PFUSED_KERNEL(NAME, IS_MCG, HALVES, IS_P64, MAX_M) \
 [[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
     const device ushort* x_raw [[buffer(0)]], \
     const device Qwen4Exl3NaxExpert* desc_g [[buffer(1)]], const device Qwen4Exl3NaxExpert* desc_u [[buffer(2)]], \
@@ -133,16 +168,19 @@ static inline void q4_nax_moe_prefill_gu_fused_impl(
     uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) { \
     threadgroup half Xs[(MAX_M) * 132u]; \
     threadgroup uint row_ids[MAX_M]; \
-    if (tg.z == 0u) q4_nax_moe_prefill_gu_fused_impl<IS_MCG, IS_8BPW, IS_P64>(x_raw, desc_g, buckets, bucket_pairs, bucket_count, sums_g, a.hidden, a.moe_inter, a.top_k, tg.x, tg.y, sg, lane, tid, Xs, row_ids); \
-    else q4_nax_moe_prefill_gu_fused_impl<IS_MCG, IS_8BPW, IS_P64>(x_raw, desc_u, buckets, bucket_pairs, bucket_count, sums_u, a.hidden, a.moe_inter, a.top_k, tg.x, tg.y, sg, lane, tid, Xs, row_ids); \
+    if (tg.z == 0u) q4_nax_moe_prefill_gu_fused_impl<IS_MCG, HALVES, IS_P64>(x_raw, desc_g, buckets, bucket_pairs, bucket_count, sums_g, a.hidden, a.moe_inter, a.top_k, tg.x, tg.y, sg, lane, tid, Xs, row_ids); \
+    else q4_nax_moe_prefill_gu_fused_impl<IS_MCG, HALVES, IS_P64>(x_raw, desc_u, buckets, bucket_pairs, bucket_count, sums_u, a.hidden, a.moe_inter, a.top_k, tg.x, tg.y, sg, lane, tid, Xs, row_ids); \
 }
 
-Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mcg_fused, true, false, false, 32u)
-Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_fused, false, false, false, 32u)
-Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_8bpw_fused, false, true, false, 32u)
-Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mcg_fused, true, false, true, 64u)
-Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_fused, false, false, true, 64u)
-Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_8bpw_fused, false, true, true, 64u)
+#define Q4_NAX_PFUSED_SET(TAG, IS_MCG, H) \
+    Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_##TAG##_fused, IS_MCG, H, false, 32u) \
+    Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_##TAG##_fused, IS_MCG, H, true, 64u)
+
+Q4_NAX_PFUSED_SET(mcg, true, 8u)
+Q4_NAX_PFUSED_SET(mul1, false, 8u)
+Q4_NAX_PFUSED_SET(mul1_8bpw, false, 16u)
+Q4_NAX_PFUSED_SET(mul1_5bpw, false, 10u)
+Q4_NAX_PFUSED_SET(mul1_6bpw, false, 12u)
 
 // Device-coherent last-arriving-TG barrier with automatic counter reset to 0.
 inline bool q4_nax_last_tg(device atomic_uint* c, uint expect, uint tid, threadgroup uint* flag) {
