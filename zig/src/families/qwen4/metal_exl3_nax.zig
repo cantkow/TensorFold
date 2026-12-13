@@ -158,9 +158,9 @@ pub fn Experts(comptime M: type) type {
         const NaxPipes = struct {
             bucket: M.Pipeline,
             route_bucket: M.Pipeline,
-            gu: [3][5]M.Pipeline,
-            down: [3][5]M.Pipeline,
-            gu_fused: ?[3][2]M.Pipeline = null,
+            gu: [5][5]M.Pipeline,
+            down: [5][5]M.Pipeline,
+            gu_fused: ?[5][2]M.Pipeline = null,
             fn load(device: M.Device, metal4: bool) ?NaxPipes {
                 return loadInner(device, metal4) catch null;
             }
@@ -168,7 +168,7 @@ pub fn Experts(comptime M: type) type {
                 if (!metal4 or !device.tensorUnits()) return error.NaxUnsupported;
                 const lib = try M.Library.fromSourceNoLog(device, nax_source, M.CompileOptions.mlx());
                 defer lib.deinit();
-                const cbs = [_][]const u8{ "mcg", "mul1", "mul1_8bpw" };
+                const cbs = [_][]const u8{ "mcg", "mul1", "mul1_8bpw", "mul1_5bpw", "mul1_6bpw" };
                 const shs = [_][]const u8{ "m1", "m8", "m16", "p32", "p64" };
                 var out: NaxPipes = undefined;
                 out.gu_fused = null;
@@ -177,7 +177,7 @@ pub fn Experts(comptime M: type) type {
                 out.route_bucket = try M.Pipeline.initOptional(device, lib, "qwen4_moe_exl3_route_bucket", false);
                 var loaded: usize = 0;
                 errdefer {
-                    for (0..loaded) |i| if (i < 15) out.gu[i / 5][i % 5].deinit() else out.down[(i - 15) / 5][(i - 15) % 5].deinit();
+                    for (0..loaded) |i| if (i < 25) out.gu[i / 5][i % 5].deinit() else out.down[(i - 25) / 5][(i - 25) % 5].deinit();
                     out.route_bucket.deinit();
                 }
                 inline for (cbs, 0..) |cb, c| inline for (shs, 0..) |sh, m| {
@@ -193,7 +193,7 @@ pub fn Experts(comptime M: type) type {
                     if (dp.maxThreads() < 128) return error.NaxThreads;
                 };
                 if (out.bucket.maxThreads() < 256 or out.route_bucket.maxThreads() < 256) return error.NaxThreads;
-                var gf: [3][2]M.Pipeline = undefined;
+                var gf: [5][2]M.Pipeline = undefined;
                 var lgf: usize = 0;
                 const fused_ok = blk: {
                     inline for (cbs, 0..) |cb, c| inline for ([_][]const u8{ "p32", "p64" }, 0..) |sh, m| {
@@ -211,8 +211,8 @@ pub fn Experts(comptime M: type) type {
                 return out;
             }
             fn deinit(n: *NaxPipes) void {
-                if (n.gu_fused) |*f| for (0..3) |c| for (0..2) |m| f[c][m].deinit();
-                for (0..3) |c| for (0..5) |m| {
+                if (n.gu_fused) |*f| for (0..5) |c| for (0..2) |m| f[c][m].deinit();
+                for (0..5) |c| for (0..5) |m| {
                     n.down[c][m].deinit();
                     n.gu[c][m].deinit();
                 };
@@ -341,12 +341,12 @@ pub fn Experts(comptime M: type) type {
                         const voff = off;
                         @memcpy(host_slab[voff..][0..tv.bytes.len], tv.bytes);
                         off = align16(voff + tv.bytes.len);
-                        const cb_slot: u8 = if (pair_repack and info.halves == 8 and (info.codebook == 1 or info.codebook == 2))
-                            @intCast(info.codebook)
-                        else if (pair_repack and info.halves == 16 and info.codebook == 2)
-                            3
-                        else
-                            0;
+                        const cb_slot: u8 = if (!pair_repack) 0 else if (info.halves == 8 and (info.codebook == 1 or info.codebook == 2)) @intCast(info.codebook) else if (info.codebook == 2) switch (info.halves) {
+                            16 => 3,
+                            10 => 4,
+                            12 => 5,
+                            else => 0,
+                        } else 0;
                         if (cb_slot == 0 or (nax_cb != 0 and nax_cb != cb_slot)) nax_ok = false else nax_cb = cb_slot;
                         spec[3].* = .{ .trellis = toff, .su = uoff, .sv = voff, .tile_k_stride = if (pair_repack) @as(u64, tile_b * 2) else info.tile_k_stride, .tile_n_stride = if (pair_repack) @as(u64, k_tiles * tile_b * 2) else info.tile_n_stride, .halves = info.halves, .codebook = info.codebook, .su_signs = info.su_signs, .sv_signs = info.sv_signs, .reserved = @intFromBool(pair_repack) };
                     }
