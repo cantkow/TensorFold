@@ -35,8 +35,8 @@ pub fn refusalFor(o: anytype, backend: @import("native_admission.zig").Backend) 
     if (o.prompt_cache_gib) |g| if (!std.math.isFinite(g) or g < 0 or g >= 0x1p34) return "Qwen4: --prompt-cache-gib must be a finite nonnegative budget";
     return null;
 }
-/// The MTP head's draft cap per round when --mtp-drafts is not given.
-pub const default_mtp_depth: u32 = 4;
+/// The MTP head's draft cap per round when --mtp-drafts is not given (7 drafts -> <=8 verify rows for fused m8 NAX).
+pub const default_mtp_depth: u32 = 7;
 /// Returns whether target facts bind measured shared-round costs.
 pub fn hasSharedPrices(target: anytype) bool {
     return target.shared_costs.len > 0 or (!target.window_costs_lone and target.window_costs.len > 0);
@@ -311,7 +311,8 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             };
             // Lone prices must never qualify shared heads.
             if (has_draft and o.drafts) if (h.bound) |*b| {
-                h.dflash = try Dflash.open(a, platform, e, &h.adapter, &b.graph, b.config.block - 1, 2);
+                const df_step_ms: f64 = if ((comptime E.Gpu.kind == .metal) and c.quant.mode == .exl3) 0.3 else 2;
+                h.dflash = try Dflash.open(a, platform, e, &h.adapter, &b.graph, b.config.block - 1, df_step_ms);
                 configureDflash(&h.dflash.?.drafter, facts, shared_two);
                 if (comptime @hasField(D, "coupled_verify")) h.dflash.?.drafter.coupled_verify = h.d.coupled_verify;
                 if (prices) |*table| table.install(&facts, &h.dflash.?.drafter);
@@ -323,6 +324,13 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 }
                 if (comptime E.Gpu.kind == .metal) {
                     if (e.c.experts > 0) facts.shared_drafts = @min(facts.drafts, 2);
+                    if (c.quant.mode == .exl3 and facts.window_costs.len == 0) {
+                        const exl3_lone = [_]L.config.Cost{
+                            .{ .width = 1, .ms = 13.8 }, .{ .width = 2, .ms = 15.8 }, .{ .width = 3, .ms = 17.5 }, .{ .width = 4, .ms = 19.2 },
+                            .{ .width = 5, .ms = 21.0 }, .{ .width = 6, .ms = 22.8 }, .{ .width = 7, .ms = 24.5 }, .{ .width = 8, .ms = 26.2 },
+                        };
+                        facts.window_costs = &exl3_lone;
+                    }
                 }
                 backend = h.wrap.backend();
             };
@@ -348,6 +356,14 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                     h.wrap.defer_prompt_rows = @import("native_admission.zig").prefillWindow(e.o);
                 h.wrap_ready = true;
                 facts = h.wrap.facts(facts);
+                if (comptime E.Gpu.kind == .metal) if (c.quant.mode == .exl3 and facts.window_costs.len == 0) {
+                    const exl3_lone = [_]L.config.Cost{
+                        .{ .width = 1, .ms = 13.8 }, .{ .width = 2, .ms = 15.8 }, .{ .width = 3, .ms = 17.5 }, .{ .width = 4, .ms = 19.2 },
+                        .{ .width = 5, .ms = 21.0 }, .{ .width = 6, .ms = 22.8 }, .{ .width = 7, .ms = 24.5 }, .{ .width = 8, .ms = 26.2 },
+                    };
+                    facts.window_costs = &exl3_lone;
+                    facts.window_costs_lone = true;
+                };
                 backend = h.wrap.backend();
             }
             h.config = try L.Config.init(a, facts, @intCast(e.o.window), @intCast(e.o.window - 1));

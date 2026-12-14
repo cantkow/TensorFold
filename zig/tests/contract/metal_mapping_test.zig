@@ -221,11 +221,11 @@ test "Metal launch map: Qwen4 Metal 4 NAX launches are M5-only and non-NAX launc
             base_count += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 81), nax_count);
+    try std.testing.expectEqual(@as(usize, 87), nax_count);
     try std.testing.expectEqual(@as(usize, 41), q8_count);
-    try std.testing.expectEqual(@as(usize, 56), base_count);
+    try std.testing.expectEqual(@as(usize, 57), base_count);
     try std.testing.expectEqual(@as(usize, 1), df_nax_count);
-    try std.testing.expectEqual(@as(usize, 11), df_base_count);
+    try std.testing.expectEqual(@as(usize, 13), df_base_count);
 }
 
 test "Metal launch map: the opt-in EXL3 fast decode launches are mapped on M3 and M5" {

@@ -13,7 +13,8 @@ pub const LruStats = lru_mod.LruStats;
 pub const DeferredStats = lru_mod.DeferredStats;
 pub const source: []const u8 = @embedFile("../../../kernels/metal/qwen4/moe_exl3.metal");
 pub const nax_source: []const u8 = @embedFile("../../../kernels/metal/qwen4/moe_exl3_nax.metal") ++
-    @embedFile("../../../kernels/metal/qwen4/moe_exl3_nax_fused.metal");
+    @embedFile("../../../kernels/metal/qwen4/moe_exl3_nax_fused.metal") ++
+    @embedFile("../../../kernels/metal/qwen4/moe_exl3_nax_m8.metal");
 
 const Args = extern struct { rows: u32, hidden: u32, num_experts: u32, top_k: u32, moe_inter: u32, has_shared: u32 };
 const NaxArgs = extern struct { rows: u32, hidden: u32, num_experts: u32, top_k: u32, moe_inter: u32, use_buckets: u32 };
@@ -554,10 +555,30 @@ pub fn Experts(comptime M: type) type {
             s.useWeightResources(enc, layer);
             r1_mod.encodeDownComb(M, s.nax.?.r1_fused.?.down_comb[@as(usize, l.nax_cb - 1)], enc, g.c, l, s.scratch, scratchOffsets(g.c.top_k, g.c.hidden, g.c.intermediate), s.r1_cnt, shared_gate, shared, picks, weights, y, with_shared);
         }
+        pub fn canFusedM8(s: *const Self, g: anytype, layer: usize, rows: usize) bool {
+            const m8 = if (s.nax) |nax| nax.m8_fused orelse return false else return false;
+            const cb = s.layers.items[layer].nax_cb;
+            return rows >= 2 and rows <= 8 and cb != 0 and cb <= m8.gu_swiglu.len and g.c.top_k > 0 and g.c.top_k <= 16 and g.c.experts >= g.c.top_k and g.c.hidden >= 128 and g.c.hidden % 128 == 0 and g.c.intermediate >= 128 and g.c.intermediate % 128 == 0;
+        }
+        pub fn encodeGuSwigluM8(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, with_barrier: bool) void {
+            const l = s.layers.items[layer];
+            s.useWeightResources(enc, layer);
+            r1_mod.encodeGuSwigluM8(M, s.nax.?.m8_fused.?.gu_swiglu[@as(usize, l.nax_cb - 1)], enc, g.c, l, rows, s.scratch, scratchOffsets(rows * g.c.top_k, g.c.hidden, g.c.intermediate), s.r1_cnt, with_barrier);
+        }
+        pub fn encodeDownCombM8(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, rows: usize, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype, with_shared: bool) void {
+            const l = s.layers.items[layer];
+            s.useWeightResources(enc, layer);
+            r1_mod.encodeDownCombM8(M, s.nax.?.m8_fused.?.down_comb[@as(usize, l.nax_cb - 1)], enc, g.c, l, rows, s.scratch, scratchOffsets(rows * g.c.top_k, g.c.hidden, g.c.intermediate), s.r1_cnt, shared_gate, shared, picks, weights, y, with_shared);
+        }
         pub fn encodeMatmulsAndCombine(s: *const Self, enc: M.ComputeEncoder, g: anytype, layer: usize, x: anytype, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype) void {
             if (s.canFusedR1(g, layer, x.rows)) {
                 s.encodeGuSwigluR1(enc, g, layer, picks, true);
                 s.encodeDownCombR1(enc, g, layer, shared_gate, shared, picks, weights, y, true);
+                return;
+            }
+            if (s.canFusedM8(g, layer, x.rows)) {
+                s.encodeGuSwigluM8(enc, g, layer, x.rows, true);
+                s.encodeDownCombM8(enc, g, layer, x.rows, shared_gate, shared, picks, weights, y, true);
                 return;
             }
             s.encodeGu(enc, g, layer, x, picks, true);
