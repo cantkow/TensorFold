@@ -41,6 +41,7 @@ pub fn Gpu(comptime C: type) type {
         hc: ?Hc = null,
         hcn_k256: ?C.Function = null,
         hcn_downact: ?C.Function = null,
+        hcn_down_inject: ?C.Function = null,
         gdn: ?Gdn = null,
         attention: ?Attention = null,
         lexical: ?Ple = null,
@@ -61,6 +62,7 @@ pub fn Gpu(comptime C: type) type {
             if (c.hidden == 2048 and c.streams == 4 and c.lowrank == 256) {
                 out.hcn_k256 = out.projection.?.module.function("tf_qwen4_hcn_upmix_k256") catch null;
                 out.hcn_downact = out.activation.?.module.function("tf_qwen4_hcn_downact_k256") catch null;
+                out.hcn_down_inject = out.activation.?.module.function("tf_qwen4_hcn_down_inject_k256") catch null;
             }
             out.pointwise = try Pointwise.Kernels.load(b.driver, images.hc_scalar, false);
             out.hc = try Hc.load(b.driver, images.hc, .{ .hidden = c.hidden, .streams = c.streams });
@@ -218,6 +220,22 @@ pub fn Gpu(comptime C: type) type {
             args.add(low.buffer.ptr + low.offset);
             args.add(@as(c_int, @intFromBool(w.params.format == .mlx8)));
             try C.launch.launch(g.hcn_downact.?, .{ .grid = .{ .x = 256, .y = @intCast(low.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+        }
+        pub fn canHcnDownInject(g: *const Self, w_down: Model.Matrix, w_inj: Model.Matrix, normed: Tensor, streams: usize) bool {
+            return g.hcn_down_inject != null and streams == 4 and normed.rows > 0 and normed.rows <= projection_rows and
+                normed.kind == .bf16 and normed.width == 8192 and w_down.params.n == 256 and w_down.params.k == 8192 and
+                w_inj.params.n == 4 and w_inj.params.k == 8192 and hcnWeight(w_down) and hcnWeight(w_inj);
+        }
+        pub fn hcnDownInject(g: *Self, w_down: Model.Matrix, w_inj: Model.Matrix, normed: Tensor, low: Tensor, inj: Tensor) !void {
+            var args: C.Args = .{};
+            args.add(normed.buffer.ptr + normed.offset);
+            for ([_]C.DeviceBuffer{ w_down.weight, w_down.scales, w_down.biases }) |buf| args.add(buf.ptr);
+            for ([_]C.DeviceBuffer{ w_inj.weight, w_inj.scales, w_inj.biases }) |buf| args.add(buf.ptr);
+            args.add(low.buffer.ptr + low.offset);
+            args.add(inj.buffer.ptr + inj.offset);
+            args.add(@as(c_int, @intFromBool(w_down.params.format == .mlx8)));
+            args.add(@as(c_int, @intFromBool(w_inj.params.format == .mlx8)));
+            try C.launch.launch(g.hcn_down_inject.?, .{ .grid = .{ .x = 260, .y = @intCast(low.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
         }
         pub fn canHcnUpMix(g: *const Self, w: Model.Matrix, low: Tensor, normed: Tensor, streams: usize) bool {
             return g.hcn_k256 != null and streams == 4 and low.rows > 0 and low.rows <= projection_rows and
