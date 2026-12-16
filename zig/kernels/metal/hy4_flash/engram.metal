@@ -73,14 +73,21 @@ kernel void tf_hy4_engram_apply(
     }
     const ulong kbase = (ulong(stream) * a.rows + row) * h, vbase = ulong(row) * h;
     const uint gain = stream * h;
+    const uint h4 = h >> 2u;
+    const device bfloat4 *kb4 = reinterpret_cast<const device bfloat4 *>(keys + kbase);
+    const device bfloat4 *kbi4 = reinterpret_cast<const device bfloat4 *>(key_bias + gain);
+    const device bfloat4 *st4 = reinterpret_cast<const device bfloat4 *>(state + base);
+    const device bfloat4 *vb4 = reinterpret_cast<const device bfloat4 *>(value + vbase);
+    const device bfloat4 *vbi4 = reinterpret_cast<const device bfloat4 *>(value_bias);
     float sq_key = 0.0f, sq_query = 0.0f, sq_value = 0.0f;
-    for (uint j = t; j < h; j += threads) {
-        const float k = bf(float(keys[kbase + j]) + float(key_bias[gain + j]));
-        const float q = float(state[base + j]);
-        const float v = bf(float(value[vbase + j]) + float(value_bias[j]));
-        sq_key = fma(k, k, sq_key);
-        sq_query = fma(q, q, sq_query);
-        sq_value = fma(v, v, sq_value);
+    for (uint j = t; j < h4; j += threads) {
+        const bfloat4 kv = kb4[j], kbi = kbi4[j], qv = st4[j], vv = vb4[j], vbi = vbi4[j];
+        const float4 k = float4(bf(float(kv.x) + float(kbi.x)), bf(float(kv.y) + float(kbi.y)), bf(float(kv.z) + float(kbi.z)), bf(float(kv.w) + float(kbi.w)));
+        const float4 q = float4(qv);
+        const float4 v = float4(bf(float(vv.x) + float(vbi.x)), bf(float(vv.y) + float(vbi.y)), bf(float(vv.z) + float(vbi.z)), bf(float(vv.w) + float(vbi.w)));
+        sq_key = fma(k.x, k.x, fma(k.y, k.y, fma(k.z, k.z, fma(k.w, k.w, sq_key))));
+        sq_query = fma(q.x, q.x, fma(q.y, q.y, fma(q.z, q.z, fma(q.w, q.w, sq_query))));
+        sq_value = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq_value))));
     }
     const float key_sum = simd_sum(sq_key), query_sum = simd_sum(sq_query), value_sum = simd_sum(sq_value);
     threadgroup float partial[3][4];
@@ -91,13 +98,15 @@ kernel void tf_hy4_engram_apply(
         const float sum = (partial[i][0] + partial[i][2]) + (partial[i][1] + partial[i][3]);
         norm[i] = precise::rsqrt(sum / float(h) + rms_epsilon);
     }
+    const device bfloat4 *kg4 = reinterpret_cast<const device bfloat4 *>(key_gain + gain);
+    const device bfloat4 *qg4 = reinterpret_cast<const device bfloat4 *>(query_gain + gain);
     float dot = 0.0f;
-    for (uint j = t; j < h; j += threads) {
-        const float k = bf(float(keys[kbase + j]) + float(key_bias[gain + j]));
-        const float q = float(state[base + j]);
-        const float key = bf((k * norm[0]) * float(key_gain[gain + j]));
-        const float query = bf((q * norm[1]) * float(query_gain[gain + j]));
-        dot += bf(key * query);
+    for (uint j = t; j < h4; j += threads) {
+        const bfloat4 kv = kb4[j], kbi = kbi4[j], qv = st4[j], kg = kg4[j], qg = qg4[j];
+        dot += bf(bf((bf(float(kv.x) + float(kbi.x)) * norm[0]) * float(kg.x)) * bf((float(qv.x) * norm[1]) * float(qg.x)));
+        dot += bf(bf((bf(float(kv.y) + float(kbi.y)) * norm[0]) * float(kg.y)) * bf((float(qv.y) * norm[1]) * float(qg.y)));
+        dot += bf(bf((bf(float(kv.z) + float(kbi.z)) * norm[0]) * float(kg.z)) * bf((float(qv.z) * norm[1]) * float(qg.z)));
+        dot += bf(bf((bf(float(kv.w) + float(kbi.w)) * norm[0]) * float(kg.w)) * bf((float(qv.w) * norm[1]) * float(qg.w)));
     }
     const float sum = simd_sum(dot);
     threadgroup float parts[4], gate;
@@ -109,11 +118,20 @@ kernel void tf_hy4_engram_apply(
         gate = bf(precise::divide(1.0f, 1.0f + precise::exp(-x)));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint j = t; j < h; j += threads) {
-        const float v = bf(float(value[vbase + j]) + float(value_bias[j]));
-        const float signal = bf(bf(v * norm[2]) * float(value_gain[j]));
-        const float delta = bf(bf(gate * signal) + bf(float(delta_gain[gain + j]) * signal));
-        out[base + j] = bfloat(float(state[base + j]) + delta);
+    const device bfloat4 *vg4 = reinterpret_cast<const device bfloat4 *>(value_gain);
+    const device bfloat4 *dg4 = reinterpret_cast<const device bfloat4 *>(delta_gain + gain);
+    device bfloat4 *out4 = reinterpret_cast<device bfloat4 *>(out + base);
+    for (uint j = t; j < h4; j += threads) {
+        const bfloat4 vv = vb4[j], vbi = vbi4[j], vg = vg4[j], dg = dg4[j], qv = st4[j];
+        const float s0 = bf(bf(bf(float(vv.x) + float(vbi.x)) * norm[2]) * float(vg.x));
+        const float s1 = bf(bf(bf(float(vv.y) + float(vbi.y)) * norm[2]) * float(vg.y));
+        const float s2 = bf(bf(bf(float(vv.z) + float(vbi.z)) * norm[2]) * float(vg.z));
+        const float s3 = bf(bf(bf(float(vv.w) + float(vbi.w)) * norm[2]) * float(vg.w));
+        const float d0 = bf(bf(gate * s0) + bf(float(dg.x) * s0));
+        const float d1 = bf(bf(gate * s1) + bf(float(dg.y) * s1));
+        const float d2 = bf(bf(gate * s2) + bf(float(dg.z) * s2));
+        const float d3 = bf(bf(gate * s3) + bf(float(dg.w) * s3));
+        out4[j] = bfloat4(bfloat(float(qv.x) + d0), bfloat(float(qv.y) + d1), bfloat(float(qv.z) + d2), bfloat(float(qv.w) + d3));
     }
 }
 

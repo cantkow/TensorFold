@@ -483,6 +483,7 @@ pub const Kernels = struct {
                     .portable => |w| try self.project(e, w, x, o.y, rows),
                     .bf16 => |w| {
                         if (self.exl3) |*xk| {
+                            if (rows <= 8 and w.k % 4 == 0 and (w.n <= 256 or rows <= 2) and xk.encodeBf16GemvNoBarrier(e, x, w.w, o.y, rows, w.n, w.k)) continue;
                             if ((w.n >= 1024 or rows >= 16) and xk.encodeBfGemmNoBarrier(e, x, w.w, o.y, rows, w.n, w.k)) continue;
                         }
                         try self.dense.linear(e, dref(x), .{ .buf = w.w }, dref(o.y), .{
@@ -675,6 +676,12 @@ pub const Kernels = struct {
         const ix_pass: ?index.Pass = if (cache.index) |p| (if (w.index != null) p else null) else null;
         var ix_done = false;
         var rotary_ready = false;
+        var kv_cached = false;
+        var gates_ov: ?mla_gpu.GatesOverlap = null;
+        // past 2,048 keys a sparse layer attends each row's recalled slots
+        const lists_pre = if (ix_pass) |p| p.scratch.selects() else false;
+        const lists_from_pre: ?u32 = if (lists_pre and cache.ranges != null and ix_pass.?.scratch.first < index.keys_a_row) index.keys_a_row - ix_pass.?.scratch.first else null;
+        const can_flash_decode = self.projections.nax != null and rows <= 16 and w.heads % 16 == 0 and s.flash_parts != null and lists_from_pre == null;
         switch (w.inputs) {
             .portable => |m| {
                 try self.project(e, m.q_a, s.normalized, q_a, rows);
@@ -713,8 +720,26 @@ pub const Kernels = struct {
                     .{ .lin = m.kv_a.exl3, .x = s.normalized, .y = kv },
                     .{ .lin = m.gates.exl3, .x = s.normalized, .y = gates },
                 };
-                if (xk.planNaxWave(3, &wave1_items, rows)) |plan1| {
-                    // Decode NAX Waves A1-A3: q_a + kv_a + gates overlapped with indexer projections/rotary, keys, and groups.
+                const defer_gates = can_flash_decode and w.heads <= 32 and xk.nax_map.get(exl3_metal.trellisKey(m.gates.exl3.m)) != null;
+                if (xk.planNaxWaveSplits(3, if (defer_gates) wave1_items[0..2] else &wave1_items, rows, defer_gates)) |plan1| {
+                    if (defer_gates) {
+                        const gm = m.gates.exl3.m;
+                        const g_rot_b = ((@as(usize, rows) * gm.k * 2) + 255) & ~@as(usize, 255);
+                        const g_sum_b = ((@as(usize, rows) * gm.n * 4) + 255) & ~@as(usize, 255);
+                        const g_tot = g_rot_b + g_sum_b;
+                        if (g_tot + 8 * 1024 * 1024 <= xk.scratch.length()) {
+                            const g_base = xk.scratch.length() - g_tot;
+                            gates_ov = .{
+                                .xk = xk,
+                                .lin = m.gates.exl3,
+                                .entry = xk.nax_map.get(exl3_metal.trellisKey(gm)).?,
+                                .rot_v = .{ .buffer = xk.scratch, .offset = g_base },
+                                .sum_v = .{ .buffer = xk.scratch, .offset = g_base + g_rot_b },
+                                .y = gates,
+                            };
+                        }
+                    }
+                    // Decode NAX Waves A1-A5: q_a + kv_a (+ gates rot_in deferred to flashDecode on sparse) overlapped with indexer.
                     if (ix_pass) |p| {
                         try index.encodePreWave1(p, self, self.projections, e, &w.index.?, s.normalized, cache.positions, s.rotary, w.rope);
                     } else {
@@ -722,15 +747,24 @@ pub const Kernels = struct {
                     }
                     rotary_ready = true;
                     try xk.encodeWaveRotInNoBarrier(e, 3, &plan1, rows);
+                    if (gates_ov) |g| {
+                        const gr: x3.Rows = .{ .count = rows, .x_stride = g.lin.m.k, .y_stride = g.lin.m.n, .output = .bf16 };
+                        try @import("../../core/exl3_fast.zig").encode.encodeDenseRotateInNoBarrier(
+                            &xk.fast,
+                            e,
+                            g.lin.m,
+                            .{ .buffer = s.normalized.buffer, .offset = s.normalized.offset },
+                            g.rot_v,
+                            gr,
+                        );
+                    } else if (defer_gates) {
+                        try xk.encodeLinear(e, m.gates.exl3, s.normalized, gates, rows);
+                    }
                     e.barrier();
                     if (ix_pass) |p| index.encodeKeysNoBarrier(p, e, &w.index.?, cache.write_slots, w.epsilon);
                     xk.encodeWaveMatmulNoBarrier(e, 3, &plan1, rows);
                     e.barrier();
-                    if (ix_pass) |p| index.encodeGroupsNoBarrier(p, e, &w.index.?, w.epsilon);
-                    try xk.encodeWaveRotOutNoBarrier(e, 3, &plan1, rows);
-                    e.barrier();
-
-                    // Decode NAX Waves A4-A6: fused q_norm + q_b (+ ix.query when selecting) overlapped with group RoPE.
+                    // Plan Wave A4 (q_b + optional ix.query) ahead so Wave A3 fuses q_a rot_out + q_norm + q_b rot_in directly!
                     var q_buf: [2]exl3_metal.WaveItem = undefined;
                     q_buf[0] = .{ .lin = m.q_b.exl3, .x = s.query_norm, .y = s.query };
                     var q_len: usize = 1;
@@ -738,53 +772,75 @@ pub const Kernels = struct {
                         q_buf[1] = .{ .lin = w.index.?.query.exl3, .x = s.query_norm, .y = ix_pass.?.scratch.query };
                         q_len = 2;
                     }
-                    if (w.query_rank <= 2048 and w.query_rank % 128 == 0) {
-                        if (xk.planNaxWave(2, q_buf[0..q_len], rows)) |qplan| {
-                            if (ix_pass) |p| try index.encodeGroupRotateNoBarrier(p, self.projections, e);
-                            const sec_m: ?x3.Matrix = if (qplan.len == 2) qplan.items[1].lin.m else null;
-                            const sec_rot: x3.View = .{ .buffer = xk.scratch, .offset = if (qplan.len == 2) qplan.rot_off[1] else qplan.rot_off[0] };
-                            const need_norm = ix_selects and qplan.len == 1;
-                            xk.encodeNormRotInNoBarrier(
+                    const fused_qplan: ?exl3_metal.WavePlan(2) = if (w.query_rank <= 4096 and w.query_rank % 128 == 0 and m.q_a.exl3.m.n == m.q_a.exl3.n_logical and m.q_a.exl3.m.n == w.query_rank)
+                        if (xk.planNaxWaveOffset(2, q_buf[0..q_len], rows, false, plan1.used_bytes)) |qp|
+                            (if (gates_ov == null or qp.used_bytes <= gates_ov.?.rot_v.offset) qp else null)
+                        else
+                            null
+                    else
+                        null;
+
+                    // Wave A3: fused q_a rot_out+q_norm+q_b rot_in + fused kv_a rot_out+cacheKeys (+ gates rot_out on sliding) + ix groups!
+                    if (ix_pass) |p| index.encodeGroupsNoBarrier(p, e, &w.index.?, w.epsilon);
+                    if (fused_qplan) |qplan| {
+                        const sec_m: ?x3.Matrix = if (qplan.len == 2) qplan.items[1].lin.m else null;
+                        const sec_rot: x3.View = .{ .buffer = xk.scratch, .offset = if (qplan.len == 2) qplan.rot_off[1] else qplan.rot_off[0] };
+                        const need_norm = ix_selects and qplan.len == 1;
+                        xk.encodeQaNormRotInNoBarrier(
+                            e,
+                            plan1.items[0].lin,
+                            .{ .buffer = xk.scratch, .offset = plan1.sum_off[0] },
+                            plan1.splits[0],
+                            w.q_norm,
+                            w.epsilon,
+                            s.query_norm,
+                            qplan.items[0].lin.m,
+                            .{ .buffer = xk.scratch, .offset = qplan.rot_off[0] },
+                            sec_m,
+                            sec_rot,
+                            rows,
+                            need_norm,
+                        );
+                        if (m.kv_a.exl3.n_logical == 576 and m.kv_a.exl3.m.n <= 1024 and m.kv_a.exl3.m.n % 128 == 0) {
+                            xk.encodeKvaCacheKeysNoBarrier(
                                 e,
-                                q_a,
-                                w.q_norm,
+                                plan1.items[1].lin,
+                                .{ .buffer = xk.scratch, .offset = plan1.sum_off[1] },
+                                plan1.splits[1],
+                                w.kv_norm,
+                                s.rotary,
+                                cache.write_slots,
+                                cache.cache,
+                                cache.capacity,
                                 w.epsilon,
-                                s.query_norm,
-                                qplan.items[0].lin.m,
-                                .{ .buffer = xk.scratch, .offset = qplan.rot_off[0] },
-                                sec_m,
-                                sec_rot,
                                 rows,
-                                need_norm,
                             );
-                            e.barrier();
-                            xk.encodeWaveMatmulNoBarrier(e, 2, &qplan, rows);
-                            e.barrier();
-                            try xk.encodeWaveRotOutNoBarrier(e, 2, &qplan, rows);
-                            e.barrier();
-                            if (need_norm) {
-                                try self.linear(e, w.index.?.query, s.query_norm, ix_pass.?.scratch.query, rows);
-                                e.barrier();
-                            }
-                            if (ix_pass) |p| {
-                                if (ix_selects) try index.encodeSelectTail(p, self.projections, e, s.rotary);
-                                ix_done = true;
-                            }
+                            kv_cached = true;
                         } else {
-                            if (ix_pass) |p| try index.encodeGroupRotateNoBarrier(p, self.projections, e);
-                            try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
+                            try xk.encodeLinearRotOutSplitsNoBarrier(e, plan1.items[1].lin, .{ .buffer = xk.scratch, .offset = plan1.sum_off[1] }, plan1.items[1].y, rows, plan1.splits[1]);
+                        }
+                        if (plan1.len > 2) {
+                            try xk.encodeLinearRotOutSplitsNoBarrier(e, plan1.items[2].lin, .{ .buffer = xk.scratch, .offset = plan1.sum_off[2] }, plan1.items[2].y, rows, plan1.splits[2]);
+                        }
+                        e.barrier();
+
+                        // Wave A4: q_b (+ ix.query) NAX matmul overlapped with group RoPE (old Wave A4 deleted!)
+                        if (ix_pass) |p| try index.encodeGroupRotateNoBarrier(p, self.projections, e);
+                        xk.encodeWaveMatmulNoBarrier(e, 2, &qplan, rows);
+                        e.barrier();
+                        try xk.encodeWaveRotOutNoBarrier(e, 2, &qplan, rows);
+                        e.barrier();
+                        if (need_norm) {
+                            try self.linear(e, w.index.?.query, s.query_norm, ix_pass.?.scratch.query, rows);
                             e.barrier();
-                            try xk.encodeWave(e, q_buf[0..q_len], rows);
-                            if (ix_selects and q_len == 1) {
-                                try self.linear(e, w.index.?.query, s.query_norm, ix_pass.?.scratch.query, rows);
-                                e.barrier();
-                            }
-                            if (ix_pass) |p| {
-                                if (ix_selects) try index.encodeSelectTail(p, self.projections, e, s.rotary);
-                                ix_done = true;
-                            }
+                        }
+                        if (ix_pass) |p| {
+                            if (ix_selects) try index.encodeSelectTail(p, self.projections, e, s.rotary);
+                            ix_done = true;
                         }
                     } else {
+                        try xk.encodeWaveRotOutNoBarrier(e, 3, &plan1, rows);
+                        e.barrier();
                         if (ix_pass) |p| try index.encodeGroupRotateNoBarrier(p, self.projections, e);
                         try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
                         e.barrier();
@@ -852,7 +908,8 @@ pub const Kernels = struct {
             .values = s.values,
             .skip_rotary_table = rotary_ready or ix_done,
             .kv_b_q8 = w.kv_b_q8,
-            .kv = .{ .projection = kv, .gain = .{ .buffer = w.kv_norm }, .write_slots = cache.write_slots, .capacity = cache.capacity, .epsilon = w.epsilon },
+            .overlap_gates = gates_ov,
+            .kv = if (kv_cached) null else .{ .projection = kv, .gain = .{ .buffer = w.kv_norm }, .write_slots = cache.write_slots, .capacity = cache.capacity, .epsilon = w.epsilon },
             .attention = .{
                 .query = s.absorbed,
                 .cache = cache.cache,

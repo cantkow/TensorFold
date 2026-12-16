@@ -270,6 +270,7 @@ pub const Draft = struct {
     correct_hidden: mtl.Buffer,
     correct_embed: mtl.Buffer,
     correction: Feed,
+    head_q3: ?exl3_metal.DraftHeadQ3 = null,
     fuse: mtl.Pipeline,
     residual: mtl.Pipeline,
 
@@ -349,6 +350,7 @@ pub const Draft = struct {
     }
 
     pub fn deinit(self: *Draft) void {
+        if (self.head_q3) |*h| h.deinit();
         self.fuse.deinit();
         self.residual.deinit();
         self.own.a.free(self.blocks);
@@ -435,32 +437,98 @@ pub const Draft = struct {
         const rows = v.shape.rows;
         const h = self.hidden;
         const pre_rot = w.q_low.x3 != null;
+        var kv_cached = false;
+        var gates_ov: ?mla.GatesOverlap = null;
+        const can_flash_decode = target.common.projections.nax != null and rows <= 16 and w.heads % 16 == 0 and v.flash_parts != null;
         if (pre_rot) target.common.projections.rotaryTable(e, cache.positions, v.rotary, rows, w.rope);
         try self.norm(ops, e, x, w.norm, v.normalized, rows, h, h, h);
         e.barrier();
         if (w.q_low.x3 != null and w.kv.x3 != null and w.gate.x3 != null and w.q_high.x3 != null and target.common.exl3 != null) {
             const xk = &target.common.exl3.?;
-            try xk.encodeWave(e, &.{
-                .{ .lin = w.q_low.x3.?.exl3, .x = v.normalized, .y = v.query_a },
-                .{ .lin = w.kv.x3.?.exl3, .x = v.normalized, .y = v.kv },
-                .{ .lin = w.gate.x3.?.exl3, .x = v.normalized, .y = v.value_logits },
-            }, rows);
-            const qh_items = [_]exl3_metal.WaveItem{.{ .lin = w.q_high.x3.?.exl3, .x = v.query_norm, .y = v.query }};
-            if (w.q_low.n <= 2048 and w.q_low.n % 128 == 0) {
-                if (xk.planNaxWave(1, &qh_items, rows)) |qplan| {
-                    const rot_v: x3.View = .{ .buffer = xk.scratch, .offset = qplan.rot_off[0] };
-                    xk.encodeNormRotInNoBarrier(e, v.query_a, w.q_norm, self.epsilon, v.query_norm, qplan.items[0].lin.m, rot_v, null, rot_v, rows, false);
-                    e.barrier();
-                    xk.encodeWaveMatmulNoBarrier(e, 1, &qplan, rows);
-                    e.barrier();
-                    try xk.encodeWaveRotOutNoBarrier(e, 1, &qplan, rows);
-                    e.barrier();
+            const ql = w.q_low.x3.?.exl3;
+            const kvl = w.kv.x3.?.exl3;
+            const gl = w.gate.x3.?.exl3;
+            const qhl = w.q_high.x3.?.exl3;
+            const w1 = [_]exl3_metal.WaveItem{
+                .{ .lin = ql, .x = v.normalized, .y = v.query_a },
+                .{ .lin = kvl, .x = v.normalized, .y = v.kv },
+                .{ .lin = gl, .x = v.normalized, .y = v.value_logits },
+            };
+            const qh_items = [_]exl3_metal.WaveItem{.{ .lin = qhl, .x = v.query_norm, .y = v.query }};
+            const defer_gates = can_flash_decode and w.heads <= 32 and xk.nax_map.get(exl3_metal.trellisKey(gl.m)) != null;
+            if (xk.planNaxWaveSplits(3, if (defer_gates) w1[0..2] else &w1, rows, defer_gates)) |plan1| {
+                if (defer_gates) {
+                    const gm = gl.m;
+                    const g_rot_b = ((@as(usize, rows) * gm.k * 2) + 255) & ~@as(usize, 255);
+                    const g_sum_b = ((@as(usize, rows) * gm.n * 4) + 255) & ~@as(usize, 255);
+                    const g_tot = g_rot_b + g_sum_b;
+                    if (g_tot + 8 * 1024 * 1024 <= xk.scratch.length()) {
+                        const g_base = xk.scratch.length() - g_tot;
+                        gates_ov = .{
+                            .xk = xk,
+                            .lin = gl,
+                            .entry = xk.nax_map.get(exl3_metal.trellisKey(gm)).?,
+                            .rot_v = .{ .buffer = xk.scratch, .offset = g_base },
+                            .sum_v = .{ .buffer = xk.scratch, .offset = g_base + g_rot_b },
+                            .y = v.value_logits,
+                        };
+                    }
+                }
+                if (w.q_low.n <= 4096 and w.q_low.n % 128 == 0 and ql.m.n == ql.n_logical) {
+                    const fused_qplan: ?exl3_metal.WavePlan(1) = if (xk.planNaxWaveOffset(1, &qh_items, rows, false, plan1.used_bytes)) |qp|
+                        (if (gates_ov == null or qp.used_bytes <= gates_ov.?.rot_v.offset) qp else null)
+                    else
+                        null;
+                    if (fused_qplan) |qplan| {
+                        try xk.encodeWaveRotInNoBarrier(e, 3, &plan1, rows);
+                        if (gates_ov) |g| {
+                            const gr: x3.Rows = .{ .count = rows, .x_stride = g.lin.m.k, .y_stride = g.lin.m.n, .output = .bf16 };
+                            try @import("../../core/exl3_fast.zig").encode.encodeDenseRotateInNoBarrier(
+                                &xk.fast,
+                                e,
+                                g.lin.m,
+                                .{ .buffer = v.normalized.buffer, .offset = v.normalized.offset },
+                                g.rot_v,
+                                gr,
+                            );
+                        } else if (defer_gates) {
+                            try xk.encodeLinear(e, gl, v.normalized, v.value_logits, rows);
+                        }
+                        e.barrier();
+                        xk.encodeWaveMatmulNoBarrier(e, 3, &plan1, rows);
+                        e.barrier();
+                        const qrot: x3.View = .{ .buffer = xk.scratch, .offset = qplan.rot_off[0] };
+                        xk.encodeQaNormRotInNoBarrier(e, ql, .{ .buffer = xk.scratch, .offset = plan1.sum_off[0] }, plan1.splits[0], w.q_norm, self.epsilon, v.query_norm, qhl.m, qrot, null, qrot, rows, false);
+                        if (kvl.n_logical == 576 and kvl.m.n <= 1024 and kvl.m.n % 128 == 0) {
+                            xk.encodeKvaCacheKeysNoBarrier(e, kvl, .{ .buffer = xk.scratch, .offset = plan1.sum_off[1] }, plan1.splits[1], w.kv_norm, v.rotary, cache.write_slots, cache.cache, cache.capacity, self.epsilon, rows);
+                            kv_cached = true;
+                        } else {
+                            try xk.encodeLinearRotOutSplitsNoBarrier(e, kvl, .{ .buffer = xk.scratch, .offset = plan1.sum_off[1] }, v.kv, rows, plan1.splits[1]);
+                        }
+                        if (!defer_gates) {
+                            try xk.encodeLinearRotOutSplitsNoBarrier(e, gl, .{ .buffer = xk.scratch, .offset = plan1.sum_off[2] }, v.value_logits, rows, plan1.splits[2]);
+                        }
+                        e.barrier();
+                        xk.encodeWaveMatmulNoBarrier(e, 1, &qplan, rows);
+                        e.barrier();
+                        try xk.encodeWaveRotOutNoBarrier(e, 1, &qplan, rows);
+                        e.barrier();
+                    } else {
+                        gates_ov = null;
+                        try xk.encodeWave(e, &w1, rows);
+                        try self.norm(ops, e, v.query_a, w.q_norm, v.query_norm, rows, w.q_low.n, w.q_low.n, w.q_low.n);
+                        e.barrier();
+                        try w.q_high.run(&target.common, e, v.query_norm, v.query, rows);
+                    }
                 } else {
+                    gates_ov = null;
+                    try xk.encodeWave(e, &w1, rows);
                     try self.norm(ops, e, v.query_a, w.q_norm, v.query_norm, rows, w.q_low.n, w.q_low.n, w.q_low.n);
                     e.barrier();
                     try w.q_high.run(&target.common, e, v.query_norm, v.query, rows);
                 }
             } else {
+                try xk.encodeWave(e, &w1, rows);
                 try self.norm(ops, e, v.query_a, w.q_norm, v.query_norm, rows, w.q_low.n, w.q_low.n, w.q_low.n);
                 e.barrier();
                 try w.q_high.run(&target.common, e, v.query_norm, v.query, rows);
@@ -485,16 +553,20 @@ pub const Draft = struct {
             .values = v.values,
             .skip_rotary_table = pre_rot,
             .kv_b_q8 = w.kv_b_q8,
-            .kv = .{ .projection = v.kv, .gain = reference(w.kv_norm), .write_slots = cache.write_slots, .capacity = cache.capacity, .epsilon = self.epsilon },
+            .kv = if (kv_cached) null else .{ .projection = v.kv, .gain = reference(w.kv_norm), .write_slots = cache.write_slots, .capacity = cache.capacity, .epsilon = self.epsilon },
+            .overlap_gates = gates_ov,
             .attention = .{
                 .query = v.absorbed,
                 .cache = cache.cache,
                 .slots = cache.retained,
                 .counts = cache.counts,
+                .ranges = cache.ranges,
                 .sinks = reference(w.sinks),
                 .scratch = v.attention,
                 .output = v.latent,
                 .key_scores = v.key_scores,
+                .flash_parts = v.flash_parts,
+                .live_keys = cache.live_keys,
             },
         }, v.shape, w.rope);
         e.barrier();
@@ -547,6 +619,63 @@ pub const Draft = struct {
         try target.readout(e, s.previous, s.logits, rows);
         return s.logits;
     }
+
+    /// Fast 1-lane correction + SLC-resident Q3 draft lm_head + fused argmax directly into `out_tokens[column - 1]`.
+    pub fn nextPick(
+        self: *const Draft,
+        target: *const model.Model,
+        e: mtl.ComputeEncoder,
+        s: *const Frame,
+        previous: Ref,
+        out_tokens: Ref,
+        column: u32,
+        pick: anytype,
+        vocab: u32,
+    ) !void {
+        if (column == 0 or column >= self.width or s.lanes == 0) return error.BadHy4DraftColumn;
+        if (s.lanes == 1) {
+            if (self.head_q3) |*hq| {
+                if (target.common.exl3) |*xk| {
+                    const h = self.hidden;
+                    const draft = offset(s.normalized, @as(usize, column) * h);
+                    if (self.correction.gate.x3 != null and self.correction.up.x3 != null and self.correction.down.x3 != null) {
+                        target.embedRows(e, previous, s.previous, 1);
+                        e.barrier();
+                        if (xk.encodeDraftCorrectionAndPick(
+                            e,
+                            draft,
+                            s.previous,
+                            self.correct_hidden,
+                            self.correct_embed,
+                            self.epsilon,
+                            self.correction.gate.x3.?.exl3,
+                            self.correction.up.x3.?.exl3,
+                            self.correction.down.x3.?.exl3,
+                            hq,
+                            out_tokens,
+                            column - 1,
+                            s.common.gate,
+                            s.common.up,
+                        )) return;
+                    }
+                    const ops = target.common.dense;
+                    target.embedRows(e, previous, s.previous, 1);
+                    try self.norm(ops, e, draft, self.correct_hidden, s.concat, 1, h, h * self.width, 2 * h);
+                    e.barrier();
+                    try self.norm(ops, e, s.previous, self.correct_embed, offset(s.concat, h), 1, h, h, 2 * h);
+                    e.barrier();
+                    try mlp(&target.common, e, self.correction, &s.common, s.concat, s.delta, 1);
+                    if (self.correction.down.x3 == null) e.barrier();
+                    xk.encodeDraftAddAndPick(e, draft, s.delta, hq, out_tokens, column - 1);
+                    return;
+                }
+            }
+        }
+        const logits = try self.next(target, e, s, previous, column);
+        if (target.head.vocab != .exl3) e.barrier();
+        pick.pick(e, logits, out_tokens, column - 1, 1, vocab);
+        e.barrier();
+    }
 };
 
 pub const Frame = struct {
@@ -577,7 +706,7 @@ pub const Frame = struct {
                 target_layer = block.target_kv;
             }
         }
-        var temp = try common.Scratch.init(a, d, &target.blocks[target_layer].attention, max_inner, keys, rows);
+        var temp = try common.Scratch.initForModelWithFlash(a, d, &target.blocks[target_layer].attention, max_inner, keys, rows, false, target.common.projections.nax != null);
         errdefer temp.deinit();
         var b: common.Buffers = .{ .a = a, .d = d };
         errdefer b.clear();

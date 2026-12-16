@@ -6,6 +6,7 @@ const Tensor = core.safetensors.Tensor;
 pub const Projection = struct {
     parts: core.exl3_load.Parts,
     geometry: core.exl3_layout.Group,
+    codebook: core.exl3_format.Codebook = .mul1,
 };
 
 pub const Expert = struct { gate: Projection, up: Projection, down: Projection };
@@ -18,21 +19,31 @@ pub fn readExpert(source: anytype, layer: usize, expert: usize, latent: usize, i
     };
 }
 
+fn hasTensor(source: anytype, prefix: []const u8, suffix: []const u8) bool {
+    var buf: [224]u8 = undefined;
+    const full = std.fmt.bufPrint(&buf, "{s}.{s}", .{ prefix, suffix }) catch return false;
+    return source.has(full);
+}
+
 fn read(source: anytype, layer: usize, expert: usize, name: []const u8, k: usize, n: usize) !Projection {
     var buf: [160]u8 = undefined;
     const prefix = try std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.experts.{d}.{s}_proj", .{ layer, expert, name });
-    for ([_][]const u8{ "mcg", "bias", "weight", "su", "sv" }) |suffix| {
-        var full: [192]u8 = undefined;
-        if (source.has(try std.fmt.bufPrint(&full, "{s}.{s}", .{ prefix, suffix })))
-            return error.UnsupportedHy4Expert;
+    for ([_][]const u8{ "bias", "weight", "su", "sv" }) |suffix| {
+        if (hasTensor(source, prefix, suffix)) return error.UnsupportedHy4Expert;
     }
-    return validate(
+    const has_mul1 = hasTensor(source, prefix, "mul1");
+    const has_mcg = hasTensor(source, prefix, "mcg");
+    if (has_mul1 and has_mcg) return error.UnsupportedHy4Expert;
+    const cb: core.exl3_format.Codebook = if (has_mcg) .mcg else .mul1;
+    const marker_name: []const u8 = if (has_mcg) "mcg" else "mul1";
+    return validateWithCodebook(
         try tensor(source, prefix, "trellis"),
         try tensor(source, prefix, "suh"),
         try tensor(source, prefix, "svh"),
-        try tensor(source, prefix, "mul1"),
+        try tensor(source, prefix, marker_name),
         k,
         n,
+        cb,
     );
 }
 
@@ -42,6 +53,10 @@ fn tensor(source: anytype, prefix: []const u8, suffix: []const u8) !Tensor {
 }
 
 fn validate(trellis: Tensor, suh: Tensor, svh: Tensor, marker: Tensor, k: usize, n: usize) !Projection {
+    return validateWithCodebook(trellis, suh, svh, marker, k, n, .mul1);
+}
+
+fn validateWithCodebook(trellis: Tensor, suh: Tensor, svh: Tensor, marker: Tensor, k: usize, n: usize, expected_cb: core.exl3_format.Codebook) !Projection {
     if (trellis.dtype != .i16 or trellis.rank != 3 or k % 128 != 0 or n % 128 != 0)
         return error.BadHy4Trellis;
     const g = try core.exl3_layout.Group.fromShape(trellis.shape[0..trellis.rank]);
@@ -51,9 +66,14 @@ fn validate(trellis: Tensor, suh: Tensor, svh: Tensor, marker: Tensor, k: usize,
         return error.BadHy4ExpertScales;
     if ((!marker.is(.i32, &.{}) and !marker.is(.i32, &.{1})) or marker.bytes.len != 4)
         return error.BadHy4ExpertMarker;
-    if (try core.exl3_layout.fromMarker(std.mem.readInt(u32, marker.bytes[0..4], .little)) != .mul1)
-        return error.BadHy4ExpertMarker;
-    return .{ .parts = .{ .trellis = trellis, .suh = suh, .svh = svh }, .geometry = g };
+    const marker_cb = core.exl3_layout.fromMarker(std.mem.readInt(u32, marker.bytes[0..4], .little)) catch return error.BadHy4ExpertMarker;
+    const got_cb: core.exl3_format.Codebook = switch (marker_cb) {
+        .mul1 => .mul1,
+        .mcg => .mcg,
+        else => return error.BadHy4ExpertMarker,
+    };
+    if (got_cb != expected_cb) return error.BadHy4ExpertMarker;
+    return .{ .parts = .{ .trellis = trellis, .suh = suh, .svh = svh }, .geometry = g, .codebook = got_cb };
 }
 
 /// Whether `prefix` is a full-EXL3 dense group: the trellis is the group's marker tensor.
@@ -66,19 +86,24 @@ pub fn hasLinear(source: anytype, prefix: []const u8) bool {
 pub fn readLinear(source: anytype, prefix: []const u8, k: usize, n_logical: usize) !Projection {
     if (k == 0 or k % 128 != 0 or n_logical == 0) return error.BadHy4LinearShape;
     if (n_logical > std.math.maxInt(usize) - 127) return error.BadHy4LinearShape;
-    for ([_][]const u8{ "mcg", "bias", "weight", "su", "sv" }) |suffix| {
-        var full: [224]u8 = undefined;
-        if (source.has(try std.fmt.bufPrint(&full, "{s}.{s}", .{ prefix, suffix }))) return error.UnsupportedHy4Linear;
+    for ([_][]const u8{ "bias", "weight", "su", "sv" }) |suffix| {
+        if (hasTensor(source, prefix, suffix)) return error.UnsupportedHy4Linear;
     }
+    const has_mul1 = hasTensor(source, prefix, "mul1");
+    const has_mcg = hasTensor(source, prefix, "mcg");
+    if (has_mul1 and has_mcg) return error.UnsupportedHy4Linear;
+    const cb: core.exl3_format.Codebook = if (has_mcg) .mcg else .mul1;
+    const marker_name: []const u8 = if (has_mcg) "mcg" else "mul1";
     // kv_a_proj_with_mqa stores 640 columns for its logical 576: alignForward gives the stored width.
     const n_stored = std.mem.alignForward(usize, n_logical, 128);
-    return validate(
+    return validateWithCodebook(
         try tensor(source, prefix, "trellis"),
         try tensor(source, prefix, "suh"),
         try tensor(source, prefix, "svh"),
-        try tensor(source, prefix, "mul1"),
+        try tensor(source, prefix, marker_name),
         k,
         n_stored,
+        cb,
     );
 }
 
@@ -112,7 +137,7 @@ pub fn dequantizeBf16RowMajor(a: std.mem.Allocator, p: Projection, n_logical: us
     const scratch_elems = std.math.mul(usize, 2, elems) catch return error.BadHy4LinearShape;
     const scratch = try a.alloc(f64, scratch_elems);
     defer a.free(scratch);
-    core.exl3_format.dequantize(.{ .halves = @intCast(p.geometry.k2()) }, .mul1, trellis, p.geometry.k_tiles, p.geometry.n_tiles, suh, svh, dq, scratch);
+    core.exl3_format.dequantize(.{ .halves = @intCast(p.geometry.k2()) }, p.codebook, trellis, p.geometry.k_tiles, p.geometry.n_tiles, suh, svh, dq, scratch);
     return bf16RowMajor(a, dq, k, n_stored, n_logical);
 }
 
@@ -247,6 +272,15 @@ test "readLinear takes the exact 128-multiple, pads 576 to 640, and refuses stra
     try std.testing.expectError(error.UnsupportedHy4Linear, readLinear(stray, "p", 128, 128));
     const stray_bias = Stray{ .base = exact, .extra = "p.bias" };
     try std.testing.expectError(error.UnsupportedHy4Linear, readLinear(stray_bias, "p", 128, 128));
+    const both_cb = Stray{ .base = exact, .extra = "p.mcg" };
+    try std.testing.expectError(error.UnsupportedHy4Linear, readLinear(both_cb, "p", 128, 128));
+
+    const mcg_src = Named{
+        .names = &.{ "p.trellis", "p.suh", "p.svh", "p.mcg" },
+        .tensors = &.{ i16_8_8, f16_128, f16_128, fixed(.i32, &.{}, &wrong_magic) },
+    };
+    const pm = try readLinear(mcg_src, "p", 128, 128);
+    try std.testing.expectEqual(core.exl3_format.Codebook.mcg, pm.codebook);
 }
 
 test "readLinear refuses an n_logical whose 128-column alignment would overflow" {

@@ -6,7 +6,7 @@ pub const index_width: usize = 128;
 pub const max_held: usize = 6;
 pub const magic = [8]u8{ 'H', 'Y', '4', 'K', 'E', 'P', 'T', 1 };
 pub const version: u32 = 1;
-pub const prompt_rows: u32 = 512;
+pub const prompt_rows: u32 = 1024;
 
 pub const Spec = struct {
     layers: u32,

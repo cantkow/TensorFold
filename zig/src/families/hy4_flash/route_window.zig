@@ -4,7 +4,7 @@ const std = @import("std");
 /// A decode or verify pass's core-select window; a prompt chunk past it takes the row-wise selects, on every GPU.
 pub const max_rows = 16;
 /// A prompt chunk's rows: serve_metal's frame and the tensor QKV's prompt_rows.
-pub const prompt_rows = 512;
+pub const prompt_rows = 1024;
 
 /// Whether a routed scratch of `rows` serves: the row-wise selects and the per-pair portable experts take any chunk.
 pub fn fits(rows: u32) bool {

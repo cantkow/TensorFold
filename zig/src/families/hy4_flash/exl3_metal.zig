@@ -47,6 +47,26 @@ pub const RoutedExperts = struct {
     }
 };
 
+pub const DraftHeadQ3 = struct {
+    codes: mtl.Buffer,
+    scales: mtl.Buffer,
+    x_rot: mtl.Buffer,
+    part_val: mtl.Buffer,
+    part_idx: mtl.Buffer,
+    n: u32,
+    k: u32,
+    n_tgs: u32,
+
+    pub fn deinit(self: *DraftHeadQ3) void {
+        self.part_idx.deinit();
+        self.part_val.deinit();
+        self.x_rot.deinit();
+        self.scales.deinit();
+        self.codes.deinit();
+        self.* = undefined;
+    }
+};
+
 const EmbedArgs = extern struct {
     rows: u32,
     hidden: u32,
@@ -119,6 +139,58 @@ const EoutCombineArgs = extern struct {
     pad0: u32 = 0,
 };
 
+const Bf16GemvArgs = extern struct {
+    rows: u32,
+    n: u32,
+    k: u32,
+    pad0: u32 = 0,
+};
+
+const QaNormRotInArgs = extern struct {
+    rows: u32,
+    dim: u32,
+    splits: u32,
+    qa_sv_signs: u32,
+    qa_has_bias: u32,
+    su0_signs: u32,
+    su1_signs: u32,
+    has_second: u32,
+    write_norm: u32,
+    eps: f32,
+};
+
+const KvaCacheArgs = extern struct {
+    rows: u32,
+    n_padded: u32,
+    splits: u32,
+    sv_signs: u32,
+    has_bias: u32,
+    capacity: u32,
+    eps: f32,
+    pad0: u32 = 0,
+};
+
+const DraftHeadArgs = extern struct {
+    n: u32,
+    k: u32,
+    out_col: u32,
+    pad0: u32 = 0,
+};
+
+const DraftCorrectNormRotArgs = extern struct {
+    hidden: u32,
+    su0_signs: u32,
+    su1_signs: u32,
+    eps: f32,
+};
+
+const DraftDownAddRotArgs = extern struct {
+    k: u32,
+    splits: u32,
+    sv_signs: u32,
+    has_bias: u32,
+};
+
 pub const WaveItem = struct {
     lin: Linear,
     x: Ref,
@@ -130,6 +202,7 @@ pub fn WavePlan(comptime cap: usize) type {
         len: usize = 0,
         items: [cap]WaveItem = undefined,
         entries: [cap]NaxEntry = undefined,
+        splits: [cap]u32 = @splat(1),
         rot_off: [cap]usize = undefined,
         sum_off: [cap]usize = undefined,
         used_bytes: usize = 0,
@@ -189,7 +262,7 @@ pub fn loadLinear(b: *dense.Buffers, ck: *core.Checkpoint, prefix: []const u8, k
         .k = p.geometry.k(),
         .n = p.geometry.n(),
         .width = .{ .halves = @intCast(p.geometry.k2()) },
-        .codebook = .mul1,
+        .codebook = p.codebook,
         .suh_format = .f16,
         .svh_format = .f16,
     };
@@ -238,7 +311,7 @@ pub fn loadRoutedExperts(a: std.mem.Allocator, device: mtl.Device, ck: *core.Che
         const exp = try exl3_weights.readExpert(ck, layer, e_idx, latent, inner);
         experts[e_idx] = exp;
         inline for (.{ exp.gate, exp.up, exp.down }) |p| {
-            const knd = x3_nax_moe.MoeKind.from(.mul1, @intCast(p.geometry.k2())) orelse return error.UnsupportedExl3Width;
+            const knd = x3_nax_moe.MoeKind.from(p.codebook, @intCast(p.geometry.k2())) orelse return error.UnsupportedExl3Width;
             if (kind) |prev| {
                 if (prev != knd) return error.UnsupportedExl3Width;
             } else kind = knd;
@@ -275,7 +348,7 @@ pub fn loadRoutedExperts(a: std.mem.Allocator, device: mtl.Device, ck: *core.Che
                 .k = p.geometry.k(),
                 .n = p.geometry.n(),
                 .width = .{ .halves = @intCast(p.geometry.k2()) },
-                .codebook = .mul1,
+                .codebook = p.codebook,
                 .suh_format = .f16,
                 .svh_format = .f16,
             };
@@ -299,14 +372,16 @@ pub fn loadRoutedExperts(a: std.mem.Allocator, device: mtl.Device, ck: *core.Che
 
 /// Scratch bytes needed for `encodeRouted` / `encodeRoutedPrefillP32Rot` up to `max_rows` at `topk`, `hidden`, `inner`.
 pub fn routedScratchBytes(hidden: usize, inner: usize, max_rows: usize, topk: usize) !usize {
-    const slots = try std.math.mul(usize, max_rows, topk);
-    const gu_slots = try std.math.mul(usize, slots, 2);
+    const decode_rows = @min(max_rows, 255);
+    const decode_slots = try std.math.mul(usize, decode_rows, topk);
+    const gu_slots = try std.math.mul(usize, decode_slots, 2);
     const gu_part = try x3_fast.partialsOffset(hidden, inner, gu_slots);
-    const dn_part = try x3_fast.partialsOffset(inner, hidden, slots);
+    const dn_part = try x3_fast.partialsOffset(inner, hidden, decode_slots);
     const tail_off = @max(gu_part, dn_part);
     const routes_bytes = x3_fast.align16(try std.math.mul(usize, gu_slots, 4));
-    const decode_need = try std.math.add(usize, tail_off, routes_bytes * 2 + x3_nax_moe.planBytes(slots));
+    const decode_need = try std.math.add(usize, tail_off, routes_bytes * 2 + x3_nax_moe.planBytes(decode_slots));
     if (max_rows < 256) return decode_need;
+    const slots = try std.math.mul(usize, max_rows, topk);
     const cap: usize = x3_nax_moe.slice_cap_slots;
     var p32_need: usize = 0;
     p32_need += align256(cap * hidden * 2) * 2; // x_rot_gate + x_rot_up
@@ -342,6 +417,15 @@ pub const Kernels = struct {
     routed_combine_prerot: mtl.Pipeline,
     moe_swiglu_prerot_bf: mtl.Pipeline,
     eout_combine: mtl.Pipeline,
+    bf16_gemv_vec: mtl.Pipeline,
+    qa_norm_rot_in: mtl.Pipeline,
+    kva_cache_keys: mtl.Pipeline,
+    draft_head_quant_q3: mtl.Pipeline,
+    draft_correct_norm_rot_in: mtl.Pipeline,
+    draft_down_add_rot_x: mtl.Pipeline,
+    draft_add_rot_x: mtl.Pipeline,
+    draft_head_argmax_q3: mtl.Pipeline,
+    draft_argmax_reduce: mtl.Pipeline,
     scratch: mtl.Buffer,
     kv_pad: mtl.Buffer,
     nax_bufs: std.ArrayList(mtl.Buffer) = .empty,
@@ -376,12 +460,30 @@ pub const Kernels = struct {
         errdefer moe_swiglu_prerot_bf.deinit();
         const eout_combine = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_exl3_eout_combine", false);
         errdefer eout_combine.deinit();
+        const bf16_gemv_vec = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_bf16_gemv_vec", false);
+        errdefer bf16_gemv_vec.deinit();
+        const qa_norm_rot_in = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_exl3_qa_norm_rot_in", false);
+        errdefer qa_norm_rot_in.deinit();
+        const kva_cache_keys = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_exl3_kva_cache_keys", false);
+        errdefer kva_cache_keys.deinit();
+        const draft_head_quant_q3 = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_draft_head_quant_q3", false);
+        errdefer draft_head_quant_q3.deinit();
+        const draft_correct_norm_rot_in = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_draft_correct_norm_rot_in", false);
+        errdefer draft_correct_norm_rot_in.deinit();
+        const draft_down_add_rot_x = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_draft_down_add_rot_x", false);
+        errdefer draft_down_add_rot_x.deinit();
+        const draft_add_rot_x = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_draft_add_rot_x", false);
+        errdefer draft_add_rot_x.deinit();
+        const draft_head_argmax_q3 = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_draft_head_argmax_q3", false);
+        errdefer draft_head_argmax_q3.deinit();
+        const draft_argmax_reduce = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_draft_argmax_reduce", false);
+        errdefer draft_argmax_reduce.deinit();
 
-        // 152 MiB holds concurrent 512-row deq W_eff waves (e.g. q_a+kv_a+gates = 105.75 MiB, dense gate+up = 144 MiB).
+        // 152 MiB holds concurrent prefill deq W_eff waves (e.g. q_a+kv_a+gates = 105.75 MiB, dense gate+up = 144 MiB).
         const scratch = try device.buffer(152 * 1024 * 1024, mtl.ResourceOptions.shared);
         errdefer scratch.deinit();
-        // Padded kv_a_proj_with_mqa output [512, 640] BF16 for prefill bf_gemm.
-        const kv_pad = try device.buffer(512 * 640 * 2, mtl.ResourceOptions.shared);
+        // Padded kv_a_proj_with_mqa output [1024, 640] BF16 for prefill bf_gemm.
+        const kv_pad = try device.buffer(1024 * 640 * 2, mtl.ResourceOptions.shared);
         errdefer kv_pad.deinit();
 
         return .{
@@ -397,6 +499,15 @@ pub const Kernels = struct {
             .routed_combine_prerot = routed_combine_prerot,
             .moe_swiglu_prerot_bf = moe_swiglu_prerot_bf,
             .eout_combine = eout_combine,
+            .bf16_gemv_vec = bf16_gemv_vec,
+            .qa_norm_rot_in = qa_norm_rot_in,
+            .kva_cache_keys = kva_cache_keys,
+            .draft_head_quant_q3 = draft_head_quant_q3,
+            .draft_correct_norm_rot_in = draft_correct_norm_rot_in,
+            .draft_down_add_rot_x = draft_down_add_rot_x,
+            .draft_add_rot_x = draft_add_rot_x,
+            .draft_head_argmax_q3 = draft_head_argmax_q3,
+            .draft_argmax_reduce = draft_argmax_reduce,
             .scratch = scratch,
             .kv_pad = kv_pad,
         };
@@ -410,6 +521,15 @@ pub const Kernels = struct {
         }
         self.kv_pad.deinit();
         self.scratch.deinit();
+        self.draft_argmax_reduce.deinit();
+        self.draft_head_argmax_q3.deinit();
+        self.draft_add_rot_x.deinit();
+        self.draft_down_add_rot_x.deinit();
+        self.draft_correct_norm_rot_in.deinit();
+        self.draft_head_quant_q3.deinit();
+        self.kva_cache_keys.deinit();
+        self.qa_norm_rot_in.deinit();
+        self.bf16_gemv_vec.deinit();
         self.eout_combine.deinit();
         self.moe_swiglu_prerot_bf.deinit();
         self.routed_combine_prerot.deinit();
@@ -648,6 +768,88 @@ pub const Kernels = struct {
         e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
     }
 
+    /// Fused q_a Split-K reduce + rotate_out + RMSNorm + q_b (+ optional ix.query) rotate_in (eliminates Wave A4).
+    pub fn encodeQaNormRotInNoBarrier(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        qa_lin: Linear,
+        qa_sums: x3.View,
+        qa_splits: u32,
+        gain: mtl.Buffer,
+        eps: f32,
+        norm_out: Ref,
+        m0: x3.Matrix,
+        rot0: x3.View,
+        m1: ?x3.Matrix,
+        rot1: x3.View,
+        rows: u32,
+        write_norm: bool,
+    ) void {
+        const qa_bias = qa_lin.m.bias orelse qa_lin.m.svh;
+        const su1 = if (m1) |sec| sec.suh else m0.suh;
+        const args: QaNormRotInArgs = .{
+            .rows = rows,
+            .dim = @intCast(m0.k),
+            .splits = qa_splits,
+            .qa_sv_signs = @intFromBool(qa_lin.m.svh_format == .packed_signs),
+            .qa_has_bias = @intFromBool(qa_lin.m.bias != null),
+            .su0_signs = @intFromBool(m0.suh_format == .packed_signs),
+            .su1_signs = if (m1) |sec| @intFromBool(sec.suh_format == .packed_signs) else 0,
+            .has_second = @intFromBool(m1 != null),
+            .write_norm = @intFromBool(write_norm),
+            .eps = eps,
+        };
+        e.setPipeline(self.qa_norm_rot_in);
+        x3.bind(e, qa_sums, 0);
+        x3.bind(e, qa_lin.m.svh, 1);
+        x3.bind(e, qa_bias, 2);
+        e.setBuffer(gain, 0, 3);
+        e.setBuffer(norm_out.buffer, norm_out.offset, 4);
+        x3.bind(e, m0.suh, 5);
+        x3.bind(e, rot0, 6);
+        x3.bind(e, su1, 7);
+        x3.bind(e, rot1, 8);
+        e.setValue(args, 9);
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    /// Fused kv_a Split-K reduce + rotate_out_trunc + kv_norm + k_rope directly into KV cache (eliminates cacheKeys wave).
+    pub fn encodeKvaCacheKeysNoBarrier(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        kv_lin: Linear,
+        kv_sums: x3.View,
+        kv_splits: u32,
+        gain: mtl.Buffer,
+        table: Ref,
+        write_slots: Ref,
+        cache: Ref,
+        capacity: u32,
+        eps: f32,
+        rows: u32,
+    ) void {
+        const kv_bias = kv_lin.m.bias orelse kv_lin.m.svh;
+        const args: KvaCacheArgs = .{
+            .rows = rows,
+            .n_padded = @intCast(kv_lin.m.n),
+            .splits = kv_splits,
+            .sv_signs = @intFromBool(kv_lin.m.svh_format == .packed_signs),
+            .has_bias = @intFromBool(kv_lin.m.bias != null),
+            .capacity = capacity,
+            .eps = eps,
+        };
+        e.setPipeline(self.kva_cache_keys);
+        x3.bind(e, kv_sums, 0);
+        x3.bind(e, kv_lin.m.svh, 1);
+        x3.bind(e, kv_bias, 2);
+        e.setBuffer(gain, 0, 3);
+        e.setBuffer(table.buffer, table.offset, 4);
+        e.setBuffer(write_slots.buffer, write_slots.offset, 5);
+        e.setBuffer(cache.buffer, cache.offset, 6);
+        e.setValue(args, 7);
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
     pub fn encodeRoutedCombinePrerot(
         self: *const Kernels,
         e: mtl.ComputeEncoder,
@@ -687,15 +889,27 @@ pub const Kernels = struct {
 
     /// Plans disjoint scratch offsets for a concurrent NAX decode wave (`rows < 256`). Returns null to use fallback.
     pub fn planNaxWave(self: *const Kernels, comptime cap: usize, items: []const WaveItem, rows: u32) ?WavePlan(cap) {
+        return self.planNaxWaveSplits(cap, items, rows, false);
+    }
+
+    /// Plans a NAX decode wave, optionally enabling Grid Split-K (`naxSplits`) on narrow-N items.
+    pub fn planNaxWaveSplits(self: *const Kernels, comptime cap: usize, items: []const WaveItem, rows: u32, use_splits: bool) ?WavePlan(cap) {
+        return self.planNaxWaveOffset(cap, items, rows, use_splits, 0);
+    }
+
+    /// Plans a NAX decode wave starting at `base_off` in `self.scratch` (for disjoint pipelined waves).
+    pub fn planNaxWaveOffset(self: *const Kernels, comptime cap: usize, items: []const WaveItem, rows: u32, use_splits: bool, base_off: usize) ?WavePlan(cap) {
         if (self.nax == null or rows == 0 or rows >= 256 or items.len == 0 or items.len > cap) return null;
         var plan: WavePlan(cap) = .{ .len = items.len };
-        var cursor: usize = 0;
+        var cursor: usize = align256(base_off);
         for (items, 0..) |it, i| {
             const entry = self.nax_map.get(trellisKey(it.lin.m)) orelse return null;
+            const sp: u32 = if (use_splits) naxSplits(it.lin, rows) else 1;
             const rot_bytes = align256(std.math.mul(usize, rows, it.lin.m.k * 2) catch return null);
-            const sum_bytes = align256(std.math.mul(usize, rows, it.lin.m.n * 4) catch return null);
+            const sum_bytes = align256(std.math.mul(usize, @as(usize, rows) * sp, it.lin.m.n * 4) catch return null);
             plan.items[i] = it;
             plan.entries[i] = entry;
+            plan.splits[i] = sp;
             plan.rot_off[i] = cursor;
             cursor = std.math.add(usize, cursor, rot_bytes) catch return null;
             plan.sum_off[i] = cursor;
@@ -726,7 +940,7 @@ pub const Kernels = struct {
         for (0..plan.len) |i| {
             const it = plan.items[i];
             const entry = plan.entries[i];
-            np.encodeMatmulNoBarrier(
+            np.encodeMatmulSplitsNoBarrier(
                 e,
                 it.lin.m,
                 entry.kind,
@@ -735,6 +949,7 @@ pub const Kernels = struct {
                 .{ .buffer = self.scratch, .offset = plan.rot_off[i] },
                 .{ .buffer = self.scratch, .offset = plan.sum_off[i] },
                 rows,
+                plan.splits[i],
             );
         }
     }
@@ -742,8 +957,20 @@ pub const Kernels = struct {
     pub fn encodeWaveRotOutNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, comptime cap: usize, plan: *const WavePlan(cap), rows: u32) !void {
         for (0..plan.len) |i| {
             const it = plan.items[i];
-            try self.encodeLinearRotOutNoBarrier(e, it.lin, .{ .buffer = self.scratch, .offset = plan.sum_off[i] }, it.y, rows);
+            try self.encodeLinearRotOutSplitsNoBarrier(e, it.lin, .{ .buffer = self.scratch, .offset = plan.sum_off[i] }, it.y, rows, plan.splits[i]);
         }
+    }
+
+    pub fn encodeBf16GemvNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: mtl.Buffer, y: Ref, rows: u32, n: u32, k: u32) bool {
+        if (rows == 0 or n == 0 or k == 0 or k % 4 != 0) return false;
+        const args: Bf16GemvArgs = .{ .rows = rows, .n = n, .k = k };
+        e.setPipeline(self.bf16_gemv_vec);
+        e.setBuffer(x.buffer, x.offset, 0);
+        e.setBuffer(w, 0, 1);
+        e.setBuffer(y.buffer, y.offset, 2);
+        e.setValue(args, 3);
+        e.dispatchGroups(mtl.Size.of(n, rows, 1), mtl.Size.of(128, 1, 1));
+        return true;
     }
 
     /// Runs a concurrent EXL3 dense wave: 3-stage NAX for `rows < 256`, concurrent deq + bf_gemm for `rows >= 256`.
@@ -971,8 +1198,8 @@ pub const Kernels = struct {
                 }
             }
             if (self.nax_map.get(trellisKey(m))) |entry| {
-                const splits = naxSplits(lin, rows);
                 const rot_bytes = align256(std.math.mul(usize, rows, m.k * 2) catch std.math.maxInt(usize));
+                const splits = naxSplits(lin, rows);
                 const sum_bytes = align256(std.math.mul(usize, @as(usize, rows) * splits, m.n * 4) catch std.math.maxInt(usize));
                 const total = std.math.add(usize, rot_bytes, sum_bytes) catch std.math.maxInt(usize);
                 if (total <= self.scratch.length()) {
@@ -1310,5 +1537,247 @@ pub const Kernels = struct {
         e.dispatchThreads(mtl.Size.of(hidden, rows, 1), mtl.Size.of(128, 1, 1));
         e.barrier();
         return true;
+    }
+
+    /// One-shot startup build of an SLC-resident Hadamard-128 Q3 draft lm_head (138.3 MiB for Hy4-flash).
+    /// Target verify always uses the full-precision lm_head, so exact greedy parity is unaffected.
+    pub fn buildDraftHeadQ3(self: *const Kernels, device: mtl.Device, queue: mtl.Queue, vocab: dense.Linear) !?DraftHeadQ3 {
+        const enabled = @import("sys").environment.read(bool, "TF_HY4_DRAFT_HEAD_Q3", true) catch true;
+        if (!enabled) return null;
+        const n: u32 = switch (vocab) {
+            .exl3 => |xl| xl.n_logical,
+            .bf16 => |b| b.n,
+            else => return null,
+        };
+        const k: u32 = switch (vocab) {
+            .exl3 => |xl| @intCast(xl.m.k),
+            .bf16 => |b| b.k,
+            else => return null,
+        };
+        if (k != 3072 or n == 0) return null;
+
+        const n_tgs: u32 = (n + 31) / 32;
+        const codes_bytes: usize = @as(usize, n) * (k / 1024) * 96 * 4;
+        const scales_bytes: usize = @as(usize, n) * (k / 128) * 2;
+        const codes = try device.buffer(codes_bytes, mtl.ResourceOptions.private);
+        errdefer codes.deinit();
+        const scales = try device.buffer(scales_bytes, mtl.ResourceOptions.private);
+        errdefer scales.deinit();
+        const x_rot = try device.buffer(@as(usize, k) * 2, mtl.ResourceOptions.private);
+        errdefer x_rot.deinit();
+        const part_val = try device.buffer(@as(usize, n_tgs) * 4, mtl.ResourceOptions.private);
+        errdefer part_val.deinit();
+        const part_idx = try device.buffer(@as(usize, n_tgs) * 4, mtl.ResourceOptions.private);
+        errdefer part_idx.deinit();
+
+        const t0 = mtl.clock.seconds();
+        switch (vocab) {
+            .exl3 => |xl| {
+                const np = if (self.nax) |*p| p else return null;
+                const ent = self.nax_map.get(trellisKey(xl.m)) orelse return null;
+                const w_eff = try device.buffer(@as(usize, xl.m.n) * k * 2, mtl.ResourceOptions.private);
+                defer w_eff.deinit();
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const e = cb.compute(.serial);
+                try np.encodeDeqNoBarrier(e, xl.m, ent.kind, .{ .buffer = w_eff, .offset = 0 });
+                e.barrier();
+                e.setPipeline(self.draft_head_quant_q3);
+                e.setBuffer(w_eff, 0, 0);
+                e.setBuffer(codes, 0, 1);
+                e.setBuffer(scales, 0, 2);
+                e.setValue(DraftHeadArgs{ .n = n, .k = k, .out_col = 0 }, 3);
+                e.dispatchGroups(mtl.Size.of(k / 1024, n, 1), mtl.Size.of(256, 1, 1));
+                e.end();
+                cb.commit();
+                cb.wait();
+                if (cb.failure() != null) return null;
+            },
+            .bf16 => |b| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const e = cb.compute(.serial);
+                e.setPipeline(self.draft_head_quant_q3);
+                e.setBuffer(b.w, 0, 0);
+                e.setBuffer(codes, 0, 1);
+                e.setBuffer(scales, 0, 2);
+                e.setValue(DraftHeadArgs{ .n = n, .k = k, .out_col = 0 }, 3);
+                e.dispatchGroups(mtl.Size.of(k / 1024, n, 1), mtl.Size.of(256, 1, 1));
+                e.end();
+                cb.commit();
+                cb.wait();
+                if (cb.failure() != null) return null;
+            },
+            else => return null,
+        }
+        const dt_ms = (mtl.clock.seconds() - t0) * 1000.0;
+        const mib = @as(f64, @floatFromInt(codes_bytes + scales_bytes)) / (1024.0 * 1024.0);
+        std.log.info("hy4 exl3 metal: built SLC-resident draft H128-Q3 lm_head ({d:.1} MiB in {d:.1} ms)", .{ mib, dt_ms });
+        return .{
+            .codes = codes,
+            .scales = scales,
+            .x_rot = x_rot,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .n = n,
+            .k = k,
+            .n_tgs = n_tgs,
+        };
+    }
+
+    /// Fused DFly2 1-row hidden correction + SLC-resident Q3 lm_head + argmax directly into `out_tokens[out_col]`.
+    /// Collapses 11 serial barriers down to 7 waves and cuts draft lm_head latency ~2x via SLC residency.
+    pub fn encodeDraftCorrectionAndPick(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        draft_row: Ref,
+        embed_row: Ref,
+        gain_hidden: mtl.Buffer,
+        gain_embed: mtl.Buffer,
+        eps: f32,
+        gate: Linear,
+        up: Linear,
+        down: Linear,
+        head_q3: *const DraftHeadQ3,
+        out_tokens: Ref,
+        out_col: u32,
+        gate_tmp: Ref,
+        up_tmp: Ref,
+    ) bool {
+        const np = if (self.nax) |*p| p else return false;
+        const h = head_q3.k;
+        if (gate.m.k != h * 2 or up.m.k != h * 2 or down.m.n != h or down.m.n != down.n_logical) return false;
+        if (gate.m.n != gate.n_logical or up.m.n != up.n_logical or gate.m.n != up.m.n or down.m.k != gate.m.n) return false;
+        const gu = self.planNaxWave(2, &.{ .{ .lin = gate, .x = draft_row, .y = gate_tmp }, .{ .lin = up, .x = draft_row, .y = up_tmp } }, 1) orelse return false;
+        const dn_entry = self.nax_map.get(trellisKey(down.m)) orelse return false;
+        const splits = naxSplits(down, 1);
+        const d_rot_off = gu.used_bytes;
+        const d_rot_bytes = align256(down.m.k * 2);
+        const d_sum_off = std.math.add(usize, d_rot_off, d_rot_bytes) catch return false;
+        const d_sum_bytes = align256(@as(usize, splits) * down.m.n * 4);
+        const total = std.math.add(usize, d_sum_off, d_sum_bytes) catch return false;
+        if (total > self.scratch.length()) return false;
+
+        // Wave 1: fused RMSNorm(draft) + RMSNorm(embed) + correction gate/up rotate_in
+        const cn_args: DraftCorrectNormRotArgs = .{
+            .hidden = h,
+            .su0_signs = @intFromBool(gate.m.suh_format == .packed_signs),
+            .su1_signs = @intFromBool(up.m.suh_format == .packed_signs),
+            .eps = eps,
+        };
+        e.setPipeline(self.draft_correct_norm_rot_in);
+        e.setBuffer(draft_row.buffer, draft_row.offset, 0);
+        e.setBuffer(embed_row.buffer, embed_row.offset, 1);
+        e.setBuffer(gain_hidden, 0, 2);
+        e.setBuffer(gain_embed, 0, 3);
+        x3.bind(e, gate.m.suh, 4);
+        x3.bind(e, up.m.suh, 5);
+        e.setBuffer(self.scratch, gu.rot_off[0], 6);
+        e.setBuffer(self.scratch, gu.rot_off[1], 7);
+        e.setValue(cn_args, 8);
+        e.dispatchGroups(mtl.Size.of(2, 1, 1), mtl.Size.of(256, 1, 1));
+        e.barrier();
+
+        // Wave 2: correction gate + up NAX matmul
+        self.encodeWaveMatmulNoBarrier(e, 2, &gu, 1);
+        e.barrier();
+
+        // Wave 3: fused SwiGLU + down rotate_in
+        const d_rot: x3.View = .{ .buffer = self.scratch, .offset = d_rot_off };
+        self.encodeSwigluPrerotNoBarrier(
+            e,
+            gate,
+            up,
+            down,
+            .{ .buffer = self.scratch, .offset = gu.sum_off[0] },
+            .{ .buffer = self.scratch, .offset = gu.sum_off[1] },
+            d_rot,
+            1,
+        );
+        e.barrier();
+
+        // Wave 4: correction down NAX matmul (grid Split-K)
+        const d_sum: x3.View = .{ .buffer = self.scratch, .offset = d_sum_off };
+        np.encodeMatmulSplitsNoBarrier(e, down.m, dn_entry.kind, dn_entry.buf, dn_entry.off, d_rot, d_sum, 1, splits);
+        e.barrier();
+
+        // Wave 5: fused down Split-K reduce + rotate_out + residual add + Hadamard-128 x_rot
+        const dn_bias = down.m.bias orelse down.m.svh;
+        const da_args: DraftDownAddRotArgs = .{
+            .k = h,
+            .splits = splits,
+            .sv_signs = @intFromBool(down.m.svh_format == .packed_signs),
+            .has_bias = @intFromBool(down.m.bias != null),
+        };
+        e.setPipeline(self.draft_down_add_rot_x);
+        x3.bind(e, d_sum, 0);
+        x3.bind(e, down.m.svh, 1);
+        x3.bind(e, dn_bias, 2);
+        e.setBuffer(draft_row.buffer, draft_row.offset, 3);
+        e.setBuffer(head_q3.x_rot, 0, 4);
+        e.setValue(da_args, 5);
+        e.dispatchGroups(mtl.Size.of(h / 128, 1, 1), mtl.Size.of(32, 1, 1));
+        e.barrier();
+
+        // Wave 6: SLC-resident Q3 draft lm_head GEMV + TG argmax
+        e.setPipeline(self.draft_head_argmax_q3);
+        e.setBuffer(head_q3.x_rot, 0, 0);
+        e.setBuffer(head_q3.codes, 0, 1);
+        e.setBuffer(head_q3.scales, 0, 2);
+        e.setBuffer(head_q3.part_val, 0, 3);
+        e.setBuffer(head_q3.part_idx, 0, 4);
+        e.setValue(DraftHeadArgs{ .n = head_q3.n, .k = h, .out_col = out_col }, 5);
+        e.dispatchGroups(mtl.Size.of(head_q3.n_tgs, 1, 1), mtl.Size.of(256, 1, 1));
+        e.barrier();
+
+        // Wave 7: 1-TG argmax reduction directly into out_tokens[out_col]
+        e.setPipeline(self.draft_argmax_reduce);
+        e.setBuffer(head_q3.part_val, 0, 0);
+        e.setBuffer(head_q3.part_idx, 0, 1);
+        e.setBuffer(out_tokens.buffer, out_tokens.offset, 2);
+        e.setValue(DraftHeadArgs{ .n = head_q3.n_tgs, .k = h, .out_col = out_col }, 3);
+        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
+        e.barrier();
+        return true;
+    }
+
+    /// Fallback fused add + Hadamard-128 x_rot + Q3 draft lm_head + argmax (when correction MLP is not EXL3).
+    pub fn encodeDraftAddAndPick(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        draft_row: Ref,
+        delta_row: Ref,
+        head_q3: *const DraftHeadQ3,
+        out_tokens: Ref,
+        out_col: u32,
+    ) void {
+        const h = head_q3.k;
+        e.setPipeline(self.draft_add_rot_x);
+        e.setBuffer(draft_row.buffer, draft_row.offset, 0);
+        e.setBuffer(delta_row.buffer, delta_row.offset, 1);
+        e.setBuffer(head_q3.x_rot, 0, 2);
+        e.setValue(DraftHeadArgs{ .n = head_q3.n, .k = h, .out_col = out_col }, 3);
+        e.dispatchGroups(mtl.Size.of(h / 128, 1, 1), mtl.Size.of(32, 1, 1));
+        e.barrier();
+
+        e.setPipeline(self.draft_head_argmax_q3);
+        e.setBuffer(head_q3.x_rot, 0, 0);
+        e.setBuffer(head_q3.codes, 0, 1);
+        e.setBuffer(head_q3.scales, 0, 2);
+        e.setBuffer(head_q3.part_val, 0, 3);
+        e.setBuffer(head_q3.part_idx, 0, 4);
+        e.setValue(DraftHeadArgs{ .n = head_q3.n, .k = h, .out_col = out_col }, 5);
+        e.dispatchGroups(mtl.Size.of(head_q3.n_tgs, 1, 1), mtl.Size.of(256, 1, 1));
+        e.barrier();
+
+        e.setPipeline(self.draft_argmax_reduce);
+        e.setBuffer(head_q3.part_val, 0, 0);
+        e.setBuffer(head_q3.part_idx, 0, 1);
+        e.setBuffer(out_tokens.buffer, out_tokens.offset, 2);
+        e.setValue(DraftHeadArgs{ .n = head_q3.n_tgs, .k = h, .out_col = out_col }, 3);
+        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
+        e.barrier();
     }
 };

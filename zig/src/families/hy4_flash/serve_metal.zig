@@ -12,7 +12,7 @@ const be = lanes.backend;
 
 pub const key_width = 576; // BF16 words in a latent KV slot: 512 latent + 64 rope
 pub const window: u32 = 512; // the sliding layers' keys
-pub const prompt_rows: u32 = 512; // a prompt chunk's rows
+pub const prompt_rows: u32 = 1024; // a prompt chunk's rows
 pub const max_window: u32 = 6; // the pending row and DFly2's five drafts
 pub const draft_stride: u32 = 2560; // a draft row's keys at most: a recalled list (2,048) and its own rows
 
@@ -80,6 +80,7 @@ pub const Metal = struct {
     d_tokens: mtl.Buffer,
     d_positions: mtl.Buffer,
     d_writes: mtl.Buffer,
+    d_ranges: mtl.Buffer,
     d_keys: []mtl.Buffer,
     d_counts: []mtl.Buffer,
     d_caches: []target.LayerCache,
@@ -124,6 +125,7 @@ pub const Metal = struct {
             defer dmats.deinit(gpa);
             try out.draft.collectExl3(gpa, &dmats);
             try xk.prepareNaxMatrices(gpa, device, queue, dmats.items);
+            out.draft.head_q3 = try xk.buildDraftHeadQ3(device, queue, out.model.head.vocab);
         }
         if (out.draft.width > max_window) return error.Hy4DraftTooWide;
         out.frame = try target.Frame.init(gpa, device, &out.model, prompt_rows, index.keys_a_row);
@@ -171,6 +173,7 @@ pub const Metal = struct {
         out.d_tokens = try device.buffer(16 * 4, opts);
         out.d_positions = try device.buffer(w * 3 * 4, opts);
         out.d_writes = try device.buffer(w * 4, opts);
+        out.d_ranges = try device.buffer(w * 8, opts);
         const blocks = out.draft.blocks.len;
         out.d_keys = try gpa.alloc(mtl.Buffer, blocks);
         out.d_counts = try gpa.alloc(mtl.Buffer, blocks);
@@ -205,7 +208,7 @@ pub const Metal = struct {
         for (self.d_counts) |b| b.deinit();
         for (self.ix_tokens) |b| if (b) |x| x.deinit();
         for (self.ix_counts) |b| if (b) |x| x.deinit();
-        for ([_]mtl.Buffer{ self.positions, self.writes, self.slide_keys, self.slide_counts, self.sparse_keys, self.sparse_counts, self.slide_ranges, self.sparse_ranges, self.tiles, self.scores, self.d_ids, self.d_tokens, self.d_positions, self.d_writes }) |b| b.deinit();
+        for ([_]mtl.Buffer{ self.positions, self.writes, self.slide_keys, self.slide_counts, self.sparse_keys, self.sparse_counts, self.slide_ranges, self.sparse_ranges, self.tiles, self.scores, self.d_ids, self.d_tokens, self.d_positions, self.d_writes, self.d_ranges }) |b| b.deinit();
         self.gpa.free(self.d_keys);
         self.gpa.free(self.d_counts);
         self.gpa.free(self.d_caches);
@@ -323,24 +326,29 @@ pub const Metal = struct {
         try self.frame.index.stage(start, n);
         const lists = self.frame.index.selects();
         const sparse_stride: u32 = if (lists) index.keys_a_row else ((last_end + window - 1) / window) * window;
-        const sk = self.slide_keys.slice(u32, prompt_rows * window);
-        const sc = self.slide_counts.slice(u32, prompt_rows);
-        const pk = self.sparse_keys.slice(u32, prompt_rows * index.keys_a_row);
-        const pc = self.sparse_counts.slice(u32, prompt_rows);
+        const fill_lists = self.model.common.projections.nax == null;
+        const sk: []u32 = if (fill_lists) self.slide_keys.slice(u32, prompt_rows * window) else &.{};
+        const sc: []u32 = if (fill_lists) self.slide_counts.slice(u32, prompt_rows) else &.{};
+        const pk: []u32 = if (fill_lists) self.sparse_keys.slice(u32, prompt_rows * index.keys_a_row) else &.{};
+        const pc: []u32 = if (fill_lists) self.sparse_counts.slice(u32, prompt_rows) else &.{};
+        const slide_rg = self.slide_ranges.slice([2]u32, prompt_rows);
+        const sparse_rg = self.sparse_ranges.slice([2]u32, prompt_rows);
         for (0..n) |r| {
             const pos = start + @as(u32, @intCast(r));
             const end = pos + 1;
             pos3[r * 3 ..][0..3].* = @splat(@intCast(pos));
             wr[r] = @intCast(pos);
             const count = @min(end, window);
-            for (0..count) |j| sk[r * window + j] = end - count + @as(u32, @intCast(j));
-            sc[r] = count;
-            if (!lists) {
-                for (0..end) |j| pk[r * sparse_stride + j] = @intCast(j);
-                pc[r] = end;
+            if (fill_lists) {
+                for (0..count) |j| sk[r * window + j] = end - count + @as(u32, @intCast(j));
+                sc[r] = count;
+                if (!lists) {
+                    for (0..end) |j| pk[r * sparse_stride + j] = @intCast(j);
+                    pc[r] = end;
+                }
             }
-            self.slide_ranges.slice([2]u32, prompt_rows)[r] = .{ end - count, end };
-            self.sparse_ranges.slice([2]u32, prompt_rows)[r] = .{ 0, end };
+            slide_rg[r] = .{ end - count, end };
+            sparse_rg[r] = .{ 0, end };
         }
         for (self.lanes, self.sliding) |*lane, slide| {
             lane.key_stride = if (slide) window else sparse_stride;
@@ -425,6 +433,14 @@ pub const Metal = struct {
         for (&ids, 0..) |*x, i| x.* = @intCast(1000 + i * 37 % 20000);
         ids[0] = 120000;
         try self.pass(c, ids[0..prompt_rows], false);
+        // Unmeasured warmup passes so residency, page tables, and GPU clocks settle before timing adaptive depth costs.
+        for ([_]usize{ 1, max_window }) |w_warm| {
+            for (0..2) |_| {
+                try self.pass(c, ids[0..w_warm], true);
+                c.len -= @intCast(w_warm);
+                c.hist.items.len -= w_warm;
+            }
+        }
         for (1..max_window + 1) |width| {
             var times: [3]f64 = undefined;
             for (&times) |*tm| {
@@ -437,10 +453,16 @@ pub const Metal = struct {
             std.mem.sort(f64, &times, {}, std.sort.asc(f64));
             self.costs[width - 1] = .{ .width = @intCast(width), .ms = 1000 * times[1] };
         }
-        try self.runDraft(c, c.anchor, ids[1], 3); // the first draft compiles its pipelines
-        const t0 = mtl.clock.seconds();
-        try self.runDraft(c, c.anchor, ids[1], 3);
-        self.draft_ms = 1000 * (mtl.clock.seconds() - t0) / 3;
+        const draft_d: u32 = self.draft.width - 1;
+        for (0..2) |_| try self.runDraft(c, c.anchor, ids[1], draft_d);
+        var dtimes: [3]f64 = undefined;
+        for (&dtimes) |*tm| {
+            const t0 = mtl.clock.seconds();
+            try self.runDraft(c, c.anchor, ids[1], draft_d);
+            tm.* = mtl.clock.seconds() - t0;
+        }
+        std.mem.sort(f64, &dtimes, {}, std.sort.asc(f64));
+        self.draft_ms = 1000 * dtimes[1] / @as(f64, @floatFromInt(draft_d));
         // every page of the caches touched once, then kept for the first stream
         c.len = 0;
         c.hist.items.len = 0;

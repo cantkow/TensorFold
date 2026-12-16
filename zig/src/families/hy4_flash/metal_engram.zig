@@ -22,6 +22,8 @@ pub fn placement() !Placement {
     return @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_HY4_ENGRAM", 0)));
 }
 
+pub const ProjStacked = struct { w: mtl.Buffer, k: u32 };
+
 pub const Layer = struct {
     own: common.Buffers,
     table: row_table.Table,
@@ -37,6 +39,8 @@ pub const Layer = struct {
     value: common.Linear,
     value_bias: mtl.Buffer,
     value_gain: mtl.Buffer,
+    /// Stacked exact BF16 [value, key0..3] ([5*hidden, k] BF16) for single-dispatch Metal 4 NAX decode and direct prefill GEMM.
+    proj_stacked: ?ProjStacked = null,
     fp8: bool,
     hidden: u32,
 
@@ -106,13 +110,35 @@ pub const Layer = struct {
         const key_t = try ck.get(try std.fmt.bufPrint(&nb, "{s}key_proj.weight", .{p}));
         if (key_t.rank != 2 or key_t.shape[0] != ihc.streams * h or key_t.shape[1] != input)
             return error.BadHy4EngramShape;
+        const val_t = try ck.get(try std.fmt.bufPrint(&nb, "{s}value_proj.weight", .{p}));
+        if (val_t.rank != 2 or val_t.shape[0] != h or val_t.shape[1] != input)
+            return error.BadHy4EngramShape;
         const key_bf16 = try exl3_metal.asBf16(a, key_t);
         defer a.free(key_bf16);
-        const stream_bytes = @as(usize, h) * input * 2;
+        const val_bf16 = try exl3_metal.asBf16(a, val_t);
+        defer a.free(val_bf16);
+
+        // On Metal 4, stack exact BF16 [value, key0..3] ([5*h, input]) into one buffer for 1-dispatch NAX decode and direct bf_gemm prefill.
+        const use_stacked = d.hasMetal4();
         var keys: [ihc.streams]common.Linear = undefined;
-        for (&keys, 0..) |*dst, s| {
-            const wbuf = try b.upload(key_bf16[s * stream_bytes ..][0..stream_bytes]);
-            dst.* = .{ .bf16 = .{ .w = wbuf, .n = h, .k = input } };
+        var val_lin: common.Linear = undefined;
+        var proj_stacked: ?ProjStacked = null;
+        if (use_stacked) {
+            const n_total: usize = @as(usize, 1 + ihc.streams) * h;
+            const stacked_w = try b.alloc(n_total * input * @sizeOf(u16));
+            const dst_bytes = stacked_w.slice(u8, n_total * input * @sizeOf(u16));
+            @memcpy(dst_bytes[0..val_bf16.len], val_bf16);
+            @memcpy(dst_bytes[val_bf16.len..][0..key_bf16.len], key_bf16);
+            for (&keys) |*dst| dst.* = .{ .bf16 = .{ .w = stacked_w, .n = h, .k = input } };
+            val_lin = .{ .bf16 = .{ .w = stacked_w, .n = h, .k = input } };
+            proj_stacked = .{ .w = stacked_w, .k = input };
+        } else {
+            const slice_bytes = @as(usize, h) * input * @sizeOf(u16);
+            for (&keys, 0..) |*dst, i| {
+                const kw = try b.upload(key_bf16[i * slice_bytes ..][0..slice_bytes]);
+                dst.* = .{ .bf16 = .{ .w = kw, .n = h, .k = input } };
+            }
+            val_lin = .{ .bf16 = .{ .w = try b.upload(val_bf16), .n = h, .k = input } };
         }
 
         // ExLlamaV3 exl3_ngram_trellis encodes the FP8-rounded rows, so disable duplicate FP8 simulation in lookup.
@@ -125,9 +151,10 @@ pub const Layer = struct {
             .key_gain = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}norm_key.weight", .{p}), &.{ ihc.streams, h }),
             .query_gain = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}norm_query.weight", .{p}), &.{ ihc.streams, h }),
             .delta_gain = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}branch_scales", .{p}), &.{ ihc.streams, h }),
-            .value = try exl3_metal.uploadBf16Linear(&b, ck, try std.fmt.bufPrint(&nb, "{s}value_proj.weight", .{p}), h, input),
+            .value = val_lin,
             .value_bias = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}value_proj.bias", .{p}), &.{h}),
             .value_gain = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}unified_pre_gamma", .{p}), &.{h}),
+            .proj_stacked = proj_stacked,
             .fp8 = false,
             .hidden = h,
         };
@@ -223,6 +250,13 @@ const Exl3LookupArgs = extern struct {
     pad0: u32 = 0,
 };
 
+const EngramNaxArgs = extern struct {
+    rows: u32,
+    hidden: u32,
+    k: u32,
+    n_total: u32,
+};
+
 pub const Kernels = struct {
     lookup: mtl.Pipeline,
     lookup_exl3: mtl.Pipeline,
@@ -238,7 +272,12 @@ pub const Kernels = struct {
         errdefer lookup_exl3.deinit();
         var apply = try mtl.Pipeline.init(d, library, "tf_hy4_engram_apply", false);
         errdefer apply.deinit();
-        return .{ .lookup = lookup, .lookup_exl3 = lookup_exl3, .apply = apply, .gather = try mtl.Pipeline.init(d, library, "tf_hy4_engram_gather", false) };
+        return .{
+            .lookup = lookup,
+            .lookup_exl3 = lookup_exl3,
+            .apply = apply,
+            .gather = try mtl.Pipeline.init(d, library, "tf_hy4_engram_gather", false),
+        };
     }
 
     pub fn deinit(self: *Kernels) void {
@@ -246,6 +285,62 @@ pub const Kernels = struct {
         self.lookup_exl3.deinit();
         self.apply.deinit();
         self.gather.deinit();
+    }
+
+    fn encodeProjections(self: Kernels, ops: *const common.Kernels, e: mtl.ComputeEncoder, w: *const Layer, s: *const Scratch, rows: u32) !void {
+        _ = self;
+        if (w.proj_stacked) |ps| {
+            const n_total: u32 = (1 + ihc.streams) * w.hidden;
+            if (rows > 8 and w.hidden % 128 == 0 and ps.k % 64 == 0) {
+                if (ops.exl3) |*xk| {
+                    if (xk.nax) |*np| {
+                        const x3 = @import("../../core/exl3_projection.zig");
+                        const dummy_m: x3.Matrix = .{
+                            .trellis = .{ .buffer = ps.w },
+                            .suh = .{ .buffer = ps.w },
+                            .svh = .{ .buffer = ps.w },
+                            .k = ps.k,
+                            .n = w.hidden,
+                            .width = .{ .halves = 8 },
+                            .codebook = .mul1,
+                        };
+                        const row_mat_bytes: usize = @as(usize, w.hidden) * ps.k * 2;
+                        np.encodeBfGemmNoBarrier(e, dummy_m, .{ .buffer = s.normalized.buffer, .offset = s.normalized.offset }, .{ .buffer = ps.w, .offset = 0 }, .{ .buffer = s.value.buffer, .offset = s.value.offset }, rows, false);
+                        for (0..ihc.streams) |i| {
+                            np.encodeBfGemmNoBarrier(
+                                e,
+                                dummy_m,
+                                .{ .buffer = s.normalized.buffer, .offset = s.normalized.offset },
+                                .{ .buffer = ps.w, .offset = (1 + i) * row_mat_bytes },
+                                .{ .buffer = s.keys.buffer, .offset = s.keys.offset + @as(usize, i) * @as(usize, rows) * w.hidden * @sizeOf(u16) },
+                                rows,
+                                false,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+            if (ops.projections.nax) |nax| {
+                if (n_total % 64 == 0 and ps.k % 16 == 0) {
+                    const args: EngramNaxArgs = .{ .rows = rows, .hidden = w.hidden, .k = ps.k, .n_total = n_total };
+                    e.setPipeline(nax.engram_bf16);
+                    e.setBuffer(s.normalized.buffer, s.normalized.offset, 0);
+                    e.setBuffer(ps.w, 0, 1);
+                    e.setBuffer(s.value.buffer, s.value.offset, 2);
+                    e.setBuffer(s.keys.buffer, s.keys.offset, 3);
+                    e.setValue(args, 4);
+                    e.dispatchGroups(mtl.Size.of(n_total / 64, (rows + 15) / 16, 1), mtl.Size.of(64, 1, 1));
+                    return;
+                }
+            }
+        }
+        var outs: [1 + ihc.streams]common.Kernels.Out = undefined;
+        outs[0] = .{ .w = w.value, .y = s.value };
+        for (w.key, 0..) |projection, i| {
+            outs[1 + i] = .{ .w = projection, .y = .{ .buffer = s.keys.buffer, .offset = s.keys.offset + @as(usize, i) * @as(usize, rows) * w.hidden * @sizeOf(u16) } };
+        }
+        try ops.linearsFrom(e, s.normalized, &outs, rows);
     }
 
     pub fn forward(self: Kernels, ops: *const common.Kernels, e: mtl.ComputeEncoder, w: *const Layer, s: *const Scratch, x: Ref, output: Ref, rows: u32) !void {
@@ -266,12 +361,7 @@ pub const Kernels = struct {
             e.setValue(args, 5);
             e.dispatchGroups(mtl.Size.of(engram.columns, rows, 1), mtl.Size.of(32, 1, 1));
             e.barrier();
-            var outs: [1 + ihc.streams]common.Kernels.Out = undefined;
-            outs[0] = .{ .w = w.value, .y = s.value };
-            for (w.key, 0..) |projection, i| {
-                outs[1 + i] = .{ .w = projection, .y = .{ .buffer = s.keys.buffer, .offset = i * rows * w.hidden * @sizeOf(u16) } };
-            }
-            try ops.linearsFrom(e, s.normalized, &outs, rows);
+            try self.encodeProjections(ops, e, w, s, rows);
             e.barrier();
             e.setPipeline(self.apply);
             const buffers = [_]Ref{
@@ -303,12 +393,7 @@ pub const Kernels = struct {
         e.setValue(@as(u32, @intFromBool(w.fp8)), 3);
         e.dispatchGroups(mtl.Size.of(engram.columns, rows, 1), mtl.Size.of(32, 1, 1));
         e.barrier();
-        var outs: [1 + ihc.streams]common.Kernels.Out = undefined;
-        outs[0] = .{ .w = w.value, .y = s.value };
-        for (w.key, 0..) |projection, i| {
-            outs[1 + i] = .{ .w = projection, .y = .{ .buffer = s.keys.buffer, .offset = i * rows * w.hidden * @sizeOf(u16) } };
-        }
-        try ops.linearsFrom(e, s.normalized, &outs, rows);
+        try self.encodeProjections(ops, e, w, s, rows);
         e.barrier();
         e.setPipeline(self.apply);
         const buffers = [_]Ref{
