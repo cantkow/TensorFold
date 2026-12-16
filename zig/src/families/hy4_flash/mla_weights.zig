@@ -43,11 +43,15 @@ pub const Weights = struct {
 };
 
 const per_head = nope + value_width;
-const Input = union(enum) { bf16: []const u8, fp32: []const f32 };
+const Input = union(enum) { bf16: []const u8, f16: []const u8, fp32: []const f32 };
 
 fn word(input: Input, at: usize) u16 {
     return switch (input) {
         .bf16 => |bytes| std.mem.readInt(u16, bytes[2 * at ..][0..2], .little),
+        .f16 => |bytes| blk: {
+            const h: f16 = @bitCast(std.mem.readInt(u16, bytes[2 * at ..][0..2], .little));
+            break :blk core.quant.convert.bf16(@floatCast(h));
+        },
         .fp32 => |elements| core.quant.convert.bf16(elements[at]),
     };
 }
@@ -71,6 +75,13 @@ pub fn splitBf16(a: std.mem.Allocator, raw: []const u8, count: usize) !Weights {
     if (count == 0 or count > max_heads or raw.len != count * per_head * latent * 2)
         return error.BadHy4MlaWeight;
     return split(a, .{ .bf16 = raw }, count);
+}
+
+/// Split contiguous F16 kv_b rows for the selected heads, converting each entry to BF16.
+pub fn splitF16(a: std.mem.Allocator, raw: []const u8, count: usize) !Weights {
+    if (count == 0 or count > max_heads or raw.len != count * per_head * latent * 2)
+        return error.BadHy4MlaWeight;
+    return split(a, .{ .f16 = raw }, count);
 }
 
 /// The owning rank reads only its selected heads. DFly2 reads its own BF16 projection when sharing target KV.

@@ -57,13 +57,13 @@ test "Engram gathers the selected affine rows in token and head order" {
     const table: engram_rows.Table = .{
         .map = .{ .bytes = std.mem.asBytes(&lookup), .pad = 0 },
         .hash = .{ .multipliers = .{ 3, 5, 7 }, .primes = @splat(2), .offsets = offsets },
-        .affine = .{
+        .backing = .{ .affine = .{
             .words = tensor(.u32, n, 4, std.mem.asBytes(&words)),
             .scales = tensor(.bf16, n, 1, std.mem.asBytes(&scales)),
             .biases = tensor(.bf16, n, 1, std.mem.asBytes(&biases)),
             .bits = 4,
             .group = 32,
-        },
+        } },
         .width = 32,
     };
     const a = std.testing.allocator;

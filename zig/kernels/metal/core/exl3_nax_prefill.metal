@@ -214,6 +214,7 @@ TF_EXL3_DEQ_PAIR(mul1_10, 10u, false)
 TF_EXL3_DEQ_PAIR(mcg_10,  10u, true)
 TF_EXL3_DEQ_PAIR(mul1_12, 12u, false)
 TF_EXL3_DEQ_PAIR(mcg_12,  12u, true)
+TF_EXL3_DEQ_PAIR(mul1_14, 14u, false)
 TF_EXL3_DEQ_PAIR(mul1_16, 16u, false)
 TF_EXL3_DEQ_PAIR(mcg_16,  16u, true)
 #undef TF_EXL3_DEQ_PAIR

@@ -5,11 +5,15 @@ const config = @import("config.zig");
 const weights = @import("weights.zig");
 
 pub const Attention = enum { target, draft };
+pub const Format = enum { affine, exl3 };
 
 pub const Loaded = struct {
     config: std.json.Parsed(config.Model),
     checkpoint: core.Checkpoint,
     bits: u8,
+    format: Format = .affine,
+    ngram_file: ?core.safetensors.File = null,
+    io: std.Io = undefined,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, directory: []const u8) !Loaded {
         const config_path = try std.fs.path.join(a, &.{ directory, "config.json" });
@@ -18,17 +22,29 @@ pub const Loaded = struct {
         defer a.free(text);
         const parsed = try config.parse(a, text);
         errdefer parsed.deinit();
-        const q = parsed.value.quantization orelse return error.UnsupportedHy4Affine;
-        if (q.group_size != 64 or !std.mem.eql(u8, q.mode, "affine") or (q.bits != 4 and q.bits != 8))
-            return error.UnsupportedHy4Affine;
         var checkpoint = try core.Checkpoint.openModel(a, io, directory);
         errdefer checkpoint.close();
-        var validation: Validation = .{ .checkpoint = &checkpoint };
-        try weights.check(&validation, parsed.value, q.bits);
-        return .{ .config = parsed, .checkpoint = checkpoint, .bits = q.bits };
+        if (parsed.value.quantization) |q| {
+            if (q.group_size != 64 or !std.mem.eql(u8, q.mode, "affine") or (q.bits != 4 and q.bits != 8))
+                return error.UnsupportedHy4Affine;
+            var validation: Validation = .{ .checkpoint = &checkpoint };
+            try weights.check(&validation, parsed.value, q.bits);
+            return .{ .config = parsed, .checkpoint = checkpoint, .bits = q.bits, .format = .affine, .io = io };
+        }
+        if (checkpoint.has("lm_head.trellis") and checkpoint.has("model.layers.0.self_attn.q_a_proj.trellis")) {
+            var ngram_file: ?core.safetensors.File = null;
+            if (parsed.value.text_config.engram_layer_ids.len > 0) {
+                const ngram_path = try std.fs.path.join(a, &.{ directory, "ngram_embedding.safetensors" });
+                defer a.free(ngram_path);
+                ngram_file = try core.safetensors.File.open(a, io, ngram_path);
+            }
+            return .{ .config = parsed, .checkpoint = checkpoint, .bits = 0, .format = .exl3, .ngram_file = ngram_file, .io = io };
+        }
+        return error.UnsupportedHy4Affine;
     }
 
     pub fn close(self: *Loaded) void {
+        if (self.ngram_file) |*nf| nf.close(self.io);
         self.checkpoint.close();
         self.config.deinit();
         self.* = undefined;
@@ -60,10 +76,21 @@ pub const Loaded = struct {
                 for (result, 0..) |*value, i| value.* = @bitCast(std.mem.readInt(u32, tensor.bytes[4 * i ..][0..4], .little));
             },
             .draft => {
-                const tensor = try self.checkpoint.expect(name, .bf16, &.{heads});
-                for (result, 0..) |*value, i| {
-                    const raw = std.mem.readInt(u16, tensor.bytes[2 * i ..][0..2], .little);
-                    value.* = @bitCast(@as(u32, raw) << 16);
+                const tensor = try self.checkpoint.get(name);
+                if (tensor.rank != 1 or tensor.shape[0] != heads) return error.BadTensorShape;
+                switch (tensor.dtype) {
+                    .f32 => for (result, 0..) |*value, i| {
+                        value.* = @bitCast(std.mem.readInt(u32, tensor.bytes[4 * i ..][0..4], .little));
+                    },
+                    .bf16 => for (result, 0..) |*value, i| {
+                        const raw = std.mem.readInt(u16, tensor.bytes[2 * i ..][0..2], .little);
+                        value.* = @bitCast(@as(u32, raw) << 16);
+                    },
+                    .f16 => for (result, 0..) |*value, i| {
+                        const raw: f16 = @bitCast(std.mem.readInt(u16, tensor.bytes[2 * i ..][0..2], .little));
+                        value.* = @floatCast(raw);
+                    },
+                    else => return error.BadTensorDType,
                 }
             },
         }

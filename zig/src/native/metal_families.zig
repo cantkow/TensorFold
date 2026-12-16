@@ -107,7 +107,7 @@ pub const entries = [_]Entry{
     .{ .model_type = "inkling2_loop_text", .formats = &.{ "modelopt-nvfp4", "tfq3", "tfq5", "mlx-q4g64" }, .drafter = true },
     .{ .model_type = "inkling2", .formats = &.{"exl3"}, .drafter = true },
     .{ .model_type = "minimax_m3_vl", .formats = &.{ "mlx-q3g64", "mlx-q8g64" }, .name = "MiniMax-M3.1-Flash", .one_mac = true, .refuses_learn = true, .vision = true },
-    .{ .model_type = "hy_v4_flash", .formats = &.{ "mlx-q4g64", "mlx-q8g64" } },
+    .{ .model_type = "hy_v4_flash", .formats = &.{ "mlx-q4g64", "mlx-q8g64", "exl3" } },
     .{ .model_type = "qwen3", .formats = &.{"bf16"} },
     .{ .model_type = "mistral_contrastive", .formats = &.{"bf16"} },
     .{ .model_type = "llama", .formats = &.{ "bf16", "compressed-tensors-int4-g32", "tfq5", "mlx-q4g32", "mlx-q4g64", "mlx-q8g32", "mlx-q8g64" }, .name = "Llama", .one_mac = true, .refuses_learn = true, .drafter = true },

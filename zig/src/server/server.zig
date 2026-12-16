@@ -224,8 +224,11 @@ pub const Server = struct {
         if (srv.recipients and srv.effort_levels.len > 0) srv.off_effort = fields.coerceEffort("minimal", srv.effort_levels);
         // Inkling 2's template has no enable_thinking: its off is reasoning_effort "none" (effort level 0)
         if (@import("chat_inkling2.zig").enabled(srv)) srv.off_effort = "none";
+        // Hy4-flash's template switches thinking off via reasoning_effort "no_think" rather than enable_thinking
+        const hy4_no_think = std.mem.indexOf(u8, source, "'no_think'") != null or std.mem.indexOf(u8, source, "\"no_think\"") != null;
+        if (hy4_no_think) srv.off_effort = "no_think";
         // MiniMax-M3's template decides on its own; thinking off closes the block in the prompt (prompt.zig)
-        srv.thinking_switch = minimax or std.mem.indexOf(u8, source, "enable_thinking") != null or
+        srv.thinking_switch = minimax or hy4_no_think or std.mem.indexOf(u8, source, "enable_thinking") != null or
             std.mem.indexOf(u8, source, "thinking_mode") != null;
         srv.late_system = try lateSystem(a, text);
         srv.needs_user_after_tool = needsUserAfterTool(source);

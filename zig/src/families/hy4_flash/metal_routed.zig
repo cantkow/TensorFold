@@ -10,6 +10,10 @@ const weights = @import("model_weights.zig");
 const config = @import("config.zig");
 const gpu_experts = @import("metal_tensor_experts.zig");
 const lane = @import("../../core/lane_projection.zig");
+const loader = @import("loader.zig");
+const ihc = @import("ihc.zig");
+const exl3_metal = @import("exl3_metal.zig");
+const x3 = @import("../../core/exl3_projection.zig");
 
 const Ref = dense.Ref;
 const RouteRef = @import("draft_ops").Ref;
@@ -24,6 +28,7 @@ comptime {
 const ExpertWeights = union(enum) {
     portable: struct { up: experts.Weights, down: experts.Weights },
     tensor: gpu_experts.Weights,
+    exl3: exl3_metal.RoutedExperts,
 };
 
 pub const Layer = struct {
@@ -96,7 +101,75 @@ pub const Layer = struct {
         return out;
     }
 
+    pub fn uploadExl3(a: std.mem.Allocator, device: mtl.Device, host: *loader.Loaded, layer: u32) !Layer {
+        const t = host.config.value.text_config;
+        const h = t.hidden_size;
+        const latent = t.routed_expert_hidden_size;
+        const shared_inner = t.moe_intermediate_size * t.n_shared_experts;
+        const ck = &host.checkpoint;
+        var b: dense.Buffers = .{ .a = a, .d = device };
+        errdefer b.clear();
+        var pb: [96]u8 = undefined;
+        const p = try std.fmt.bufPrint(&pb, "model.layers.{d}.", .{layer});
+        var nb: [160]u8 = undefined;
+
+        const gate_t = try ck.get(try std.fmt.bufPrint(&nb, "{s}mlp.gate.weight", .{p}));
+        if (gate_t.rank != 2 or gate_t.shape[0] != t.n_routed_experts or gate_t.shape[1] != h)
+            return error.BadTensorShape;
+        const gate_bf16 = try exl3_metal.asBf16(a, gate_t);
+        defer a.free(gate_bf16);
+        const packed_router = try b.alloc(gate_bf16.len);
+        const router_u16 = try a.alloc(u16, gate_bf16.len / 2);
+        defer a.free(router_u16);
+        @memcpy(std.mem.sliceAsBytes(router_u16), gate_bf16);
+        route.pack(router_u16, packed_router.slice(u16, router_u16.len), t.n_routed_experts, h);
+
+        var exl3_exp = try exl3_metal.loadRoutedExperts(a, device, ck, layer, t);
+        errdefer exl3_exp.deinit();
+
+        const hc = try ihc.Weights.read(host, .{ .feed_forward = layer }, 1);
+        const bias_t = try ck.expect(try std.fmt.bufPrint(&nb, "{s}mlp.gate.e_score_correction_bias", .{p}), .f32, &.{t.n_routed_experts});
+
+        var out: Layer = .{
+            .own = undefined,
+            .merge = try dense.Merge.upload(&b, hc),
+            .input_norm = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}post_attention_layernorm.weight", .{p}), &.{h}),
+            .output_norm = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}mlp.combine_output_norm.weight", .{p}), &.{h}),
+            .router = .{ .buf = packed_router },
+            .correction = .{ .buf = try b.upload(bias_t.bytes) },
+            .down = .{ .exl3 = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}mlp.routed_expert_down_proj", .{p}), h, latent) },
+            .up = .{ .exl3 = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}mlp.routed_expert_up_proj", .{p}), latent, h) },
+            .expert_weights = .{ .exl3 = exl3_exp },
+            .shared_gate = .{ .exl3 = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}mlp.shared_experts.gate_proj", .{p}), h, shared_inner) },
+            .shared_up = .{ .exl3 = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}mlp.shared_experts.up_proj", .{p}), h, shared_inner) },
+            .shared_down = .{ .exl3 = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}mlp.shared_experts.down_proj", .{p}), shared_inner, h) },
+            .precision = .q4,
+            .size = .{
+                .width = latent,
+                .inner = t.moe_intermediate_size,
+                .first = 0,
+                .experts = t.n_routed_experts,
+                .rows = 1,
+                .pairs = t.num_experts_per_tok,
+                .swiglu_limit = t.swiglu_limit,
+            },
+            .scale = t.routed_scaling_factor,
+        };
+        try out.size.check();
+        out.own = b;
+        return out;
+    }
+
+    pub fn collectExl3(self: *const Layer, a: std.mem.Allocator, list: *std.ArrayList(x3.Matrix)) !void {
+        try self.down.collectExl3(a, list);
+        try self.up.collectExl3(a, list);
+        try self.shared_gate.collectExl3(a, list);
+        try self.shared_up.collectExl3(a, list);
+        try self.shared_down.collectExl3(a, list);
+    }
+
     pub fn deinit(self: *Layer) void {
+        if (self.expert_weights == .exl3) self.expert_weights.exl3.deinit();
         self.own.clear();
         self.* = undefined;
     }
@@ -130,12 +203,17 @@ pub const Scratch = struct {
     shared: Ref,
     /// A prompt chunk's expert ids, the identity (job e = expert e).
     group_ids: RouteRef,
+    exl3_scratch: ?mtl.Buffer = null,
 
     pub fn init(a: std.mem.Allocator, d: mtl.Device, t: config.Text, rows: u32) !Scratch {
         return initForModel(a, d, t, rows, false);
     }
 
     pub fn initForModel(a: std.mem.Allocator, d: mtl.Device, t: config.Text, rows: u32, use_tensors: bool) !Scratch {
+        return initForModelWithExl3(a, d, t, rows, use_tensors, false);
+    }
+
+    pub fn initForModelWithExl3(a: std.mem.Allocator, d: mtl.Device, t: config.Text, rows: u32, use_tensors: bool, use_exl3: bool) !Scratch {
         if (!window.fits(rows)) return error.BadHy4RouteRows;
         var b: dense.Buffers = .{ .a = a, .d = d };
         errdefer b.clear();
@@ -143,10 +221,14 @@ pub const Scratch = struct {
         const total = rows * slots;
         const e = t.n_routed_experts;
         const width = t.routed_expert_hidden_size;
-        const si = if (use_tensors) null else (try raw(&b, total)).buf;
+        const si = if (use_tensors or use_exl3) null else (try raw(&b, total)).buf;
         if (si) |ids| for (ids.slice(i32, total), 0..) |*dst, i| {
             dst.* = @intCast(i / slots);
         };
+        const x3_sc: ?mtl.Buffer = if (use_exl3)
+            try b.alloc(try exl3_metal.routedScratchBytes(width, t.moe_intermediate_size, rows, slots))
+        else
+            null;
         var out: Scratch = .{
             .own = undefined,
             .rows = rows,
@@ -172,6 +254,7 @@ pub const Scratch = struct {
             .routed = try b.rows(rows, t.hidden_size),
             .shared = try b.rows(rows, t.hidden_size),
             .group_ids = try raw(&b, e),
+            .exl3_scratch = x3_sc,
         };
         out.own = b;
         return out;
@@ -197,14 +280,18 @@ pub const Kernels = struct {
     add: mtl.Pipeline,
 
     pub fn load(a: std.mem.Allocator, device: mtl.Device, t: config.Text) !Kernels {
-        return loadImpl(a, device, t, null);
+        return loadImpl(a, device, t, null, false);
     }
 
     pub fn loadForModel(a: std.mem.Allocator, device: mtl.Device, t: config.Text, bits: u8) !Kernels {
-        return loadImpl(a, device, t, if (device.tensorUnits()) bits else null);
+        return loadImpl(a, device, t, if (device.tensorUnits()) bits else null, false);
     }
 
-    fn loadImpl(a: std.mem.Allocator, device: mtl.Device, t: config.Text, tensor_bits: ?u8) !Kernels {
+    pub fn loadExl3(a: std.mem.Allocator, device: mtl.Device, t: config.Text) !Kernels {
+        return loadImpl(a, device, t, null, true);
+    }
+
+    fn loadImpl(a: std.mem.Allocator, device: mtl.Device, t: config.Text, tensor_bits: ?u8, is_exl3: bool) !Kernels {
         const shape: route.Shape = .{ .hidden = t.hidden_size, .experts = t.n_routed_experts, .topk = t.num_experts_per_tok, .max_rows = max_rows };
         const core_src = try route.source(a, shape);
         defer a.free(core_src);
@@ -224,9 +311,9 @@ pub const Kernels = struct {
         errdefer select_rows.deinit();
         var select_rank = try mtl.Pipeline.init(device, routes, "tf_hy4_route_select_rank", false);
         errdefer select_rank.deinit();
-        var expert = if (tensor_bits == null) try experts.Kernels.load(device) else null;
+        var expert = if (!is_exl3 and tensor_bits == null) try experts.Kernels.load(device) else null;
         errdefer if (expert) |*op| op.deinit();
-        const tensors = if (tensor_bits) |bits| try gpu_experts.Kernels.load(a, device, bits) else null;
+        const tensors = if (!is_exl3) (if (tensor_bits) |bits| try gpu_experts.Kernels.load(a, device, bits) else null) else null;
         errdefer if (tensors) |op| op.deinit();
         var sum = try mtl.Pipeline.init(device, sums, "tf_hy4_routed_sum", false);
         errdefer sum.deinit();
@@ -331,6 +418,12 @@ pub const Kernels = struct {
                 try shared.linear(e, w.shared_down, d.inner, s.shared, rows);
                 e.barrier();
                 ops.applyJobs(e, mat, tensor_scratch, jobs, latent, .{ .buf = s.pair_activations.buffer, .off = s.pair_activations.offset }, .{ .buf = s.pair_outputs }, shape.pairs, if (prompt) shape.experts else shape.pairs, s.picks, shape.swiglu_limit);
+            },
+            .exl3 => |*mat| {
+                try shared.linear(e, w.shared_down, d.inner, s.shared, rows);
+                const xk = if (shared.exl3) |*p| p else return error.Hy4ExpertKernelsMissing;
+                const ms = s.exl3_scratch orelse return error.ShortHy4Scratch;
+                try xk.encodeRouted(e, mat, s.select.pick.buf, s.latent, s.pair_outputs, ms, rows, shape.width, shape.inner, s.picks, shape.swiglu_limit);
             },
         }
         e.barrier();

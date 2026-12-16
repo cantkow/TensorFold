@@ -11,6 +11,8 @@ const memory = @import("metal_engram.zig");
 const engram = @import("engram.zig");
 const ihc = @import("ihc.zig");
 const index = @import("metal_index.zig");
+const exl3_metal = @import("exl3_metal.zig");
+const x3 = @import("../../core/exl3_projection.zig");
 
 pub const Ref = dense.Ref;
 
@@ -37,6 +39,31 @@ const Block = struct {
         };
     }
 
+    fn uploadExl3(a: std.mem.Allocator, device: mtl.Device, host: *load.Loaded, i: u32) !Block {
+        const config = host.config.value.text_config;
+        var attention = try dense.Attention.uploadExl3(a, device, host, i);
+        errdefer attention.deinit();
+        const has_mem = std.mem.indexOfScalar(u32, config.engram_layer_ids, i + 1) != null;
+        var mem = if (has_mem) try memory.Layer.uploadExl3(a, device, host, i) else null;
+        errdefer if (mem) |*v| v.deinit();
+        return .{
+            .attention = attention,
+            .feed = switch (config.mlp_layer_types[i]) {
+                .dense => .{ .dense = try dense.Feed.uploadExl3(a, device, host, i) },
+                .sparse => .{ .routed = try routed.Layer.uploadExl3(a, device, host, i) },
+            },
+            .memory = mem,
+        };
+    }
+
+    fn collectExl3(self: *const Block, a: std.mem.Allocator, list: *std.ArrayList(x3.Matrix)) !void {
+        try self.attention.collectExl3(a, list);
+        switch (self.feed) {
+            .dense => |*f| try f.collectExl3(a, list),
+            .routed => |*r| try r.collectExl3(a, list),
+        }
+    }
+
     fn deinit(self: *Block) void {
         if (self.memory) |*v| v.deinit();
         switch (self.feed) {
@@ -46,13 +73,18 @@ const Block = struct {
     }
 };
 
+const HeadEmbed = union(enum) {
+    affine: aff.Weights,
+    exl3: exl3_metal.Embed,
+};
+
 const Head = struct {
     owned: dense.Buffers,
-    embedding: aff.Weights,
+    embedding: HeadEmbed,
     vocab: dense.Linear,
     norm: mtl.Buffer,
     merge: dense.Merge,
-    lookup: mtl.Pipeline,
+    lookup: ?mtl.Pipeline,
 
     fn upload(a: std.mem.Allocator, device: mtl.Device, w: weights.Head, tensors: bool) !Head {
         var b: dense.Buffers = .{ .a = a, .d = device };
@@ -66,7 +98,7 @@ const Head = struct {
         };
         var out: Head = .{
             .owned = undefined,
-            .embedding = try b.matrix(w.embedding),
+            .embedding = .{ .affine = try b.matrix(w.embedding) },
             .vocab = try b.linear(w.lm_head, tensors),
             .norm = try b.upload(w.norm.bytes),
             .merge = try dense.Merge.upload(&b, w.merge),
@@ -76,21 +108,48 @@ const Head = struct {
         return out;
     }
 
+    fn uploadExl3(a: std.mem.Allocator, device: mtl.Device, host: *load.Loaded) !Head {
+        const t = host.config.value.text_config;
+        const ck = &host.checkpoint;
+        var b: dense.Buffers = .{ .a = a, .d = device };
+        errdefer b.clear();
+        const emb = try exl3_metal.loadEmbed(&b, ck, t.vocab_size, t.hidden_size);
+        const vocab: dense.Linear = .{ .exl3 = try exl3_metal.loadLinear(&b, ck, "lm_head", t.hidden_size, t.vocab_size) };
+        const norm = try exl3_metal.uploadBf16Tensor(&b, ck, "model.norm.weight", &.{t.hidden_size});
+        const merge = try dense.Merge.upload(&b, try ihc.Weights.read(host, .head, 1));
+        var out: Head = .{
+            .owned = undefined,
+            .embedding = .{ .exl3 = emb },
+            .vocab = vocab,
+            .norm = norm,
+            .merge = merge,
+            .lookup = null,
+        };
+        out.owned = b;
+        return out;
+    }
+
     fn deinit(self: *Head) void {
-        self.lookup.deinit();
+        if (self.lookup) |l| l.deinit();
         self.owned.clear();
     }
 
-    fn embed(self: Head, e: mtl.ComputeEncoder, ids: Ref, out: Ref, rows: u32) void {
-        const w = self.embedding;
-        e.setPipeline(self.lookup);
-        e.setBuffer(ids.buffer, ids.offset, 0);
-        e.setBuffer(w.w, w.w_off, 1);
-        e.setBuffer(w.scales, w.s_off, 2);
-        e.setBuffer(w.biases, w.b_off, 3);
-        e.setValue(@as(i32, @intCast(w.k)), 4);
-        e.setBuffer(out.buffer, out.offset, 5);
-        e.dispatchThreads(mtl.Size.of(w.k / @as(usize, if (w.bits == 4) 2 else 1), rows, 1), mtl.Size.of(128, 1, 1));
+    fn embed(self: Head, common: *const dense.Kernels, e: mtl.ComputeEncoder, ids: Ref, out: Ref, rows: u32) void {
+        switch (self.embedding) {
+            .affine => |w| {
+                e.setPipeline(self.lookup.?);
+                e.setBuffer(ids.buffer, ids.offset, 0);
+                e.setBuffer(w.w, w.w_off, 1);
+                e.setBuffer(w.scales, w.s_off, 2);
+                e.setBuffer(w.biases, w.b_off, 3);
+                e.setValue(@as(i32, @intCast(w.k)), 4);
+                e.setBuffer(out.buffer, out.offset, 5);
+                e.dispatchThreads(mtl.Size.of(w.k / @as(usize, if (w.bits == 4) 2 else 1), rows, 1), mtl.Size.of(128, 1, 1));
+            },
+            .exl3 => |w| {
+                common.exl3.?.encodeEmbed(e, w, ids, out, rows);
+            },
+        }
     }
 };
 
@@ -109,23 +168,38 @@ pub const Model = struct {
         var host = try load.Loaded.open(a, io, dir);
         errdefer host.close();
         const t = host.config.value.text_config;
-        var common = try dense.Kernels.loadForModel(a, device, t, host.bits);
+        const is_exl3 = host.format == .exl3;
+        var common = if (is_exl3) try dense.Kernels.loadExl3(a, device) else try dense.Kernels.loadForModel(a, device, t, host.bits);
         errdefer common.deinit();
-        var route = try routed.Kernels.loadForModel(a, device, t, host.bits);
+        var route = if (is_exl3) try routed.Kernels.loadExl3(a, device, t) else try routed.Kernels.loadForModel(a, device, t, host.bits);
         errdefer route.deinit();
         var mem = try memory.Kernels.load(device);
         errdefer mem.deinit();
         var ix = try index.Kernels.load(device);
         errdefer ix.deinit();
-        var head = try Head.upload(a, device, try weights.Head.read(&host, 1), common.linears != null);
+        var head = if (is_exl3) try Head.uploadExl3(a, device, &host) else try Head.upload(a, device, try weights.Head.read(&host, 1), common.linears != null);
         errdefer head.deinit();
         const blocks = try a.alloc(Block, t.num_hidden_layers);
         errdefer a.free(blocks);
         var built: usize = 0;
         errdefer for (blocks[0..built]) |*block| block.deinit();
         for (blocks, 0..) |*block, i| {
-            block.* = try Block.upload(a, device, &host, @intCast(i), common.tensors != null);
+            block.* = if (is_exl3)
+                try Block.uploadExl3(a, device, &host, @intCast(i))
+            else
+                try Block.upload(a, device, &host, @intCast(i), common.tensors != null);
             built += 1;
+        }
+        if (is_exl3) {
+            if (common.exl3) |*xk| {
+                var mats: std.ArrayList(x3.Matrix) = .empty;
+                defer mats.deinit(a);
+                try head.vocab.collectExl3(a, &mats);
+                for (blocks) |*block| try block.collectExl3(a, &mats);
+                const q = try device.queue();
+                defer q.deinit();
+                try xk.prepareNaxMatrices(a, device, q, mats.items);
+            }
         }
         host.checkpoint.release();
         return .{
@@ -214,7 +288,7 @@ pub const Model = struct {
     }
 
     pub fn embedRows(self: *const Model, e: mtl.ComputeEncoder, ids: Ref, out: Ref, rows: u32) void {
-        self.head.embed(e, ids, out, rows);
+        self.head.embed(&self.common, e, ids, out, rows);
     }
 
     pub fn readout(self: *const Model, e: mtl.ComputeEncoder, x: Ref, out: Ref, rows: u32) !void {
@@ -258,9 +332,9 @@ pub const Frame = struct {
             made += 1;
         }
         const inner = @max(t.moe_intermediate_size * t.n_shared_experts, t.intermediate_size);
-        var common = try dense.Scratch.initForModel(a, device, largest, inner, key_stride, rows, model.common.tensors != null);
+        var common = try dense.Scratch.initForModelWithFlash(a, device, largest, inner, key_stride, rows, model.common.tensors != null, model.common.projections.nax != null);
         errdefer common.deinit();
-        var route = try routed.Scratch.initForModel(a, device, t, rows, model.routed.tensors != null);
+        var route = try routed.Scratch.initForModelWithExl3(a, device, t, rows, model.routed.tensors != null, model.common.exl3 != null);
         errdefer route.deinit();
         var ix = try index.Scratch.init(a, device, rows);
         errdefer ix.deinit();

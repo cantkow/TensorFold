@@ -9,6 +9,8 @@ const engram = @import("engram.zig");
 const row_table = @import("engram_rows.zig");
 const weights = @import("model_weights.zig");
 const ihc = @import("ihc.zig");
+const loader = @import("loader.zig");
+const exl3_metal = @import("exl3_metal.zig");
 
 const Ref = common.Ref;
 const width = 96;
@@ -63,15 +65,17 @@ pub const Layer = struct {
         switch (try placement()) {
             .nvme => {},
             .ram, .gpu => |where| {
-                const t = &out.table.affine;
-                const words = try b.upload(t.words.bytes);
-                const scales = try b.upload(t.scales.bytes);
-                const biases = try b.upload(t.biases.bytes);
-                // the host's gather reads the copies from here on
-                t.words.bytes = words.slice(u8, t.words.bytes.len);
-                t.scales.bytes = scales.slice(u8, t.scales.bytes.len);
-                t.biases.bytes = biases.slice(u8, t.biases.bytes.len);
-                out.resident = .{ .words = words, .scales = scales, .biases = biases, .gpu = where == .gpu };
+                if (out.table.backing == .affine) {
+                    const t = &out.table.backing.affine;
+                    const words = try b.upload(t.words.bytes);
+                    const scales = try b.upload(t.scales.bytes);
+                    const biases = try b.upload(t.biases.bytes);
+                    // the host's gather reads the copies from here on
+                    t.words.bytes = words.slice(u8, t.words.bytes.len);
+                    t.scales.bytes = scales.slice(u8, t.scales.bytes.len);
+                    t.biases.bytes = biases.slice(u8, t.biases.bytes.len);
+                    out.resident = .{ .words = words, .scales = scales, .biases = biases, .gpu = where == .gpu };
+                }
             },
         }
         for (&out.key, w.key) |*dst, src| dst.* = try b.linear(src.key, use_tensors);
@@ -82,6 +86,53 @@ pub const Layer = struct {
         }
         out.own = b;
         return out;
+    }
+
+    pub fn uploadExl3(a: std.mem.Allocator, d: mtl.Device, host: *loader.Loaded, layer: u32) !Layer {
+        const t = host.config.value.text_config;
+        const h = t.hidden_size;
+        const ck = &host.checkpoint;
+        const table = try row_table.Table.open(host, layer + 1);
+        if (table.width != width or h == 0) return error.BadHy4EngramShape;
+        const input: u32 = @intCast(table.elementsPerToken());
+
+        var b: common.Buffers = .{ .a = a, .d = d };
+        errdefer b.clear();
+        var pb: [96]u8 = undefined;
+        const p = try std.fmt.bufPrint(&pb, "model.layers.{d}.engram_layer.", .{layer});
+        var nb: [160]u8 = undefined;
+
+        const key_t = try ck.get(try std.fmt.bufPrint(&nb, "{s}key_proj.weight", .{p}));
+        if (key_t.rank != 2 or key_t.shape[0] != ihc.streams * h or key_t.shape[1] != input)
+            return error.BadHy4EngramShape;
+        const key_bf16 = try exl3_metal.asBf16(a, key_t);
+        defer a.free(key_bf16);
+        const stream_bytes = @as(usize, h) * input * 2;
+        var keys: [ihc.streams]common.Linear = undefined;
+        for (&keys, 0..) |*dst, s| {
+            const wbuf = try b.upload(key_bf16[s * stream_bytes ..][0..stream_bytes]);
+            dst.* = .{ .bf16 = .{ .w = wbuf, .n = h, .k = input } };
+        }
+
+        // ExLlamaV3 exl3_ngram_trellis encodes the FP8-rounded rows, so disable duplicate FP8 simulation in lookup.
+        const out: Layer = .{
+            .own = undefined,
+            .table = table,
+            .lookup_gamma = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}head_norm.weight", .{p}), &.{ engram.columns, width }),
+            .key = keys,
+            .key_bias = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}key_proj.bias", .{p}), &.{ihc.streams * h}),
+            .key_gain = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}norm_key.weight", .{p}), &.{ ihc.streams, h }),
+            .query_gain = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}norm_query.weight", .{p}), &.{ ihc.streams, h }),
+            .delta_gain = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}branch_scales", .{p}), &.{ ihc.streams, h }),
+            .value = try exl3_metal.uploadBf16Linear(&b, ck, try std.fmt.bufPrint(&nb, "{s}value_proj.weight", .{p}), h, input),
+            .value_bias = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}value_proj.bias", .{p}), &.{h}),
+            .value_gain = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}unified_pre_gamma", .{p}), &.{h}),
+            .fp8 = false,
+            .hidden = h,
+        };
+        var owned = out;
+        owned.own = b;
+        return owned;
     }
 
     pub fn deinit(self: *Layer) void {
@@ -178,7 +229,7 @@ pub const Kernels = struct {
             e.setBuffer(r.biases, 0, 2);
             e.setBuffer(s.table_rows.buffer, 0, 3);
             e.setBuffer(s.raw.buffer, 0, 4);
-            e.setValue([2]u32{ w.table.affine.bits, cells }, 5);
+            e.setValue([2]u32{ w.table.backing.affine.bits, cells }, 5);
             e.dispatchThreads(mtl.Size.of(cells, 1, 1), mtl.Size.of(256, 1, 1));
             e.barrier();
         };

@@ -14,6 +14,7 @@ pub const FastKind = enum {
     mcg_10,
     mul1_12,
     mcg_12,
+    mul1_14,
     mul1_16,
     mcg_16,
 
@@ -25,6 +26,7 @@ pub const FastKind = enum {
                 8 => .mul1_8,
                 10 => .mul1_10,
                 12 => .mul1_12,
+                14 => .mul1_14,
                 16 => .mul1_16,
                 else => null,
             },
