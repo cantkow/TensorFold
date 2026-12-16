@@ -7,6 +7,8 @@ const mla_gpu = @import("mla_metal.zig");
 const rope = @import("rope.zig");
 const weights = @import("model_weights.zig");
 const recall = @import("index_recall.zig");
+const loader = @import("loader.zig");
+const exl3_metal = @import("exl3_metal.zig");
 
 pub const Ref = dense.Ref;
 pub const heads = recall.heads;
@@ -38,6 +40,26 @@ pub const Weights = struct {
             .gates = try b.upload(w.group_gates.bytes),
             .bias = try b.upload(w.group_bias.bytes),
             .norm = try b.upload(w.group_norm.bytes),
+        };
+    }
+
+    pub fn uploadExl3(b: *dense.Buffers, host: *loader.Loaded, layer: u32) !Weights {
+        const t = host.config.value.text_config;
+        const ck = &host.checkpoint;
+        const w = t.compressed_indexer_head_dim;
+        const h = t.compressed_indexer_num_attention_heads;
+        var pb: [112]u8 = undefined;
+        const p = try std.fmt.bufPrint(&pb, "model.layers.{d}.self_attn.compressed_indexer.", .{layer});
+        var nb: [180]u8 = undefined;
+        return .{
+            .token_keys = try exl3_metal.uploadBf16Linear(b, ck, try std.fmt.bufPrint(&nb, "{s}token_key_projection.weight", .{p}), w, t.hidden_size),
+            .token_norm = try exl3_metal.uploadBf16Tensor(b, ck, try std.fmt.bufPrint(&nb, "{s}token_key_norm.weight", .{p}), &.{w}),
+            .query = .{ .exl3 = try exl3_metal.loadLinear(b, ck, try std.fmt.bufPrint(&nb, "{s}query_projection", .{p}), t.q_lora_rank, @as(usize, h) * w) },
+            .head_weights = try exl3_metal.uploadBf16Linear(b, ck, try std.fmt.bufPrint(&nb, "{s}head_weight_projection.weight", .{p}), h, t.hidden_size),
+            .values = try b.upload((try ck.expect(try std.fmt.bufPrint(&nb, "{s}key_value_projection.weight", .{p}), .f32, &.{ w, w })).bytes),
+            .gates = try b.upload((try ck.expect(try std.fmt.bufPrint(&nb, "{s}key_gate_projection.weight", .{p}), .f32, &.{ w, w })).bytes),
+            .bias = try b.upload((try ck.expect(try std.fmt.bufPrint(&nb, "{s}intra_group_ape", .{p}), .f32, &.{ t.compressed_indexer_compress_ratio, w })).bytes),
+            .norm = try b.upload((try ck.expect(try std.fmt.bufPrint(&nb, "{s}key_norm.weight", .{p}), .f32, &.{w})).bytes),
         };
     }
 };

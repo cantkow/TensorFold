@@ -119,6 +119,12 @@ pub const Metal = struct {
         out.mask_token = out.model.host.config.value.dfly_mask_token_id;
         out.draft = try dfly.Draft.open(gpa, device, &out.model.host);
         errdefer out.draft.deinit();
+        if (out.model.common.exl3) |*xk| {
+            var dmats: std.ArrayList(@import("../../core/exl3_projection.zig").Matrix) = .empty;
+            defer dmats.deinit(gpa);
+            try out.draft.collectExl3(gpa, &dmats);
+            try xk.prepareNaxMatrices(gpa, device, queue, dmats.items);
+        }
         if (out.draft.width > max_window) return error.Hy4DraftTooWide;
         out.frame = try target.Frame.init(gpa, device, &out.model, prompt_rows, index.keys_a_row);
         errdefer out.frame.deinit();

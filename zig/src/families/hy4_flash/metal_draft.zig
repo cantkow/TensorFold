@@ -11,6 +11,8 @@ const mla = @import("mla_metal.zig");
 const weights = @import("model_weights.zig");
 const geom = @import("mla_weights.zig");
 const rope = @import("rope.zig");
+const exl3_metal = @import("exl3_metal.zig");
+const x3 = @import("../../core/exl3_projection.zig");
 
 pub const Ref = common.Ref;
 
@@ -72,8 +74,9 @@ fn quantize(b: *common.Buffers, bytes: []const u8, n: u32, k: u32, bits: u8) !af
 }
 
 const Linear = struct {
-    w: ?mtl.Buffer,
+    w: ?mtl.Buffer = null,
     q: ?affine.Weights = null,
+    x3: ?common.Linear = null,
     n: u32,
     k: u32,
     fn upload(b: *common.Buffers, t: @import("core").checkpoint_host.Tensor) !Linear {
@@ -84,7 +87,15 @@ const Linear = struct {
         };
         return .{ .w = try b.upload(t.bytes), .n = n, .k = k };
     }
+    fn uploadExl3(b: *common.Buffers, checkpoint: *@import("core").Checkpoint, prefix: []const u8, k: usize, n_logical: usize) !Linear {
+        const lin = try exl3_metal.loadLinear(b, checkpoint, prefix, k, n_logical);
+        return .{ .x3 = .{ .exl3 = lin }, .n = @intCast(n_logical), .k = @intCast(k) };
+    }
+    fn collectExl3(self: Linear, a: std.mem.Allocator, list: *std.ArrayList(x3.Matrix)) !void {
+        if (self.x3) |xl| try xl.collectExl3(a, list);
+    }
     fn run(p: Linear, kernels: *const common.Kernels, e: mtl.ComputeEncoder, x: Ref, y: Ref, rows: u32) !void {
+        if (p.x3) |xl| return kernels.linear(e, xl, x, y, rows);
         if (p.q) |q| return kernels.project(e, q, x, y, rows);
         try kernels.dense.linear(e, dr(x), .{ .buf = p.w.? }, dr(y), .{
             .rows = rows,
@@ -161,6 +172,73 @@ pub const Block = struct {
             },
         };
     }
+
+    fn uploadExl3(b: *common.Buffers, host: *ck.Loaded, layer: u32) !Block {
+        const cfg = host.config.value;
+        const t = cfg.text_config;
+        const h = t.hidden_size;
+        const inner = cfg.dfly_intermediate_size orelse try std.math.mul(u32, h, 3);
+        const target_kv = cfg.dfly_target_kv_layers[layer];
+        const target_index = cfg.dfly_target_index_layer[layer];
+        const shape = t.headShape(target_kv);
+        const heads = shape.heads;
+        const channels: usize = @as(usize, heads) * geom.value_width;
+        const checkpoint = &host.checkpoint;
+
+        var pb: [96]u8 = undefined;
+        const p = try std.fmt.bufPrint(&pb, "model.dfly_layers.{d}.", .{layer});
+        var nb: [160]u8 = undefined;
+
+        const kv_rows: usize = @as(usize, heads) * (geom.nope + geom.value_width);
+        const kv_b_t = try checkpoint.get(try std.fmt.bufPrint(&nb, "{s}self_attn.kv_b_proj.weight", .{p}));
+        if (kv_b_t.rank != 2 or kv_b_t.shape[0] != kv_rows or kv_b_t.shape[1] != geom.latent)
+            return error.BadHy4MlaWeight;
+        var absorbed = switch (kv_b_t.dtype) {
+            .f16 => try geom.splitF16(b.a, kv_b_t.bytes, heads),
+            .bf16 => try geom.splitBf16(b.a, kv_b_t.bytes, heads),
+            else => return error.BadTensorDType,
+        };
+        defer absorbed.deinit(b.a);
+
+        var all_sinks: [64]f32 = undefined;
+        const sink = try host.attentionSink(.draft, layer, &all_sinks);
+
+        return .{
+            .target_kv = target_kv,
+            .target_index = target_index,
+            .heads = heads,
+            .rope = try t.rotary(t.layer_types[target_kv]),
+            .norm = try exl3_metal.uploadBf16Tensor(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}input_layernorm.weight", .{p}), &.{h}),
+            .q_low = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.q_a_proj", .{p}), h, t.q_lora_rank),
+            .q_norm = try exl3_metal.uploadBf16Tensor(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.q_a_layernorm.weight", .{p}), &.{t.q_lora_rank}),
+            .q_high = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.q_b_proj", .{p}), t.q_lora_rank, shape.queryRows()),
+            .kv = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.kv_a_proj_with_mqa", .{p}), h, geom.absorbed_stride),
+            .kv_norm = try exl3_metal.uploadBf16Tensor(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.kv_a_layernorm.weight", .{p}), &.{t.kv_lora_rank}),
+            .wk = try b.upload(std.mem.sliceAsBytes(absorbed.key)),
+            .wv = try b.upload(std.mem.sliceAsBytes(absorbed.value)),
+            .gate = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.linear_gate", .{p}), h, channels),
+            .o = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.o_proj", .{p}), channels, h),
+            .o_norm = try exl3_metal.uploadBf16Tensor(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.post_proj_norm.weight", .{p}), &.{h}),
+            .sinks = try b.upload(std.mem.sliceAsBytes(sink)),
+            .mlp_norm = try exl3_metal.uploadBf16Tensor(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}post_attention_layernorm.weight", .{p}), &.{h}),
+            .mlp = .{
+                .gate = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}mlp.gate_proj", .{p}), h, inner),
+                .up = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}mlp.up_proj", .{p}), h, inner),
+                .down = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}mlp.down_proj", .{p}), inner, h),
+            },
+        };
+    }
+
+    fn collectExl3(self: Block, a: std.mem.Allocator, list: *std.ArrayList(x3.Matrix)) !void {
+        try self.q_low.collectExl3(a, list);
+        try self.q_high.collectExl3(a, list);
+        try self.kv.collectExl3(a, list);
+        try self.gate.collectExl3(a, list);
+        try self.o.collectExl3(a, list);
+        try self.mlp.gate.collectExl3(a, list);
+        try self.mlp.up.collectExl3(a, list);
+        try self.mlp.down.collectExl3(a, list);
+    }
 };
 
 pub const Draft = struct {
@@ -185,19 +263,48 @@ pub const Draft = struct {
         errdefer b.clear();
         const cfg = host.config.value;
         const t = cfg.text_config;
+        const h = t.hidden_size;
         const blocks = try a.alloc(Block, cfg.dfly_num_hidden_layers);
         errdefer a.free(blocks);
-        for (blocks, 0..) |*layer, i| layer.* = try Block.upload(&b, host, @intCast(i));
-        const w = try weights.DraftHead.read(host);
         const lib = try mtl.Library.fromSource(d, source.hy4_flash_ihc, mtl.CompileOptions.mlx());
         defer lib.deinit();
         var fuse = try mtl.Pipeline.init(d, lib, "tf_hy4_draft_fuse", false);
         errdefer fuse.deinit();
+        if (host.format == .exl3) {
+            for (blocks, 0..) |*layer, i| layer.* = try Block.uploadExl3(&b, host, @intCast(i));
+            const checkpoint = &host.checkpoint;
+            const root = "model.dfly_layers.";
+            var out: Draft = .{
+                .own = undefined,
+                .blocks = blocks,
+                .width = cfg.speculative_config.num_speculative_tokens + 1,
+                .hidden = h,
+                .epsilon = t.rms_norm_eps,
+                .anchor_norm = try exl3_metal.uploadBf16Tensor(&b, checkpoint, root ++ "mtp_fusion.enorm.weight", &.{h}),
+                .hidden_norm = try exl3_metal.uploadBf16Tensor(&b, checkpoint, root ++ "mtp_fusion.hnorm.weight", &.{h}),
+                .fusion = try Linear.uploadExl3(&b, checkpoint, root ++ "mtp_fusion.eh_proj", @as(usize, h) * 2, h),
+                .fusion_gate = try exl3_metal.uploadBf16Tensor(&b, checkpoint, root ++ "mtp_fusion.gate", &.{h}),
+                .final_norm = try exl3_metal.uploadBf16Tensor(&b, checkpoint, root ++ "final_norm.weight", &.{h}),
+                .correct_hidden = try exl3_metal.uploadBf16Tensor(&b, checkpoint, root ++ "hidden_correction.hidden_norm.weight", &.{h}),
+                .correct_embed = try exl3_metal.uploadBf16Tensor(&b, checkpoint, root ++ "hidden_correction.embed_norm.weight", &.{h}),
+                .correction = .{
+                    .gate = try Linear.uploadExl3(&b, checkpoint, root ++ "hidden_correction.gate_proj", @as(usize, h) * 2, h),
+                    .up = try Linear.uploadExl3(&b, checkpoint, root ++ "hidden_correction.up_proj", @as(usize, h) * 2, h),
+                    .down = try Linear.uploadExl3(&b, checkpoint, root ++ "hidden_correction.down_proj", h, h),
+                },
+                .fuse = fuse,
+                .residual = try mtl.Pipeline.init(d, lib, "tf_hy4_draft_residual", false),
+            };
+            out.own = b;
+            return out;
+        }
+        for (blocks, 0..) |*layer, i| layer.* = try Block.upload(&b, host, @intCast(i));
+        const w = try weights.DraftHead.read(host);
         var out: Draft = .{
             .own = undefined,
             .blocks = blocks,
             .width = cfg.speculative_config.num_speculative_tokens + 1,
-            .hidden = t.hidden_size,
+            .hidden = h,
             .epsilon = t.rms_norm_eps,
             .anchor_norm = try b.upload(w.anchor_norm.bytes),
             .hidden_norm = try b.upload(w.hidden_norm.bytes),
@@ -216,6 +323,14 @@ pub const Draft = struct {
         };
         out.own = b;
         return out;
+    }
+
+    pub fn collectExl3(self: *const Draft, a: std.mem.Allocator, list: *std.ArrayList(x3.Matrix)) !void {
+        try self.fusion.collectExl3(a, list);
+        try self.correction.gate.collectExl3(a, list);
+        try self.correction.up.collectExl3(a, list);
+        try self.correction.down.collectExl3(a, list);
+        for (self.blocks) |block| try block.collectExl3(a, list);
     }
 
     pub fn deinit(self: *Draft) void {

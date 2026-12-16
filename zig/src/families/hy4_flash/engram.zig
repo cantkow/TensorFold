@@ -13,12 +13,21 @@ pub const TokenMap = struct {
     pad: u32,
 
     pub fn open(bytes: []const u8, text: config.Text) !TokenMap {
-        if (bytes.len != @as(usize, text.engram_lookup_table_size) * 4 or
+        const base_len = @as(usize, text.engram_lookup_table_size) * 4;
+        const vocab_len = @as(usize, text.vocab_size) * 4;
+        if ((bytes.len != base_len and bytes.len != vocab_len) or
             text.engram_pad_id >= text.engram_lookup_table_size) return error.BadEngramMap;
         var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        std.crypto.hash.sha2.Sha256.hash(bytes[0..base_len], &digest, .{});
         const hex = std.fmt.bytesToHex(digest, .lower);
         if (!std.mem.eql(u8, &hex, lookup_sha)) return error.UnknownEngramVocabulary;
+        if (bytes.len == vocab_len and vocab_len > base_len) {
+            const pad_val = std.mem.readInt(u32, bytes[@as(usize, text.engram_pad_id) * 4 ..][0..4], .little);
+            var off: usize = base_len;
+            while (off < vocab_len) : (off += 4) {
+                if (std.mem.readInt(u32, bytes[off..][0..4], .little) != pad_val) return error.BadEngramMap;
+            }
+        }
         return .{ .bytes = bytes, .pad = text.engram_pad_id };
     }
 

@@ -15,6 +15,9 @@ const rope = @import("rope.zig");
 const gpu_qkv = @import("metal_tensor_qkv.zig");
 const lane = @import("../../core/lane_projection.zig");
 const index = @import("metal_index.zig");
+const loader = @import("loader.zig");
+const exl3_metal = @import("exl3_metal.zig");
+const x3 = @import("../../core/exl3_projection.zig");
 
 pub const Ref = mla_gpu.Ref;
 
@@ -71,16 +74,24 @@ pub const Buffers = struct {
     }
 };
 
-/// A dense affine projection [n, k]: the core row kernels, or the tensor units' lane projection over packed weights.
+/// A dense projection [n, k]: core affine row kernels, tensor-unit lane projection, BF16 dense, or EXL3.
 pub const Linear = union(enum) {
     portable: affine.Weights,
     tensor: struct { w: lane.Ref, sb: lane.Ref, n: u32, k: u32 },
+    bf16: struct { w: mtl.Buffer, n: u32, k: u32 },
+    exl3: exl3_metal.Linear,
 
     pub fn outputs(self: Linear) u32 {
         return switch (self) {
             .portable => |w| @intCast(w.n),
             .tensor => |t| t.n,
+            .bf16 => |b| b.n,
+            .exl3 => |x| x.n_logical,
         };
+    }
+
+    pub fn collectExl3(self: Linear, a: std.mem.Allocator, list: *std.ArrayList(x3.Matrix)) !void {
+        if (self == .exl3) try list.append(a, self.exl3.m);
     }
 };
 
@@ -105,6 +116,7 @@ pub const Merge = struct {
 const InputWeights = union(enum) {
     portable: struct { q_a: affine.Weights, q_b: affine.Weights, kv_a: affine.Weights, gates: affine.Weights },
     tensor: struct { qkv: gpu_qkv.Packed, q_b: gpu_qkv.Packed, flavor: usize },
+    exl3: struct { q_a: Linear, q_b: Linear, kv_a: Linear, gates: Linear },
 };
 
 pub const Attention = struct {
@@ -174,6 +186,85 @@ pub const Attention = struct {
         return withAllocation(out, b);
     }
 
+    pub fn uploadExl3(a: std.mem.Allocator, device: mtl.Device, host: *loader.Loaded, layer: u32) !Attention {
+        const t = host.config.value.text_config;
+        const h = t.hidden_size;
+        const shape = t.headShape(layer);
+        const heads = shape.heads;
+        const kind = t.layer_types[layer];
+        var b: Buffers = .{ .a = a, .d = device };
+        errdefer b.clear();
+        const ck = &host.checkpoint;
+
+        var pb: [96]u8 = undefined;
+        const p = try std.fmt.bufPrint(&pb, "model.layers.{d}.", .{layer});
+        var nb: [160]u8 = undefined;
+
+        const kv_rows: usize = @as(usize, heads) * (shape_.nope + shape_.value_width);
+        const kv_b_t = try ck.get(try std.fmt.bufPrint(&nb, "{s}self_attn.kv_b_proj.weight", .{p}));
+        if (kv_b_t.rank != 2 or kv_b_t.shape[0] != kv_rows or kv_b_t.shape[1] != shape_.latent)
+            return error.BadHy4MlaWeight;
+        var absorbed = switch (kv_b_t.dtype) {
+            .f16 => try shape_.splitF16(a, kv_b_t.bytes, heads),
+            .bf16 => try shape_.splitBf16(a, kv_b_t.bytes, heads),
+            else => return error.BadTensorDType,
+        };
+        defer absorbed.deinit(a);
+
+        var all_sinks: [64]f32 = undefined;
+        const sink = try host.attentionSink(.target, layer, &all_sinks);
+
+        const q_a = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.q_a_proj", .{p}), h, t.q_lora_rank);
+        const q_b = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.q_b_proj", .{p}), t.q_lora_rank, shape.queryRows());
+        const kv_a = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.kv_a_proj_with_mqa", .{p}), h, shape_.absorbed_stride);
+        const gates = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.linear_gate", .{p}), h, @as(usize, heads) * shape_.value_width);
+        const o = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.o_proj", .{p}), @as(usize, heads) * shape_.value_width, h);
+
+        const hc = try ihc.Weights.read(host, .{ .attention = layer }, 1);
+        const out: Attention = .{
+            .own = undefined,
+            .hidden = h,
+            .query_rank = t.q_lora_rank,
+            .heads = heads,
+            .epsilon = t.rms_norm_eps,
+            .rope = try t.rotary(kind),
+            .merge = try Merge.upload(&b, hc),
+            .norm = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}input_layernorm.weight", .{p}), &.{h}),
+            .inputs = .{ .exl3 = .{
+                .q_a = .{ .exl3 = q_a },
+                .q_b = .{ .exl3 = q_b },
+                .kv_a = .{ .exl3 = kv_a },
+                .gates = .{ .exl3 = gates },
+            } },
+            .q_norm = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.q_a_layernorm.weight", .{p}), &.{t.q_lora_rank}),
+            .kv_norm = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.kv_a_layernorm.weight", .{p}), &.{t.kv_lora_rank}),
+            .o = .{ .exl3 = o },
+            .o_norm = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.post_proj_norm.weight", .{p}), &.{h}),
+            .wk = try b.upload(std.mem.sliceAsBytes(absorbed.key)),
+            .wv = try b.upload(std.mem.sliceAsBytes(absorbed.value)),
+            .bits = 4,
+            .sinks = try b.upload(std.mem.sliceAsBytes(sink)),
+            .index = if (kind == .deepseek_sparse_attention) try index.Weights.uploadExl3(&b, host, layer) else null,
+        };
+        return withAllocation(out, b);
+    }
+
+    pub fn collectExl3(self: *const Attention, a: std.mem.Allocator, list: *std.ArrayList(x3.Matrix)) !void {
+        if (self.inputs == .exl3) {
+            const m = self.inputs.exl3;
+            try m.q_a.collectExl3(a, list);
+            try m.q_b.collectExl3(a, list);
+            try m.kv_a.collectExl3(a, list);
+            try m.gates.collectExl3(a, list);
+        }
+        try self.o.collectExl3(a, list);
+        if (self.index) |*ix| {
+            try ix.query.collectExl3(a, list);
+            try ix.token_keys.collectExl3(a, list);
+            try ix.head_weights.collectExl3(a, list);
+        }
+    }
+
     pub fn deinit(self: *Attention) void {
         self.own.clear();
         self.* = undefined;
@@ -208,6 +299,33 @@ pub const Feed = struct {
             .output_norm = try b.upload(feed.norm.bytes),
         };
         return withAllocation(out, b);
+    }
+
+    pub fn uploadExl3(a: std.mem.Allocator, device: mtl.Device, host: *loader.Loaded, layer: u32) !Feed {
+        const t = host.config.value.text_config;
+        const h = t.hidden_size;
+        const inner = t.intermediate_size;
+        var b: Buffers = .{ .a = a, .d = device };
+        errdefer b.clear();
+        const ck = &host.checkpoint;
+        var nb: [160]u8 = undefined;
+        const hc = try ihc.Weights.read(host, .{ .feed_forward = layer }, 1);
+        const out: Feed = .{
+            .own = undefined,
+            .merge = try Merge.upload(&b, hc),
+            .norm = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "model.layers.{d}.post_attention_layernorm.weight", .{layer}), &.{h}),
+            .gate = .{ .exl3 = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.gate_proj", .{layer}), h, inner) },
+            .up = .{ .exl3 = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.up_proj", .{layer}), h, inner) },
+            .down = .{ .exl3 = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.down_proj", .{layer}), inner, h) },
+            .output_norm = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.post_fc2_norm.weight", .{layer}), &.{h}),
+        };
+        return withAllocation(out, b);
+    }
+
+    pub fn collectExl3(self: *const Feed, a: std.mem.Allocator, list: *std.ArrayList(x3.Matrix)) !void {
+        try self.gate.collectExl3(a, list);
+        try self.up.collectExl3(a, list);
+        try self.down.collectExl3(a, list);
     }
 
     pub fn deinit(self: *Feed) void {
@@ -254,6 +372,7 @@ pub const Kernels = struct {
     tensors: ?gpu_qkv.Kernels = null,
     rows: ?Rows = null,
     linears: ?Linears = null,
+    exl3: ?exl3_metal.Kernels = null,
 
     pub fn load(device: mtl.Device) !Kernels {
         var row_project = try affine.Pipelines.load(device);
@@ -274,6 +393,7 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(self: *Kernels) void {
+        if (self.exl3) |*x| x.deinit();
         if (self.linears) |*l| l.deinit();
         if (self.rows) |r| r.deinit();
         if (self.tensors) |t| t.deinit();
@@ -291,6 +411,15 @@ pub const Kernels = struct {
         if (device.tensorUnits()) out.linears = try Linears.load(a, device, t, bits);
         out.rows = try Rows.load(a, device);
         if (device.tensorUnits()) out.projections.nax = try mla_gpu.Nax.load(a, device);
+        return out;
+    }
+
+    pub fn loadExl3(a: std.mem.Allocator, device: mtl.Device) !Kernels {
+        var out = try load(device);
+        errdefer out.deinit();
+        out.rows = try Rows.load(a, device);
+        if (device.tensorUnits()) out.projections.nax = try mla_gpu.Nax.load(a, device);
+        out.exl3 = try exl3_metal.Kernels.load(device);
         return out;
     }
 
@@ -321,8 +450,25 @@ pub const Kernels = struct {
     /// Every projection of the same input x: on tensor units one group-sums pass, a barrier
     pub fn linearsFrom(self: *const Kernels, e: mtl.ComputeEncoder, x: Ref, outs: []const Out, rows: u32) !void {
         if (outs.len == 0) return;
-        if (outs[0].w == .portable) {
-            for (outs) |o| try self.project(e, o.w.portable, x, o.y, rows);
+        if (outs[0].w != .tensor) {
+            for (outs) |o| {
+                switch (o.w) {
+                    .portable => |w| try self.project(e, w, x, o.y, rows),
+                    .bf16 => |w| try self.dense.linear(e, dref(x), .{ .buf = w.w }, dref(o.y), .{
+                        .rows = rows,
+                        .n = w.n,
+                        .k = w.k,
+                        .x_stride = w.k,
+                        .w_stride = w.k,
+                        .y_stride = w.n,
+                    }),
+                    .exl3 => |w| {
+                        const xk = if (self.exl3) |*p| p else return error.Hy4LinearsMissing;
+                        try xk.encodeLinear(e, w, x, o.y, rows);
+                    },
+                    .tensor => return error.Hy4LinearsMissing,
+                }
+            }
             return;
         }
         const all = &(self.linears orelse return error.Hy4LinearsMissing);
@@ -520,6 +666,14 @@ pub const Kernels = struct {
                 try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
                 e.barrier();
                 try kernels.queryFor(m.flavor, rows).encode(e, tref(s.query_norm), m.q_b.w, m.q_b.sb, tref(s.query), rows);
+            },
+            .exl3 => |m| {
+                try self.linear(e, m.q_a, s.normalized, q_a, rows);
+                try self.linear(e, m.kv_a, s.normalized, kv, rows);
+                try self.linear(e, m.gates, s.normalized, gates, rows);
+                try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
+                e.barrier();
+                try self.linear(e, m.q_b, s.query_norm, s.query, rows);
             },
         }
         e.barrier();

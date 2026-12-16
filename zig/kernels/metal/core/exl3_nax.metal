@@ -468,6 +468,7 @@ TF_EXL3_NAX_SET(mul1_10, 10u, false)
 TF_EXL3_NAX_SET(mcg_10,  10u, true)
 TF_EXL3_NAX_SET(mul1_12, 12u, false)
 TF_EXL3_NAX_SET(mcg_12,  12u, true)
+TF_EXL3_NAX_SET(mul1_14, 14u, false)
 TF_EXL3_NAX_SET(mul1_16, 16u, false)
 TF_EXL3_NAX_SET(mcg_16,  16u, true)
 #undef TF_EXL3_NAX_SET

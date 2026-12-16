@@ -50,6 +50,10 @@ pub const Scratch = struct {
     }
 
     pub fn initForModel(a: std.mem.Allocator, device: mtl.Device, layer: *const Attention, inner: u32, keys: u32, rows: u32, use_tensors: bool) !Scratch {
+        return initForModelWithFlash(a, device, layer, inner, keys, rows, use_tensors, use_tensors);
+    }
+
+    pub fn initForModelWithFlash(a: std.mem.Allocator, device: mtl.Device, layer: *const Attention, inner: u32, keys: u32, rows: u32, use_tensors: bool, use_flash: bool) !Scratch {
         var b: Buffers = .{ .a = a, .d = device };
         errdefer b.clear();
         const r = rows;
@@ -82,7 +86,7 @@ pub const Scratch = struct {
             .latent = try b.rows(r, heads * shape_.latent),
             .attention = .{ .buffer = try b.alloc(shape.scratchBytes()) },
             .key_scores = .{ .buffer = try b.alloc(@as(usize, r) * heads * keys * @sizeOf(f32)) },
-            .flash_parts = if (use_tensors) blk: {
+            .flash_parts = if (use_flash) blk: {
                 const parts = try b.alloc(mla_gpu.Nax.partBytes(heads));
                 @memset(parts.slice(u8, mla_gpu.Nax.partBytes(heads)), 0);
                 break :blk .{ .buffer = parts };

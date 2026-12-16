@@ -62,7 +62,7 @@ fn holds(comptime T: type, comptime depth: u32) bool {
 
 fn gather(comptime T: type, v: *const T, list: *std.ArrayList(mtl.Buffer), gpa: std.mem.Allocator) !void {
     if (T == mtl.Buffer) return list.append(gpa, v.*);
-    if (comptime !holds(T, 8)) return;
+    if (comptime !holds(T, 12)) return;
     switch (@typeInfo(T)) {
         .@"struct" => |st| inline for (st.field_names, st.field_types, st.field_attrs) |f, F, attrs| {
             if (!attrs.@"comptime") try gather(F, &@field(v.*, f), list, gpa);
