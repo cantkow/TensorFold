@@ -27,6 +27,7 @@ pub const Layer = struct {
     table: row_table.Table,
     /// The tables in memory of ours (ram or gpu placement).
     resident: ?struct { words: mtl.Buffer, scales: mtl.Buffer, biases: mtl.Buffer, gpu: bool } = null,
+    resident_exl3: ?struct { trellis: mtl.Buffer, head_bias: mtl.Buffer, gpu: bool } = null,
     lookup_gamma: mtl.Buffer,
     key: [ihc.streams]common.Linear,
     key_bias: mtl.Buffer,
@@ -115,7 +116,7 @@ pub const Layer = struct {
         }
 
         // ExLlamaV3 exl3_ngram_trellis encodes the FP8-rounded rows, so disable duplicate FP8 simulation in lookup.
-        const out: Layer = .{
+        var out: Layer = .{
             .own = undefined,
             .table = table,
             .lookup_gamma = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}head_norm.weight", .{p}), &.{ engram.columns, width }),
@@ -130,9 +131,20 @@ pub const Layer = struct {
             .fp8 = false,
             .hidden = h,
         };
-        var owned = out;
-        owned.own = b;
-        return owned;
+        switch (try placement()) {
+            .nvme => {},
+            .ram, .gpu => |where| {
+                if (out.table.backing == .exl3) {
+                    const ex = &out.table.backing.exl3;
+                    const trellis_buf = try b.upload(ex.trellis_bytes);
+                    const bias_buf = try b.upload(&ex.head_bias);
+                    ex.trellis_bytes = trellis_buf.slice(u8, ex.trellis_bytes.len);
+                    out.resident_exl3 = .{ .trellis = trellis_buf, .head_bias = bias_buf, .gpu = where == .gpu };
+                }
+            },
+        }
+        out.own = b;
+        return out;
     }
 
     pub fn deinit(self: *Layer) void {
@@ -193,13 +205,27 @@ pub const Scratch = struct {
             @memcpy(self.media_mask.buffer.slice(u32, media.len), media);
             return;
         };
+        if (layer.resident_exl3) |r| if (r.gpu) {
+            const out = self.table_rows.buffer.slice(u32, windows.len * engram.columns);
+            for (windows, 0..) |window, t| out[t * engram.columns ..][0..engram.columns].* = layer.table.windowRows(window);
+            @memcpy(self.media_mask.buffer.slice(u32, media.len), media);
+            return;
+        };
         try layer.table.gather(a, windows, self.raw.buffer.slice(u16, cells));
         @memcpy(self.media_mask.buffer.slice(u32, media.len), media);
     }
 };
 
+const Exl3LookupArgs = extern struct {
+    words_per_row: u32,
+    k_bits: u32,
+    table_rows_cap: u32,
+    pad0: u32 = 0,
+};
+
 pub const Kernels = struct {
     lookup: mtl.Pipeline,
+    lookup_exl3: mtl.Pipeline,
     apply: mtl.Pipeline,
     gather: mtl.Pipeline,
 
@@ -208,19 +234,56 @@ pub const Kernels = struct {
         defer library.deinit();
         var lookup = try mtl.Pipeline.init(d, library, "tf_hy4_engram_lookup", false);
         errdefer lookup.deinit();
+        var lookup_exl3 = try mtl.Pipeline.init(d, library, "tf_hy4_engram_lookup_exl3", false);
+        errdefer lookup_exl3.deinit();
         var apply = try mtl.Pipeline.init(d, library, "tf_hy4_engram_apply", false);
         errdefer apply.deinit();
-        return .{ .lookup = lookup, .apply = apply, .gather = try mtl.Pipeline.init(d, library, "tf_hy4_engram_gather", false) };
+        return .{ .lookup = lookup, .lookup_exl3 = lookup_exl3, .apply = apply, .gather = try mtl.Pipeline.init(d, library, "tf_hy4_engram_gather", false) };
     }
 
     pub fn deinit(self: *Kernels) void {
         self.lookup.deinit();
+        self.lookup_exl3.deinit();
         self.apply.deinit();
         self.gather.deinit();
     }
 
     pub fn forward(self: Kernels, ops: *const common.Kernels, e: mtl.ComputeEncoder, w: *const Layer, s: *const Scratch, x: Ref, output: Ref, rows: u32) !void {
         if (rows == 0 or rows > s.capacity) return error.BadHy4EngramRows;
+        if (w.resident_exl3) |r| if (r.gpu) {
+            const ex = w.table.backing.exl3;
+            const args: Exl3LookupArgs = .{
+                .words_per_row = @intCast(ex.row_bytes / 2),
+                .k_bits = ex.k_bits,
+                .table_rows_cap = @intCast(ex.rows),
+            };
+            e.setPipeline(self.lookup_exl3);
+            e.setBuffer(r.trellis, 0, 0);
+            e.setBuffer(r.head_bias, 0, 1);
+            e.setBuffer(s.table_rows.buffer, 0, 2);
+            e.setBuffer(w.lookup_gamma, 0, 3);
+            e.setBuffer(s.normalized.buffer, 0, 4);
+            e.setValue(args, 5);
+            e.dispatchGroups(mtl.Size.of(engram.columns, rows, 1), mtl.Size.of(32, 1, 1));
+            e.barrier();
+            var outs: [1 + ihc.streams]common.Kernels.Out = undefined;
+            outs[0] = .{ .w = w.value, .y = s.value };
+            for (w.key, 0..) |projection, i| {
+                outs[1 + i] = .{ .w = projection, .y = .{ .buffer = s.keys.buffer, .offset = i * rows * w.hidden * @sizeOf(u16) } };
+            }
+            try ops.linearsFrom(e, s.normalized, &outs, rows);
+            e.barrier();
+            e.setPipeline(self.apply);
+            const buffers = [_]Ref{
+                x,                           s.keys,  .{ .buffer = w.key_bias },   .{ .buffer = w.key_gain },   .{ .buffer = w.query_gain },
+                .{ .buffer = w.delta_gain }, s.value, .{ .buffer = w.value_bias }, .{ .buffer = w.value_gain }, s.media_mask,
+                output,
+            };
+            for (buffers, 0..) |b, i| e.setBuffer(b.buffer, b.offset, i);
+            e.setValue([2]u32{ rows, w.hidden }, buffers.len);
+            e.dispatchGroups(mtl.Size.of(ihc.streams, rows, 1), mtl.Size.of(128, 1, 1));
+            return;
+        };
         if (w.resident) |r| if (r.gpu) {
             const cells: u32 = rows * engram.columns * width;
             e.setPipeline(self.gather);

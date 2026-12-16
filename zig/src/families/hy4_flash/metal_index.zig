@@ -252,3 +252,90 @@ fn encode(p: Pass, common: *const dense.Kernels, project: mla_gpu.Projections, e
     e.setValue(shape, 4);
     e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
 }
+
+/// Overlapped indexer Wave 1: token_keys (+ head_weights when selecting) and both rotary tables (no trailing barrier).
+pub fn encodePreWave1(p: Pass, common: *const dense.Kernels, project: mla_gpu.Projections, e: mtl.ComputeEncoder, w: *const Weights, normalized: Ref, positions: Ref, table: Ref, r: rope.Parameters) !void {
+    const s = p.scratch;
+    const c = p.cache;
+    const rows = s.rows;
+    if (rows == 0) return error.BadHy4IndexRows;
+    const range = s.groupRange();
+    if ((range[0] + range[1]) * 4 > c.capacity) return error.Hy4IndexPastCapacity;
+    try common.linear(e, w.token_keys, normalized, s.keys, rows);
+    if (s.selects()) try common.linear(e, w.head_weights, normalized, s.head_weights, rows);
+    project.rotaryTable(e, positions, table, rows, r);
+    project.rotaryTable(e, .{ .buffer = s.group_positions }, s.group_table, range[1], r);
+}
+
+/// Overlapped indexer Wave 2: normalize and store token keys into cache (no trailing barrier).
+pub fn encodeKeysNoBarrier(p: Pass, e: mtl.ComputeEncoder, w: *const Weights, write_slots: Ref, epsilon: f32) void {
+    const k = p.kernels;
+    const s = p.scratch;
+    const c = p.cache;
+    e.setPipeline(k.keys);
+    e.setBuffer(s.keys.buffer, s.keys.offset, 0);
+    e.setBuffer(w.token_norm, 0, 1);
+    e.setBuffer(write_slots.buffer, write_slots.offset, 2);
+    e.setBuffer(c.token_keys.buffer, c.token_keys.offset, 3);
+    e.setValue(KeysArgs{ .rows = s.rows, .capacity = c.capacity, .epsilon = epsilon }, 4);
+    e.dispatchGroups(mtl.Size.of(s.rows, 1, 1), mtl.Size.of(width, 1, 1));
+}
+
+/// Overlapped indexer Wave 3: pool touched 4-token groups from cached token keys (no trailing barrier).
+pub fn encodeGroupsNoBarrier(p: Pass, e: mtl.ComputeEncoder, w: *const Weights, epsilon: f32) void {
+    const k = p.kernels;
+    const s = p.scratch;
+    const c = p.cache;
+    const range = s.groupRange();
+    e.setPipeline(k.groups);
+    e.setBuffer(c.token_keys.buffer, c.token_keys.offset, 0);
+    e.setBuffer(w.values, 0, 1);
+    e.setBuffer(w.gates, 0, 2);
+    e.setBuffer(w.bias, 0, 3);
+    e.setBuffer(w.norm, 0, 4);
+    e.setBuffer(c.group_keys.buffer, c.group_keys.offset, 5);
+    e.setValue(GroupArgs{ .first = range[0], .count = range[1], .capacity_groups = c.capacity / 4, .epsilon = epsilon }, 6);
+    e.dispatchGroups(mtl.Size.of(range[1], 1, 1), mtl.Size.of(width, 1, 1));
+}
+
+/// Overlapped indexer Wave 4: apply RoPE to pooled group keys in place (no trailing barrier).
+pub fn encodeGroupRotateNoBarrier(p: Pass, project: mla_gpu.Projections, e: mtl.ComputeEncoder) !void {
+    const s = p.scratch;
+    const c = p.cache;
+    const range = s.groupRange();
+    const g_rot: Ref = .{ .buffer = c.group_keys.buffer, .offset = c.group_keys.offset + (@as(usize, range[0]) * width + width - 2 * rope.pairs) * 2 };
+    try project.rotate(e, g_rot, s.group_table, g_rot, .{ .rows = range[1], .heads = 1, .input_stride = width, .output_stride = width });
+}
+
+/// Overlapped indexer tail (only when `selects()` is true and `s.query` is complete): RoPE query + score + select + barrier.
+pub fn encodeSelectTail(p: Pass, project: mla_gpu.Projections, e: mtl.ComputeEncoder, table: Ref) !void {
+    const k = p.kernels;
+    const s = p.scratch;
+    const c = p.cache;
+    const rows = s.rows;
+    if (!s.selects()) return;
+    const last = s.first + rows - 1;
+    const shape: RecallShape = .{ .rows = rows, .score_groups = c.score_groups, .group_budget = budget_groups };
+    if (last / 4 > c.score_groups) return error.Hy4IndexPastCapacity;
+    const q_rot: Ref = .{ .buffer = s.query.buffer, .offset = s.query.offset + (width - 2 * rope.pairs) * 2 };
+    try project.rotate(e, q_rot, table, q_rot, .{ .rows = rows, .heads = heads, .input_stride = width, .output_stride = width });
+    e.barrier();
+    e.setPipeline(k.score);
+    e.setBuffer(s.query.buffer, s.query.offset, 0);
+    e.setBuffer(c.group_keys.buffer, c.group_keys.offset, 1);
+    e.setBuffer(s.head_weights.buffer, s.head_weights.offset, 2);
+    e.setBuffer(s.recall_rows, 0, 3);
+    e.setBuffer(c.scores.buffer, c.scores.offset, 4);
+    e.setValue(shape, 5);
+    e.setValue(recall.head_scale, 6);
+    e.dispatchGroups(mtl.Size.of((last / 4 + 3) / 4, rows, 1), mtl.Size.of(128, 1, 1));
+    e.barrier();
+    e.setPipeline(k.select);
+    e.setBuffer(c.scores.buffer, c.scores.offset, 0);
+    e.setBuffer(s.recall_rows, 0, 1);
+    e.setBuffer(c.tokens.buffer, c.tokens.offset, 2);
+    e.setBuffer(c.counts.buffer, c.counts.offset, 3);
+    e.setValue(shape, 4);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    e.barrier();
+}

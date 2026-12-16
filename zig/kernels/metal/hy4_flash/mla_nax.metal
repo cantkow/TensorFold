@@ -72,6 +72,101 @@ inline bfloat hy4n_round(float value) {
     }
 }
 
+inline void frag_get_t_i8(thread frag<bfloat>& f, const device char* p, int ld, int r, int c, short2 home) {
+#ifndef TF_SIMD_FRAGS
+    const device char* q = p + (r + home.y) * ld + (c + home.x);
+    const char4 v0 = *(const device char4*)q;
+    const char4 v1 = *(const device char4*)(q + 8 * ld);
+    f = frag<bfloat>(bfloat(v0[0]), bfloat(v0[1]), bfloat(v0[2]), bfloat(v0[3]),
+                     bfloat(v1[0]), bfloat(v1[1]), bfloat(v1[2]), bfloat(v1[3]));
+#else
+    frag_get_t(f, p, ld, r, c, home);
+#endif
+}
+
+// Per-channel Q8 absorbed-MLA K projection: W_UK_q8[h] stored transposed [heads][512][192] int8 + [heads][512] float scales.
+// Dispatched with grid (8, heads, ceil(rows/16)), threads 64 (2 warps = BN=64, 256-512 TGs on decode).
+[[kernel, max_total_threads_per_threadgroup(64)]] void tf_hy4_absorb_nax_q8(
+    const device bfloat* query [[buffer(0)]], const device char* wk_q8 [[buffer(1)]],
+    device bfloat* absorbed [[buffer(2)]], constant Hy4MlaProjectArgs& args [[buffer(3)]],
+    uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const short2 home = frag_home(ushort(lane));
+    const int heads = int(args.heads), h = int(group.y), r0 = int(group.z) * 16;
+    const int n0 = int(group.x) * 64 + int(sg) * 32;
+    const int live = int(args.rows) - r0;
+    const device bfloat* a_rows = query + long(r0) * heads * 256 + h * 256;
+    const device char* bt = wk_q8 + long(h) * 512 * 192;
+    const device float* scales = reinterpret_cast<const device float*>(wk_q8 + long(heads) * 512 * 192) + long(h) * 512;
+    frag<float> lo = 0.0f, hi = 0.0f;
+    for (int k = 0; k < 192; k += 16) {
+        frag<bfloat> a, b0, b1;
+        frag_get_in(a, a_rows, heads * 256, 0, k, home, live, 192);
+        frag_get_t_i8(b0, bt, 192, n0, k, home);
+        frag_get_t_i8(b1, bt, 192, n0 + 16, k, home);
+        mma_16x32<false, true>(lo, hi, a, b0, b1);
+    }
+    device bfloat* c = absorbed + long(r0) * heads * 576 + h * 576;
+    TF_UNROLL
+    for (short e = 0; e < 8; e++) {
+        const int rr = home.y + (e >> 2) * 8, cc = home.x + TF_COL(e);
+        if (rr < live) {
+            c[long(rr) * heads * 576 + n0 + cc] = hy4n_round(lo[e] * scales[n0 + cc]);
+            c[long(rr) * heads * 576 + n0 + 16 + cc] = hy4n_round(hi[e] * scales[n0 + 16 + cc]);
+        }
+    }
+}
+
+// Per-channel Q8 absorbed-MLA V projection + sigmoid gate: W_UV_q8[h] stored [heads][256][512] int8 + [heads][256] float scales.
+// Dispatched with grid (8, heads, ceil(rows/16)), threads 64 (BN=32, SK=2, 256-512 TGs on decode, row-invariant across 1..512).
+[[kernel, max_total_threads_per_threadgroup(64)]] void tf_hy4_expand_gated_nax_q8(
+    const device bfloat* latent [[buffer(0)]], const device char* wv_q8 [[buffer(1)]],
+    device bfloat* values [[buffer(2)]], constant Hy4MlaProjectArgs& args [[buffer(3)]],
+    const device bfloat* logits [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const short2 home = frag_home(ushort(lane));
+    const int heads = int(args.heads), h = int(group.y), r0 = int(group.z) * 16;
+    const int n0 = int(group.x) * 32;
+    const int live = int(args.rows) - r0;
+    const device bfloat* a_rows = latent + long(r0) * heads * 512 + h * 512;
+    const device char* bt = wv_q8 + long(h) * 256 * 512;
+    const device float* scales = reinterpret_cast<const device float*>(wv_q8 + long(heads) * 256 * 512) + long(h) * 256;
+    frag<float> lo = 0.0f, hi = 0.0f;
+    const int k_lo = int(sg) * 256, k_hi = k_lo + 256;
+    for (int k = k_lo; k < k_hi; k += 16) {
+        frag<bfloat> a, b0, b1;
+        frag_get_in(a, a_rows, heads * 512, 0, k, home, live, 512);
+        frag_get_t_i8(b0, bt, 512, n0, k, home);
+        frag_get_t_i8(b1, bt, 512, n0 + 16, k, home);
+        mma_16x32<false, true>(lo, hi, a, b0, b1);
+    }
+    threadgroup float part[16][32];
+    if (sg == 1) {
+        TF_UNROLL
+        for (short e = 0; e < 8; e++) {
+            const int rr = home.y + (e >> 2) * 8, cc = home.x + TF_COL(e);
+            part[rr][cc] = lo[e];
+            part[rr][16 + cc] = hi[e];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    TF_UNROLL
+    for (short e = 0; e < 8; e++) {
+        const int rr = home.y + (e >> 2) * 8, cc = home.x + TF_COL(e);
+        if (rr < live) {
+            for (int side = 0; side < 2; ++side) {
+                const int col = n0 + 16 * side + cc;
+                const long at = long(r0 + rr) * heads * 256 + h * 256 + col;
+                const float sum = (side ? hi[e] : lo[e]) + part[rr][16 * side + cc];
+                const bfloat v = hy4n_round(sum * scales[col]);
+                const float gate = 1.0f / (1.0f + precise::exp(-float(logits[at])));
+                values[at] = hy4n_round(float(v) * float(hy4n_round(gate)));
+            }
+        }
+    }
+}
+
 // Absorbed MLA attention on the tensor units, flash style
 constant constexpr int hy4_tk = 32, hy4_kw = 576, hy4_lw = 512;
 struct Hy4FlashShape { uint rows, heads; float scale; uint pad; };

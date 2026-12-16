@@ -1,7 +1,50 @@
-// Auxiliary Metal kernels for Hy4-flash EXL3 checkpoints: trellis token embeddings and padded-row slicing.
+// Auxiliary and fused Metal kernels for Hy4-flash EXL3 checkpoints.
 #include <metal_stdlib>
 using namespace metal;
 #pragma clang fp contract(off)
+
+#define TF_HY4_UNROLL _Pragma("clang loop unroll(full)")
+
+inline float tf_hy4_bf(ushort x) { return as_type<float>(uint(x) << 16u); }
+
+inline ushort tf_hy4_round_bf16(float x) {
+    uint u = as_type<uint>(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return ushort((u >> 16u) | 0x40u);
+    return ushort((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+inline float tf_hy4_scale(const device ushort *p, uint i, uint signs) {
+    if (signs != 0u) return ((p[i >> 4u] >> (i & 15u)) & 1u) ? -1.0f : 1.0f;
+    return float(as_type<half>(p[i]));
+}
+
+inline void tf_hy4_hadamard128(thread float (&v)[4], uint lane) {
+    TF_HY4_UNROLL
+    for (uint d = 1u; d < 32u; d *= 2u) {
+        TF_HY4_UNROLL
+        for (uint j = 0u; j < 4u; ++j) {
+            const float peer = simd_shuffle_xor(v[j], ushort(d));
+            v[j] = (lane & d) ? (peer - v[j]) : (v[j] + peer);
+        }
+    }
+    const float a = v[0], b = v[1], c = v[2], d = v[3];
+    v[0] = a + b; v[1] = a - b; v[2] = c + d; v[3] = c - d;
+    const float e = v[0], f = v[1], g = v[2], h = v[3];
+    v[0] = e + g; v[1] = f + h; v[2] = e - g; v[3] = f - h;
+}
+
+// Exact bit-equal BF16 SwiGLU matching tf_draft_swiglu in draft_ops.metal.
+inline bfloat tf_hy4_swiglu_bf16(float gate_f, float up_f) {
+    const bfloat g = bfloat(gate_f);
+    const bfloat u = bfloat(up_f);
+    const float gf = float(g);
+    const bfloat exponential = bfloat(exp(abs(gf)));
+    const bfloat denominator = bfloat(1.0f + float(exponential));
+    const bfloat inverse = bfloat(1.0f / float(denominator));
+    const bfloat sigmoid = gf < 0.0f ? inverse : bfloat(1.0f - float(inverse));
+    const bfloat activation = bfloat(gf * float(sigmoid));
+    return bfloat(float(activation) * float(u));
+}
 
 struct Hy4Exl3EmbedArgs {
     uint rows;
@@ -91,3 +134,272 @@ kernel void tf_hy4_slice_rows(
     if (gid.x >= a.dst_stride || gid.y >= a.rows) return;
     dst[ulong(gid.y) * a.dst_stride + gid.x] = src[ulong(gid.y) * a.src_stride + gid.x];
 }
+
+struct Hy4Exl3RotOutTruncArgs {
+    uint rows;
+    uint n_padded;
+    uint n_logical;
+    uint sv_signs;
+    uint has_bias;
+    uint pad0;
+};
+
+// 4-warp Hadamard rotate_out writing only cols < n_logical with stride n_logical (eliminates kv_pad + slice_rows).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void tf_hy4_exl3_rotate_out_trunc(
+    const device float *sums [[buffer(0)]],
+    const device ushort *sv [[buffer(1)]],
+    const device half *bias [[buffer(2)]],
+    device bfloat *y [[buffer(3)]],
+    constant Hy4Exl3RotOutTruncArgs &a [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+    const uint row = tg.y;
+    const uint base = (tg.x * 4u + sg) * 128u;
+    if (row >= a.rows || base >= a.n_padded) return;
+    float v[4];
+    const ulong sbase = ulong(row) * a.n_padded + base + lane;
+    TF_HY4_UNROLL
+    for (uint j = 0u; j < 4u; ++j) v[j] = sums[sbase + 32u * j];
+    tf_hy4_hadamard128(v, lane);
+    const ulong ybase = ulong(row) * a.n_logical;
+    TF_HY4_UNROLL
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint col = base + lane + 32u * j;
+        if (col < a.n_logical) {
+            float out = (v[j] * 0.08838834764831845f) * tf_hy4_scale(sv, col, a.sv_signs);
+            if (a.has_bias != 0u) out += float(bias[col]);
+            y[ybase + col] = bfloat(out);
+        }
+    }
+}
+
+struct Hy4Exl3NormRotInArgs {
+    uint rows;
+    uint dim;
+    uint su0_signs;
+    uint su1_signs;
+    uint has_second;
+    uint write_norm;
+    float eps;
+    uint pad0;
+};
+
+// Fused BF16-gain RMSNorm (exact tf_draft_rms rounding) + 1 or 2 EXL3 rotate_in passes (dim <= 2048, multiple of 128).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void tf_hy4_exl3_norm_rot_in(
+    const device ushort *x [[buffer(0)]],
+    const device ushort *gain [[buffer(1)]],
+    device ushort *norm_out [[buffer(2)]],
+    const device ushort *su0 [[buffer(3)]],
+    device half *rot0 [[buffer(4)]],
+    const device ushort *su1 [[buffer(5)]],
+    device half *rot1 [[buffer(6)]],
+    constant Hy4Exl3NormRotInArgs &a [[buffer(7)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (r >= a.rows) return;
+    threadgroup float part[8];
+    threadgroup float hs[2048];
+    const device ushort *xr = x + ulong(r) * a.dim;
+    float s = 0.0f;
+    for (uint i = t; i < a.dim; i += 256u) {
+        const float v = tf_hy4_bf(xr[i]);
+        s += v * v;
+    }
+    s = simd_sum(s);
+    if (lane == 0u) part[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = part[0];
+    for (uint k = 1u; k < 8u; ++k) tot += part[k];
+    const float inv = precise::rsqrt(tot / float(a.dim) + a.eps);
+    for (uint i = t; i < a.dim; i += 256u) {
+        const float normed = float(bfloat(tf_hy4_bf(xr[i]) * inv));
+        const bfloat y = bfloat(normed * tf_hy4_bf(gain[i]));
+        const ushort yb = as_type<ushort>(y);
+        if (a.write_norm != 0u) norm_out[ulong(r) * a.dim + i] = yb;
+        hs[i] = float(y);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n_blk = a.dim >> 7u;
+    for (uint blk = sg; blk < n_blk; blk += 8u) {
+        const uint base = blk * 128u;
+        float h0[4], v0[4];
+        TF_HY4_UNROLL
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint col = base + lane + 32u * j;
+            h0[j] = hs[col];
+            v0[j] = h0[j] * tf_hy4_scale(su0, col, a.su0_signs);
+        }
+        tf_hy4_hadamard128(v0, lane);
+        device half *d0 = rot0 + ulong(r) * a.dim + base + lane;
+        TF_HY4_UNROLL
+        for (uint j = 0u; j < 4u; ++j) d0[32u * j] = half(v0[j] * 0.08838834764831845f);
+        if (a.has_second != 0u) {
+            float v1[4];
+            TF_HY4_UNROLL
+            for (uint j = 0u; j < 4u; ++j) {
+                v1[j] = h0[j] * tf_hy4_scale(su1, base + lane + 32u * j, a.su1_signs);
+            }
+            tf_hy4_hadamard128(v1, lane);
+            device half *d1 = rot1 + ulong(r) * a.dim + base + lane;
+            TF_HY4_UNROLL
+            for (uint j = 0u; j < 4u; ++j) d1[32u * j] = half(v1[j] * 0.08838834764831845f);
+        }
+    }
+}
+
+struct Hy4Exl3SwigluPrerotArgs {
+    uint rows;
+    uint n;
+    uint g_sv_signs;
+    uint u_sv_signs;
+    uint g_has_bias;
+    uint u_has_bias;
+    uint d_su_signs;
+    uint pad0;
+};
+
+// 4-warp fused gate/up rotate_out + exact Hy4 BF16 SwiGLU (unclamped, no act_quant) + down rotate_in.
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void tf_hy4_exl3_swiglu_prerotate(
+    const device float *gs [[buffer(0)]],
+    const device float *us [[buffer(1)]],
+    const device ushort *gsv [[buffer(2)]],
+    const device ushort *usv [[buffer(3)]],
+    const device half *gb [[buffer(4)]],
+    const device half *ub [[buffer(5)]],
+    const device ushort *dsu [[buffer(6)]],
+    device half *drot [[buffer(7)]],
+    constant Hy4Exl3SwigluPrerotArgs &a [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+    const uint row = tg.y;
+    const uint base = (tg.x * 4u + sg) * 128u;
+    if (row >= a.rows || base >= a.n) return;
+    float g[4], u[4];
+    const ulong idx_base = ulong(row) * a.n + base + lane;
+    TF_HY4_UNROLL
+    for (uint j = 0u; j < 4u; ++j) {
+        g[j] = gs[idx_base + 32u * j];
+        u[j] = us[idx_base + 32u * j];
+    }
+    tf_hy4_hadamard128(g, lane);
+    tf_hy4_hadamard128(u, lane);
+    float w[4];
+    TF_HY4_UNROLL
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint col = base + lane + 32u * j;
+        float go = (g[j] * 0.08838834764831845f) * tf_hy4_scale(gsv, col, a.g_sv_signs);
+        if (a.g_has_bias != 0u) go += float(gb[col]);
+        float uo = (u[j] * 0.08838834764831845f) * tf_hy4_scale(usv, col, a.u_sv_signs);
+        if (a.u_has_bias != 0u) uo += float(ub[col]);
+        const bfloat act = tf_hy4_swiglu_bf16(go, uo);
+        w[j] = float(act) * tf_hy4_scale(dsu, col, a.d_su_signs);
+    }
+    tf_hy4_hadamard128(w, lane);
+    TF_HY4_UNROLL
+    for (uint j = 0u; j < 4u; ++j) {
+        drot[idx_base + 32u * j] = half(w[j] * 0.08838834764831845f);
+    }
+}
+
+struct Hy4Exl3ExpertDesc {
+    const device uchar *trellis;
+    const device ushort *su;
+    const device ushort *sv;
+    const device half *bias;
+    ulong tile_k_stride;
+    ulong tile_n_stride;
+    uint halves;
+    uint codebook;
+    uint su_signs;
+    uint sv_signs;
+    uint has_bias;
+    uint reserved;
+};
+static_assert(sizeof(Hy4Exl3ExpertDesc) == 72, "Hy4Exl3ExpertDesc ABI mismatch");
+
+struct Hy4Exl3RoutedCombineArgs {
+    uint rows;
+    uint width;
+    uint picks;
+    uint experts;
+    uint up_su_signs;
+    uint write_rot;
+    uint pad0;
+    uint pad1;
+};
+
+// 8-warp fused routed down rotate_out + weighted sum across picks (supports picks=16) + optional w.up rotate_in.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void tf_hy4_exl3_routed_combine_prerotate(
+    const device float *dn_sums [[buffer(0)]],
+    const device uint *picks [[buffer(1)]],
+    const device float *wts [[buffer(2)]],
+    const device Hy4Exl3ExpertDesc *down_desc [[buffer(3)]],
+    const device ushort *up_su [[buffer(4)]],
+    device bfloat *weighted_out [[buffer(5)]],
+    device half *up_rot_out [[buffer(6)]],
+    constant Hy4Exl3RoutedCombineArgs &a [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+    const uint row = tg.y;
+    const uint base = tg.x * 128u;
+    if (row >= a.rows || base >= a.width) return;
+
+    float local_sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const ulong id_base = ulong(row) * a.picks;
+    for (uint p = sg; p < a.picks; p += 8u) {
+        const uint ex = picks[id_base + p];
+        if (ex >= a.experts) continue;
+        const float wt = wts[id_base + p];
+        const device Hy4Exl3ExpertDesc *dd = down_desc + ex;
+        const ulong s_base = (id_base + p) * a.width + base + lane;
+        float v[4];
+        TF_HY4_UNROLL
+        for (uint j = 0u; j < 4u; ++j) v[j] = dn_sums[s_base + 32u * j];
+        tf_hy4_hadamard128(v, lane);
+        TF_HY4_UNROLL
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint col = base + lane + 32u * j;
+            float out = (v[j] * 0.08838834764831845f) * tf_hy4_scale(dd->sv, col, dd->sv_signs);
+            if (dd->has_bias != 0u) out += float(dd->bias[col]);
+            local_sum[j] = fma(wt, out, local_sum[j]);
+        }
+    }
+
+    threadgroup float tmp[8][128];
+    TF_HY4_UNROLL
+    for (uint j = 0u; j < 4u; ++j) tmp[sg][lane + 32u * j] = local_sum[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0u) return;
+
+    float w[4];
+    const ulong row_base = ulong(row) * a.width + base + lane;
+    TF_HY4_UNROLL
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint c = lane + 32u * j;
+        float s = ((tmp[0][c] + tmp[1][c]) + (tmp[2][c] + tmp[3][c])) +
+                  ((tmp[4][c] + tmp[5][c]) + (tmp[6][c] + tmp[7][c]));
+        const bfloat bv = bfloat(s);
+        if (a.write_rot != 0u) {
+            w[j] = float(bv) * tf_hy4_scale(up_su, base + c, a.up_su_signs);
+        } else {
+            weighted_out[row_base + 32u * j] = bv;
+        }
+    }
+    if (a.write_rot != 0u) {
+        tf_hy4_hadamard128(w, lane);
+        TF_HY4_UNROLL
+        for (uint j = 0u; j < 4u; ++j) {
+            up_rot_out[row_base + 32u * j] = half(w[j] * 0.08838834764831845f);
+        }
+    }
+}
+

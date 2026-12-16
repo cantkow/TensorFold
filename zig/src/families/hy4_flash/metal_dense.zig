@@ -135,6 +135,7 @@ pub const Attention = struct {
     o_norm: mtl.Buffer,
     wk: mtl.Buffer,
     wv: mtl.Buffer,
+    kv_b_q8: bool = false,
     bits: u8 = 4,
     sinks: mtl.Buffer,
     /// A sparse layer's compressed indexer (null on sliding layers).
@@ -220,6 +221,18 @@ pub const Attention = struct {
         const gates = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.linear_gate", .{p}), h, @as(usize, heads) * shape_.value_width);
         const o = try exl3_metal.loadLinear(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.o_proj", .{p}), @as(usize, heads) * shape_.value_width, h);
 
+        const use_q8 = device.tensorUnits();
+        var wk_buf: mtl.Buffer = undefined;
+        var wv_buf: mtl.Buffer = undefined;
+        if (use_q8) {
+            var q8 = try shape_.quantizeQ8(a, absorbed, heads);
+            defer q8.deinit(a);
+            wk_buf = try b.upload(q8.key);
+            wv_buf = try b.upload(q8.value);
+        } else {
+            wk_buf = try b.upload(std.mem.sliceAsBytes(absorbed.key));
+            wv_buf = try b.upload(std.mem.sliceAsBytes(absorbed.value));
+        }
         const hc = try ihc.Weights.read(host, .{ .attention = layer }, 1);
         const out: Attention = .{
             .own = undefined,
@@ -240,8 +253,9 @@ pub const Attention = struct {
             .kv_norm = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.kv_a_layernorm.weight", .{p}), &.{t.kv_lora_rank}),
             .o = .{ .exl3 = o },
             .o_norm = try exl3_metal.uploadBf16Tensor(&b, ck, try std.fmt.bufPrint(&nb, "{s}self_attn.post_proj_norm.weight", .{p}), &.{h}),
-            .wk = try b.upload(std.mem.sliceAsBytes(absorbed.key)),
-            .wv = try b.upload(std.mem.sliceAsBytes(absorbed.value)),
+            .wk = wk_buf,
+            .wv = wv_buf,
+            .kv_b_q8 = use_q8,
             .bits = 4,
             .sinks = try b.upload(std.mem.sliceAsBytes(sink)),
             .index = if (kind == .deepseek_sparse_attention) try index.Weights.uploadExl3(&b, host, layer) else null,
@@ -451,17 +465,35 @@ pub const Kernels = struct {
     pub fn linearsFrom(self: *const Kernels, e: mtl.ComputeEncoder, x: Ref, outs: []const Out, rows: u32) !void {
         if (outs.len == 0) return;
         if (outs[0].w != .tensor) {
+            if (outs.len > 1 and outs[0].w == .exl3) {
+                var all_exl3 = true;
+                for (outs[1..]) |o| if (o.w != .exl3) {
+                    all_exl3 = false;
+                    break;
+                };
+                if (all_exl3 and outs.len <= 8) {
+                    const xk = if (self.exl3) |*p| p else return error.Hy4LinearsMissing;
+                    var items: [8]exl3_metal.WaveItem = undefined;
+                    for (outs, 0..) |o, i| items[i] = .{ .lin = o.w.exl3, .x = x, .y = o.y };
+                    return xk.encodeWave(e, items[0..outs.len], rows);
+                }
+            }
             for (outs) |o| {
                 switch (o.w) {
                     .portable => |w| try self.project(e, w, x, o.y, rows),
-                    .bf16 => |w| try self.dense.linear(e, dref(x), .{ .buf = w.w }, dref(o.y), .{
-                        .rows = rows,
-                        .n = w.n,
-                        .k = w.k,
-                        .x_stride = w.k,
-                        .w_stride = w.k,
-                        .y_stride = w.n,
-                    }),
+                    .bf16 => |w| {
+                        if (self.exl3) |*xk| {
+                            if ((w.n >= 1024 or rows >= 16) and xk.encodeBfGemmNoBarrier(e, x, w.w, o.y, rows, w.n, w.k)) continue;
+                        }
+                        try self.dense.linear(e, dref(x), .{ .buf = w.w }, dref(o.y), .{
+                            .rows = rows,
+                            .n = w.n,
+                            .k = w.k,
+                            .x_stride = w.k,
+                            .w_stride = w.k,
+                            .y_stride = w.n,
+                        });
+                    },
                     .exl3 => |w| {
                         const xk = if (self.exl3) |*p| p else return error.Hy4LinearsMissing;
                         try xk.encodeLinear(e, w, x, o.y, rows);
@@ -640,6 +672,8 @@ pub const Kernels = struct {
         var q_a = s.query_a;
         var kv = s.kv;
         var gates = s.value_logits;
+        const ix_pass: ?index.Pass = if (cache.index) |p| (if (w.index != null) p else null) else null;
+        var ix_done = false;
         switch (w.inputs) {
             .portable => |m| {
                 try self.project(e, m.q_a, s.normalized, q_a, rows);
@@ -649,6 +683,7 @@ pub const Kernels = struct {
                 try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
                 e.barrier();
                 try self.project(e, m.q_b, s.query_norm, s.query, rows);
+                e.barrier();
             },
             .tensor => |m| {
                 const kernels = &self.tensors.?;
@@ -666,19 +701,128 @@ pub const Kernels = struct {
                 try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
                 e.barrier();
                 try kernels.queryFor(m.flavor, rows).encode(e, tref(s.query_norm), m.q_b.w, m.q_b.sb, tref(s.query), rows);
+                e.barrier();
             },
             .exl3 => |m| {
-                try self.linear(e, m.q_a, s.normalized, q_a, rows);
-                try self.linear(e, m.kv_a, s.normalized, kv, rows);
-                try self.linear(e, m.gates, s.normalized, gates, rows);
-                try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
-                e.barrier();
-                try self.linear(e, m.q_b, s.query_norm, s.query, rows);
+                const xk = if (self.exl3) |*p| p else return error.Hy4LinearsMissing;
+                if (ix_pass) |p| if (p.scratch.rows != rows) return error.Hy4IndexRowsOutOfStep;
+                const ix_selects = if (ix_pass) |p| p.scratch.selects() else false;
+                const wave1_items = [_]exl3_metal.WaveItem{
+                    .{ .lin = m.q_a.exl3, .x = s.normalized, .y = q_a },
+                    .{ .lin = m.kv_a.exl3, .x = s.normalized, .y = kv },
+                    .{ .lin = m.gates.exl3, .x = s.normalized, .y = gates },
+                };
+                if (xk.planNaxWave(3, &wave1_items, rows)) |plan1| {
+                    // Decode NAX Waves A1-A3: q_a + kv_a + gates overlapped with indexer projections, keys, and groups.
+                    if (ix_pass) |p| try index.encodePreWave1(p, self, self.projections, e, &w.index.?, s.normalized, cache.positions, s.rotary, w.rope);
+                    try xk.encodeWaveRotInNoBarrier(e, 3, &plan1, rows);
+                    e.barrier();
+                    if (ix_pass) |p| index.encodeKeysNoBarrier(p, e, &w.index.?, cache.write_slots, w.epsilon);
+                    xk.encodeWaveMatmulNoBarrier(e, 3, &plan1, rows);
+                    e.barrier();
+                    if (ix_pass) |p| index.encodeGroupsNoBarrier(p, e, &w.index.?, w.epsilon);
+                    try xk.encodeWaveRotOutNoBarrier(e, 3, &plan1, rows);
+                    e.barrier();
+
+                    // Decode NAX Waves A4-A6: fused q_norm + q_b (+ ix.query when selecting) overlapped with group RoPE.
+                    var q_buf: [2]exl3_metal.WaveItem = undefined;
+                    q_buf[0] = .{ .lin = m.q_b.exl3, .x = s.query_norm, .y = s.query };
+                    var q_len: usize = 1;
+                    if (ix_selects and w.index.?.query == .exl3) {
+                        q_buf[1] = .{ .lin = w.index.?.query.exl3, .x = s.query_norm, .y = ix_pass.?.scratch.query };
+                        q_len = 2;
+                    }
+                    if (w.query_rank <= 2048 and w.query_rank % 128 == 0) {
+                        if (xk.planNaxWave(2, q_buf[0..q_len], rows)) |qplan| {
+                            if (ix_pass) |p| try index.encodeGroupRotateNoBarrier(p, self.projections, e);
+                            const sec_m: ?x3.Matrix = if (qplan.len == 2) qplan.items[1].lin.m else null;
+                            const sec_rot: x3.View = .{ .buffer = xk.scratch, .offset = if (qplan.len == 2) qplan.rot_off[1] else qplan.rot_off[0] };
+                            const need_norm = ix_selects and qplan.len == 1;
+                            xk.encodeNormRotInNoBarrier(
+                                e,
+                                q_a,
+                                w.q_norm,
+                                w.epsilon,
+                                s.query_norm,
+                                qplan.items[0].lin.m,
+                                .{ .buffer = xk.scratch, .offset = qplan.rot_off[0] },
+                                sec_m,
+                                sec_rot,
+                                rows,
+                                need_norm,
+                            );
+                            e.barrier();
+                            xk.encodeWaveMatmulNoBarrier(e, 2, &qplan, rows);
+                            e.barrier();
+                            try xk.encodeWaveRotOutNoBarrier(e, 2, &qplan, rows);
+                            e.barrier();
+                            if (need_norm) {
+                                try self.linear(e, w.index.?.query, s.query_norm, ix_pass.?.scratch.query, rows);
+                                e.barrier();
+                            }
+                            if (ix_pass) |p| {
+                                if (ix_selects) try index.encodeSelectTail(p, self.projections, e, s.rotary);
+                                ix_done = true;
+                            }
+                        } else {
+                            if (ix_pass) |p| try index.encodeGroupRotateNoBarrier(p, self.projections, e);
+                            try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
+                            e.barrier();
+                            try xk.encodeWave(e, q_buf[0..q_len], rows);
+                            if (ix_selects and q_len == 1) {
+                                try self.linear(e, w.index.?.query, s.query_norm, ix_pass.?.scratch.query, rows);
+                                e.barrier();
+                            }
+                            if (ix_pass) |p| {
+                                if (ix_selects) try index.encodeSelectTail(p, self.projections, e, s.rotary);
+                                ix_done = true;
+                            }
+                        }
+                    } else {
+                        if (ix_pass) |p| try index.encodeGroupRotateNoBarrier(p, self.projections, e);
+                        try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
+                        e.barrier();
+                        try xk.encodeWave(e, q_buf[0..q_len], rows);
+                        if (ix_selects and q_len == 1) {
+                            try self.linear(e, w.index.?.query, s.query_norm, ix_pass.?.scratch.query, rows);
+                            e.barrier();
+                        }
+                        if (ix_pass) |p| {
+                            if (ix_selects) try index.encodeSelectTail(p, self.projections, e, s.rotary);
+                            ix_done = true;
+                        }
+                    }
+                } else {
+                    // Prefill or fallback: concurrent deq/bf_gemm waves overlapped with indexer.
+                    if (ix_pass) |p| try index.encodePreWave1(p, self, self.projections, e, &w.index.?, s.normalized, cache.positions, s.rotary, w.rope);
+                    try xk.encodeWave(e, &wave1_items, rows);
+                    if (ix_pass) |p| index.encodeKeysNoBarrier(p, e, &w.index.?, cache.write_slots, w.epsilon);
+                    try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
+                    e.barrier();
+                    if (ix_pass) |p| index.encodeGroupsNoBarrier(p, e, &w.index.?, w.epsilon);
+                    if (ix_selects and w.index.?.query == .exl3) {
+                        try xk.encodeWave(e, &.{
+                            .{ .lin = m.q_b.exl3, .x = s.query_norm, .y = s.query },
+                            .{ .lin = w.index.?.query.exl3, .x = s.query_norm, .y = ix_pass.?.scratch.query },
+                        }, rows);
+                    } else {
+                        try xk.encodeLinear(e, m.q_b.exl3, s.query_norm, s.query, rows);
+                        if (ix_selects) {
+                            try self.linear(e, w.index.?.query, s.query_norm, ix_pass.?.scratch.query, rows);
+                            e.barrier();
+                        }
+                    }
+                    if (ix_pass) |p| {
+                        try index.encodeGroupRotateNoBarrier(p, self.projections, e);
+                        e.barrier();
+                        if (ix_selects) try index.encodeSelectTail(p, self.projections, e, s.rotary);
+                        ix_done = true;
+                    }
+                }
             },
         }
-        e.barrier();
-        const ix_pass: ?index.Pass = if (cache.index) |p| (if (w.index != null) p else null) else null;
-        if (ix_pass) |p| {
+        if (ix_pass != null and !ix_done) {
+            const p = ix_pass.?;
             if (p.scratch.rows != rows) return error.Hy4IndexRowsOutOfStep;
             try index.run(p, self, self.projections, e, &w.index.?, s.normalized, s.query_norm, cache.write_slots, cache.positions, s.rotary, w.rope, w.epsilon);
             e.barrier();
@@ -695,6 +839,8 @@ pub const Kernels = struct {
             .positions = cache.positions,
             .rotary_table = s.rotary,
             .values = s.values,
+            .skip_rotary_table = ix_done,
+            .kv_b_q8 = w.kv_b_q8,
             .kv = .{ .projection = kv, .gain = .{ .buffer = w.kv_norm }, .write_slots = cache.write_slots, .capacity = cache.capacity, .epsilon = w.epsilon },
             .attention = .{
                 .query = s.absorbed,
@@ -714,7 +860,7 @@ pub const Kernels = struct {
         }, s.shape, w.rope);
         e.barrier();
         try self.linear(e, w.o, s.values, s.branch, rows);
-        e.barrier();
+        if (w.o != .exl3) e.barrier();
         try self.tailTo(e, s.branch, null, w.o_norm, w.epsilon, x, out, s, shape, seam);
     }
 
@@ -726,6 +872,12 @@ pub const Kernels = struct {
         const inner: u32 = w.gate.outputs();
         if (inner > s.inner_capacity) return error.ShortHy4Scratch;
         const shape = try self.collapseSeamFrom(e, x, w.merge, w.norm, s, seam);
+        if (w.gate == .exl3 and w.up == .exl3 and w.down == .exl3) {
+            const xk = if (self.exl3) |*p| p else return error.Hy4LinearsMissing;
+            try xk.encodeMlpFused(e, w.gate.exl3, w.up.exl3, w.down.exl3, s.normalized, s.branch, shape.rows, &self.dense, s.gate, s.up, s.inner);
+            try self.tailTo(e, s.branch, null, w.output_norm, shape.eps, x, out, s, shape, seam);
+            return;
+        }
         try self.linearsFrom(e, s.normalized, &.{ .{ .w = w.gate, .y = s.gate }, .{ .w = w.up, .y = s.up } }, shape.rows);
         e.barrier();
         try self.dense.swiglu(e, dref(s.gate), dref(s.up), dref(s.inner), .{

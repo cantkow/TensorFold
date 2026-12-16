@@ -274,6 +274,41 @@ inline void tf_moe_nax_kloop(const device uchar* r0, ulong ks, ulong ns, uint st
         tf_moe_nax_decode_st<HALVES, IS_MCG>(st, W32, s0, s1, s2, s3, rs, right);
         run_k(0u);
       }
+    } else if ((ulong(r0) & 15ul) == 0ul) {
+      // 16B-aligned HALVES=7 (3.5bpw, U4S=14) and HALVES=8 (4.0bpw, U4S=16): 1 uint4 load per lane instead of 4 uint loads.
+      const bool lane_hi = lane >= 16u;
+      const uint ll = lane & 15u;
+      const bool is_vec = ll < U4S;
+      const uint st_base = lane_hi ? TW : 0u;
+      const uint st_vec = st_base + 4u * ll;
+      if (pairs > 0u) {
+        const device uchar* rp = lane_hi ? (r0 + ks) : r0;
+        uint4 vreg = is_vec ? reinterpret_cast<const device uint4*>(rp)[ll] : uint4(0u);
+        r0 += 2ul * ks;
+        for (uint step = 0u; step < pairs; step += 2u) {
+          if (is_vec) { st[st_vec] = vreg.x; st[st_vec + 1u] = vreg.y; st[st_vec + 2u] = vreg.z; st[st_vec + 3u] = vreg.w; }
+          if (step + 2u < pairs) {
+            const device uchar* nrp = lane_hi ? (r0 + ks) : r0;
+            if (is_vec) vreg = reinterpret_cast<const device uint4*>(nrp)[ll];
+            r0 += 2ul * ks;
+          }
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+          tf_moe_nax_decode_st<HALVES, IS_MCG>(st, W32, s0, s1, s2, s3, rs, right);
+          run_k(0u);
+          tf_moe_nax_decode_st<HALVES, IS_MCG>(st + TW, W32, s0, s1, s2, s3, rs, right);
+          run_k(16u);
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+      }
+      if ((steps & 1u) != 0u) {
+        if (!lane_hi && is_vec) {
+          const uint4 vreg = reinterpret_cast<const device uint4*>(r0)[ll];
+          st[st_vec] = vreg.x; st[st_vec + 1u] = vreg.y; st[st_vec + 2u] = vreg.z; st[st_vec + 3u] = vreg.w;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        tf_moe_nax_decode_st<HALVES, IS_MCG>(st, W32, s0, s1, s2, s3, rs, right);
+        run_k(0u);
+      }
     } else {
       const bool has_hi = lane < (TW - 32u);
       if (pairs > 0u) {

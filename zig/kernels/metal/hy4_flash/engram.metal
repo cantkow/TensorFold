@@ -143,3 +143,72 @@ kernel void tf_hy4_engram_gather(
     const float prod = code * s;
     out[gid] = hy4_engram_round(prod + b);
 }
+
+struct Hy4EngramExl3Args {
+    uint words_per_row;
+    uint k_bits;
+    uint table_rows_cap;
+    uint pad0;
+};
+
+// Fused GPU EXL3 n-gram gather + mul1 decode + head_bias + per-head RMSNorm (matches CPU gather + tf_hy4_engram_lookup bit-for-bit).
+kernel void tf_hy4_engram_lookup_exl3(
+    const device ushort *trellis [[buffer(0)]],
+    const device half *head_bias [[buffer(1)]],
+    const device uint *table_rows [[buffer(2)]],
+    const device bfloat *gamma [[buffer(3)]],
+    device bfloat *out [[buffer(4)]],
+    constant Hy4EngramExl3Args &a [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint head = group.x;
+    const uint token = group.y;
+    const uint row_idx = table_rows[ulong(token) * heads + head];
+    const uint safe_row = (row_idx < a.table_rows_cap) ? row_idx : 0u;
+    const device ushort *ring = trellis + ulong(safe_row) * ulong(a.words_per_row);
+    const float scale = float(as_type<half>(ring[0]));
+    const float k_inv = float(as_type<half>(ushort(0x1EEEu)));
+    const float k_bias = float(as_type<half>(ushort(0xC931u)));
+    const uint K = a.k_bits;
+    const uint stream_words = a.words_per_row - 1u;
+    const uint jcount = (15u + K) / K;
+    const uint mask = (1u << K) - 1u;
+    const device ushort *stream = ring + 1;
+    const device uchar *syms8 = reinterpret_cast<const device uchar *>(ring + 1);
+
+    float x[3];
+    for (uint k = 0u; k < 3u; ++k) {
+        const uint col = lane + 32u * k;
+        uint state = 0u;
+        if (K == 8u) {
+            const uint prev = uint(syms8[(col == 0u) ? (head_width - 1u) : (col - 1u)]);
+            state = (prev << 8u) | uint(syms8[col]);
+        } else {
+            for (uint j = 0u; j < jcount; ++j) {
+                const uint pos = (col + head_width - j) % head_width;
+                const uint bit = pos * K;
+                const uint wi = bit >> 4u;
+                const uint w0 = uint(stream[wi]);
+                const uint w1 = uint(stream[(wi + 1u) % stream_words]);
+                const uint win = w0 | (w1 << 16u);
+                const uint sym = (win >> (bit & 15u)) & mask;
+                state |= sym << (j * K);
+            }
+            state &= 0xFFFFu;
+        }
+        const uint prod = state * 0x83DCD12Du;
+        const uint bsum = (prod & 255u) + ((prod >> 8u) & 255u) + ((prod >> 16u) & 255u) + ((prod >> 24u) & 255u);
+        const float h = float(1024u + bsum);
+        const float decoded = float(half(h * k_inv + k_bias));
+        const float bias = float(head_bias[head * head_width + col]);
+        const half hv = half(fma(decoded, scale, bias));
+        x[k] = float(as_type<bfloat>(hy4_engram_round(float(hv))));
+    }
+    const float sum = simd_sum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+    const float inv = precise::rsqrt(sum / float(head_width) + rms_epsilon);
+    const ulong start = (ulong(token) * heads + head) * head_width;
+    for (uint k = 0u; k < 3u; ++k) {
+        const uint col = lane + 32u * k;
+        out[start + col] = bfloat((x[k] * inv) * float(gamma[head * head_width + col]));
+    }
+}
