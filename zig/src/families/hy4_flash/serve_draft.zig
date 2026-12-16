@@ -27,34 +27,52 @@ pub fn run(self: *Metal, c: *Cache, anchor_row: u32, bonus: u32, depth: u32) !vo
         pos3[i * 3 ..][0..3].* = @splat(@intCast(at));
         wr[i] = @intCast(at);
     }
-    // each block's keys: past 2,048 the anchor's recalled list in its target layer, then the draft's own rows
-    for (self.draft.blocks, self.d_keys, self.d_counts) |block, kb, cb_| {
-        const keys = kb.slice(u32, @as(usize, w) * draft_stride);
-        const counts = cb_.slice(u32, w);
-        var base: []const i32 = &.{};
-        if (c.selected) {
+    // each block's keys: contiguous ranges up to 2,048 on NAX, or past 2,048 the anchor's recalled list plus the draft's own rows
+    if (!c.selected and self.model.common.projections.nax != null) {
+        const ranges = self.d_ranges.slice([2]u32, w);
+        for (0..w) |i| ranges[i] = .{ 0, p + @as(u32, @intCast(i)) + 1 };
+        for (self.d_caches) |*dc| {
+            dc.rows.ranges = .{ .ranges = .{ .buffer = self.d_ranges }, .tiles = .{ .buffer = self.tiles } };
+            dc.rows.live_keys = p + w;
+        }
+    } else if (c.selected) {
+        for (self.draft.blocks, self.d_keys, self.d_counts, self.d_caches) |block, kb, cb_, *dc| {
+            dc.rows.ranges = null;
+            dc.rows.live_keys = index.keys_a_row + w;
+            const keys = kb.slice(u32, @as(usize, w) * draft_stride);
+            const counts = cb_.slice(u32, w);
             const all = self.ix_tokens[block.target_index].?.slice(i32, @as(usize, prompt_rows) * index.keys_a_row);
             const n: usize = @intCast(self.ix_counts[block.target_index].?.slice(i32, prompt_rows)[anchor_row]);
-            base = all[@as(usize, anchor_row) * index.keys_a_row ..][0..n];
-        }
-        for (0..w) |i| {
-            const at = p + @as(u32, @intCast(i));
-            const row_keys = keys[i * draft_stride ..][0..draft_stride];
-            var k: usize = 0;
-            if (c.selected) {
-                for (base) |slot| if (slot >= 0 and @as(u32, @intCast(slot)) < p) {
-                    row_keys[k] = @intCast(slot);
-                    k += 1;
-                };
+            const base = all[@as(usize, anchor_row) * index.keys_a_row ..][0..n];
+            var base_k: usize = 0;
+            for (base) |slot| if (slot >= 0 and @as(u32, @intCast(slot)) < p) {
+                keys[base_k] = @intCast(slot);
+                base_k += 1;
+            };
+            for (0..w) |i| {
+                const at = p + @as(u32, @intCast(i));
+                const row_keys = keys[i * draft_stride ..][0..draft_stride];
+                if (i > 0) @memcpy(row_keys[0..base_k], keys[0..base_k]);
+                var k = base_k;
                 for (p..at + 1) |slot| {
                     row_keys[k] = @intCast(slot);
                     k += 1;
                 }
-            } else {
-                for (0..at + 1) |slot| row_keys[slot] = @intCast(slot);
-                k = at + 1;
+                counts[i] = @intCast(k);
             }
-            counts[i] = @intCast(k);
+        }
+    } else {
+        for (self.d_keys, self.d_counts, self.d_caches) |kb, cb_, *dc| {
+            dc.rows.ranges = null;
+            dc.rows.live_keys = p + w;
+            const keys = kb.slice(u32, @as(usize, w) * draft_stride);
+            const counts = cb_.slice(u32, w);
+            for (0..w) |i| {
+                const at = p + @as(u32, @intCast(i));
+                const row_keys = keys[i * draft_stride ..][0..draft_stride];
+                for (0..at + 1) |slot| row_keys[slot] = @intCast(slot);
+                counts[i] = at + 1;
+            }
         }
     }
     const h = self.draft.hidden;
@@ -73,13 +91,10 @@ pub fn run(self: *Metal, c: *Cache, anchor_row: u32, bonus: u32, depth: u32) !vo
         e.barrier();
         for (0..count) |col| {
             const previous: target.Ref = if (col == 0) .{ .buffer = self.d_ids } else .{ .buffer = self.d_tokens, .offset = (col - 1) * 4 };
-            const logits = self.draft.next(&self.model, e, &self.dframe, previous, @intCast(col + 1)) catch |err| {
+            self.draft.nextPick(&self.model, e, &self.dframe, previous, .{ .buffer = self.d_tokens }, @intCast(col + 1), pick, self.vocab) catch |err| {
                 e.end();
                 return err;
             };
-            if (self.model.head.vocab != .exl3) e.barrier();
-            pick.pick(e, logits, .{ .buffer = self.d_tokens }, @intCast(col), 1, self.vocab);
-            e.barrier();
         }
         break :encode;
     }

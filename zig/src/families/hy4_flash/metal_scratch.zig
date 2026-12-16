@@ -85,7 +85,7 @@ pub const Scratch = struct {
             .rotary = try b.rows(r, shape_.rope),
             .latent = try b.rows(r, heads * shape_.latent),
             .attention = .{ .buffer = try b.alloc(shape.scratchBytes()) },
-            .key_scores = .{ .buffer = try b.alloc(@as(usize, r) * heads * keys * @sizeOf(f32)) },
+            .key_scores = .{ .buffer = try b.alloc(@as(usize, if (use_flash) @min(r, 32) else r) * heads * keys * @sizeOf(f32)) },
             .flash_parts = if (use_flash) blk: {
                 const parts = try b.alloc(mla_gpu.Nax.partBytes(heads));
                 @memset(parts.slice(u8, mla_gpu.Nax.partBytes(heads)), 0);

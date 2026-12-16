@@ -415,6 +415,8 @@ pub const valid = [_]Case{
     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
     .{ .name = "TF_HY4_ENGRAM", .raw = "gpu", .n = 2 },
     .{ .name = "TF_HY4_DRAFT_BITS", .raw = "8", .n = 8 },
+    .{ .name = "TF_HY4_DRAFT_HEAD_Q3", .raw = "0", .n = 0 },
+    .{ .name = "TF_HY4_DRAFT_HEAD_Q3", .raw = "1", .n = 1 },
     .{ .name = "TENSORFOLD_PARALLEL", .raw = "4", .n = 4 },
     .{ .name = "TENSORFOLD_PARALLEL", .raw = " 8\t", .n = 8 },
     .{ .name = "TENSORFOLD_PARALLEL", .raw = "4096", .n = 4096 },

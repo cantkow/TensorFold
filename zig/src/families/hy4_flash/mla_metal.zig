@@ -5,6 +5,17 @@ const sources = @import("kernel_sources");
 const weights = @import("mla_weights.zig");
 const attention = @import("mla_attention.zig");
 const rotary = @import("rope.zig");
+const exl3_metal = @import("exl3_metal.zig");
+const x3 = @import("../../core/exl3_projection.zig");
+
+pub const GatesOverlap = struct {
+    xk: *const exl3_metal.Kernels,
+    lin: exl3_metal.Linear,
+    entry: exl3_metal.NaxEntry,
+    rot_v: x3.View,
+    sum_v: x3.View,
+    y: Ref,
+};
 
 pub const Ref = struct { buffer: mtl.Buffer, offset: usize = 0 };
 const Args = extern struct { rows: u32, heads: u32 };
@@ -19,6 +30,9 @@ pub const Nax = struct {
     combine: mtl.Pipeline,
     attend: mtl.Pipeline,
     attend_lists: mtl.Pipeline,
+    attend_decode_ranges: mtl.Pipeline,
+    attend_decode_lists: mtl.Pipeline,
+    engram_bf16: mtl.Pipeline,
 
     pub fn load(a: std.mem.Allocator, device: mtl.Device) !Nax {
         const text = try @import("../../core/lane_projection.zig").frags.source(device, a, sources.hy4_flash_mla_nax);
@@ -39,7 +53,25 @@ pub const Nax = struct {
         errdefer combine.deinit();
         var attend = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax", false);
         errdefer attend.deinit();
-        return .{ .absorb = absorb, .expand = expand, .absorb_q8 = absorb_q8, .expand_q8 = expand_q8, .attend_split = attend_split, .combine = combine, .attend = attend, .attend_lists = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax_lists", false) };
+        var attend_lists = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax_lists", false);
+        errdefer attend_lists.deinit();
+        var attend_decode_ranges = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax_decode_ranges", false);
+        errdefer attend_decode_ranges.deinit();
+        var attend_decode_lists = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax_decode_lists", false);
+        errdefer attend_decode_lists.deinit();
+        return .{
+            .absorb = absorb,
+            .expand = expand,
+            .absorb_q8 = absorb_q8,
+            .expand_q8 = expand_q8,
+            .attend_split = attend_split,
+            .combine = combine,
+            .attend = attend,
+            .attend_lists = attend_lists,
+            .attend_decode_ranges = attend_decode_ranges,
+            .attend_decode_lists = attend_decode_lists,
+            .engram_bf16 = try mtl.Pipeline.init(device, lib, "tf_hy4_engram_proj_bf16_nax", false),
+        };
     }
 
     pub fn deinit(self: Nax) void {
@@ -51,6 +83,9 @@ pub const Nax = struct {
         self.combine.deinit();
         self.attend.deinit();
         self.attend_lists.deinit();
+        self.attend_decode_ranges.deinit();
+        self.attend_decode_lists.deinit();
+        self.engram_bf16.deinit();
     }
 
     /// Flash attention over contiguous key ranges: out [rows][heads][512] from the absorbed queries and the cache.
@@ -78,6 +113,48 @@ pub const Nax = struct {
         e.dispatchGroups(mtl.Size.of(shape.heads, shape.rows, 1), mtl.Size.of(128, 1, 1));
     }
 
+    /// Head-batched (16 heads/TG) Split-K decode flash attention over contiguous ranges (8 splits) or sparse lists (16 splits).
+    /// Fixed split count per mode ensures per-row bit-invariance between rows=1 and rows=6 (exact greedy parity).
+    /// Optionally overlaps deferred EXL3 `gates` matmul with flash attention and `gates` rotate_out with `combine`.
+    pub fn flashDecode(self: Nax, e: mtl.ComputeEncoder, b: Attention.Buffers, ranges: ?KeyRanges, shape: attention.Shape, overlap_gates: ?GatesOverlap) !void {
+        const n: u32 = if (ranges != null) 8 else max_splits;
+        const parts = b.flash_parts.?;
+        const ml: Ref = .{ .buffer = parts.buffer, .offset = parts.offset + @as(usize, max_splits) * 16 * shape.heads * weights.latent * 4 };
+        const dargs = extern struct { rows: u32, heads: u32, key_stride: u32, splits: u32, scale: f32 }{
+            .rows = shape.rows,
+            .heads = shape.heads,
+            .key_stride = shape.key_stride,
+            .splits = n,
+            .scale = attention.score_scale,
+        };
+        if (ranges) |r| {
+            e.setPipeline(self.attend_decode_ranges);
+            for ([_]Ref{ b.query, b.cache, r.ranges, r.tiles, parts, ml }, 0..) |ref, i| e.setBuffer(ref.buffer, ref.offset, i);
+        } else {
+            e.setPipeline(self.attend_decode_lists);
+            for ([_]Ref{ b.query, b.cache, b.slots, b.counts, parts, ml }, 0..) |ref, i| e.setBuffer(ref.buffer, ref.offset, i);
+        }
+        e.setValue(dargs, 6);
+        e.dispatchGroups(mtl.Size.of(shape.heads / 16, shape.rows, n), mtl.Size.of(128, 1, 1));
+        if (overlap_gates) |g| {
+            g.xk.nax.?.encodeMatmulSplitsNoBarrier(e, g.lin.m, g.entry.kind, g.entry.buf, g.entry.off, g.rot_v, g.sum_v, shape.rows, 1);
+        }
+        e.barrier();
+        const cargs = extern struct { rows: u32, heads: u32, scale: f32, pad: u32 }{
+            .rows = shape.rows,
+            .heads = shape.heads,
+            .scale = attention.score_scale,
+            .pad = n,
+        };
+        e.setPipeline(self.combine);
+        for ([_]Ref{ parts, ml, b.sinks, b.output }, 0..) |ref, i| e.setBuffer(ref.buffer, ref.offset, i);
+        e.setValue(cargs, 4);
+        e.dispatchGroups(mtl.Size.of(shape.heads, shape.rows, 1), mtl.Size.of(128, 1, 1));
+        if (overlap_gates) |g| {
+            try g.xk.encodeLinearRotOutSplitsNoBarrier(e, g.lin, g.sum_v, g.y, shape.rows, 1);
+        }
+    }
+
     /// Flash attention over sparse recalled key lists (batches 16 heads per TG on M-axis, requires heads % 16 == 0).
     fn flashLists(self: Nax, e: mtl.ComputeEncoder, b: Attention.Buffers, shape: attention.Shape) void {
         e.setPipeline(self.attend_lists);
@@ -92,7 +169,7 @@ pub const Nax = struct {
         e.dispatchGroups(mtl.Size.of(shape.heads / 16, shape.rows, 1), mtl.Size.of(128, 1, 1));
     }
 
-    pub const max_splits = 8;
+    pub const max_splits = 16;
 
     /// Bytes of the split partials for `heads` heads (16 rows, max_splits runs, O then max and sum).
     pub fn partBytes(heads: u32) usize {
@@ -333,6 +410,8 @@ pub const MlaPass = struct {
     skip_rotary_table: bool = false,
     /// When true, `key_weights` and `value_weights` hold symmetric per-channel Q8 + f32 scales (`mla_weights.quantizeQ8`).
     kv_b_q8: bool = false,
+    /// Optional deferred EXL3 `gates` matmul + rotate_out to overlap with decode flash attention.
+    overlap_gates: ?GatesOverlap = null,
 };
 
 fn rowsPast(r: Ref, bytes: usize) Ref {
@@ -382,20 +461,46 @@ pub fn forward(project: Projections, attend: Attention, e: mtl.ComputeEncoder, b
         rest.counts = rowsPast(b.attention.counts, k * 4);
         rest.output = rowsPast(b.attention.output, k * shape.heads * weights.latent * 2);
         const rest_shape = try attention.Shape.init(shape.rows - k, shape.heads, shape.key_stride);
-        if (shape.heads % 16 == 0 and rest_shape.rows >= 32) {
+        if (rest_shape.rows <= 16 and shape.heads % 16 == 0 and rest.flash_parts != null) {
+            try n.flashDecode(e, rest, null, rest_shape, null);
+        } else if (shape.heads % 16 == 0 and rest_shape.rows >= 32) {
             n.flashLists(e, rest, rest_shape);
         } else {
             try attend.attend(e, rest, rest_shape);
         }
-    } else if (project.nax) |n| {
-        if (b.attention.ranges) |r| {
-            n.flash(e, b.attention, r, shape);
-        } else if (shape.heads % 16 == 0 and shape.rows >= 32) {
-            n.flashLists(e, b.attention, shape);
-        } else {
-            try attend.attend(e, b.attention, shape);
+        if (b.overlap_gates) |g| {
+            e.barrier();
+            g.xk.nax.?.encodeMatmulSplitsNoBarrier(e, g.lin.m, g.entry.kind, g.entry.buf, g.entry.off, g.rot_v, g.sum_v, shape.rows, 1);
+            e.barrier();
+            try g.xk.encodeLinearRotOutSplitsNoBarrier(e, g.lin, g.sum_v, g.y, shape.rows, 1);
         }
-    } else try attend.attend(e, b.attention, shape);
+    } else if (project.nax) |n| {
+        if (shape.rows <= 16 and shape.heads % 16 == 0 and b.attention.flash_parts != null) {
+            try n.flashDecode(e, b.attention, b.attention.ranges, shape, b.overlap_gates);
+        } else {
+            if (b.attention.ranges) |r| {
+                n.flash(e, b.attention, r, shape);
+            } else if (shape.heads % 16 == 0 and shape.rows >= 32) {
+                n.flashLists(e, b.attention, shape);
+            } else {
+                try attend.attend(e, b.attention, shape);
+            }
+            if (b.overlap_gates) |g| {
+                e.barrier();
+                g.xk.nax.?.encodeMatmulSplitsNoBarrier(e, g.lin.m, g.entry.kind, g.entry.buf, g.entry.off, g.rot_v, g.sum_v, shape.rows, 1);
+                e.barrier();
+                try g.xk.encodeLinearRotOutSplitsNoBarrier(e, g.lin, g.sum_v, g.y, shape.rows, 1);
+            }
+        }
+    } else {
+        try attend.attend(e, b.attention, shape);
+        if (b.overlap_gates) |g| {
+            e.barrier();
+            g.xk.nax.?.encodeMatmulSplitsNoBarrier(e, g.lin.m, g.entry.kind, g.entry.buf, g.entry.off, g.rot_v, g.sum_v, shape.rows, 1);
+            e.barrier();
+            try g.xk.encodeLinearRotOutSplitsNoBarrier(e, g.lin, g.sum_v, g.y, shape.rows, 1);
+        }
+    }
     e.barrier();
     if (shape.heads > 64) return error.BadHy4GateShape;
     if (project.nax) |n| {
