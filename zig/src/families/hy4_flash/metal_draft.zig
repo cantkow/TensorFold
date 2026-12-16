@@ -434,6 +434,8 @@ pub const Draft = struct {
         const v = &s.common;
         const rows = v.shape.rows;
         const h = self.hidden;
+        const pre_rot = w.q_low.x3 != null;
+        if (pre_rot) target.common.projections.rotaryTable(e, cache.positions, v.rotary, rows, w.rope);
         try self.norm(ops, e, x, w.norm, v.normalized, rows, h, h, h);
         e.barrier();
         if (w.q_low.x3 != null and w.kv.x3 != null and w.gate.x3 != null and w.q_high.x3 != null and target.common.exl3 != null) {
@@ -481,6 +483,7 @@ pub const Draft = struct {
             .positions = cache.positions,
             .rotary_table = v.rotary,
             .values = v.values,
+            .skip_rotary_table = pre_rot,
             .kv_b_q8 = w.kv_b_q8,
             .kv = .{ .projection = v.kv, .gain = reference(w.kv_norm), .write_slots = cache.write_slots, .capacity = cache.capacity, .epsilon = self.epsilon },
             .attention = .{
@@ -501,10 +504,27 @@ pub const Draft = struct {
         e.barrier();
         self.add(e, x, v.normalized, s.after_attention, rows, h);
         e.barrier();
-        try self.norm(ops, e, s.after_attention, w.mlp_norm, v.normalized, rows, h, h, h);
-        e.barrier();
-        try mlp(&target.common, e, w.mlp, v, v.normalized, v.branch, rows);
-        if (w.mlp.down.x3 == null) e.barrier();
+        if (w.mlp.gate.x3 != null and w.mlp.up.x3 != null and w.mlp.down.x3 != null and target.common.exl3 != null and w.mlp.gate.n <= v.inner_capacity) {
+            try target.common.exl3.?.encodeNormMlpFused(
+                e,
+                w.mlp.gate.x3.?.exl3,
+                w.mlp.up.x3.?.exl3,
+                w.mlp.down.x3.?.exl3,
+                s.after_attention,
+                .{ .gain = w.mlp_norm, .eps = self.epsilon, .norm_out = v.normalized },
+                v.branch,
+                rows,
+                &ops,
+                v.gate,
+                v.up,
+                v.inner,
+            );
+        } else {
+            try self.norm(ops, e, s.after_attention, w.mlp_norm, v.normalized, rows, h, h, h);
+            e.barrier();
+            try mlp(&target.common, e, w.mlp, v, v.normalized, v.branch, rows);
+            if (w.mlp.down.x3 == null) e.barrier();
+        }
         self.add(e, s.after_attention, v.branch, y, rows, h);
     }
 

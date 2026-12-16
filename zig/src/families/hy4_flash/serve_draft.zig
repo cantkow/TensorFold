@@ -77,7 +77,7 @@ pub fn run(self: *Metal, c: *Cache, anchor_row: u32, bonus: u32, depth: u32) !vo
                 e.end();
                 return err;
             };
-            e.barrier();
+            if (self.model.head.vocab != .exl3) e.barrier();
             pick.pick(e, logits, .{ .buffer = self.d_tokens }, @intCast(col), 1, self.vocab);
             e.barrier();
         }

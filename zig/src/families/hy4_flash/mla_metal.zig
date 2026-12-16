@@ -18,6 +18,7 @@ pub const Nax = struct {
     attend_split: mtl.Pipeline,
     combine: mtl.Pipeline,
     attend: mtl.Pipeline,
+    attend_lists: mtl.Pipeline,
 
     pub fn load(a: std.mem.Allocator, device: mtl.Device) !Nax {
         const text = try @import("../../core/lane_projection.zig").frags.source(device, a, sources.hy4_flash_mla_nax);
@@ -36,7 +37,9 @@ pub const Nax = struct {
         errdefer attend_split.deinit();
         var combine = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_combine", false);
         errdefer combine.deinit();
-        return .{ .absorb = absorb, .expand = expand, .absorb_q8 = absorb_q8, .expand_q8 = expand_q8, .attend_split = attend_split, .combine = combine, .attend = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax", false) };
+        var attend = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax", false);
+        errdefer attend.deinit();
+        return .{ .absorb = absorb, .expand = expand, .absorb_q8 = absorb_q8, .expand_q8 = expand_q8, .attend_split = attend_split, .combine = combine, .attend = attend, .attend_lists = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax_lists", false) };
     }
 
     pub fn deinit(self: Nax) void {
@@ -47,6 +50,7 @@ pub const Nax = struct {
         self.attend_split.deinit();
         self.combine.deinit();
         self.attend.deinit();
+        self.attend_lists.deinit();
     }
 
     /// Flash attention over contiguous key ranges: out [rows][heads][512] from the absorbed queries and the cache.
@@ -72,6 +76,20 @@ pub const Nax = struct {
         for ([_]Ref{ parts, ml, b.sinks, b.output }, 0..) |r, i| e.setBuffer(r.buffer, r.offset, i);
         e.setValue(args, 4);
         e.dispatchGroups(mtl.Size.of(shape.heads, shape.rows, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    /// Flash attention over sparse recalled key lists (batches 16 heads per TG on M-axis, requires heads % 16 == 0).
+    fn flashLists(self: Nax, e: mtl.ComputeEncoder, b: Attention.Buffers, shape: attention.Shape) void {
+        e.setPipeline(self.attend_lists);
+        for ([_]Ref{ b.query, b.cache, b.slots, b.counts, b.sinks, b.output }, 0..) |r, i| e.setBuffer(r.buffer, r.offset, i);
+        const args = extern struct { rows: u32, heads: u32, key_stride: u32, scale: f32 }{
+            .rows = shape.rows,
+            .heads = shape.heads,
+            .key_stride = shape.key_stride,
+            .scale = attention.score_scale,
+        };
+        e.setValue(args, 6);
+        e.dispatchGroups(mtl.Size.of(shape.heads / 16, shape.rows, 1), mtl.Size.of(128, 1, 1));
     }
 
     pub const max_splits = 8;
@@ -332,7 +350,8 @@ pub fn forward(project: Projections, attend: Attention, e: mtl.ComputeEncoder, b
         else
             Nax.run(n.absorb, e, &.{ b.query, b.key_weights, b.attention.query }, shape.rows, shape.heads, weights.latent / 128);
     } else try project.absorb(e, b.query, b.key_weights, b.attention.query, shape.rows, shape.heads);
-    e.barrier();
+    // When caller precomputed rotary_table, q_rope and cacheKeys are completely independent of absorb -> overlap in 1 wave!
+    if (!b.skip_rotary_table) e.barrier();
     const input: Ref = .{ .buffer = b.query.buffer, .offset = b.query.offset + weights.nope * 2 };
     const output: Ref = .{
         .buffer = b.attention.query.buffer,
@@ -362,10 +381,21 @@ pub fn forward(project: Projections, attend: Attention, e: mtl.ComputeEncoder, b
         rest.slots = rowsPast(b.attention.slots, k * shape.key_stride * 4);
         rest.counts = rowsPast(b.attention.counts, k * 4);
         rest.output = rowsPast(b.attention.output, k * shape.heads * weights.latent * 2);
-        try attend.attend(e, rest, try attention.Shape.init(shape.rows - k, shape.heads, shape.key_stride));
-    } else if (project.nax) |n| if (b.attention.ranges) |r| {
-        n.flash(e, b.attention, r, shape);
-    } else try attend.attend(e, b.attention, shape) else try attend.attend(e, b.attention, shape);
+        const rest_shape = try attention.Shape.init(shape.rows - k, shape.heads, shape.key_stride);
+        if (shape.heads % 16 == 0 and rest_shape.rows >= 32) {
+            n.flashLists(e, rest, rest_shape);
+        } else {
+            try attend.attend(e, rest, rest_shape);
+        }
+    } else if (project.nax) |n| {
+        if (b.attention.ranges) |r| {
+            n.flash(e, b.attention, r, shape);
+        } else if (shape.heads % 16 == 0 and shape.rows >= 32) {
+            n.flashLists(e, b.attention, shape);
+        } else {
+            try attend.attend(e, b.attention, shape);
+        }
+    } else try attend.attend(e, b.attention, shape);
     e.barrier();
     if (shape.heads > 64) return error.BadHy4GateShape;
     if (project.nax) |n| {
