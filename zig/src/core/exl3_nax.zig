@@ -294,6 +294,33 @@ pub const Pipelines = struct {
         e.dispatchGroups(mtl.Size.of(m.k / 16, m.n / 32, 1), mtl.Size.of(32, 1, 1));
     }
 
+    /// Runs Metal 4 NAX K-contiguous matmul with optional grid Split-K (`splits > 1` for `rows <= 16`) without a trailing barrier.
+    pub fn encodeMatmulSplitsNoBarrier(
+        self: *const Pipelines,
+        e: mtl.ComputeEncoder,
+        m: exl3.Matrix,
+        kind: FastKind,
+        repacked: mtl.Buffer,
+        repacked_off: usize,
+        rotated: exl3.View,
+        sums: exl3.View,
+        rows: usize,
+        splits: u32,
+    ) void {
+        if (splits <= 1 or rows > 16) {
+            return self.encodeMatmulNoBarrier(e, m, kind, repacked, repacked_off, rotated, sums, rows);
+        }
+        const kp = &self.kinds[@backingInt(kind)];
+        const pipe = if (rows <= 8) kp.m8 else kp.m16;
+        const na = NaxArgs{ .rows = @intCast(rows), .k = @intCast(m.k), .n = @intCast(m.n), .pad0 = splits };
+        e.setPipeline(pipe);
+        exl3.bind(e, rotated, 0);
+        e.setBuffer(repacked, repacked_off, 1);
+        exl3.bind(e, sums, 2);
+        e.setValue(na, 3);
+        e.dispatchGroups(mtl.Size.of(m.n / 32, splits, 1), mtl.Size.of(256, 1, 1));
+    }
+
     /// Runs Metal 4 NAX K-contiguous matmul without a trailing barrier (caller batches concurrent dispatches).
     pub fn encodeMatmulNoBarrier(
         self: *const Pipelines,

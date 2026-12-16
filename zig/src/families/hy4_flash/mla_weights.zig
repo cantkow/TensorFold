@@ -84,6 +84,76 @@ pub fn splitF16(a: std.mem.Allocator, raw: []const u8, count: usize) !Weights {
     return split(a, .{ .f16 = raw }, count);
 }
 
+/// Per-channel symmetric int8 kv_b weights:
+/// `key` holds `[heads, 512, 192]` int8 (transposed W_UK) followed by `[heads, 512]` f32 scales;
+/// `value` holds `[heads, 256, 512]` int8 (W_UV) followed by `[heads, 256]` f32 scales.
+pub const Q8Weights = struct {
+    key: []u8,
+    value: []u8,
+
+    pub fn deinit(self: *Q8Weights, a: std.mem.Allocator) void {
+        a.free(self.key);
+        a.free(self.value);
+        self.* = undefined;
+    }
+};
+
+fn bf16ToF32(w: u16) f32 {
+    return @bitCast(@as(u32, w) << 16);
+}
+
+fn quantizeRowI8(src: []const f32, dst: []i8) f32 {
+    var amax: f32 = 0.0;
+    for (src) |v| amax = @max(amax, @abs(v));
+    const scale = if (amax > 0.0) amax / 127.0 else 0.0;
+    const inv = if (scale > 0.0) 127.0 / amax else 0.0;
+    for (src, dst) |v, *d| {
+        const q = @round(v * inv);
+        d.* = @intFromFloat(std.math.clamp(q, -127.0, 127.0));
+    }
+    return scale;
+}
+
+/// On-load symmetric per-channel int8 quantization of absorbed MLA `wk` (transposed to `[H, 512, 192]`) and `wv` (`[H, 256, 512]`).
+pub fn quantizeQ8(a: std.mem.Allocator, w: Weights, heads: usize) !Q8Weights {
+    if (heads == 0 or heads > max_heads or w.key.len != heads * nope * latent or w.value.len != heads * value_width * latent)
+        return error.BadHy4MlaWeight;
+    const k_q_bytes = heads * latent * nope;
+    const k_s_bytes = heads * latent * @sizeOf(f32);
+    const v_q_bytes = heads * value_width * latent;
+    const v_s_bytes = heads * value_width * @sizeOf(f32);
+
+    const key = try a.alloc(u8, k_q_bytes + k_s_bytes);
+    errdefer a.free(key);
+    const value = try a.alloc(u8, v_q_bytes + v_s_bytes);
+    errdefer a.free(value);
+
+    var k_row: [nope]f32 = undefined;
+    var v_row: [latent]f32 = undefined;
+    const k_q: []i8 = @ptrCast(key[0..k_q_bytes]);
+    const k_s = key[k_q_bytes..];
+    const v_q: []i8 = @ptrCast(value[0..v_q_bytes]);
+    const v_s = value[v_q_bytes..];
+
+    for (0..heads) |h| {
+        const src_k = w.key[h * nope * latent ..][0 .. nope * latent];
+        for (0..latent) |col| {
+            for (0..nope) |r| k_row[r] = bf16ToF32(src_k[r * latent + col]);
+            const dst_idx = (h * latent + col) * nope;
+            const sc = quantizeRowI8(&k_row, k_q[dst_idx..][0..nope]);
+            std.mem.writeInt(u32, k_s[(h * latent + col) * 4 ..][0..4], @bitCast(sc), .little);
+        }
+        const src_v = w.value[h * value_width * latent ..][0 .. value_width * latent];
+        for (0..value_width) |r| {
+            for (0..latent) |c| v_row[c] = bf16ToF32(src_v[r * latent + c]);
+            const dst_idx = (h * value_width + r) * latent;
+            const sc = quantizeRowI8(&v_row, v_q[dst_idx..][0..latent]);
+            std.mem.writeInt(u32, v_s[(h * value_width + r) * 4 ..][0..4], @bitCast(sc), .little);
+        }
+    }
+    return .{ .key = key, .value = value };
+}
+
 /// The owning rank reads only its selected heads. DFly2 reads its own BF16 projection when sharing target KV.
 pub fn read(a: std.mem.Allocator, model: *loader.Loaded, kind: loader.Attention, layer: u32, range: HeadRange) !Weights {
     const index = try model.attentionTargetLayer(kind, layer);

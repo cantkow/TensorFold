@@ -202,6 +202,12 @@ pub const Model = struct {
             }
         }
         host.checkpoint.release();
+        if (is_exl3 and (try memory.placement()) != .nvme) {
+            if (host.ngram_file) |*nf| {
+                nf.close(host.io);
+                host.ngram_file = null;
+            }
+        }
         return .{
             .allocator = a,
             .host = host,

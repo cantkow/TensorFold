@@ -63,6 +63,65 @@ const SliceArgs = extern struct {
     pad0: u32 = 0,
 };
 
+const RotOutTruncArgs = extern struct {
+    rows: u32,
+    n_padded: u32,
+    n_logical: u32,
+    sv_signs: u32,
+    has_bias: u32,
+    pad0: u32 = 0,
+};
+
+const NormRotInArgs = extern struct {
+    rows: u32,
+    dim: u32,
+    su0_signs: u32,
+    su1_signs: u32,
+    has_second: u32,
+    write_norm: u32,
+    eps: f32,
+    pad0: u32 = 0,
+};
+
+const SwigluPrerotArgs = extern struct {
+    rows: u32,
+    n: u32,
+    g_sv_signs: u32,
+    u_sv_signs: u32,
+    g_has_bias: u32,
+    u_has_bias: u32,
+    d_su_signs: u32,
+    pad0: u32 = 0,
+};
+
+const RoutedCombineArgs = extern struct {
+    rows: u32,
+    width: u32,
+    picks: u32,
+    experts: u32,
+    up_su_signs: u32,
+    write_rot: u32,
+    pad0: u32 = 0,
+    pad1: u32 = 0,
+};
+
+pub const WaveItem = struct {
+    lin: Linear,
+    x: Ref,
+    y: Ref,
+};
+
+pub fn WavePlan(comptime cap: usize) type {
+    return struct {
+        len: usize = 0,
+        items: [cap]WaveItem = undefined,
+        entries: [cap]NaxEntry = undefined,
+        rot_off: [cap]usize = undefined,
+        sum_off: [cap]usize = undefined,
+        used_bytes: usize = 0,
+    };
+}
+
 /// Convert any BF16, F16, or F32 tensor into owned BF16 bytes.
 pub fn asBf16(a: std.mem.Allocator, t: core.checkpoint_host.Tensor) ![]u8 {
     switch (t.dtype) {
@@ -250,6 +309,10 @@ pub const Kernels = struct {
     nax_moe: ?x3_nax_moe.Pipelines,
     embed_pipe: mtl.Pipeline,
     slice_pipe: mtl.Pipeline,
+    rot_out_trunc: mtl.Pipeline,
+    norm_rot_in: mtl.Pipeline,
+    swiglu_prerot: mtl.Pipeline,
+    routed_combine_prerot: mtl.Pipeline,
     scratch: mtl.Buffer,
     kv_pad: mtl.Buffer,
     nax_bufs: std.ArrayList(mtl.Buffer) = .empty,
@@ -272,11 +335,19 @@ pub const Kernels = struct {
         errdefer embed_pipe.deinit();
         const slice_pipe = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_slice_rows", false);
         errdefer slice_pipe.deinit();
+        const rot_out_trunc = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_exl3_rotate_out_trunc", false);
+        errdefer rot_out_trunc.deinit();
+        const norm_rot_in = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_exl3_norm_rot_in", false);
+        errdefer norm_rot_in.deinit();
+        const swiglu_prerot = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_exl3_swiglu_prerotate", false);
+        errdefer swiglu_prerot.deinit();
+        const routed_combine_prerot = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_exl3_routed_combine_prerotate", false);
+        errdefer routed_combine_prerot.deinit();
 
-        // 104 MiB holds both 512-row NAX dense scratch (48 MiB) and 1-pass deq W_eff (up to 16384*3072*2 = 96 MiB).
-        const scratch = try device.buffer(104 * 1024 * 1024, mtl.ResourceOptions.shared);
+        // 152 MiB holds concurrent 512-row deq W_eff waves (e.g. q_a+kv_a+gates = 105.75 MiB, dense gate+up = 144 MiB).
+        const scratch = try device.buffer(152 * 1024 * 1024, mtl.ResourceOptions.shared);
         errdefer scratch.deinit();
-        // Padded kv_a_proj_with_mqa output [512, 640] BF16.
+        // Padded kv_a_proj_with_mqa output [512, 640] BF16 for prefill bf_gemm.
         const kv_pad = try device.buffer(512 * 640 * 2, mtl.ResourceOptions.shared);
         errdefer kv_pad.deinit();
 
@@ -287,6 +358,10 @@ pub const Kernels = struct {
             .nax_moe = nax_moe,
             .embed_pipe = embed_pipe,
             .slice_pipe = slice_pipe,
+            .rot_out_trunc = rot_out_trunc,
+            .norm_rot_in = norm_rot_in,
+            .swiglu_prerot = swiglu_prerot,
+            .routed_combine_prerot = routed_combine_prerot,
             .scratch = scratch,
             .kv_pad = kv_pad,
         };
@@ -300,6 +375,10 @@ pub const Kernels = struct {
         }
         self.kv_pad.deinit();
         self.scratch.deinit();
+        self.routed_combine_prerot.deinit();
+        self.swiglu_prerot.deinit();
+        self.norm_rot_in.deinit();
+        self.rot_out_trunc.deinit();
         self.slice_pipe.deinit();
         self.embed_pipe.deinit();
         if (self.nax_moe) |*nm| nm.deinit();
@@ -377,7 +456,400 @@ pub const Kernels = struct {
         e.dispatchGroups(mtl.Size.of(w.groups, rows, 1), mtl.Size.of(256, 1, 1));
     }
 
-    fn encodeMat(self: *const Kernels, e: mtl.ComputeEncoder, m: x3.Matrix, x: Ref, y: Ref, rows: u32) !void {
+    /// Direct Metal 4 BF16 GEMM (matmul2d 64x128) for unquantized BF16 projections (Engram, indexer).
+    pub fn encodeBfGemmNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: mtl.Buffer, y: Ref, rows: u32, n: u32, k: u32) bool {
+        const np = if (self.nax) |*p| p else return false;
+        if (n % 128 != 0 or k % 128 != 0) return false;
+        const args: x3_nax.BfGemmArgs = .{
+            .rows = rows,
+            .k = k,
+            .n = n,
+            .x_stride = k,
+            .y_stride = n,
+            .has_bias = 0,
+            .output_f32 = 0,
+        };
+        e.setPipeline(np.bf_gemm);
+        e.setBuffer(x.buffer, x.offset, 0);
+        e.setBuffer(w, 0, 1);
+        e.setBuffer(w, 0, 2); // unused when has_bias == 0
+        e.setBuffer(y.buffer, y.offset, 3);
+        e.setValue(args, 4);
+        e.dispatchGroups(mtl.Size.of(n / 128, (rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
+        return true;
+    }
+
+    pub fn encodeSliceRowsNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, src: mtl.Buffer, y: Ref, rows: u32, src_stride: u32, dst_stride: u32) void {
+        const sa: SliceArgs = .{
+            .rows = rows,
+            .src_stride = src_stride,
+            .dst_stride = dst_stride,
+        };
+        e.setPipeline(self.slice_pipe);
+        e.setBuffer(src, 0, 0);
+        e.setBuffer(y.buffer, y.offset, 1);
+        e.setValue(sa, 2);
+        e.dispatchThreads(mtl.Size.of(dst_stride, rows, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn encodeRotOutTruncNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, lin: Linear, sums: x3.View, y: Ref, rows: u32) void {
+        const bias = lin.m.bias orelse lin.m.svh;
+        const args: RotOutTruncArgs = .{
+            .rows = rows,
+            .n_padded = @intCast(lin.m.n),
+            .n_logical = lin.n_logical,
+            .sv_signs = @intFromBool(lin.m.svh_format == .packed_signs),
+            .has_bias = @intFromBool(lin.m.bias != null),
+        };
+        e.setPipeline(self.rot_out_trunc);
+        x3.bind(e, sums, 0);
+        x3.bind(e, lin.m.svh, 1);
+        x3.bind(e, bias, 2);
+        e.setBuffer(y.buffer, y.offset, 3);
+        e.setValue(args, 4);
+        const width: usize = (lin.m.n / 128 + 3) / 4;
+        e.dispatchGroups(mtl.Size.of(width, rows, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    /// Selects row-invariant grid Split-K for narrow-N (`n <= 3072`) decode projections (`rows <= 16`) to eliminate 80-core GPU tail waves.
+    pub fn naxSplits(lin: Linear, rows: u32) u32 {
+        if (rows == 0 or rows > 16 or lin.m.n > 3072 or lin.m.n != lin.n_logical) return 1;
+        const kt = lin.m.k / 16;
+        if (kt % 64 == 0) return 4;
+        if (kt % 48 == 0) return 3;
+        if (kt % 32 == 0) return 2;
+        return 1;
+    }
+
+    pub fn encodeLinearRotOutSplitsNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, lin: Linear, sums: x3.View, y: Ref, rows: u32, splits: u32) !void {
+        if (splits > 1 and lin.m.n == lin.n_logical) {
+            const r: x3.Rows = .{ .count = rows, .x_stride = lin.m.k, .y_stride = lin.m.n, .output = .bf16 };
+            try x3_fast.encode.encodeDenseRotateOutReduceNoBarrier(&self.fast, e, lin.m, sums, .{ .buffer = y.buffer, .offset = y.offset }, r, splits);
+            return;
+        }
+        return self.encodeLinearRotOutNoBarrier(e, lin, sums, y, rows);
+    }
+
+    pub fn encodeLinearRotOutNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, lin: Linear, sums: x3.View, y: Ref, rows: u32) !void {
+        if (lin.m.n == lin.n_logical) {
+            const r: x3.Rows = .{ .count = rows, .x_stride = lin.m.k, .y_stride = lin.m.n, .output = .bf16 };
+            try x3_fast.encode.encodeDenseRotateOutNoBarrier(&self.fast, e, lin.m, sums, .{ .buffer = y.buffer, .offset = y.offset }, r);
+        } else {
+            self.encodeRotOutTruncNoBarrier(e, lin, sums, y, rows);
+        }
+    }
+
+    pub fn encodeSwigluPrerotNoBarrier(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        gate: Linear,
+        up: Linear,
+        down: Linear,
+        gs: x3.View,
+        us: x3.View,
+        drot: x3.View,
+        rows: u32,
+    ) void {
+        const gb = gate.m.bias orelse gate.m.svh;
+        const ub = up.m.bias orelse up.m.svh;
+        const args: SwigluPrerotArgs = .{
+            .rows = rows,
+            .n = @intCast(gate.m.n),
+            .g_sv_signs = @intFromBool(gate.m.svh_format == .packed_signs),
+            .u_sv_signs = @intFromBool(up.m.svh_format == .packed_signs),
+            .g_has_bias = @intFromBool(gate.m.bias != null),
+            .u_has_bias = @intFromBool(up.m.bias != null),
+            .d_su_signs = @intFromBool(down.m.suh_format == .packed_signs),
+        };
+        e.setPipeline(self.swiglu_prerot);
+        x3.bind(e, gs, 0);
+        x3.bind(e, us, 1);
+        x3.bind(e, gate.m.svh, 2);
+        x3.bind(e, up.m.svh, 3);
+        x3.bind(e, gb, 4);
+        x3.bind(e, ub, 5);
+        x3.bind(e, down.m.suh, 6);
+        x3.bind(e, drot, 7);
+        e.setValue(args, 8);
+        const width: usize = (gate.m.n / 128 + 3) / 4;
+        e.dispatchGroups(mtl.Size.of(width, rows, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn encodeNormRotInNoBarrier(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        x: Ref,
+        gain: mtl.Buffer,
+        eps: f32,
+        norm_out: Ref,
+        m0: x3.Matrix,
+        rot0: x3.View,
+        m1: ?x3.Matrix,
+        rot1: x3.View,
+        rows: u32,
+        write_norm: bool,
+    ) void {
+        const su1 = if (m1) |sec| sec.suh else m0.suh;
+        const args: NormRotInArgs = .{
+            .rows = rows,
+            .dim = @intCast(m0.k),
+            .su0_signs = @intFromBool(m0.suh_format == .packed_signs),
+            .su1_signs = if (m1) |sec| @intFromBool(sec.suh_format == .packed_signs) else 0,
+            .has_second = @intFromBool(m1 != null),
+            .write_norm = @intFromBool(write_norm),
+            .eps = eps,
+        };
+        e.setPipeline(self.norm_rot_in);
+        e.setBuffer(x.buffer, x.offset, 0);
+        e.setBuffer(gain, 0, 1);
+        e.setBuffer(norm_out.buffer, norm_out.offset, 2);
+        x3.bind(e, m0.suh, 3);
+        x3.bind(e, rot0, 4);
+        x3.bind(e, su1, 5);
+        x3.bind(e, rot1, 6);
+        e.setValue(args, 7);
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn encodeRoutedCombinePrerot(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        dn_sums: x3.View,
+        picks: mtl.Buffer,
+        wts: mtl.Buffer,
+        down_desc: x3.View,
+        up_lin: Linear,
+        weighted_out: Ref,
+        up_rot_out: x3.View,
+        rows: u32,
+        width: u32,
+        topk: u32,
+        experts: u32,
+        write_rot: bool,
+    ) void {
+        const args: RoutedCombineArgs = .{
+            .rows = rows,
+            .width = width,
+            .picks = topk,
+            .experts = experts,
+            .up_su_signs = @intFromBool(up_lin.m.suh_format == .packed_signs),
+            .write_rot = @intFromBool(write_rot),
+        };
+        e.setPipeline(self.routed_combine_prerot);
+        x3.bind(e, dn_sums, 0);
+        e.setBuffer(picks, 0, 1);
+        e.setBuffer(wts, 0, 2);
+        x3.bind(e, down_desc, 3);
+        x3.bind(e, up_lin.m.suh, 4);
+        e.setBuffer(weighted_out.buffer, weighted_out.offset, 5);
+        x3.bind(e, up_rot_out, 6);
+        e.setValue(args, 7);
+        e.dispatchGroups(mtl.Size.of(width / 128, rows, 1), mtl.Size.of(256, 1, 1));
+        e.barrier();
+    }
+
+    /// Plans disjoint scratch offsets for a concurrent NAX decode wave (`rows < 256`). Returns null to use fallback.
+    pub fn planNaxWave(self: *const Kernels, comptime cap: usize, items: []const WaveItem, rows: u32) ?WavePlan(cap) {
+        if (self.nax == null or rows == 0 or rows >= 256 or items.len == 0 or items.len > cap) return null;
+        var plan: WavePlan(cap) = .{ .len = items.len };
+        var cursor: usize = 0;
+        for (items, 0..) |it, i| {
+            const entry = self.nax_map.get(trellisKey(it.lin.m)) orelse return null;
+            const rot_bytes = align256(std.math.mul(usize, rows, it.lin.m.k * 2) catch return null);
+            const sum_bytes = align256(std.math.mul(usize, rows, it.lin.m.n * 4) catch return null);
+            plan.items[i] = it;
+            plan.entries[i] = entry;
+            plan.rot_off[i] = cursor;
+            cursor = std.math.add(usize, cursor, rot_bytes) catch return null;
+            plan.sum_off[i] = cursor;
+            cursor = std.math.add(usize, cursor, sum_bytes) catch return null;
+        }
+        if (cursor > self.scratch.length()) return null;
+        plan.used_bytes = cursor;
+        return plan;
+    }
+
+    pub fn encodeWaveRotInNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, comptime cap: usize, plan: *const WavePlan(cap), rows: u32) !void {
+        for (0..plan.len) |i| {
+            const it = plan.items[i];
+            const r: x3.Rows = .{ .count = rows, .x_stride = it.lin.m.k, .y_stride = it.lin.m.n, .output = .bf16 };
+            try x3_fast.encode.encodeDenseRotateInNoBarrier(
+                &self.fast,
+                e,
+                it.lin.m,
+                .{ .buffer = it.x.buffer, .offset = it.x.offset },
+                .{ .buffer = self.scratch, .offset = plan.rot_off[i] },
+                r,
+            );
+        }
+    }
+
+    pub fn encodeWaveMatmulNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, comptime cap: usize, plan: *const WavePlan(cap), rows: u32) void {
+        const np = &self.nax.?;
+        for (0..plan.len) |i| {
+            const it = plan.items[i];
+            const entry = plan.entries[i];
+            np.encodeMatmulNoBarrier(
+                e,
+                it.lin.m,
+                entry.kind,
+                entry.buf,
+                entry.off,
+                .{ .buffer = self.scratch, .offset = plan.rot_off[i] },
+                .{ .buffer = self.scratch, .offset = plan.sum_off[i] },
+                rows,
+            );
+        }
+    }
+
+    pub fn encodeWaveRotOutNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, comptime cap: usize, plan: *const WavePlan(cap), rows: u32) !void {
+        for (0..plan.len) |i| {
+            const it = plan.items[i];
+            try self.encodeLinearRotOutNoBarrier(e, it.lin, .{ .buffer = self.scratch, .offset = plan.sum_off[i] }, it.y, rows);
+        }
+    }
+
+    /// Runs a concurrent EXL3 dense wave: 3-stage NAX for `rows < 256`, concurrent deq + bf_gemm for `rows >= 256`.
+    pub fn encodeWave(self: *const Kernels, e: mtl.ComputeEncoder, items: []const WaveItem, rows: u32) !void {
+        if (items.len == 0) return;
+        if (items.len == 1) return self.encodeLinear(e, items[0].lin, items[0].x, items[0].y, rows);
+        if (rows < 256 and items.len <= 8) {
+            if (self.planNaxWave(8, items, rows)) |plan| {
+                try self.encodeWaveRotInNoBarrier(e, 8, &plan, rows);
+                e.barrier();
+                self.encodeWaveMatmulNoBarrier(e, 8, &plan, rows);
+                e.barrier();
+                try self.encodeWaveRotOutNoBarrier(e, 8, &plan, rows);
+                e.barrier();
+                return;
+            }
+        }
+        if (rows >= 256) {
+            if (self.nax) |*np| {
+                var idx: usize = 0;
+                while (idx < items.len) {
+                    var offs: [8]usize = undefined;
+                    var kinds: [8]x3_nax.FastKind = undefined;
+                    var count: usize = 0;
+                    var cursor: usize = 0;
+                    while (idx + count < items.len and count < 8) {
+                        const it = items[idx + count];
+                        if (it.lin.m.k % 128 != 0 or it.lin.m.n % 128 != 0) break;
+                        const kind = x3_nax.FastKind.from(it.lin.m.codebook, it.lin.m.width.halves) orelse break;
+                        const need = align256(std.math.mul(usize, it.lin.m.n, it.lin.m.k * 2) catch break);
+                        if (cursor + need > self.scratch.length()) break;
+                        offs[count] = cursor;
+                        kinds[count] = kind;
+                        cursor += need;
+                        count += 1;
+                    }
+                    if (count == 0) {
+                        try self.encodeLinear(e, items[idx].lin, items[idx].x, items[idx].y, rows);
+                        idx += 1;
+                        continue;
+                    }
+                    for (0..count) |j| {
+                        try np.encodeDeqNoBarrier(e, items[idx + j].lin.m, kinds[j], .{ .buffer = self.scratch, .offset = offs[j] });
+                    }
+                    e.barrier();
+                    var trunc_idx: ?usize = null;
+                    for (0..count) |j| {
+                        const it = items[idx + j];
+                        const dst: x3.View = if (it.lin.m.n == it.lin.n_logical)
+                            .{ .buffer = it.y.buffer, .offset = it.y.offset }
+                        else blk: {
+                            trunc_idx = idx + j;
+                            break :blk .{ .buffer = self.kv_pad, .offset = 0 };
+                        };
+                        np.encodeBfGemmNoBarrier(e, it.lin.m, .{ .buffer = it.x.buffer, .offset = it.x.offset }, .{ .buffer = self.scratch, .offset = offs[j] }, dst, rows, false);
+                    }
+                    e.barrier();
+                    if (trunc_idx) |ti| {
+                        const it = items[ti];
+                        self.encodeSliceRowsNoBarrier(e, self.kv_pad, it.y, rows, @intCast(it.lin.m.n), it.lin.n_logical);
+                        e.barrier();
+                    }
+                    idx += count;
+                }
+                return;
+            }
+        }
+        for (items) |it| try self.encodeLinear(e, it.lin, it.x, it.y, rows);
+    }
+
+    /// Fused EXL3 SwiGLU MLP: for `rows < 256` uses 5 NAX waves (gate+up -> swiglu_prerot -> down); for `rows >= 256` uses concurrent deq/bf_gemm.
+    pub fn encodeMlpFused(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        gate: Linear,
+        up: Linear,
+        down: Linear,
+        x: Ref,
+        y: Ref,
+        rows: u32,
+        ops: *const @import("draft_ops").Ops,
+        gate_tmp: Ref,
+        up_tmp: Ref,
+        inner_tmp: Ref,
+    ) !void {
+        if (rows < 256 and gate.m.n == gate.n_logical and up.m.n == up.n_logical and down.m.n == down.n_logical and gate.m.n == up.m.n and down.m.k == gate.m.n) {
+            if (self.nax) |*np| {
+                if (self.planNaxWave(2, &.{ .{ .lin = gate, .x = x, .y = gate_tmp }, .{ .lin = up, .x = x, .y = up_tmp } }, rows)) |gu| {
+                    if (self.nax_map.get(trellisKey(down.m))) |dn_entry| {
+                        const splits = naxSplits(down, rows);
+                        const d_rot_off = gu.used_bytes;
+                        const d_rot_bytes = align256(std.math.mul(usize, rows, down.m.k * 2) catch std.math.maxInt(usize));
+                        const d_sum_off = std.math.add(usize, d_rot_off, d_rot_bytes) catch std.math.maxInt(usize);
+                        const d_sum_bytes = align256(std.math.mul(usize, @as(usize, rows) * splits, down.m.n * 4) catch std.math.maxInt(usize));
+                        const total = std.math.add(usize, d_sum_off, d_sum_bytes) catch std.math.maxInt(usize);
+                        if (total <= self.scratch.length()) {
+                            // Wave 1: gate + up rotate_in
+                            try self.encodeWaveRotInNoBarrier(e, 2, &gu, rows);
+                            e.barrier();
+                            // Wave 2: gate + up NAX matmuls
+                            self.encodeWaveMatmulNoBarrier(e, 2, &gu, rows);
+                            e.barrier();
+                            // Wave 3: fused gate/up rotate_out + exact BF16 SwiGLU + down rotate_in
+                            const d_rot: x3.View = .{ .buffer = self.scratch, .offset = d_rot_off };
+                            self.encodeSwigluPrerotNoBarrier(
+                                e,
+                                gate,
+                                up,
+                                down,
+                                .{ .buffer = self.scratch, .offset = gu.sum_off[0] },
+                                .{ .buffer = self.scratch, .offset = gu.sum_off[1] },
+                                d_rot,
+                                rows,
+                            );
+                            e.barrier();
+                            // Wave 4: down NAX matmul (with grid Split-K when narrow-N)
+                            const d_sum: x3.View = .{ .buffer = self.scratch, .offset = d_sum_off };
+                            np.encodeMatmulSplitsNoBarrier(e, down.m, dn_entry.kind, dn_entry.buf, dn_entry.off, d_rot, d_sum, rows, splits);
+                            e.barrier();
+                            // Wave 5: down 4-warp rotate_out (+ Split-K reduce)
+                            try self.encodeLinearRotOutSplitsNoBarrier(e, down, d_sum, y, rows, splits);
+                            e.barrier();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        try self.encodeWave(e, &.{ .{ .lin = gate, .x = x, .y = gate_tmp }, .{ .lin = up, .x = x, .y = up_tmp } }, rows);
+        const inner = gate.n_logical;
+        try ops.swiglu(e, .{ .buf = gate_tmp.buffer, .off = gate_tmp.offset }, .{ .buf = up_tmp.buffer, .off = up_tmp.offset }, .{ .buf = inner_tmp.buffer, .off = inner_tmp.offset }, .{
+            .rows = rows,
+            .width = inner,
+            .gate_stride = inner,
+            .up_stride = inner,
+            .y_stride = inner,
+        });
+        e.barrier();
+        try self.encodeLinear(e, down, inner_tmp, y, rows);
+    }
+
+    pub fn encodeLinear(self: *const Kernels, e: mtl.ComputeEncoder, lin: Linear, x: Ref, y: Ref, rows: u32) !void {
+        const m = lin.m;
         const xv: x3.View = .{ .buffer = x.buffer, .offset = x.offset };
         const yv: x3.View = .{ .buffer = y.buffer, .offset = y.offset };
         const sv: x3.View = .{ .buffer = self.scratch, .offset = 0 };
@@ -387,39 +859,118 @@ pub const Kernels = struct {
                 if (x3_nax.FastKind.from(m.codebook, m.width.halves)) |kind| {
                     const need = std.math.mul(usize, m.n, m.k * 2) catch std.math.maxInt(usize);
                     if (need <= self.scratch.length()) {
-                        try np.encodeDeqProj(e, m, kind, xv, yv, sv, rows, false);
+                        const dst = if (m.n == lin.n_logical) yv else x3.View{ .buffer = self.kv_pad, .offset = 0 };
+                        try np.encodeDeqProj(e, m, kind, xv, dst, sv, rows, false);
+                        if (m.n != lin.n_logical) {
+                            self.encodeSliceRowsNoBarrier(e, self.kv_pad, y, rows, @intCast(m.n), lin.n_logical);
+                            e.barrier();
+                        }
                         return;
                     }
                 }
             }
             if (self.nax_map.get(trellisKey(m))) |entry| {
-                const r: x3.Rows = .{ .count = rows, .x_stride = m.k, .y_stride = m.n, .output = .bf16 };
-                try np.encode(&self.proj, e, m, entry.kind, entry.buf, entry.off, xv, yv, sv, r);
-                return;
+                const splits = naxSplits(lin, rows);
+                const rot_bytes = align256(std.math.mul(usize, rows, m.k * 2) catch std.math.maxInt(usize));
+                const sum_bytes = align256(std.math.mul(usize, @as(usize, rows) * splits, m.n * 4) catch std.math.maxInt(usize));
+                const total = std.math.add(usize, rot_bytes, sum_bytes) catch std.math.maxInt(usize);
+                if (total <= self.scratch.length()) {
+                    const r: x3.Rows = .{ .count = rows, .x_stride = m.k, .y_stride = m.n, .output = .bf16 };
+                    const sum_v: x3.View = .{ .buffer = self.scratch, .offset = rot_bytes };
+                    try x3_fast.encode.encodeDenseRotateIn(&self.fast, e, m, xv, sv, r);
+                    np.encodeMatmulSplitsNoBarrier(e, m, entry.kind, entry.buf, entry.off, sv, sum_v, rows, splits);
+                    e.barrier();
+                    try self.encodeLinearRotOutSplitsNoBarrier(e, lin, sum_v, y, rows, splits);
+                    e.barrier();
+                    return;
+                }
             }
         }
+        const dst = if (m.n == lin.n_logical) yv else x3.View{ .buffer = self.kv_pad, .offset = 0 };
         const r: x3.Rows = .{ .count = rows, .x_stride = m.k, .y_stride = m.n, .output = .bf16 };
-        try x3.encode(&self.proj, e, m, xv, yv, sv, r);
+        try x3.encode(&self.proj, e, m, xv, dst, sv, r);
         e.barrier();
+        if (m.n != lin.n_logical) {
+            self.encodeSliceRowsNoBarrier(e, self.kv_pad, y, rows, @intCast(m.n), lin.n_logical);
+            e.barrier();
+        }
     }
 
-    pub fn encodeLinear(self: *const Kernels, e: mtl.ComputeEncoder, lin: Linear, x: Ref, y: Ref, rows: u32) !void {
-        if (lin.m.n == lin.n_logical) {
-            return self.encodeMat(e, lin.m, x, y, rows);
+    /// Routed MoE tail ending directly in `routed_combine_prerot` (eliminates FP32 pair_outputs + tf_hy4_routed_sum).
+    pub fn encodeRoutedTail(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        exp: *const RoutedExperts,
+        picks: mtl.Buffer,
+        wts: mtl.Buffer,
+        up_lin: Linear,
+        weighted_out: Ref,
+        up_rot_out: x3.View,
+        moe_scratch: mtl.Buffer,
+        rows: u32,
+        hidden: u32,
+        inner: u32,
+        topk: u32,
+        limit: f32,
+        write_rot: bool,
+        shared_down_after_rot: ?struct { lin: Linear, entry: NaxEntry, rot_off: usize, sum_off: usize, splits: u32, out: Ref },
+    ) !void {
+        const nm = if (self.nax_moe) |*p| p else return error.Exl3NaxMoeUnavailable;
+        const slots: usize = @as(usize, rows) * topk;
+        const gu_slots: usize = slots * 2;
+        const gu_part = try x3_fast.partialsOffset(hidden, inner, gu_slots);
+        const dn_part = try x3_fast.partialsOffset(inner, hidden, slots);
+        const tail_off = @max(gu_part, dn_part);
+        const routes_bytes = x3_fast.align16(gu_slots * 4);
+        const fused_ids: x3.View = .{ .buffer = moe_scratch, .offset = tail_off };
+        const plan: x3.View = .{ .buffer = moe_scratch, .offset = tail_off + routes_bytes * 2 };
+        const mode = x3_nax_moe.modeFor(rows);
+        const picks_v: x3.View = .{ .buffer = picks };
+        const gate_desc: x3.View = .{ .buffer = exp.desc, .offset = 0 };
+        const down_desc: x3.View = .{ .buffer = exp.desc, .offset = @as(usize, exp.count) * 2 * @sizeOf(x3.ExpertDescriptor) };
+        const scratch_v: x3.View = .{ .buffer = moe_scratch, .offset = 0 };
+
+        // Wave 5: routed gate+up NAX matmul (overlapped with shared_down rotate_out if present!)
+        const gu_sums_off = try x3_fast.sumsOffset(hidden, gu_slots);
+        const gu_sums_gate: x3.View = .{ .buffer = moe_scratch, .offset = gu_sums_off };
+        const gu_sums_up: x3.View = .{ .buffer = moe_scratch, .offset = gu_sums_off + slots * inner * 4 };
+        if (shared_down_after_rot) |sd| {
+            try self.encodeLinearRotOutSplitsNoBarrier(e, sd.lin, .{ .buffer = self.scratch, .offset = sd.sum_off }, sd.out, rows, sd.splits);
         }
-        const pad_ref: Ref = .{ .buffer = self.kv_pad };
-        try self.encodeMat(e, lin.m, x, pad_ref, rows);
-        const sa: SliceArgs = .{
-            .rows = rows,
-            .src_stride = @intCast(lin.m.n),
-            .dst_stride = lin.n_logical,
-        };
-        e.setPipeline(self.slice_pipe);
-        e.setBuffer(self.kv_pad, 0, 0);
-        e.setBuffer(y.buffer, y.offset, 1);
-        e.setValue(sa, 2);
-        e.dispatchThreads(mtl.Size.of(lin.n_logical, rows, 1), mtl.Size.of(128, 1, 1));
+        nm.encodeMatmulNoBarrier(e, exp.kind, scratch_v, gate_desc, plan, gu_sums_gate, @intCast(slots), hidden, inner, exp.count, mode, true);
         e.barrier();
+
+        // Wave 6: unweighted clamped SwiGLU + BF16 + down suh Hadamard pre-rotation
+        x3_fast.encode.encodeRotSwiGLUPreRotate(
+            &self.fast,
+            e,
+            gu_sums_gate,
+            gu_sums_up,
+            picks_v,
+            picks_v,
+            fused_ids,
+            gate_desc,
+            down_desc,
+            scratch_v,
+            .{
+                .rows = @intCast(slots),
+                .k = inner,
+                .weighted = 0,
+                .experts = exp.count,
+                .gateup_experts = exp.count * 2,
+                .up_row_off = @intCast(slots),
+                .act_quant = 0,
+                .limit = limit,
+            },
+        );
+
+        // Wave 7: routed down NAX matmul
+        const dn_sums_off = try x3_fast.sumsOffset(inner, slots);
+        const dn_sums: x3.View = .{ .buffer = moe_scratch, .offset = dn_sums_off };
+        nm.encodeMatmul(e, exp.kind, scratch_v, down_desc, plan, dn_sums, @intCast(slots), inner, hidden, exp.count, mode, false);
+
+        // Wave 8: fused down rotate_out + weighted sum across picks + optional w.up rotate_in
+        self.encodeRoutedCombinePrerot(e, dn_sums, picks, wts, down_desc, up_lin, weighted_out, up_rot_out, rows, hidden, topk, exp.count, write_rot);
     }
 
     pub fn encodeRouted(
@@ -427,8 +978,10 @@ pub const Kernels = struct {
         e: mtl.ComputeEncoder,
         exp: *const RoutedExperts,
         picks: mtl.Buffer,
+        wts: mtl.Buffer,
+        up_lin: Linear,
         x: Ref,
-        pair_outputs: mtl.Buffer,
+        weighted_out: Ref,
         moe_scratch: mtl.Buffer,
         rows: u32,
         hidden: u32,
@@ -448,7 +1001,6 @@ pub const Kernels = struct {
         const plan: x3.View = .{ .buffer = moe_scratch, .offset = tail_off + routes_bytes * 2 };
         const mode = x3_nax_moe.modeFor(rows);
 
-        // Indirect pointers inside `exp.desc` address `exp.backing`; declare it for both warm() and served passes.
         if (@hasDecl(mtl.ComputeEncoder, "useResource")) e.useResource(exp.backing, mtl.ResourceUsage.read);
 
         const picks_v: x3.View = .{ .buffer = picks };
@@ -461,9 +1013,7 @@ pub const Kernels = struct {
         e.barrier();
 
         const gate_desc: x3.View = .{ .buffer = exp.desc, .offset = 0 };
-        const down_desc: x3.View = .{ .buffer = exp.desc, .offset = @as(usize, exp.count) * 2 * @sizeOf(x3.ExpertDescriptor) };
         const scratch_v: x3.View = .{ .buffer = moe_scratch, .offset = 0 };
-
         try x3_fast.encode.encodeIndexedRotateIn(&self.fast, e, .{
             .descriptors = gate_desc,
             .count = @as(usize, exp.count) * 2,
@@ -478,72 +1028,6 @@ pub const Kernels = struct {
             .output_rows = gu_slots,
             .routes = .{ .ids = fused_ids, .repeat = 1 },
         });
-
-        const gu_sums_off = try x3_fast.sumsOffset(hidden, gu_slots);
-        const gu_sums_gate: x3.View = .{ .buffer = moe_scratch, .offset = gu_sums_off };
-        const gu_sums_up: x3.View = .{ .buffer = moe_scratch, .offset = gu_sums_off + slots * inner * 4 };
-        nm.encodeMatmul(e, exp.kind, scratch_v, gate_desc, plan, gu_sums_gate, @intCast(slots), hidden, inner, exp.count, mode, true);
-
-        // Unweighted clamped SwiGLU + BF16 + down suh Hadamard pre-rotation (Hy4 weights FP32 down outputs in tf_hy4_routed_sum).
-        x3_fast.encode.encodeRotSwiGLUPreRotate(
-            &self.fast,
-            e,
-            gu_sums_gate,
-            gu_sums_up,
-            picks_v, // unused when weighted == 0
-            picks_v,
-            fused_ids,
-            gate_desc,
-            down_desc,
-            scratch_v,
-            .{
-                .rows = @intCast(slots),
-                .k = inner,
-                .weighted = 0,
-                .experts = exp.count,
-                .gateup_experts = exp.count * 2,
-                .up_row_off = @intCast(slots),
-                .act_quant = 0,
-                .limit = limit,
-            },
-        );
-
-        const dn_sums_off = try x3_fast.sumsOffset(inner, slots);
-        const dn_sums: x3.View = .{ .buffer = moe_scratch, .offset = dn_sums_off };
-        nm.encodeMatmul(e, exp.kind, scratch_v, down_desc, plan, dn_sums, @intCast(slots), inner, hidden, exp.count, mode, false);
-
-        // Indexed rotate_out -> FP32 pair_outputs [slots, hidden], ready for tf_hy4_routed_sum.
-        const out_args: x3.Args = .{
-            .k = inner,
-            .n = hidden,
-            .rows = @intCast(slots),
-            .halves = 0,
-            .codebook = 0,
-            .su_signs = 0,
-            .sv_signs = 0,
-            .has_bias = 0,
-            .output_f32 = 1,
-            .input_ids = 0,
-            .output_ids = 0,
-            .routed = 0,
-            .expert_id = 0,
-            .repeat = 1,
-            .indexed = 1,
-            .experts = exp.count,
-            .x_stride = inner,
-            .y_stride = hidden,
-            .tile_k_stride = 0,
-            .tile_n_stride = 0,
-        };
-        e.setPipeline(self.proj.rotate_out);
-        x3.bind(e, dn_sums, 0);
-        x3.bind(e, scratch_v, 1);
-        x3.bind(e, scratch_v, 2);
-        e.setBuffer(pair_outputs, 0, 3);
-        e.setValue(out_args, 4);
-        x3.bind(e, picks_v, 5);
-        x3.bind(e, picks_v, 6);
-        x3.bind(e, down_desc, 7);
-        e.dispatchGroups(mtl.Size.of(hidden / 128, slots, 1), mtl.Size.of(32, 1, 1));
+        try self.encodeRoutedTail(e, exp, picks, wts, up_lin, weighted_out, .{ .buffer = weighted_out.buffer, .offset = weighted_out.offset }, moe_scratch, rows, hidden, inner, topk, limit, false, null);
     }
 };

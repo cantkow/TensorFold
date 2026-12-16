@@ -150,6 +150,25 @@ pub fn encodeDenseRotateOut(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matri
     e.barrier();
 }
 
+/// Fast 4-warp dense Split-K reduce + rotate_out (`partials[splits][rows][n]` fp32 -> `y` bf16/fp32) without a trailing barrier.
+pub fn encodeDenseRotateOutReduceNoBarrier(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, partials: View, y: View, r: Rows, splits: u32) !void {
+    try m.validate();
+    var a = try baseArgs(m.k, m.n, r);
+    a.sv_signs = @intFromBool(m.svh_format == .packed_signs);
+    a.has_bias = @intFromBool(m.bias != null);
+    a.splits = splits;
+    const bias = m.bias orelse m.svh;
+    e.setPipeline(p.rotate_out_reduce);
+    bind(e, partials, 0);
+    bind(e, m.svh, 1);
+    bind(e, bias, 2);
+    bind(e, y, 3);
+    e.setValue(a, 4);
+    bind(e, r.output_ids orelse partials, 5);
+    const width: usize = (a.n / 128 + 3) / 4;
+    e.dispatchGroups(.{ .width = width, .height = a.rows }, .{ .width = 128 });
+}
+
 /// Fast 4-warp indexed rotate_in (`x` bf16 -> `rot` fp16) without a trailing barrier.
 pub fn encodeIndexedRotateInNoBarrier(p: *const Pipelines, e: mtl.ComputeEncoder, experts: Experts, x: View, rot: View, r: Rows) !void {
     if (r.routes == null or experts.count == 0 or experts.count > std.math.maxInt(u32)) return error.InvalidExl3Experts;

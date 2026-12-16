@@ -135,6 +135,7 @@ pub const Block = struct {
     kv_norm: mtl.Buffer,
     wk: mtl.Buffer,
     wv: mtl.Buffer,
+    kv_b_q8: bool = false,
     gate: Linear,
     o: Linear,
     o_norm: mtl.Buffer,
@@ -203,6 +204,19 @@ pub const Block = struct {
         var all_sinks: [64]f32 = undefined;
         const sink = try host.attentionSink(.draft, layer, &all_sinks);
 
+        const use_q8 = b.d.tensorUnits();
+        var wk_buf: mtl.Buffer = undefined;
+        var wv_buf: mtl.Buffer = undefined;
+        if (use_q8) {
+            var q8 = try geom.quantizeQ8(b.a, absorbed, heads);
+            defer q8.deinit(b.a);
+            wk_buf = try b.upload(q8.key);
+            wv_buf = try b.upload(q8.value);
+        } else {
+            wk_buf = try b.upload(std.mem.sliceAsBytes(absorbed.key));
+            wv_buf = try b.upload(std.mem.sliceAsBytes(absorbed.value));
+        }
+
         return .{
             .target_kv = target_kv,
             .target_index = target_index,
@@ -214,8 +228,9 @@ pub const Block = struct {
             .q_high = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.q_b_proj", .{p}), t.q_lora_rank, shape.queryRows()),
             .kv = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.kv_a_proj_with_mqa", .{p}), h, geom.absorbed_stride),
             .kv_norm = try exl3_metal.uploadBf16Tensor(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.kv_a_layernorm.weight", .{p}), &.{t.kv_lora_rank}),
-            .wk = try b.upload(std.mem.sliceAsBytes(absorbed.key)),
-            .wv = try b.upload(std.mem.sliceAsBytes(absorbed.value)),
+            .wk = wk_buf,
+            .wv = wv_buf,
+            .kv_b_q8 = use_q8,
             .gate = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.linear_gate", .{p}), h, channels),
             .o = try Linear.uploadExl3(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.o_proj", .{p}), channels, h),
             .o_norm = try exl3_metal.uploadBf16Tensor(b, checkpoint, try std.fmt.bufPrint(&nb, "{s}self_attn.post_proj_norm.weight", .{p}), &.{h}),
@@ -362,6 +377,11 @@ pub const Draft = struct {
         const ops = kernels.dense;
         const n = w.gate.n;
         if (n > temp.inner_capacity) return error.ShortHy4Scratch;
+        if (w.gate.x3 != null and w.up.x3 != null and w.down.x3 != null) {
+            if (kernels.exl3) |*xk| {
+                return xk.encodeMlpFused(e, w.gate.x3.?.exl3, w.up.x3.?.exl3, w.down.x3.?.exl3, x, y, rows, &ops, temp.gate, temp.up, temp.inner);
+            }
+        }
         try w.gate.run(kernels, e, x, temp.gate, rows);
         try w.up.run(kernels, e, x, temp.up, rows);
         e.barrier();
@@ -389,7 +409,7 @@ pub const Draft = struct {
         try self.norm(ops, e, begin, self.anchor_norm, s.concat, lanes, h, self.width * h, 2 * h);
         e.barrier();
         try self.fusion.run(&target.common, e, s.concat, s.delta, lanes);
-        e.barrier();
+        if (self.fusion.x3 == null) e.barrier();
         e.setPipeline(self.fuse);
         e.setBuffer(begin.buffer, begin.offset, 0);
         e.setBuffer(s.delta.buffer, s.delta.offset, 1);
@@ -416,14 +436,43 @@ pub const Draft = struct {
         const h = self.hidden;
         try self.norm(ops, e, x, w.norm, v.normalized, rows, h, h, h);
         e.barrier();
-        try w.q_low.run(&target.common, e, v.normalized, v.query_a, rows);
-        try w.kv.run(&target.common, e, v.normalized, v.kv, rows);
-        try w.gate.run(&target.common, e, v.normalized, v.value_logits, rows);
-        e.barrier();
-        try self.norm(ops, e, v.query_a, w.q_norm, v.query_norm, rows, w.q_low.n, w.q_low.n, w.q_low.n);
-        e.barrier();
-        try w.q_high.run(&target.common, e, v.query_norm, v.query, rows);
-        e.barrier();
+        if (w.q_low.x3 != null and w.kv.x3 != null and w.gate.x3 != null and w.q_high.x3 != null and target.common.exl3 != null) {
+            const xk = &target.common.exl3.?;
+            try xk.encodeWave(e, &.{
+                .{ .lin = w.q_low.x3.?.exl3, .x = v.normalized, .y = v.query_a },
+                .{ .lin = w.kv.x3.?.exl3, .x = v.normalized, .y = v.kv },
+                .{ .lin = w.gate.x3.?.exl3, .x = v.normalized, .y = v.value_logits },
+            }, rows);
+            const qh_items = [_]exl3_metal.WaveItem{.{ .lin = w.q_high.x3.?.exl3, .x = v.query_norm, .y = v.query }};
+            if (w.q_low.n <= 2048 and w.q_low.n % 128 == 0) {
+                if (xk.planNaxWave(1, &qh_items, rows)) |qplan| {
+                    const rot_v: x3.View = .{ .buffer = xk.scratch, .offset = qplan.rot_off[0] };
+                    xk.encodeNormRotInNoBarrier(e, v.query_a, w.q_norm, self.epsilon, v.query_norm, qplan.items[0].lin.m, rot_v, null, rot_v, rows, false);
+                    e.barrier();
+                    xk.encodeWaveMatmulNoBarrier(e, 1, &qplan, rows);
+                    e.barrier();
+                    try xk.encodeWaveRotOutNoBarrier(e, 1, &qplan, rows);
+                    e.barrier();
+                } else {
+                    try self.norm(ops, e, v.query_a, w.q_norm, v.query_norm, rows, w.q_low.n, w.q_low.n, w.q_low.n);
+                    e.barrier();
+                    try w.q_high.run(&target.common, e, v.query_norm, v.query, rows);
+                }
+            } else {
+                try self.norm(ops, e, v.query_a, w.q_norm, v.query_norm, rows, w.q_low.n, w.q_low.n, w.q_low.n);
+                e.barrier();
+                try w.q_high.run(&target.common, e, v.query_norm, v.query, rows);
+            }
+        } else {
+            try w.q_low.run(&target.common, e, v.normalized, v.query_a, rows);
+            try w.kv.run(&target.common, e, v.normalized, v.kv, rows);
+            try w.gate.run(&target.common, e, v.normalized, v.value_logits, rows);
+            e.barrier();
+            try self.norm(ops, e, v.query_a, w.q_norm, v.query_norm, rows, w.q_low.n, w.q_low.n, w.q_low.n);
+            e.barrier();
+            try w.q_high.run(&target.common, e, v.query_norm, v.query, rows);
+            e.barrier();
+        }
         try mla.forward(target.common.projections, target.common.attention, e, .{
             .query = v.query,
             .key_weights = reference(w.wk),
@@ -432,6 +481,7 @@ pub const Draft = struct {
             .positions = cache.positions,
             .rotary_table = v.rotary,
             .values = v.values,
+            .kv_b_q8 = w.kv_b_q8,
             .kv = .{ .projection = v.kv, .gain = reference(w.kv_norm), .write_slots = cache.write_slots, .capacity = cache.capacity, .epsilon = self.epsilon },
             .attention = .{
                 .query = v.absorbed,
@@ -446,7 +496,7 @@ pub const Draft = struct {
         }, v.shape, w.rope);
         e.barrier();
         try w.o.run(&target.common, e, v.values, v.branch, rows);
-        e.barrier();
+        if (w.o.x3 == null) e.barrier();
         try self.norm(ops, e, v.branch, w.o_norm, v.normalized, rows, h, h, h);
         e.barrier();
         self.add(e, x, v.normalized, s.after_attention, rows, h);
@@ -454,7 +504,7 @@ pub const Draft = struct {
         try self.norm(ops, e, s.after_attention, w.mlp_norm, v.normalized, rows, h, h, h);
         e.barrier();
         try mlp(&target.common, e, w.mlp, v, v.normalized, v.branch, rows);
-        e.barrier();
+        if (w.mlp.down.x3 == null) e.barrier();
         self.add(e, s.after_attention, v.branch, y, rows, h);
     }
 
@@ -471,7 +521,7 @@ pub const Draft = struct {
         try self.norm(ops, e, s.previous, self.correct_embed, offset(s.concat, h), rows, h, h, 2 * h);
         e.barrier();
         try mlp(&target.common, e, self.correction, &s.common, s.concat, s.delta, rows);
-        e.barrier();
+        if (self.correction.down.x3 == null) e.barrier();
         self.add(e, draft, s.delta, s.previous, rows, h * self.width);
         e.barrier();
         try target.readout(e, s.previous, s.logits, rows);

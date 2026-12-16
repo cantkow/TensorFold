@@ -13,6 +13,8 @@ const Args = extern struct { rows: u32, heads: u32 };
 pub const Nax = struct {
     absorb: mtl.Pipeline,
     expand: mtl.Pipeline,
+    absorb_q8: mtl.Pipeline,
+    expand_q8: mtl.Pipeline,
     attend_split: mtl.Pipeline,
     combine: mtl.Pipeline,
     attend: mtl.Pipeline,
@@ -26,16 +28,22 @@ pub const Nax = struct {
         errdefer absorb.deinit();
         var expand = try mtl.Pipeline.init(device, lib, "tf_hy4_expand_gated_nax", false);
         errdefer expand.deinit();
+        var absorb_q8 = try mtl.Pipeline.init(device, lib, "tf_hy4_absorb_nax_q8", false);
+        errdefer absorb_q8.deinit();
+        var expand_q8 = try mtl.Pipeline.init(device, lib, "tf_hy4_expand_gated_nax_q8", false);
+        errdefer expand_q8.deinit();
         var attend_split = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax_split", false);
         errdefer attend_split.deinit();
         var combine = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_combine", false);
         errdefer combine.deinit();
-        return .{ .absorb = absorb, .expand = expand, .attend_split = attend_split, .combine = combine, .attend = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax", false) };
+        return .{ .absorb = absorb, .expand = expand, .absorb_q8 = absorb_q8, .expand_q8 = expand_q8, .attend_split = attend_split, .combine = combine, .attend = try mtl.Pipeline.init(device, lib, "tf_hy4_attend_nax", false) };
     }
 
     pub fn deinit(self: Nax) void {
         self.absorb.deinit();
         self.expand.deinit();
+        self.absorb_q8.deinit();
+        self.expand_q8.deinit();
         self.attend_split.deinit();
         self.combine.deinit();
         self.attend.deinit();
@@ -79,6 +87,14 @@ pub const Nax = struct {
         e.setValue(Args{ .rows = rows, .heads = heads }, 3);
         if (refs.len > 3) e.setBuffer(refs[3].buffer, refs[3].offset, 4);
         e.dispatchGroups(mtl.Size.of(col_blocks, heads, (rows + 15) / 16), mtl.Size.of(128, 1, 1));
+    }
+
+    fn runQ8(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, refs: []const Ref, rows: u32, heads: u32, col_blocks: u32) void {
+        e.setPipeline(pipe);
+        for (refs[0..3], 0..) |r, i| e.setBuffer(r.buffer, r.offset, i);
+        e.setValue(Args{ .rows = rows, .heads = heads }, 3);
+        if (refs.len > 3) e.setBuffer(refs[3].buffer, refs[3].offset, 4);
+        e.dispatchGroups(mtl.Size.of(col_blocks, heads, (rows + 15) / 16), mtl.Size.of(64, 1, 1));
     }
 };
 
@@ -295,6 +311,10 @@ pub const MlaPass = struct {
     kv: ?KvInput = null,
     attention: Attention.Buffers,
     values: Ref,
+    /// When true, caller already populated `rotary_table` for `positions` (e.g. overlapped EXL3 indexer wave).
+    skip_rotary_table: bool = false,
+    /// When true, `key_weights` and `value_weights` hold symmetric per-channel Q8 + f32 scales (`mla_weights.quantizeQ8`).
+    kv_b_q8: bool = false,
 };
 
 fn rowsPast(r: Ref, bytes: usize) Ref {
@@ -305,11 +325,13 @@ fn rowsPast(r: Ref, bytes: usize) Ref {
 pub fn forward(project: Projections, attend: Attention, e: mtl.ComputeEncoder, b: MlaPass, shape: attention.Shape, p: rotary.Parameters) !void {
     try shape.check();
     if (b.kv) |kv| try (attention.CacheWrite{ .rows = shape.rows, .capacity = kv.capacity, .epsilon = kv.epsilon }).check();
-    project.rotaryTable(e, b.positions, b.rotary_table, shape.rows, p);
-    if (project.nax) |n|
-        Nax.run(n.absorb, e, &.{ b.query, b.key_weights, b.attention.query }, shape.rows, shape.heads, weights.latent / 128)
-    else
-        try project.absorb(e, b.query, b.key_weights, b.attention.query, shape.rows, shape.heads);
+    if (!b.skip_rotary_table) project.rotaryTable(e, b.positions, b.rotary_table, shape.rows, p);
+    if (project.nax) |n| {
+        if (b.kv_b_q8)
+            Nax.runQ8(n.absorb_q8, e, &.{ b.query, b.key_weights, b.attention.query }, shape.rows, shape.heads, weights.latent / 64)
+        else
+            Nax.run(n.absorb, e, &.{ b.query, b.key_weights, b.attention.query }, shape.rows, shape.heads, weights.latent / 128);
+    } else try project.absorb(e, b.query, b.key_weights, b.attention.query, shape.rows, shape.heads);
     e.barrier();
     const input: Ref = .{ .buffer = b.query.buffer, .offset = b.query.offset + weights.nope * 2 };
     const output: Ref = .{
@@ -346,7 +368,10 @@ pub fn forward(project: Projections, attend: Attention, e: mtl.ComputeEncoder, b
     } else try attend.attend(e, b.attention, shape) else try attend.attend(e, b.attention, shape);
     e.barrier();
     if (shape.heads > 64) return error.BadHy4GateShape;
-    if (project.nax) |n| return Nax.run(n.expand, e, &.{ b.attention.output, b.value_weights, b.values, b.value_logits }, shape.rows, shape.heads, weights.value_width / 128);
+    if (project.nax) |n| {
+        if (b.kv_b_q8) return Nax.runQ8(n.expand_q8, e, &.{ b.attention.output, b.value_weights, b.values, b.value_logits }, shape.rows, shape.heads, weights.value_width / 32);
+        return Nax.run(n.expand, e, &.{ b.attention.output, b.value_weights, b.values, b.value_logits }, shape.rows, shape.heads, weights.value_width / 128);
+    }
     e.setPipeline(project.expand_gated);
     for ([_]Ref{ b.attention.output, b.value_weights, b.values }, 0..) |r, i| e.setBuffer(r.buffer, r.offset, i);
     e.setValue(Args{ .rows = shape.rows, .heads = shape.heads }, 3);
