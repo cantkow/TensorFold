@@ -105,6 +105,20 @@ const RoutedCombineArgs = extern struct {
     pad1: u32 = 0,
 };
 
+const MoeSwigluBfArgs = extern struct {
+    cap_slots: u32,
+    expert_width: u32,
+    num_experts: u32,
+    limit: f32,
+};
+
+const EoutCombineArgs = extern struct {
+    rows: u32,
+    width: u32,
+    picks: u32,
+    pad0: u32 = 0,
+};
+
 pub const WaveItem = struct {
     lin: Linear,
     x: Ref,
@@ -283,7 +297,7 @@ pub fn loadRoutedExperts(a: std.mem.Allocator, device: mtl.Device, ck: *core.Che
     };
 }
 
-/// Scratch bytes needed for `encodeRouted` up to `max_rows` at `topk`, `hidden`, `inner`.
+/// Scratch bytes needed for `encodeRouted` / `encodeRoutedPrefillP32Rot` up to `max_rows` at `topk`, `hidden`, `inner`.
 pub fn routedScratchBytes(hidden: usize, inner: usize, max_rows: usize, topk: usize) !usize {
     const slots = try std.math.mul(usize, max_rows, topk);
     const gu_slots = try std.math.mul(usize, slots, 2);
@@ -291,7 +305,20 @@ pub fn routedScratchBytes(hidden: usize, inner: usize, max_rows: usize, topk: us
     const dn_part = try x3_fast.partialsOffset(inner, hidden, slots);
     const tail_off = @max(gu_part, dn_part);
     const routes_bytes = x3_fast.align16(try std.math.mul(usize, gu_slots, 4));
-    return std.math.add(usize, tail_off, routes_bytes * 2 + x3_nax_moe.planBytes(slots));
+    const decode_need = try std.math.add(usize, tail_off, routes_bytes * 2 + x3_nax_moe.planBytes(slots));
+    if (max_rows < 256) return decode_need;
+    const cap: usize = x3_nax_moe.slice_cap_slots;
+    var p32_need: usize = 0;
+    p32_need += align256(cap * hidden * 2) * 2; // x_rot_gate + x_rot_up
+    p32_need += align256(cap * inner * 2) * 2; // gate_out + up_out (BF16)
+    p32_need += align256(slots * hidden * 2); // eout (BF16)
+    p32_need += align256(x3_nax_moe.max_all_buckets * 16); // all_buckets
+    p32_need += align256(slots * 4); // all_pairs
+    p32_need += 256; // total_buckets
+    p32_need += align256(x3_nax_moe.slice_buckets_step * 16); // slice_buckets
+    p32_need += align256(cap * 4) * 4; // local_pairs, slice_picks, slice_wts, slice_rows
+    p32_need += 256; // ind
+    return @max(decode_need, p32_need);
 }
 
 pub fn trellisKey(m: x3.Matrix) u64 {
@@ -313,6 +340,8 @@ pub const Kernels = struct {
     norm_rot_in: mtl.Pipeline,
     swiglu_prerot: mtl.Pipeline,
     routed_combine_prerot: mtl.Pipeline,
+    moe_swiglu_prerot_bf: mtl.Pipeline,
+    eout_combine: mtl.Pipeline,
     scratch: mtl.Buffer,
     kv_pad: mtl.Buffer,
     nax_bufs: std.ArrayList(mtl.Buffer) = .empty,
@@ -343,6 +372,10 @@ pub const Kernels = struct {
         errdefer swiglu_prerot.deinit();
         const routed_combine_prerot = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_exl3_routed_combine_prerotate", false);
         errdefer routed_combine_prerot.deinit();
+        const moe_swiglu_prerot_bf = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_exl3_moe_swiglu_prerot_bf", false);
+        errdefer moe_swiglu_prerot_bf.deinit();
+        const eout_combine = try mtl.Pipeline.init(device, aux_lib, "tf_hy4_exl3_eout_combine", false);
+        errdefer eout_combine.deinit();
 
         // 152 MiB holds concurrent 512-row deq W_eff waves (e.g. q_a+kv_a+gates = 105.75 MiB, dense gate+up = 144 MiB).
         const scratch = try device.buffer(152 * 1024 * 1024, mtl.ResourceOptions.shared);
@@ -362,6 +395,8 @@ pub const Kernels = struct {
             .norm_rot_in = norm_rot_in,
             .swiglu_prerot = swiglu_prerot,
             .routed_combine_prerot = routed_combine_prerot,
+            .moe_swiglu_prerot_bf = moe_swiglu_prerot_bf,
+            .eout_combine = eout_combine,
             .scratch = scratch,
             .kv_pad = kv_pad,
         };
@@ -375,6 +410,8 @@ pub const Kernels = struct {
         }
         self.kv_pad.deinit();
         self.scratch.deinit();
+        self.eout_combine.deinit();
+        self.moe_swiglu_prerot_bf.deinit();
         self.routed_combine_prerot.deinit();
         self.swiglu_prerot.deinit();
         self.norm_rot_in.deinit();
@@ -777,14 +814,15 @@ pub const Kernels = struct {
         for (items) |it| try self.encodeLinear(e, it.lin, it.x, it.y, rows);
     }
 
-    /// Fused EXL3 SwiGLU MLP: for `rows < 256` uses 5 NAX waves (gate+up -> swiglu_prerot -> down); for `rows >= 256` uses concurrent deq/bf_gemm.
-    pub fn encodeMlpFused(
+    /// Fused EXL3 SwiGLU MLP with optional fused RMSNorm + gate/up rotate_in on Wave 1 (`rows < 256`).
+    pub fn encodeNormMlpFused(
         self: *const Kernels,
         e: mtl.ComputeEncoder,
         gate: Linear,
         up: Linear,
         down: Linear,
         x: Ref,
+        pre_norm: ?struct { gain: mtl.Buffer, eps: f32, norm_out: Ref },
         y: Ref,
         rows: u32,
         ops: *const @import("draft_ops").Ops,
@@ -803,8 +841,40 @@ pub const Kernels = struct {
                         const d_sum_bytes = align256(std.math.mul(usize, @as(usize, rows) * splits, down.m.n * 4) catch std.math.maxInt(usize));
                         const total = std.math.add(usize, d_sum_off, d_sum_bytes) catch std.math.maxInt(usize);
                         if (total <= self.scratch.length()) {
-                            // Wave 1: gate + up rotate_in
-                            try self.encodeWaveRotInNoBarrier(e, 2, &gu, rows);
+                            // Wave 1: gate + up rotate_in (optionally fused with RMSNorm)
+                            if (pre_norm) |pn| {
+                                if (gate.m.k <= 4096 and gate.m.k % 128 == 0) {
+                                    self.encodeNormRotInNoBarrier(
+                                        e,
+                                        x,
+                                        pn.gain,
+                                        pn.eps,
+                                        pn.norm_out,
+                                        gate.m,
+                                        .{ .buffer = self.scratch, .offset = gu.rot_off[0] },
+                                        up.m,
+                                        .{ .buffer = self.scratch, .offset = gu.rot_off[1] },
+                                        rows,
+                                        false,
+                                    );
+                                } else {
+                                    try ops.norm(e, .{ .buf = x.buffer, .off = x.offset }, .{ .buf = pn.gain }, .{ .buf = pn.norm_out.buffer, .off = pn.norm_out.offset }, .{
+                                        .rows = rows,
+                                        .heads = 1,
+                                        .dim = @intCast(gate.m.k),
+                                        .x_stride = @intCast(gate.m.k),
+                                        .y_stride = @intCast(gate.m.k),
+                                        .eps = pn.eps,
+                                    });
+                                    e.barrier();
+                                    var gu2 = gu;
+                                    gu2.items[0].x = pn.norm_out;
+                                    gu2.items[1].x = pn.norm_out;
+                                    try self.encodeWaveRotInNoBarrier(e, 2, &gu2, rows);
+                                }
+                            } else {
+                                try self.encodeWaveRotInNoBarrier(e, 2, &gu, rows);
+                            }
                             e.barrier();
                             // Wave 2: gate + up NAX matmuls
                             self.encodeWaveMatmulNoBarrier(e, 2, &gu, rows);
@@ -835,7 +905,20 @@ pub const Kernels = struct {
                 }
             }
         }
-        try self.encodeWave(e, &.{ .{ .lin = gate, .x = x, .y = gate_tmp }, .{ .lin = up, .x = x, .y = up_tmp } }, rows);
+        var mlp_x = x;
+        if (pre_norm) |pn| {
+            try ops.norm(e, .{ .buf = x.buffer, .off = x.offset }, .{ .buf = pn.gain }, .{ .buf = pn.norm_out.buffer, .off = pn.norm_out.offset }, .{
+                .rows = rows,
+                .heads = 1,
+                .dim = @intCast(gate.m.k),
+                .x_stride = @intCast(gate.m.k),
+                .y_stride = @intCast(gate.m.k),
+                .eps = pn.eps,
+            });
+            e.barrier();
+            mlp_x = pn.norm_out;
+        }
+        try self.encodeWave(e, &.{ .{ .lin = gate, .x = mlp_x, .y = gate_tmp }, .{ .lin = up, .x = mlp_x, .y = up_tmp } }, rows);
         const inner = gate.n_logical;
         try ops.swiglu(e, .{ .buf = gate_tmp.buffer, .off = gate_tmp.offset }, .{ .buf = up_tmp.buffer, .off = up_tmp.offset }, .{ .buf = inner_tmp.buffer, .off = inner_tmp.offset }, .{
             .rows = rows,
@@ -846,6 +929,24 @@ pub const Kernels = struct {
         });
         e.barrier();
         try self.encodeLinear(e, down, inner_tmp, y, rows);
+    }
+
+    /// Fused EXL3 SwiGLU MLP: for `rows < 256` uses 5 NAX waves (gate+up -> swiglu_prerot -> down); for `rows >= 256` uses concurrent deq/bf_gemm.
+    pub fn encodeMlpFused(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        gate: Linear,
+        up: Linear,
+        down: Linear,
+        x: Ref,
+        y: Ref,
+        rows: u32,
+        ops: *const @import("draft_ops").Ops,
+        gate_tmp: Ref,
+        up_tmp: Ref,
+        inner_tmp: Ref,
+    ) !void {
+        return self.encodeNormMlpFused(e, gate, up, down, x, null, y, rows, ops, gate_tmp, up_tmp, inner_tmp);
     }
 
     pub fn encodeLinear(self: *const Kernels, e: mtl.ComputeEncoder, lin: Linear, x: Ref, y: Ref, rows: u32) !void {
@@ -1029,5 +1130,185 @@ pub const Kernels = struct {
             .routes = .{ .ids = fused_ids, .repeat = 1 },
         });
         try self.encodeRoutedTail(e, exp, picks, wts, up_lin, weighted_out, .{ .buffer = weighted_out.buffer, .offset = weighted_out.offset }, moe_scratch, rows, hidden, inner, topk, limit, false, null);
+    }
+
+    /// Sliced BN=128 SK=1 `p32_rot` routed MoE prefill (fused in-register Hadamard128 rotate_out -> BF16, 1x input read via `rot_in_gu`).
+    /// Optionally overlaps `shared_down` (`deq` + `bf_gemm`) into `self.scratch` for zero extra barriers.
+    pub fn encodeRoutedPrefillP32Rot(
+        self: *const Kernels,
+        e: mtl.ComputeEncoder,
+        exp: *const RoutedExperts,
+        picks: mtl.Buffer,
+        wts: mtl.Buffer,
+        x: Ref,
+        weighted_out: Ref,
+        moe_scratch: mtl.Buffer,
+        rows: u32,
+        hidden: u32,
+        inner: u32,
+        topk: u32,
+        limit: f32,
+        shared_down: ?struct { lin: Linear, kind: x3_nax.FastKind, x: Ref, y: Ref },
+    ) !bool {
+        const nm = if (self.nax_moe) |*p| p else return false;
+        if (rows < 256 or hidden % 128 != 0 or inner % 128 != 0) return false;
+        const slots: usize = @as(usize, rows) * topk;
+        const cap: usize = x3_nax_moe.slice_cap_slots;
+        const b_step: u32 = x3_nax_moe.slice_buckets_step;
+        const max_b: usize = @as(usize, exp.count) + (slots / 32);
+        if (max_b > x3_nax_moe.max_all_buckets) return false;
+
+        const x_rot_plane = cap * hidden * 2;
+        const gu_out_plane = cap * inner * 2;
+        var cur: usize = 0;
+        const x_rot_gate: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += x_rot_plane;
+        const x_rot_up: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += x_rot_plane;
+        const gate_out: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += gu_out_plane;
+        const up_out: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += gu_out_plane;
+        const eout: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += align256(slots * hidden * 2);
+        const all_buckets: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += align256(x3_nax_moe.max_all_buckets * 16);
+        const all_pairs: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += align256(slots * 4);
+        const total_buckets: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += 256;
+        const slice_buckets: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += align256(@as(usize, b_step) * 16);
+        const local_pairs: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += align256(cap * 4);
+        const slice_picks: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += align256(cap * 4);
+        const slice_wts: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += align256(cap * 4);
+        const slice_rows: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += align256(cap * 4);
+        const ind: x3.View = .{ .buffer = moe_scratch, .offset = cur };
+        cur += 256;
+        if (cur > moe_scratch.length()) return false;
+
+        if (@hasDecl(mtl.ComputeEncoder, "useResource")) e.useResource(exp.backing, mtl.ResourceUsage.read);
+
+        const picks_v: x3.View = .{ .buffer = picks };
+        const wts_v: x3.View = .{ .buffer = wts };
+        const x_v: x3.View = .{ .buffer = x.buffer, .offset = x.offset };
+        const gate_desc: x3.View = .{ .buffer = exp.desc, .offset = 0 };
+        const down_desc: x3.View = .{ .buffer = exp.desc, .offset = @as(usize, exp.count) * 2 * @sizeOf(x3.ExpertDescriptor) };
+
+        if (shared_down) |sd| {
+            try self.nax.?.encodeDeqNoBarrier(e, sd.lin.m, sd.kind, .{ .buffer = self.scratch, .offset = 0 });
+        }
+        nm.encodeBucketAll(e, picks_v, all_buckets, all_pairs, total_buckets, @intCast(slots), exp.count);
+
+        const n_slices: u32 = @intCast((max_b + b_step - 1) / b_step);
+        for (0..n_slices) |si| {
+            if (si == 0) {
+                if (shared_down) |sd| {
+                    self.nax.?.encodeBfGemmNoBarrier(
+                        e,
+                        sd.lin.m,
+                        .{ .buffer = sd.x.buffer, .offset = sd.x.offset },
+                        .{ .buffer = self.scratch, .offset = 0 },
+                        .{ .buffer = sd.y.buffer, .offset = sd.y.offset },
+                        rows,
+                        false,
+                    );
+                }
+            }
+            nm.encodeSlicePrep(
+                e,
+                all_buckets,
+                all_pairs,
+                total_buckets,
+                wts_v,
+                slice_buckets,
+                local_pairs,
+                slice_picks,
+                slice_wts,
+                slice_rows,
+                ind,
+                .{
+                    .slice_idx = @intCast(si),
+                    .b_step = b_step,
+                    .cap_slots = @intCast(cap),
+                    .topk = topk,
+                    .num_experts = exp.count,
+                    .n_gu_tiles = inner / 128,
+                    .n_dn_tiles = hidden / 128,
+                    .hidden = hidden,
+                    .expert_width = inner,
+                },
+            );
+            nm.encodeRotInGu(e, x_v, gate_desc, slice_rows, slice_picks, x_rot_gate, x_rot_up, ind, .{
+                .cap_slots = @intCast(cap),
+                .hidden = hidden,
+                .num_experts = exp.count,
+            });
+            nm.encodeP32RotSlice(
+                e,
+                exp.kind,
+                x_rot_gate,
+                gate_desc,
+                slice_buckets,
+                local_pairs,
+                gate_out,
+                .{ .buffer = ind.buffer, .offset = ind.offset + 16 },
+                .{
+                    .slots = @intCast(cap),
+                    .k = hidden,
+                    .n = inner,
+                    .num_experts = exp.count,
+                    .scatter_out = 0,
+                },
+            );
+            // Exact Hy4 unweighted clamped SwiGLU + down rotate_in (reuses x_rot_gate as x_rot_down).
+            const sw_args: MoeSwigluBfArgs = .{
+                .cap_slots = @intCast(cap),
+                .expert_width = inner,
+                .num_experts = exp.count,
+                .limit = limit,
+            };
+            e.setPipeline(self.moe_swiglu_prerot_bf);
+            x3.bind(e, gate_out, 0);
+            x3.bind(e, up_out, 1);
+            x3.bind(e, slice_picks, 2);
+            x3.bind(e, down_desc, 3);
+            x3.bind(e, x_rot_gate, 4);
+            e.setValue(sw_args, 5);
+            e.dispatchIndirect(ind.buffer, ind.offset + 32, mtl.Size.of(128, 1, 1));
+            e.barrier();
+
+            nm.encodeP32RotSlice(
+                e,
+                exp.kind,
+                x_rot_gate,
+                down_desc,
+                slice_buckets,
+                local_pairs,
+                eout,
+                .{ .buffer = ind.buffer, .offset = ind.offset + 48 },
+                .{
+                    .slots = @intCast(cap),
+                    .k = inner,
+                    .n = hidden,
+                    .num_experts = exp.count,
+                    .scatter_out = 1,
+                },
+            );
+        }
+
+        const comb: EoutCombineArgs = .{ .rows = rows, .width = hidden, .picks = topk };
+        e.setPipeline(self.eout_combine);
+        x3.bind(e, eout, 0);
+        e.setBuffer(wts, 0, 1);
+        e.setBuffer(weighted_out.buffer, weighted_out.offset, 2);
+        e.setValue(comb, 3);
+        e.dispatchThreads(mtl.Size.of(hidden, rows, 1), mtl.Size.of(128, 1, 1));
+        e.barrier();
+        return true;
     }
 };

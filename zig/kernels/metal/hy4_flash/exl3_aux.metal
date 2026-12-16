@@ -186,7 +186,7 @@ struct Hy4Exl3NormRotInArgs {
     uint pad0;
 };
 
-// Fused BF16-gain RMSNorm (exact tf_draft_rms rounding) + 1 or 2 EXL3 rotate_in passes (dim <= 2048, multiple of 128).
+// Fused BF16-gain RMSNorm (exact tf_draft_rms rounding) + 1 or 2 EXL3 rotate_in passes (dim <= 4096, multiple of 128).
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void tf_hy4_exl3_norm_rot_in(
     const device ushort *x [[buffer(0)]],
@@ -203,7 +203,7 @@ void tf_hy4_exl3_norm_rot_in(
     uint sg [[simdgroup_index_in_threadgroup]]) {
     if (r >= a.rows) return;
     threadgroup float part[8];
-    threadgroup float hs[2048];
+    threadgroup bfloat hs[4096];
     const device ushort *xr = x + ulong(r) * a.dim;
     float s = 0.0f;
     for (uint i = t; i < a.dim; i += 256u) {
@@ -221,7 +221,7 @@ void tf_hy4_exl3_norm_rot_in(
         const bfloat y = bfloat(normed * tf_hy4_bf(gain[i]));
         const ushort yb = as_type<ushort>(y);
         if (a.write_norm != 0u) norm_out[ulong(r) * a.dim + i] = yb;
-        hs[i] = float(y);
+        hs[i] = y;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint n_blk = a.dim >> 7u;
@@ -231,7 +231,7 @@ void tf_hy4_exl3_norm_rot_in(
         TF_HY4_UNROLL
         for (uint j = 0u; j < 4u; ++j) {
             const uint col = base + lane + 32u * j;
-            h0[j] = hs[col];
+            h0[j] = float(hs[col]);
             v0[j] = h0[j] * tf_hy4_scale(su0, col, a.su0_signs);
         }
         tf_hy4_hadamard128(v0, lane);
@@ -401,5 +401,76 @@ void tf_hy4_exl3_routed_combine_prerotate(
             up_rot_out[row_base + 32u * j] = half(w[j] * 0.08838834764831845f);
         }
     }
+}
+
+struct Hy4Exl3MoeSwigluBfArgs {
+    uint cap_slots;
+    uint expert_width;
+    uint num_experts;
+    float limit;
+};
+
+// Unweighted clamped SwiGLU (no act_quant, exact Hy4 routed math) + down rotate_in from p32_rot BF16 gate/up outputs.
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void tf_hy4_exl3_moe_swiglu_prerot_bf(
+    const device bfloat *gate_out [[buffer(0)]],
+    const device bfloat *up_out [[buffer(1)]],
+    const device uint *slice_picks [[buffer(2)]],
+    const device Hy4Exl3ExpertDesc *down_desc [[buffer(3)]],
+    device half *x_rot_down [[buffer(4)]],
+    constant Hy4Exl3MoeSwigluBfArgs &a [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+    const uint li = tg.y;
+    const uint base = (tg.x * 4u + sg) * 128u;
+    if (li >= a.cap_slots || base >= a.expert_width) return;
+    const uint ex = slice_picks[li];
+    if (ex >= a.num_experts) return;
+    const device Hy4Exl3ExpertDesc *dd = down_desc + ex;
+    const float lim = (a.limit > 0.0f) ? a.limit : 10.0f;
+    const ulong row_base = ulong(li) * a.expert_width + base + lane;
+    float v[4];
+    TF_HY4_UNROLL
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint col = base + lane + 32u * j;
+        const float gf = float(gate_out[row_base + 32u * j]);
+        const float uf = float(up_out[row_base + 32u * j]);
+        const float g = gf != gf ? gf : clamp(gf, -INFINITY, lim);
+        const float u = uf != uf ? uf : clamp(uf, -lim, lim);
+        const float s = (g / (1.0f + precise::exp(-g))) * u;
+        v[j] = float(bfloat(s)) * tf_hy4_scale(dd->su, col, dd->su_signs);
+    }
+    tf_hy4_hadamard128(v, lane);
+    TF_HY4_UNROLL
+    for (uint j = 0u; j < 4u; ++j) {
+        x_rot_down[row_base + 32u * j] = half(v[j] * 0.08838834764831845f);
+    }
+}
+
+struct Hy4Exl3EoutCombineArgs {
+    uint rows;
+    uint width;
+    uint picks;
+    uint pad0;
+};
+
+// Weighted FP32 combine of p32_rot scattered BF16 expert outputs [rows*picks, width] -> BF16 [rows, width].
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void tf_hy4_exl3_eout_combine(
+    const device bfloat *eout [[buffer(0)]],
+    const device float *wts [[buffer(1)]],
+    device bfloat *weighted_out [[buffer(2)]],
+    constant Hy4Exl3EoutCombineArgs &a [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    const uint col = gid.x;
+    const uint row = gid.y;
+    if (col >= a.width || row >= a.rows) return;
+    const ulong base = ulong(row) * a.picks;
+    float sum = 0.0f;
+    for (uint p = 0u; p < a.picks; ++p) {
+        sum = fma(wts[base + p], float(eout[(base + p) * a.width + col]), sum);
+    }
+    weighted_out[ulong(row) * a.width + col] = bfloat(sum);
 }
 

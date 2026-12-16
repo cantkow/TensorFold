@@ -674,6 +674,7 @@ pub const Kernels = struct {
         var gates = s.value_logits;
         const ix_pass: ?index.Pass = if (cache.index) |p| (if (w.index != null) p else null) else null;
         var ix_done = false;
+        var rotary_ready = false;
         switch (w.inputs) {
             .portable => |m| {
                 try self.project(e, m.q_a, s.normalized, q_a, rows);
@@ -713,8 +714,13 @@ pub const Kernels = struct {
                     .{ .lin = m.gates.exl3, .x = s.normalized, .y = gates },
                 };
                 if (xk.planNaxWave(3, &wave1_items, rows)) |plan1| {
-                    // Decode NAX Waves A1-A3: q_a + kv_a + gates overlapped with indexer projections, keys, and groups.
-                    if (ix_pass) |p| try index.encodePreWave1(p, self, self.projections, e, &w.index.?, s.normalized, cache.positions, s.rotary, w.rope);
+                    // Decode NAX Waves A1-A3: q_a + kv_a + gates overlapped with indexer projections/rotary, keys, and groups.
+                    if (ix_pass) |p| {
+                        try index.encodePreWave1(p, self, self.projections, e, &w.index.?, s.normalized, cache.positions, s.rotary, w.rope);
+                    } else {
+                        self.projections.rotaryTable(e, cache.positions, s.rotary, rows, w.rope);
+                    }
+                    rotary_ready = true;
                     try xk.encodeWaveRotInNoBarrier(e, 3, &plan1, rows);
                     e.barrier();
                     if (ix_pass) |p| index.encodeKeysNoBarrier(p, e, &w.index.?, cache.write_slots, w.epsilon);
@@ -793,8 +799,13 @@ pub const Kernels = struct {
                         }
                     }
                 } else {
-                    // Prefill or fallback: concurrent deq/bf_gemm waves overlapped with indexer.
-                    if (ix_pass) |p| try index.encodePreWave1(p, self, self.projections, e, &w.index.?, s.normalized, cache.positions, s.rotary, w.rope);
+                    // Prefill or fallback: concurrent deq/bf_gemm waves overlapped with indexer and rotary table.
+                    if (ix_pass) |p| {
+                        try index.encodePreWave1(p, self, self.projections, e, &w.index.?, s.normalized, cache.positions, s.rotary, w.rope);
+                    } else {
+                        self.projections.rotaryTable(e, cache.positions, s.rotary, rows, w.rope);
+                    }
+                    rotary_ready = true;
                     try xk.encodeWave(e, &wave1_items, rows);
                     if (ix_pass) |p| index.encodeKeysNoBarrier(p, e, &w.index.?, cache.write_slots, w.epsilon);
                     try self.norm(e, q_a, w.q_norm, s.query_norm, rows, w.query_rank, w.epsilon);
@@ -839,7 +850,7 @@ pub const Kernels = struct {
             .positions = cache.positions,
             .rotary_table = s.rotary,
             .values = s.values,
-            .skip_rotary_table = ix_done,
+            .skip_rotary_table = rotary_ready or ix_done,
             .kv_b_q8 = w.kv_b_q8,
             .kv = .{ .projection = kv, .gain = .{ .buffer = w.kv_norm }, .write_slots = cache.write_slots, .capacity = cache.capacity, .epsilon = w.epsilon },
             .attention = .{

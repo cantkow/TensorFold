@@ -366,3 +366,161 @@ inline void hy4_attend_nax(const device bfloat* query, const device bfloat* cach
         out[(long(r) * heads + h) * hy4_lw + c] = bfloat(precise::divide(v, denom));
     }
 }
+
+struct Hy4ListFlashShape { uint rows, heads, key_stride; float scale; };
+
+inline void frag_get_slot_rows(thread frag<bfloat>& f, const device bfloat* cache, uint s0, uint s1, int col, short2 home) {
+#ifndef TF_SIMD_FRAGS
+    const device bfloat* p0 = cache + ulong(s0) * hy4_kw + col + home.x;
+    const device bfloat* p1 = cache + ulong(s1) * hy4_kw + col + home.x;
+    f = frag<bfloat>(*(const device bfloat4*)p0, *(const device bfloat4*)p1);
+#else
+    const device bfloat* p0 = cache + ulong(s0) * hy4_kw;
+    const device bfloat* p1 = cache + ulong(s1) * hy4_kw;
+    TF_UNROLL
+    for (short e = 0; e < 8; e++) {
+        f[e] = ((e >> 2) ? p1 : p0)[col + home.x + TF_COL(e)];
+    }
+#endif
+}
+
+inline void frag_get_slot_t(thread frag<bfloat>& f, const device bfloat* cache, const threadgroup uint* tile_slots, int slot_base, int col, short2 home) {
+#ifndef TF_SIMD_FRAGS
+    frag_get_slot_rows(f, cache, tile_slots[slot_base + home.y], tile_slots[slot_base + home.y + 8], col, home);
+#else
+    TF_UNROLL
+    for (short e = 0; e < 8; e++) {
+        const uint s = tile_slots[slot_base + home.x + TF_COL(e)];
+        f[e] = cache[ulong(s) * hy4_kw + col + home.y + (e >> 2) * 8];
+    }
+#endif
+}
+
+// Metal 4 NAX gathered-slot flash attention for sparse recalled key lists (batches 16 heads per threadgroup on M-axis).
+// Grid: (heads / 16, rows, 1), threads: (128, 1, 1). Requires heads % 16 == 0.
+[[kernel, max_total_threads_per_threadgroup(128)]] void tf_hy4_attend_nax_lists(
+    const device bfloat* query [[buffer(0)]], const device bfloat* cache [[buffer(1)]],
+    const device uint* slots [[buffer(2)]], const device uint* counts [[buffer(3)]],
+    const device float* sinks [[buffer(4)]], device bfloat* out [[buffer(5)]],
+    constant Hy4ListFlashShape& a [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const short2 home = frag_home(ushort(lane));
+    const int heads = int(a.heads), h0 = int(group.x) * 16, row = int(group.y);
+    if (row >= int(a.rows) || h0 >= heads) return;
+    const uint n_keys = counts[row];
+    const device uint* row_slots = slots + ulong(row) * a.key_stride;
+    const device bfloat* q = query + (ulong(row) * heads + h0) * hy4_kw;
+
+    threadgroup float part[4][16][hy4_tk];
+    threadgroup uint tile_slots[hy4_tk];
+    frag<float> o[4][2];
+    TF_UNROLL
+    for (int j = 0; j < 4; ++j) { o[j][0] = 0.0f; o[j][1] = 0.0f; }
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+
+    const uint n_tiles = (n_keys + hy4_tk - 1u) / hy4_tk;
+    for (uint t = 0u; t < n_tiles; ++t) {
+        if (sg == 0u) {
+            const uint kidx = t * hy4_tk + lane;
+            tile_slots[lane] = (kidx < n_keys) ? row_slots[kidx] : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        frag<float> slo = 0.0f, shi = 0.0f;
+        for (int d = int(sg) * 144; d < int(sg) * 144 + 144; d += 16) {
+            frag<bfloat> qa, k0, k1;
+            frag_get(qa, q, hy4_kw, 0, d, home);
+            frag_get_slot_t(k0, cache, tile_slots, 0, d, home);
+            frag_get_slot_t(k1, cache, tile_slots, 16, d, home);
+            mma_16x32<false, true>(slo, shi, qa, k0, k1);
+        }
+        TF_UNROLL
+        for (short e = 0; e < 8; e++) {
+            const int rr = home.y + (e >> 2) * 8, cc = home.x + TF_COL(e);
+            part[sg][rr][cc] = slo[e];
+            part[sg][rr][16 + cc] = shi[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float p[2][8];
+        float tmax[2] = {-INFINITY, -INFINITY};
+        TF_UNROLL
+        for (short e = 0; e < 8; e++) {
+            const int i = e >> 2, rr = home.y + i * 8, cc = home.x + TF_COL(e);
+            for (int side = 0; side < 2; ++side) {
+                const int col = side * 16 + cc;
+                float s = part[0][rr][col];
+                s += part[1][rr][col];
+                s += part[2][rr][col];
+                s += part[3][rr][col];
+                const uint key = t * hy4_tk + uint(col);
+                s = (key < n_keys) ? s * a.scale : -INFINITY;
+                p[side][e] = s;
+                tmax[i] = max(tmax[i], s);
+            }
+        }
+        float alpha[2];
+        for (int i = 0; i < 2; ++i) {
+            tmax[i] = max(tmax[i], simd_shuffle_xor(tmax[i], ushort(1)));
+            tmax[i] = max(tmax[i], simd_shuffle_xor(tmax[i], ushort(8)));
+            const float next = max(m[i], tmax[i]);
+            alpha[i] = next == -INFINITY ? 1.0f : precise::exp(m[i] - next);
+            m[i] = next;
+        }
+        float sum[2] = {0.0f, 0.0f};
+        frag<bfloat> plo, phi;
+        TF_UNROLL
+        for (short e = 0; e < 8; e++) {
+            const int i = e >> 2;
+            for (int side = 0; side < 2; ++side) {
+                const float v = m[i] == -INFINITY ? 0.0f : precise::exp(p[side][e] - m[i]);
+                p[side][e] = v;
+                sum[i] += v;
+            }
+            plo[e] = bfloat(p[0][e]);
+            phi[e] = bfloat(p[1][e]);
+        }
+        for (int i = 0; i < 2; ++i) {
+            sum[i] += simd_shuffle_xor(sum[i], ushort(1));
+            sum[i] += simd_shuffle_xor(sum[i], ushort(8));
+            l[i] = l[i] * alpha[i] + sum[i];
+        }
+        const uint vs0 = tile_slots[home.y], vs1 = tile_slots[home.y + 8];
+        const uint vs2 = tile_slots[16 + home.y], vs3 = tile_slots[24 + home.y];
+        TF_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            TF_UNROLL
+            for (short e = 0; e < 8; e++) {
+                o[j][0][e] *= alpha[e >> 2];
+                o[j][1][e] *= alpha[e >> 2];
+            }
+            const int n = int(sg) * 128 + j * 32;
+            frag<bfloat> v0, v1;
+            frag_get_slot_rows(v0, cache, vs0, vs1, n, home);
+            frag_get_slot_rows(v1, cache, vs0, vs1, n + 16, home);
+            mma_16x32<false, false>(o[j][0], o[j][1], plo, v0, v1);
+            frag_get_slot_rows(v0, cache, vs2, vs3, n, home);
+            frag_get_slot_rows(v1, cache, vs2, vs3, n + 16, home);
+            mma_16x32<false, false>(o[j][0], o[j][1], phi, v0, v1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float keep[2], denom[2];
+    for (int i = 0; i < 2; ++i) {
+        const float sink = sinks[h0 + home.y + 8 * i];
+        const float top = max(m[i], sink);
+        keep[i] = m[i] == -INFINITY ? 0.0f : precise::exp(m[i] - top);
+        denom[i] = l[i] * keep[i] + precise::exp(sink - top);
+    }
+    TF_UNROLL
+    for (int j = 0; j < 4; ++j) {
+        TF_UNROLL
+        for (short e = 0; e < 8; e++) {
+            const int i = e >> 2, rr = home.y + i * 8, cc = home.x + TF_COL(e);
+            device bfloat* dst = out + (ulong(row) * heads + h0 + rr) * hy4_lw + int(sg) * 128 + j * 32 + cc;
+            dst[0] = bfloat(precise::divide(o[j][0][e] * keep[i], denom[i]));
+            dst[16] = bfloat(precise::divide(o[j][1][e] * keep[i], denom[i]));
+        }
+    }
+}

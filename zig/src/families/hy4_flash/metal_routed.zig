@@ -545,49 +545,67 @@ pub const Kernels = struct {
                     if (x3_nax.FastKind.from(sd_lin.m.codebook, sd_lin.m.width.halves)) |sd_kind| {
                         const need = std.math.mul(usize, sd_lin.m.n, sd_lin.m.k * 2) catch std.math.maxInt(usize);
                         if (need <= xk.scratch.length()) {
-                            const slots: usize = @as(usize, rows) * s.picks;
-                            const gu_slots: usize = slots * 2;
-                            const gu_part = try x3_fast.partialsOffset(shape.width, shape.inner, gu_slots);
-                            const dn_part = try x3_fast.partialsOffset(shape.inner, shape.width, slots);
-                            const tail_off = @max(gu_part, dn_part);
-                            const routes_bytes = x3_fast.align16(gu_slots * 4);
-                            const fused_ids: x3.View = .{ .buffer = ms, .offset = tail_off };
-                            const fused_sources: x3.View = .{ .buffer = ms, .offset = tail_off + routes_bytes };
-                            const plan: x3.View = .{ .buffer = ms, .offset = tail_off + routes_bytes * 2 };
-                            const mode = x3_nax_moe.modeFor(rows);
-                            const picks_v: x3.View = .{ .buffer = s.select.pick.buf };
-                            const gate_desc: x3.View = .{ .buffer = mat.desc, .offset = 0 };
-                            const scratch_v: x3.View = .{ .buffer = ms, .offset = 0 };
-                            const sv: x3.View = .{ .buffer = xk.scratch, .offset = 0 };
+                            if (try xk.encodeRoutedPrefillP32Rot(
+                                e,
+                                mat,
+                                s.select.pick.buf,
+                                s.select.wts.buf,
+                                s.latent,
+                                s.weighted,
+                                ms,
+                                rows,
+                                shape.width,
+                                shape.inner,
+                                s.picks,
+                                shape.swiglu_limit,
+                                .{ .lin = sd_lin, .kind = sd_kind, .x = d.inner, .y = s.shared },
+                            )) {
+                                overlapped_prefill = true;
+                            } else {
+                                const slots: usize = @as(usize, rows) * s.picks;
+                                const gu_slots: usize = slots * 2;
+                                const gu_part = try x3_fast.partialsOffset(shape.width, shape.inner, gu_slots);
+                                const dn_part = try x3_fast.partialsOffset(shape.inner, shape.width, slots);
+                                const tail_off = @max(gu_part, dn_part);
+                                const routes_bytes = x3_fast.align16(gu_slots * 4);
+                                const fused_ids: x3.View = .{ .buffer = ms, .offset = tail_off };
+                                const fused_sources: x3.View = .{ .buffer = ms, .offset = tail_off + routes_bytes };
+                                const plan: x3.View = .{ .buffer = ms, .offset = tail_off + routes_bytes * 2 };
+                                const mode = x3_nax_moe.modeFor(rows);
+                                const picks_v: x3.View = .{ .buffer = s.select.pick.buf };
+                                const gate_desc: x3.View = .{ .buffer = mat.desc, .offset = 0 };
+                                const scratch_v: x3.View = .{ .buffer = ms, .offset = 0 };
+                                const sv: x3.View = .{ .buffer = xk.scratch, .offset = 0 };
 
-                            try np.encodeDeqNoBarrier(e, sd_lin.m, sd_kind, sv);
-                            x3_fast.encode.encodeGateUpRoutesNoBarrier(&xk.fast, e, picks_v, fused_ids, fused_sources, .{
-                                .rows = rows,
-                                .picks = s.picks,
-                                .experts = mat.count,
-                            });
-                            nm.encodeBucketNoBarrier(e, picks_v, plan, @intCast(slots), mat.count, shape.inner, shape.width, mode);
-                            e.barrier();
+                                try np.encodeDeqNoBarrier(e, sd_lin.m, sd_kind, sv);
+                                x3_fast.encode.encodeGateUpRoutesNoBarrier(&xk.fast, e, picks_v, fused_ids, fused_sources, .{
+                                    .rows = rows,
+                                    .picks = s.picks,
+                                    .experts = mat.count,
+                                });
+                                nm.encodeBucketNoBarrier(e, picks_v, plan, @intCast(slots), mat.count, shape.inner, shape.width, mode);
+                                e.barrier();
 
-                            np.encodeBfGemmNoBarrier(e, sd_lin.m, .{ .buffer = d.inner.buffer, .offset = d.inner.offset }, sv, .{ .buffer = s.shared.buffer, .offset = s.shared.offset }, rows, false);
-                            try x3_fast.encode.encodeIndexedRotateInNoBarrier(&xk.fast, e, .{
-                                .descriptors = gate_desc,
-                                .count = @as(usize, mat.count) * 2,
-                                .k = shape.width,
-                                .n = shape.inner,
-                            }, .{ .buffer = s.latent.buffer, .offset = s.latent.offset }, scratch_v, .{
-                                .count = gu_slots,
-                                .x_stride = shape.width,
-                                .y_stride = shape.inner,
-                                .input_ids = fused_sources,
-                                .input_rows = rows,
-                                .output_rows = gu_slots,
-                                .routes = .{ .ids = fused_ids, .repeat = 1 },
-                            });
-                            e.barrier();
+                                np.encodeBfGemmNoBarrier(e, sd_lin.m, .{ .buffer = d.inner.buffer, .offset = d.inner.offset }, sv, .{ .buffer = s.shared.buffer, .offset = s.shared.offset }, rows, false);
+                                try x3_fast.encode.encodeIndexedRotateInNoBarrier(&xk.fast, e, .{
+                                    .descriptors = gate_desc,
+                                    .count = @as(usize, mat.count) * 2,
+                                    .k = shape.width,
+                                    .n = shape.inner,
+                                }, .{ .buffer = s.latent.buffer, .offset = s.latent.offset }, scratch_v, .{
+                                    .count = gu_slots,
+                                    .x_stride = shape.width,
+                                    .y_stride = shape.inner,
+                                    .input_ids = fused_sources,
+                                    .input_rows = rows,
+                                    .output_rows = gu_slots,
+                                    .routes = .{ .ids = fused_ids, .repeat = 1 },
+                                });
+                                e.barrier();
 
-                            try xk.encodeRoutedTail(e, mat, s.select.pick.buf, s.select.wts.buf, w.up.exl3, s.weighted, .{ .buffer = s.weighted.buffer, .offset = s.weighted.offset }, ms, rows, shape.width, shape.inner, s.picks, shape.swiglu_limit, false, null);
-                            overlapped_prefill = true;
+                                try xk.encodeRoutedTail(e, mat, s.select.pick.buf, s.select.wts.buf, w.up.exl3, s.weighted, .{ .buffer = s.weighted.buffer, .offset = s.weighted.offset }, ms, rows, shape.width, shape.inner, s.picks, shape.swiglu_limit, false, null);
+                                overlapped_prefill = true;
+                            }
                         }
                     }
                 }
