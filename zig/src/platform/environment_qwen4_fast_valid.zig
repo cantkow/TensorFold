@@ -23,6 +23,8 @@ pub fn cases(comptime Case: type) []const Case {
         .{ .name = "TF_QWEN4_FUSED_ROUTER", .raw = "1", .n = 1 },
         .{ .name = "TF_QWEN4_METAL_GPU_SAMPLE_VERIFY", .raw = "0", .n = 0 },
         .{ .name = "TF_QWEN4_METAL_GPU_SAMPLE_VERIFY", .raw = "1", .n = 1 },
+        .{ .name = "TF_QWEN4_METAL4_KERNELS", .raw = "0", .n = 0 },
+        .{ .name = "TF_QWEN4_METAL4_KERNELS", .raw = "1", .n = 1 },
         .{ .name = "TF_QWEN4_Q8_BACKBONE", .raw = "0", .n = 0 },
         .{ .name = "TF_QWEN4_Q8_BACKBONE", .raw = "1", .n = 1 },
         .{ .name = "TF_QWEN4_NAX_HC_PAIR", .raw = "0", .n = 0 },
