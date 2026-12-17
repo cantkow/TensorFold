@@ -8,7 +8,7 @@ pub fn eligible(g: anytype) bool {
     if (sink.stream_event == null or g.tools.len == 0 or g.single or (@hasField(@TypeOf(g.*), "loop_guard") and g.loop_guard) or g.lp != null or g.recipient != null) return false;
     const t = g.srv.text;
     if (!t.exact_token_bytes or t.vtable.token_bytes == null) return false;
-    if (t.vtable.format != .template or t.native_inkling2 or t.native_ernie or t.native_deepseek) return false;
+    if (t.vtable.format != .template or t.native_inkling2 or t.native_ernie or t.native_mistral or t.native_deepseek) return false;
     if (!std.mem.eql(u8, g.srv.markers.close, "</think>")) return false;
     if (g.stops.strings.len > 8) return false;
     for (g.stops.strings) |s| if (s.len == 0 or s.len > 64 or !std.unicode.utf8ValidateSlice(s)) return false;
