@@ -103,8 +103,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         return null;
     };
     const streams: u64 = @max(o.lanes, 1);
-    const draft_fixed = if (drafter != null) dspark.Drafter.streamBytes(0) + 127 * (dspark.Drafter.streamBytes(1) - dspark.Drafter.streamBytes(0)) else 0;
-    const draft_token = if (drafter != null) dspark.Drafter.streamBytes(1) - dspark.Drafter.streamBytes(0) else 0;
+    const draft_token = if (drafter != null) dspark.Drafter.tokenBytes() else 0;
+    const draft_fixed = if (drafter != null) dspark.Drafter.streamBytes(0) + dspark.Drafter.ring_slack * draft_token else 0;
     const draft_shared_token = if (drafter != null) dspark.Drafter.scoreBytes(1) - dspark.Drafter.scoreBytes(0) else 0;
     const fits = longest(budget, model.config.text.max_context, streams, draft_fixed, draft_token, draft_shared_token);
     const window: i64 = o.context orelse @intCast(fits);
@@ -271,4 +271,8 @@ test "inkling2 small: cache budget and longest context account for target and DS
     try std.testing.expectEqual(@as(usize, 64), longest(st.cacheBytes(64), 1024, 1, 0, 0, 0));
     const budget = st.cacheBytes(7) + 2 * (11 + 7 * 13) + 7 * 17;
     try std.testing.expectEqual(@as(usize, 7), longest(budget, 8, 2, 11, 13, 17));
+    const dt = dspark.Drafter.tokenBytes();
+    const df = dspark.Drafter.streamBytes(0) + dspark.Drafter.ring_slack * dt;
+    try std.testing.expectEqual(@as(u64, 4096), dt);
+    try std.testing.expect(longest(35 * gib, 1_048_576, 2, df, dt, 0) >= 262_144);
 }

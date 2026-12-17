@@ -109,7 +109,6 @@ pub const Drafter = struct {
     fn vocab(d: *const Drafter) u32 {
         return @intCast(d.scratch.vocab_n);
     }
-
     pub fn fixedBytes(d: *const Drafter) u64 {
         return d.weights.fixedBytes() + state.scratchBytesFor(d.scratch.vocab_n);
     }
@@ -119,7 +118,8 @@ pub const Drafter = struct {
     pub fn streamBytes(capacity: usize) u64 {
         return state.laneBytes(capacity);
     }
-
+    pub const tokenBytes = state.laneTokenBytes;
+    pub const ring_slack: u64 = 127;
     pub fn setContext(d: *Drafter, window: u32) !void {
         const capacity: usize = @intCast(window);
         if (capacity == 0 or capacity > 1048576) return error.DSparkLaneGeometry;
