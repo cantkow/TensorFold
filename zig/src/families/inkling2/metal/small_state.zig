@@ -290,12 +290,12 @@ fn sizes(rows: usize, vocab: usize) [fields.len]usize {
     const exl3_b = exl3_proj.scratchBytes(h, h, r * experts_per_token) catch unreachable;
     const logits_rows = if (r > batch_rows) 1 else r;
     return .{
-        r * 4,                     r * 4,                                               r * 4,                                     max_segments * @sizeOf(ap.Seg),            r * h * bf,                     r * block_slots * h * bf, r * h * fp,
-        3 * r * h * fp,            r * h * fp,                                          r * h * bf,                                r * h * bf,                                r * h * bf,                     r * q * bf,               r * kv * bf,
-        r * kv * bf,               r * rel_width * bf,                                  r * heads * bf,                            r * q * bf,                                r * kv * bf,                    r * kv * bf,              r * q * bf,
-        r * rel_width * bf,        r * heads * max_attention_stride * ap.head_dim * fp, r * heads * max_attention_stride * 2 * fp, r * q * bf,                                r * h * bf,                     r * h * bf,               r * h * bf,
-        r * experts_per_token * 4, r * experts_per_token * fp,                          r * experts_per_token * h * bf,            r * experts_per_token * intermediate * bf, r * experts_per_token * h * bf, r * h * bf,               r * h * bf,
-        exl3_b,                    expert_count * 4,                                    expert_count * r * 4,                      1024 * 4,                                  logits_rows * vocab * fp,
+        r * 4,                     r * 4,                                               r * 4,                                     max_segments * @sizeOf(ap.Seg),                   r * h * bf,                     r * block_slots * h * bf, r * h * fp,
+        3 * r * h * fp,            r * h * fp,                                          r * h * bf,                                r * h * bf,                                       r * h * bf,                     r * q * bf,               r * kv * bf,
+        r * kv * bf,               r * rel_width * bf,                                  r * heads * bf,                            r * q * bf,                                       r * kv * bf,                    r * kv * bf,              r * q * bf,
+        r * rel_width * bf,        r * heads * max_attention_stride * ap.head_dim * fp, r * heads * max_attention_stride * 2 * fp, r * q * bf,                                       r * h * bf,                     r * h * bf,               r * h * bf,
+        r * experts_per_token * 4, r * experts_per_token * fp,                          r * experts_per_token * h * bf,            (r * experts_per_token + 64) * intermediate * bf, r * experts_per_token * h * bf, r * h * bf,               r * h * bf,
+        exl3_b,                    expert_count * 4,                                    expert_count * r * 4,                      4608 * 4,                                         logits_rows * vocab * fp,
     };
 }
 

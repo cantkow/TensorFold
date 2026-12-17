@@ -267,10 +267,18 @@ fn attendSegments(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v: 
         };
         const kv = attention.Cache{ .k = a(cache.keys(v.cache_slot)), .v = a(cache.values(v.cache_slot)) };
         const w = &m.weights.layers[v.layer];
-        if (m.pipes.nax != null and w.attn.k_conv == .static and w.attn.v_conv == .static) {
-            const nax = &m.pipes.nax.?;
-            nax.encodeConvStaticFused(e, cache.history(v.cache_slot, 0), at(s.k_raw, base * state.kv_width * 2), r(w.attn.k_conv.static), at(s.k_conv, base * state.kv_width * 2), cache.staged(v.cache_slot, 0, 0), @intCast(rows), state.kv_width);
-            nax.encodeConvStaticFused(e, cache.history(v.cache_slot, 1), at(s.v_raw, base * state.kv_width * 2), r(w.attn.v_conv.static), at(s.v_conv, base * state.kv_width * 2), cache.staged(v.cache_slot, 1, 0), @intCast(rows), state.kv_width);
+        if (m.pipes.nax) |*nax| {
+            const lp = m.weight_plan.at(v.layer);
+            inline for (.{ true, false }) |key| {
+                const cs: usize = if (key) 0 else 1;
+                const raw = if (key) at(s.k_raw, base * state.kv_width * 2) else at(s.v_raw, base * state.kv_width * 2);
+                const out = if (key) at(s.k_conv, base * state.kv_width * 2) else at(s.v_conv, base * state.kv_width * 2);
+                const normalized = if (lp.kind == .global) (if (key) at(s.k_norm, 0) else at(s.v_norm, 0)) else at(s.q_norm, 0);
+                switch (if (key) w.attn.k_conv else w.attn.v_conv) {
+                    .static => |weight| nax.encodeConvStaticFused(e, cache.history(v.cache_slot, cs), raw, r(weight), out, cache.staged(v.cache_slot, cs, 0), @intCast(rows), state.kv_width),
+                    .dynamic => |d| nax.encodeConvDynamicFused(e, cache.history(v.cache_slot, cs), raw, at(normalized.buf, normalized.off + base * state.hidden * 2), r(d.static_w), r(d.projection), out, cache.staged(v.cache_slot, cs, 0), @intCast(rows), state.kv_width),
+                }
+            }
             e.barrier();
         } else {
             convStageKV(m, e, s, cache, v, base, rows);
@@ -363,7 +371,7 @@ fn visit(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v: *const la
     const knorm = if (lp.kind == .global) at(s.k_norm, 0) else at(s.q_norm, 0);
     const vnorm = if (lp.kind == .global) at(s.v_norm, 0) else at(s.q_norm, 0);
     if (m.q8_dense) |*q8| {
-        q8.encodeDense6(e, v.layer, qref(at(s.q_norm, 0)), qref(knorm), qref(vnorm), qref(at(s.q_raw, 0)), qref(at(s.k_raw, 0)), qref(at(s.v_raw, 0)), qref(at(s.rel_raw, 0)), qref(at(s.sink, 0)), qref(at(s.gate, 0)), @intCast(rows));
+        q8.encodeDense6(e, v.layer, qref(at(s.q_norm, 0)), qref(knorm), qref(vnorm), qref(at(s.q_raw, 0)), qref(at(s.k_raw, 0)), qref(at(s.v_raw, 0)), qref(at(s.rel_raw, 0)), qref(at(s.sink, 0)), qref(at(s.gate, 0)), qref(at(s.exl3_scratch, 0)), @intCast(rows));
     } else if (m.pipes.nax) |*nax| {
         if (rows >= 128) {
             const r32: u32 = @intCast(rows);
@@ -412,7 +420,7 @@ fn visit(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v: *const la
     e.barrier();
     try attendSegments(m, e, s, v, segments);
     if (m.q8_dense) |*q8| {
-        q8.encodeWo(e, v.layer, qref(at(s.att, 0)), qref(at(s.attn_dense, 0)), @intCast(rows));
+        q8.encodeWo(e, v.layer, qref(at(s.att, 0)), qref(at(s.attn_dense, 0)), qref(at(s.exl3_scratch, 0)), @intCast(rows));
     } else {
         project(m, e, w.attn.wo, at(s.att, 0), at(s.attn_dense, 0), rows);
     }

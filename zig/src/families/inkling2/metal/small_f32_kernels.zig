@@ -206,9 +206,9 @@ pub const dense_f32_suffix =
     \\  }
     \\}
     \\
-    \\// Fused 2-pass Attention Residual (AR) + RMSNorm (H=4608, 256 threads x 18 elems/thread, register-cached partial).
+    \\// Fused vectorized 2-pass AR + RMSNorm (H=4608, 192 threads x 6 float4/bfloat4 per thread).
     \\struct Ink2SmallArNormArgs { uint sources, rows, blocks_stride, partial_stride; };
-    \\[[kernel, max_total_threads_per_threadgroup(256)]] void tf_ink2_small_ar_norm(
+    \\[[kernel, max_total_threads_per_threadgroup(192)]] void tf_ink2_small_ar_norm(
     \\    const device bfloat* blocks_base [[buffer(0)]], const device float* partial_base [[buffer(1)]],
     \\    const device float* query [[buffer(2)]], const device bfloat* norm_w [[buffer(3)]],
     \\    device bfloat* out_base [[buffer(4)]], constant Ink2SmallArNormArgs& a [[buffer(5)]],
@@ -218,57 +218,55 @@ pub const dense_f32_suffix =
     \\  const device bfloat* blocks = blocks_base + ulong(row) * a.blocks_stride;
     \\  const device float* partial = partial_base + ulong(row) * a.partial_stride;
     \\  device bfloat* out = out_base + ulong(row) * 4608u;
-    \\  threadgroup float red_ss[72], red_dp[72], means[9], eff[9], norm_inv;
-    \\  float qv[18], pv[18];
-    \\  TF_UNROLL for (uint j = 0u; j < 18u; ++j) { qv[j] = query[t + 256u * j]; pv[j] = partial[t + 256u * j]; }
+    \\  threadgroup float red_ss[54], red_dp[54], means[9], eff[9], norm_inv;
+    \\  float4 qv[6], pv[6];
+    \\  TF_UNROLL for (uint j = 0u; j < 6u; ++j) {
+    \\    const uint d = (t + 192u * j) << 2u;
+    \\    qv[j] = *(const device float4*)(query + d); pv[j] = *(const device float4*)(partial + d);
+    \\  }
     \\  for (uint s = 0u; s < a.sources; ++s) {
     \\    float ss = 0.0f, dp = 0.0f;
     \\    if (s + 1u == a.sources) {
-    \\      TF_UNROLL for (uint j = 0u; j < 18u; ++j) { ss = fma(pv[j], pv[j], ss); dp = fma(qv[j], pv[j], dp); }
+    \\      TF_UNROLL for (uint j = 0u; j < 6u; ++j) { ss += dot(pv[j], pv[j]); dp += dot(qv[j], pv[j]); }
     \\    } else {
     \\      const device bfloat* blk = blocks + ulong(s) * 4608u;
-    \\      TF_UNROLL for (uint j = 0u; j < 18u; ++j) { const float x = float(blk[t + 256u * j]); ss = fma(x, x, ss); dp = fma(qv[j], x, dp); }
+    \\      TF_UNROLL for (uint j = 0u; j < 6u; ++j) {
+    \\        const float4 x = float4(*(const device bfloat4*)(blk + ((t + 192u * j) << 2u)));
+    \\        ss += dot(x, x); dp += dot(qv[j], x);
+    \\      }
     \\    }
     \\    const float rss = simd_sum(ss), rdp = simd_sum(dp);
-    \\    if (lane == 0u) { red_ss[s * 8u + sg] = rss; red_dp[s * 8u + sg] = rdp; }
+    \\    if (lane == 0u) { red_ss[s * 6u + sg] = rss; red_dp[s * 6u + sg] = rdp; }
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  if (t == 0u) {
-    \\    float peak = -INFINITY;
+    \\    float peak = -INFINITY, den = 0.0f;
     \\    for (uint s = 0u; s < a.sources; ++s) {
     \\      float ss = 0.0f, dp = 0.0f;
-    \\      for (uint k = 0u; k < 8u; ++k) { ss += red_ss[s * 8u + k]; dp += red_dp[s * 8u + k]; }
-    \\      const float inv = precise::rsqrt(precise::divide(ss, 4608.0f) + 1e-6f);
-    \\      means[s] = inv;
-    \\      const float sc = (dp * inv) * 0x1.e2b7dep-7f;
-    \\      eff[s] = sc; peak = max(peak, sc);
+    \\      for (uint k = 0u; k < 6u; ++k) { ss += red_ss[s * 6u + k]; dp += red_dp[s * 6u + k]; }
+    \\      means[s] = precise::rsqrt(precise::divide(ss, 4608.0f) + 1e-6f);
+    \\      eff[s] = (dp * means[s]) * 0x1.e2b7dep-7f; peak = max(peak, eff[s]);
     \\    }
-    \\    float den = 0.0f;
     \\    for (uint s = 0u; s < a.sources; ++s) { eff[s] = precise::exp(eff[s] - peak); den += eff[s]; }
     \\    for (uint s = 0u; s < a.sources; ++s) eff[s] = precise::divide(eff[s], den) * means[s];
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  float y[18];
+    \\  float4 y[6];
     \\  const float cp = eff[a.sources - 1u];
-    \\  TF_UNROLL for (uint j = 0u; j < 18u; ++j) y[j] = cp * pv[j];
+    \\  TF_UNROLL for (uint j = 0u; j < 6u; ++j) y[j] = cp * pv[j];
     \\  for (uint s = 0u; s + 1u < a.sources; ++s) {
-    \\    const float c = eff[s];
-    \\    const device bfloat* blk = blocks + ulong(s) * 4608u;
-    \\    TF_UNROLL for (uint j = 0u; j < 18u; ++j) y[j] = fma(c, float(blk[t + 256u * j]), y[j]);
+    \\    const float c = eff[s]; const device bfloat* blk = blocks + ulong(s) * 4608u;
+    \\    TF_UNROLL for (uint j = 0u; j < 6u; ++j) y[j] = fma(c, float4(*(const device bfloat4*)(blk + ((t + 192u * j) << 2u))), y[j]);
     \\  }
     \\  float yss = 0.0f;
-    \\  TF_UNROLL for (uint j = 0u; j < 18u; ++j) yss = fma(y[j], y[j], yss);
+    \\  TF_UNROLL for (uint j = 0u; j < 6u; ++j) yss += dot(y[j], y[j]);
     \\  const float ryss = simd_sum(yss);
     \\  if (lane == 0u) red_ss[sg] = ryss;
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  if (t == 0u) {
-    \\    float tot = 0.0f;
-    \\    for (uint k = 0u; k < 8u; ++k) tot += red_ss[k];
-    \\    norm_inv = precise::rsqrt(tot / 4608.0f + 1e-6f);
-    \\  }
+    \\  if (t == 0u) { float tot = 0.0f; for (uint k = 0u; k < 6u; ++k) tot += red_ss[k]; norm_inv = precise::rsqrt(tot / 4608.0f + 1e-6f); }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  const float ninv = norm_inv;
-    \\  TF_UNROLL for (uint j = 0u; j < 18u; ++j) { const uint d = t + 256u * j; out[d] = bfloat(float(norm_w[d]) * (y[j] * ninv)); }
+    \\  TF_UNROLL for (uint j = 0u; j < 6u; ++j) { const uint d = (t + 192u * j) << 2u; *(device bfloat4*)(out + d) = bfloat4(float4(*(const device bfloat4*)(norm_w + d)) * (y[j] * ninv)); }
     \\}
     \\
     \\// SK=1 12KB TG-staged 2D-tiled 64x128 BF16 NAX prefill GEMM (K-step=32, 8 SGs: 2x4 tiles of 32x32).

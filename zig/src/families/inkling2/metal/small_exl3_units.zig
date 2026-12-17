@@ -8,14 +8,32 @@ const prompt_nax = @import("../metal_exl3/prefill_attn_nax.zig");
 const exl3_ap = @import("../metal_exl3/attention_plan.zig");
 const ap = @import("attention_plan.zig");
 const kernels = @import("small_exl3_kernels.zig");
+const prefill_kernels = @import("small_exl3_prefill.zig");
 const f32_kernels = @import("small_f32_kernels.zig");
 const st = @import("small_state.zig");
 
 pub const Ref = st.Ref;
-pub const meta_words: usize = 1024; // 0..3 w13 indirect, 4..7 w2 indirect, 8..1023 work items ((band<<16)|expert)
+pub const meta_words: usize = 4608;
 pub const active_byte_offset: usize = 8 * @sizeOf(u32);
 pub const w13_indirect_offset: usize = 0;
 pub const w2_indirect_offset: usize = 4 * @sizeOf(u32);
+pub const swiglu_indirect_offset: usize = 8 * @sizeOf(u32);
+pub const rot_in_indirect_offset: usize = 12 * @sizeOf(u32);
+pub const work_byte_offset: usize = 512 * @sizeOf(u32);
+
+const SortArgs = extern struct {
+    pairs: u32,
+    experts: u32,
+    w13_tiles: u32,
+    w2_tiles: u32,
+    sw_tiles: u32,
+    band_rows: u32,
+};
+
+const RotInArgs = extern struct {
+    hidden: u32,
+    topk: u32,
+};
 
 const GroupCompactArgs = extern struct {
     pairs: u32,
@@ -82,6 +100,11 @@ pub const Bundle = struct {
     units_band: mtl.Pipeline,
     swiglu_rot: mtl.Pipeline,
     combine: mtl.Pipeline,
+    conv_dynamic_fused: mtl.Pipeline,
+    group_sorted: mtl.Pipeline,
+    rot_in_sorted: mtl.Pipeline,
+    swiglu_rot_sorted: mtl.Pipeline,
+    combine_sorted: mtl.Pipeline,
     logits_r1: mtl.Pipeline,
     logits_r16: mtl.Pipeline,
     router_r1: mtl.Pipeline,
@@ -104,7 +127,7 @@ pub const Bundle = struct {
         var pnax = try prompt_nax.Pipelines.load(device);
         errdefer pnax.deinit();
 
-        const exl3_text = try std.mem.concat(gpa, u8, &.{ kernels.exl3_prefix, exl3_src.experts_exl3_units, kernels.exl3_small_suffix });
+        const exl3_text = try std.mem.concat(gpa, u8, &.{ kernels.exl3_prefix, exl3_src.experts_exl3_units, kernels.exl3_small_suffix, prefill_kernels.exl3_prefill_suffix });
         defer gpa.free(exl3_text);
         const exl3_lib = try mtl.Library.fromSource(device, exl3_text, mtl.CompileOptions.mlx());
         defer exl3_lib.deinit();
@@ -118,6 +141,11 @@ pub const Bundle = struct {
             "tf_ink2_small_exl3_prefill",
             "tf_ink2_small_exl3_swiglu_rot",
             "tf_exl3_units_combine",
+            "tf_ink2_small_conv_dynamic_fused",
+            "tf_ink2_small_exl3_group_sorted",
+            "tf_ink2_small_exl3_rot_in_sorted",
+            "tf_ink2_small_exl3_swiglu_rot_sorted",
+            "tf_exl3_units_combine_vec4_sorted_f32",
         };
         var ep: [exl3_names.len]mtl.Pipeline = undefined;
         var em: usize = 0;
@@ -168,6 +196,11 @@ pub const Bundle = struct {
             .units_band = ep[6],
             .swiglu_rot = ep[7],
             .combine = ep[8],
+            .conv_dynamic_fused = ep[9],
+            .group_sorted = ep[10],
+            .rot_in_sorted = ep[11],
+            .swiglu_rot_sorted = ep[12],
+            .combine_sorted = ep[13],
             .logits_r1 = fp[0],
             .logits_r16 = fp[1],
             .router_r1 = fp[2],
@@ -202,6 +235,11 @@ pub const Bundle = struct {
         b.router_r1.deinit();
         b.logits_r16.deinit();
         b.logits_r1.deinit();
+        b.combine_sorted.deinit();
+        b.swiglu_rot_sorted.deinit();
+        b.rot_in_sorted.deinit();
+        b.group_sorted.deinit();
+        b.conv_dynamic_fused.deinit();
         b.combine.deinit();
         b.swiglu_rot.deinit();
         b.units_band.deinit();
@@ -262,11 +300,98 @@ pub const Bundle = struct {
     ) !void {
         const pairs = rows * st.experts_per_token;
         const cap: u32 = @intCast(rows);
-        const prefill = rows > 64;
-        const col_div: usize = if (prefill) 128 else 32;
-        const mm_threads: usize = if (prefill) 128 else 256;
-        const w13_tiles: u32 = @intCast((2 * st.intermediate + col_div - 1) / col_div);
-        const w2_tiles: u32 = @intCast((st.hidden + col_div - 1) / col_div);
+        const rot_bytes = (pairs * st.hidden * 2 + 15) & ~@as(usize, 15);
+        const w13_x: exl3_proj.View = .{ .buffer = s.exl3_scratch, .offset = 0 };
+        const sums_buf: exl3_proj.View = .{ .buffer = s.exl3_scratch, .offset = rot_bytes };
+
+        if (rows > 64) {
+            const inv_off = pairs * @sizeOf(u32);
+            const w13_tiles: u32 = @intCast((2 * st.intermediate + 127) / 128);
+            const w2_tiles: u32 = @intCast((st.hidden + 127) / 128);
+            const sw_tiles: u32 = @intCast(st.intermediate / 128);
+
+            // 1. Histogram, prefix-sum, band-64 work items, sorted_pair and inv_pos.
+            e.setPipeline(b.group_sorted);
+            e.setBuffer(s.route_ids, 0, 0);
+            e.setBuffer(s.exl3_counts, 0, 1);
+            e.setBuffer(s.exl3_members, 0, 2);
+            e.setBuffer(s.exl3_members, inv_off, 3);
+            e.setBuffer(s.exl3_meta, 0, 4);
+            e.setValue(SortArgs{
+                .pairs = @intCast(pairs),
+                .experts = @intCast(w13.count),
+                .w13_tiles = w13_tiles,
+                .w2_tiles = w2_tiles,
+                .sw_tiles = sw_tiles,
+                .band_rows = 64,
+            }, 5);
+            e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
+            e.barrier();
+
+            // 2. Band-hoisted vec4 rotate_in directly into expert-sorted w13_x.
+            e.setPipeline(b.rot_in_sorted);
+            e.setBuffer(s.mlp_normed, 0, 0);
+            e.setBuffer(w13.descriptors.buffer, w13.descriptors.offset, 1);
+            e.setBuffer(s.exl3_members, 0, 2);
+            e.setBuffer(s.exl3_meta, work_byte_offset, 3);
+            e.setBuffer(w13_x.buffer, w13_x.offset, 4);
+            e.setValue(RotInArgs{ .hidden = st.hidden, .topk = st.experts_per_token }, 5);
+            e.dispatchIndirect(s.exl3_meta, rot_in_indirect_offset, mtl.Size.of(256, 1, 1));
+            e.barrier();
+
+            // 3. w13 sorted 64x128 BK=32 uint4-prefetched NAX matmul.
+            e.setPipeline(b.units_band);
+            e.setBuffer(w13_x.buffer, w13_x.offset, 0);
+            e.setBuffer(proj.lut, 0, 1);
+            e.setBuffer(w13.descriptors.buffer, w13.descriptors.offset, 2);
+            e.setBuffer(s.exl3_meta, work_byte_offset, 3);
+            e.setBuffer(sums_buf.buffer, sums_buf.offset, 4);
+            e.setValue(exl3_proj.UnitsArgs{ .k = st.hidden, .n = 2 * st.intermediate, .cap = cap, .experts = @intCast(w13.count) }, 5);
+            e.dispatchIndirect(s.exl3_meta, w13_indirect_offset, mtl.Size.of(256, 1, 1));
+            e.barrier();
+
+            // 4. Band-hoisted vec4 interleaved w13 rotate_out + SwiGLU + w2 rotate_in -> sorted s.gu.
+            e.setPipeline(b.swiglu_rot_sorted);
+            e.setBuffer(sums_buf.buffer, sums_buf.offset, 0);
+            e.setBuffer(w13.descriptors.buffer, w13.descriptors.offset, 1);
+            e.setBuffer(w2.descriptors.buffer, w2.descriptors.offset, 2);
+            e.setBuffer(s.exl3_meta, work_byte_offset, 3);
+            e.setBuffer(s.gu, 0, 4);
+            e.setValue(SwigluRotArgs{ .pairs = @intCast(pairs), .inter = st.intermediate, .gate_cap = 4.0, .up_cap = 25.0 }, 5);
+            e.dispatchIndirect(s.exl3_meta, swiglu_indirect_offset, mtl.Size.of(256, 1, 1));
+            e.barrier();
+
+            // 5. w2 sorted 64x128 BK=32 uint4-prefetched NAX matmul.
+            e.setPipeline(b.units_band);
+            e.setBuffer(s.gu, 0, 0);
+            e.setBuffer(proj.lut, 0, 1);
+            e.setBuffer(w2.descriptors.buffer, w2.descriptors.offset, 2);
+            e.setBuffer(s.exl3_meta, work_byte_offset, 3);
+            e.setBuffer(sums_buf.buffer, sums_buf.offset, 4);
+            e.setValue(exl3_proj.UnitsArgs{ .k = st.intermediate, .n = st.hidden, .cap = cap, .experts = @intCast(w2.count) }, 5);
+            e.dispatchIndirect(s.exl3_meta, w2_indirect_offset, mtl.Size.of(256, 1, 1));
+            e.barrier();
+
+            // 6. Zero-TG prefetched vec4 sorted combine -> s.mlp_out.
+            e.setPipeline(b.combine_sorted);
+            e.setBuffer(sums_buf.buffer, sums_buf.offset, 0);
+            e.setBuffer(w2.descriptors.buffer, w2.descriptors.offset, 1);
+            e.setBuffer(s.route_ids, 0, 2);
+            e.setBuffer(s.route_weights, 0, 3);
+            e.setBuffer(s.mlp_out, 0, 4);
+            e.setValue(CombineArgs{
+                .rows = @intCast(rows),
+                .topk = st.experts_per_token,
+                .hidden = st.hidden,
+                .experts = @intCast(w2.count),
+            }, 5);
+            e.setBuffer(s.exl3_members, inv_off, 6);
+            e.dispatchGroups(mtl.Size.of(st.hidden / 128, (rows + 3) / 4, 1), mtl.Size.of(128, 1, 1));
+            return;
+        }
+
+        const w13_tiles: u32 = @intCast((2 * st.intermediate + 31) / 32);
+        const w2_tiles: u32 = @intCast((st.hidden + 31) / 32);
 
         // 1. Group + compact active experts AND rotate-in w13 inputs concurrently.
         e.setPipeline(b.group_compact);
@@ -280,13 +405,10 @@ pub const Bundle = struct {
             .cap = cap,
             .w13_tiles = w13_tiles,
             .w2_tiles = w2_tiles,
-            .band_rows = if (prefill) 64 else if (rows > 8) 16 else 0,
+            .band_rows = if (rows > 8) 16 else 0,
         }, 4);
         e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
 
-        const rot_bytes = (pairs * st.hidden * 2 + 15) & ~@as(usize, 15);
-        const w13_x: exl3_proj.View = .{ .buffer = s.exl3_scratch, .offset = 0 };
-        const sums_buf: exl3_proj.View = .{ .buffer = s.exl3_scratch, .offset = rot_bytes };
         try exl3_proj.encodeRotateIndexed(proj, e, w13, .{ .buffer = s.mlp_normed, .offset = 0 }, .{ .buffer = s.route_ids, .offset = 0 }, w13_x, pairs, st.experts_per_token, st.hidden);
         e.barrier();
 
@@ -301,7 +423,7 @@ pub const Bundle = struct {
         e.setBuffer(s.exl3_meta, active_byte_offset, 5);
         e.setBuffer(sums_buf.buffer, sums_buf.offset, 6);
         e.setValue(exl3_proj.UnitsArgs{ .k = st.hidden, .n = 2 * st.intermediate, .cap = cap, .experts = @intCast(w13.count) }, 7);
-        e.dispatchIndirect(s.exl3_meta, w13_indirect_offset, mtl.Size.of(mm_threads, 1, 1));
+        e.dispatchIndirect(s.exl3_meta, w13_indirect_offset, mtl.Size.of(256, 1, 1));
         e.barrier();
 
         // 3. Fused w13 rotate_out + interleaved SwiGLU + w2 rotate_in -> s.gu (FP16 [pairs, 2304]).
@@ -325,7 +447,7 @@ pub const Bundle = struct {
         e.setBuffer(s.exl3_meta, active_byte_offset, 5);
         e.setBuffer(sums_buf.buffer, sums_buf.offset, 6);
         e.setValue(exl3_proj.UnitsArgs{ .k = st.intermediate, .n = st.hidden, .cap = cap, .experts = @intCast(w2.count) }, 7);
-        e.dispatchIndirect(s.exl3_meta, w2_indirect_offset, mtl.Size.of(mm_threads, 1, 1));
+        e.dispatchIndirect(s.exl3_meta, w2_indirect_offset, mtl.Size.of(256, 1, 1));
         e.barrier();
 
         // 5. Fused w2 rotate_out + top-8 weighted combine -> s.mlp_out (BF16 [rows, 4608]).
@@ -357,7 +479,7 @@ pub const Bundle = struct {
             .blocks_stride = st.block_slots * st.hidden,
             .partial_stride = st.hidden,
         }, 5);
-        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(192, 1, 1));
     }
 
     pub fn encodeDensePrefill(b: *const Bundle, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, rows: u32, n: u32, k: u32) void {
@@ -423,6 +545,15 @@ pub const Bundle = struct {
         }
         e.setValue(ConvFusedArgs{ .rows = rows, .channels = channels }, 5);
         e.dispatchGroups(mtl.Size.of((channels + 255) / 256, (rows + 15) / 16, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn encodeConvDynamicFused(b: *const Bundle, e: mtl.ComputeEncoder, old: Ref, fresh: Ref, input: Ref, static_w: Ref, projection: Ref, out: Ref, staged: Ref, rows: u32, channels: u32) void {
+        e.setPipeline(b.conv_dynamic_fused);
+        for ([_]Ref{ old, fresh, input, static_w, projection, out, staged }, 0..) |ref, i| {
+            e.setBuffer(ref.buf, ref.off, i);
+        }
+        e.setValue(ConvFusedArgs{ .rows = rows, .channels = channels }, 7);
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
     }
 
     pub fn encodeQ4Gemm(b: *const Bundle, e: mtl.ComputeEncoder, w: Ref, scales: Ref, biases: Ref, y: Ref, out: Ref, rows: u32, n: u32, k: u32) void {

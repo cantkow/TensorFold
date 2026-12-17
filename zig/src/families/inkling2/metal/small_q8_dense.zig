@@ -9,6 +9,7 @@ pub const Ref = struct { buf: mtl.Buffer, off: usize = 0 };
 const QuantArgs = extern struct { groups: u32 };
 const DenseArgs = extern struct { rows: u32, n: u32, k: u32, ldy: u32 };
 const Dense6Args = extern struct { rows: u32, k: u32, nq: u32, nk: u32, nv: u32, nr: u32, ns: u32, ng: u32 };
+const BfDyn3Args = extern struct { rows: u32, k: u32, n0: u32, n1: u32, n2: u32, pad: u32 = 0 };
 const DsparkLogitsQ8Args = extern struct { count: u32, phi_stride: u32, base_stride: u32, streams: u32 };
 
 pub const q6_rows: usize = st.query_width + st.kv_width + st.kv_width + st.rel_width + st.heads + st.query_width;
@@ -41,7 +42,9 @@ pub const Pack = struct {
     logits_r1: mtl.Pipeline,
     logits_r8: mtl.Pipeline,
     logits_r16: mtl.Pipeline,
-    prefill: mtl.Pipeline,
+    q8_deq_bf16: mtl.Pipeline,
+    bf16_dyn: mtl.Pipeline,
+    bf16_dyn3: mtl.Pipeline,
     dspark_logits_q8: mtl.Pipeline,
 
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, w: anytype, vocab: u32) !Pack {
@@ -60,7 +63,9 @@ pub const Pack = struct {
             "tf_ink2_small_q8_logits_1",
             "tf_ink2_small_q8_logits_8",
             "tf_ink2_small_q8_logits_16",
-            "tf_ink2_small_q8_prefill",
+            "tf_ink2_small_q8_deq_bf16",
+            "tf_ink2_small_bf16_dyn",
+            "tf_ink2_small_bf16_dyn3",
             "tf_ink2_small_dspark_logits_q8",
         };
         var p: [names.len]mtl.Pipeline = undefined;
@@ -129,14 +134,18 @@ pub const Pack = struct {
             .logits_r1 = p[7],
             .logits_r8 = p[8],
             .logits_r16 = p[9],
-            .prefill = p[10],
-            .dspark_logits_q8 = p[11],
+            .q8_deq_bf16 = p[10],
+            .bf16_dyn = p[11],
+            .bf16_dyn3 = p[12],
+            .dspark_logits_q8 = p[13],
         };
     }
 
     pub fn deinit(pk: *Pack) void {
         pk.dspark_logits_q8.deinit();
-        pk.prefill.deinit();
+        pk.bf16_dyn3.deinit();
+        pk.bf16_dyn.deinit();
+        pk.q8_deq_bf16.deinit();
         pk.logits_r16.deinit();
         pk.logits_r8.deinit();
         pk.logits_r1.deinit();
@@ -169,15 +178,35 @@ pub const Pack = struct {
         e.dispatchGroups(mtl.Size.of((groups + 7) / 8, 1, 1), mtl.Size.of(256, 1, 1));
     }
 
-    pub fn encodeDense6(pk: *const Pack, e: mtl.ComputeEncoder, li: usize, xq: Ref, xk: Ref, xv: Ref, yq: Ref, yk: Ref, yv: Ref, yr: Ref, ys: Ref, yg: Ref, rows: u32) void {
+    fn encodeDeq(pk: *const Pack, e: mtl.ComputeEncoder, w: Ref, s: Ref, dst: Ref, n: u32, k: u32) void {
+        e.setPipeline(pk.q8_deq_bf16);
+        for ([_]Ref{ w, s, dst }, 0..) |ref, i| e.setBuffer(ref.buf, ref.off, i);
+        e.setValue(DenseArgs{ .rows = 0, .n = n, .k = k, .ldy = n }, 3);
+        e.dispatchGroups(mtl.Size.of(((k / 64) + 63) / 64, n, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    fn encodeBfDyn3(pk: *const Pack, e: mtl.ComputeEncoder, x0: Ref, x1: Ref, x2: Ref, w: Ref, y0: Ref, y1: Ref, y2: Ref, rows: u32, k: u32, n0: u32, n1: u32, n2: u32) void {
+        e.setPipeline(pk.bf16_dyn3);
+        for ([_]Ref{ x0, x1, x2, w, y0, y1, y2 }, 0..) |ref, i| e.setBuffer(ref.buf, ref.off, i);
+        e.setValue(BfDyn3Args{ .rows = rows, .k = k, .n0 = n0, .n1 = n1, .n2 = n2 }, 7);
+        const tx: u32 = (n0 + 127) / 128 + (n1 + 127) / 128 + (n2 + 127) / 128;
+        e.dispatchGroups(mtl.Size.of(tx, (rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn encodeDense6(pk: *const Pack, e: mtl.ComputeEncoder, li: usize, xq: Ref, xk: Ref, xv: Ref, yq: Ref, yk: Ref, yv: Ref, yr: Ref, ys: Ref, yg: Ref, tmp: Ref, rows: u32) void {
         const l = &pk.layers[li];
-        if (rows >= 128) {
-            pk.encodePrefill(e, xq, .{ .buf = l.w, .off = 0 }, .{ .buf = l.s, .off = 0 }, yq, rows, st.query_width, st.hidden);
-            pk.encodePrefill(e, xk, .{ .buf = l.w, .off = st.query_width * st.hidden }, .{ .buf = l.s, .off = st.query_width * (st.hidden / 64) * 4 }, yk, rows, st.kv_width, st.hidden);
-            pk.encodePrefill(e, xv, .{ .buf = l.w, .off = (st.query_width + st.kv_width) * st.hidden }, .{ .buf = l.s, .off = (st.query_width + st.kv_width) * (st.hidden / 64) * 4 }, yv, rows, st.kv_width, st.hidden);
-            pk.encodePrefill(e, xq, .{ .buf = l.w, .off = (st.query_width + 2 * st.kv_width) * st.hidden }, .{ .buf = l.s, .off = (st.query_width + 2 * st.kv_width) * (st.hidden / 64) * 4 }, yr, rows, st.rel_width, st.hidden);
-            pk.encodePrefill(e, xq, .{ .buf = l.w, .off = (st.query_width + 2 * st.kv_width + st.rel_width) * st.hidden }, .{ .buf = l.s, .off = (st.query_width + 2 * st.kv_width + st.rel_width) * (st.hidden / 64) * 4 }, ys, rows, st.heads, st.hidden);
-            pk.encodePrefill(e, xq, .{ .buf = l.w, .off = (st.query_width + 2 * st.kv_width + st.rel_width + st.heads) * st.hidden }, .{ .buf = l.s, .off = (st.query_width + 2 * st.kv_width + st.rel_width + st.heads) * (st.hidden / 64) * 4 }, yg, rows, st.query_width, st.hidden);
+        const g1_rows: u32 = st.query_width + st.kv_width + st.kv_width;
+        const g2_rows: u32 = st.rel_width + st.heads + st.query_width;
+        if (rows >= 128 and tmp.buf.length() >= @as(usize, g1_rows) * st.hidden * 2) {
+            pk.encodeDeq(e, .{ .buf = l.w, .off = 0 }, .{ .buf = l.s, .off = 0 }, tmp, g1_rows, st.hidden);
+            e.barrier();
+            pk.encodeBfDyn3(e, xq, xk, xv, tmp, yq, yk, yv, rows, st.hidden, st.query_width, st.kv_width, st.kv_width);
+            e.barrier();
+            const w2_off = @as(usize, g1_rows) * st.hidden;
+            const s2_off = @as(usize, g1_rows) * (st.hidden / 64) * 4;
+            pk.encodeDeq(e, .{ .buf = l.w, .off = w2_off }, .{ .buf = l.s, .off = s2_off }, tmp, g2_rows, st.hidden);
+            e.barrier();
+            pk.encodeBfDyn3(e, xq, xq, xq, tmp, yr, ys, yg, rows, st.hidden, st.rel_width, st.heads, st.query_width);
             return;
         }
         const pipe = if (rows == 1) pk.dense6_r1 else if (rows <= 8) pk.dense6_r8 else pk.dense6_r16;
@@ -189,12 +218,17 @@ pub const Pack = struct {
         e.dispatchGroups(mtl.Size.of(tx, (rows + br - 1) / br, 1), mtl.Size.of(256, 1, 1));
     }
 
-    pub fn encodeWo(pk: *const Pack, e: mtl.ComputeEncoder, li: usize, x: Ref, y: Ref, rows: u32) void {
+    pub fn encodeWo(pk: *const Pack, e: mtl.ComputeEncoder, li: usize, x: Ref, y: Ref, tmp: Ref, rows: u32) void {
         const l = &pk.layers[li];
         const wref: Ref = .{ .buf = l.w, .off = wo_w_off };
         const sref: Ref = .{ .buf = l.s, .off = wo_s_off };
-        if (rows >= 128) {
-            pk.encodePrefill(e, x, wref, sref, y, rows, st.hidden, st.query_width);
+        if (rows >= 128 and tmp.buf.length() >= st.hidden * st.query_width * 2) {
+            pk.encodeDeq(e, wref, sref, tmp, st.hidden, st.query_width);
+            e.barrier();
+            e.setPipeline(pk.bf16_dyn);
+            for ([_]Ref{ x, tmp, y }, 0..) |ref, i| e.setBuffer(ref.buf, ref.off, i);
+            e.setValue(DenseArgs{ .rows = rows, .n = st.hidden, .k = st.query_width, .ldy = st.hidden }, 3);
+            e.dispatchGroups(mtl.Size.of((st.hidden + 127) / 128, (rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
             return;
         }
         const pipe = if (rows == 1) pk.dense_r1 else if (rows <= 8) pk.dense_r8 else pk.dense_r16;
@@ -212,13 +246,6 @@ pub const Pack = struct {
         for ([_]Ref{ h, .{ .buf = pk.unembed_w }, .{ .buf = pk.unembed_s }, out }, 0..) |ref, i| e.setBuffer(ref.buf, ref.off, i);
         e.setValue(DenseArgs{ .rows = rows, .n = vocab, .k = st.hidden, .ldy = vocab }, 4);
         e.dispatchGroups(mtl.Size.of((vocab + 31) / 32, (rows + br - 1) / br, 1), mtl.Size.of(256, 1, 1));
-    }
-
-    fn encodePrefill(pk: *const Pack, e: mtl.ComputeEncoder, x: Ref, w: Ref, s: Ref, y: Ref, rows: u32, n: u32, k: u32) void {
-        e.setPipeline(pk.prefill);
-        for ([_]Ref{ x, w, s, y }, 0..) |ref, i| e.setBuffer(ref.buf, ref.off, i);
-        e.setValue(DenseArgs{ .rows = rows, .n = n, .k = k, .ldy = n }, 4);
-        e.dispatchGroups(mtl.Size.of((n + 127) / 128, (rows + 63) / 64, 1), mtl.Size.of(256, 1, 1));
     }
 
     pub fn encodeDsparkLogitsQ8(pk: *const Pack, e: mtl.ComputeEncoder, base_values: Ref, phi_q8: Ref, phi_scales: Ref, beta: Ref, lambda: Ref, out: Ref, stats: Ref, count: u32, phi_stride: u32, base_stride: u32, streams: u32) void {
@@ -392,105 +419,71 @@ const q8_metal_source =
     \\SMALL_Q8_DENSE6(tf_ink2_small_q8_dense6_16, 16u, 4096)
     \\#undef SMALL_Q8_DENSE6
     \\
-    \\// 12KB TG-staged 64x128 Q8/64 -> BF16 NAX prefill GEMM (2x less DRAM on W, identical BF16 NAX inner loop).
-    \\[[kernel, max_total_threads_per_threadgroup(256)]] void tf_ink2_small_q8_prefill(
-    \\    const device bfloat* X [[buffer(0)]], const device char* W [[buffer(1)]],
-    \\    const device float* S [[buffer(2)]], device bfloat* Y [[buffer(3)]],
-    \\    constant Ink2Q8DenseArgs& a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-    \\    uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    \\    uint lane [[thread_index_in_simdgroup]]) {
-    \\  threadgroup bfloat sh_x[64][32];
-    \\  threadgroup bfloat sh_w[128][32];
-    \\  const uint sg_r = sg >> 2, sg_c = sg & 3u, gpr = a.k >> 6u;
-    \\  const uint r_tg = 64u * tg.y, c_tg = 128u * tg.x;
-    \\  const uint r_base = r_tg + 32u * sg_r, col0 = c_tg + 32u * sg_c;
-    \\  const bool sg_live = r_base < a.rows && col0 < a.n;
-    \\  const uint rows_rem = r_base < a.rows ? min(a.rows - r_base, 32u) : 0u;
-    \\  const uint n_rem = col0 < a.n ? min(a.n - col0, 32u) : 0u;
-    \\  const bool has1 = rows_rem > 16u, full_n = n_rem == 32u;
-    \\  const short2 home = tfp::frag_home(ushort(lane));
-    \\  const uint hx = uint(home.x), hy = uint(home.y);
+    \\// Coalesced uint4 Q8/64 -> BF16 SLC-resident dequant + native Metal 4 dynamic-K matmul2d(64, 128) prefill.
+    \\struct Ink2BfDyn3Args { uint rows, k, n0, n1, n2, pad; };
+    \\[[kernel, max_total_threads_per_threadgroup(256)]] void tf_ink2_small_q8_deq_bf16(
+    \\    const device char* W [[buffer(0)]], const device float* S [[buffer(1)]],
+    \\    device bfloat* Dst [[buffer(2)]], constant Ink2Q8DenseArgs& a [[buffer(3)]],
+    \\    uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    \\  const uint n = tg.y, g = tg.x * 64u + (t >> 2), gpr = a.k >> 6u;
+    \\  if (n >= a.n || g >= gpr) return;
+    \\  const uint hx0 = t & 3u, hc = hx0 << 2;
+    \\  const float sc = S[ulong(n) * gpr + g];
+    \\  const uint4 pk = *(const device uint4*)(W + ulong(n) * a.k + (g << 6u) + (hx0 << 4u));
+    \\  device bfloat* out = Dst + ulong(n) * a.k + (g << 6u) + hc;
+    \\  *(device bfloat4*)(out)       = bfloat4(float4(as_type<char4>(pk.x)) * sc);
+    \\  *(device bfloat4*)(out + 16u) = bfloat4(float4(as_type<char4>(pk.y)) * sc);
+    \\  *(device bfloat4*)(out + 32u) = bfloat4(float4(as_type<char4>(pk.z)) * sc);
+    \\  *(device bfloat4*)(out + 48u) = bfloat4(float4(as_type<char4>(pk.w)) * sc);
+    \\}
+    \\inline void ink2_small_bf16_dyn_core(
+    \\    const device bfloat* X, const device bfloat* W, device bfloat* Y,
+    \\    uint rows, uint n, uint k, uint ldy, uint tg_y, uint tile_x) {
+    \\  const uint m0 = 64u * tg_y, n0 = 128u * tile_x;
+    \\  if (m0 >= rows || n0 >= n) return;
     \\  using namespace mpp::tensor_ops;
-    \\  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false,
-    \\                                             matmul2d_descriptor::mode::multiply_accumulate);
-    \\  matmul2d<shape, execution_simdgroup> op;
-    \\  auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-    \\  auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-    \\  auto acc0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
-    \\                                                             metal::remove_addrspace_t<decltype(right)>, float>();
-    \\  auto acc1 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
-    \\                                                             metal::remove_addrspace_t<decltype(right)>, float>();
-    \\  TF_UNROLL for (short e = 0; e < 16; ++e) { acc0[e] = 0.0f; acc1[e] = 0.0f; }
-    \\  const uint xr0 = t >> 3, xc0 = (t & 7u) << 2;
-    \\  const uint xb = 32u * sg_r, wb = 32u * sg_c;
-    \\  for (uint k_base = 0u; k_base < a.k; k_base += 32u) {
-    \\    const uint g = k_base >> 6u;
-    \\    const uint w_sub = ((k_base & 32u) + xc0) >> 4u, w_hx = (xc0 & 15u) >> 2u;
-    \\    const uint w_po = (g << 6u) + (w_hx << 4u) + (w_sub << 2u);
-    \\    TF_UNROLL for (uint u = 0u; u < 2u; ++u) {
-    \\      const uint rl = xr0 + 32u * u, gr = r_tg + rl;
-    \\      *(threadgroup bfloat4*)(&sh_x[rl][xc0]) = (gr < a.rows) ? *(const device bfloat4*)(X + ulong(gr) * a.k + k_base + xc0) : bfloat4(bfloat(0.0f));
-    \\    }
-    \\    TF_UNROLL for (uint u = 0u; u < 4u; ++u) {
-    \\      const uint nl = xr0 + 32u * u, gn = c_tg + nl;
-    \\      if (gn < a.n) {
-    \\        const float sc = S[ulong(gn) * gpr + g];
-    \\        *(threadgroup bfloat4*)(&sh_w[nl][xc0]) = bfloat4(float4(*(const device char4*)(W + ulong(gn) * a.k + w_po)) * sc);
-    \\      } else {
-    \\        *(threadgroup bfloat4*)(&sh_w[nl][xc0]) = bfloat4(bfloat(0.0f));
-    \\      }
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if (sg_live) {
-    \\      TF_UNROLL for (uint kk = 0u; kk < 32u; kk += 16u) {
-    \\        const bfloat4 v0 = *(threadgroup const bfloat4*)(&sh_w[wb + hy][kk + hx]);
-    \\        const bfloat4 v1 = *(threadgroup const bfloat4*)(&sh_w[wb + 8u + hy][kk + hx]);
-    \\        const bfloat4 v2 = *(threadgroup const bfloat4*)(&sh_w[wb + 16u + hy][kk + hx]);
-    \\        const bfloat4 v3 = *(threadgroup const bfloat4*)(&sh_w[wb + 24u + hy][kk + hx]);
-    \\        right[0] = v0[0]; right[1] = v0[1]; right[2] = v0[2]; right[3] = v0[3];
-    \\        right[4] = v1[0]; right[5] = v1[1]; right[6] = v1[2]; right[7] = v1[3];
-    \\        right[8] = v2[0]; right[9] = v2[1]; right[10] = v2[2]; right[11] = v2[3];
-    \\        right[12] = v3[0]; right[13] = v3[1]; right[14] = v3[2]; right[15] = v3[3];
-    \\        const bfloat4 x0 = *(threadgroup const bfloat4*)(&sh_x[xb + hy][kk + hx]);
-    \\        const bfloat4 x1 = *(threadgroup const bfloat4*)(&sh_x[xb + 8u + hy][kk + hx]);
-    \\        left[0] = x0[0]; left[1] = x0[1]; left[2] = x0[2]; left[3] = x0[3];
-    \\        left[4] = x1[0]; left[5] = x1[1]; left[6] = x1[2]; left[7] = x1[3];
-    \\        op.run(left, right, acc0);
-    \\        if (has1) {
-    \\          const bfloat4 x2 = *(threadgroup const bfloat4*)(&sh_x[xb + 16u + hy][kk + hx]);
-    \\          const bfloat4 x3 = *(threadgroup const bfloat4*)(&sh_x[xb + 24u + hy][kk + hx]);
-    \\          left[0] = x2[0]; left[1] = x2[1]; left[2] = x2[2]; left[3] = x2[3];
-    \\          left[4] = x3[0]; left[5] = x3[1]; left[6] = x3[2]; left[7] = x3[3];
-    \\          op.run(left, right, acc1);
-    \\        }
-    \\      }
-    \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(
+    \\      const_cast<device bfloat*>(X), dextents<int32_t, 2>(int(k), int(rows)));
+    \\  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(
+    \\      const_cast<device bfloat*>(W), dextents<int32_t, 2>(int(k), int(n)));
+    \\  constexpr auto desc = matmul2d_descriptor(
+    \\      64, 128, dynamic_length_v<int>, false, true, true, matmul2d_descriptor::mode::multiply);
+    \\  matmul2d<desc, execution_simdgroups<4>> op;
+    \\  auto sA = tA.slice(0, int(m0));
+    \\  auto sB = tB.slice(0, int(n0));
+    \\  auto acc = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    \\  op.run(sA, sB, acc);
+    \\  if (m0 + 64u <= rows && n0 + 128u <= n) {
+    \\    auto out_bf = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), bfloat>();
+    \\    TF_UNROLL for (ushort e = 0; e < acc.get_capacity(); ++e) out_bf[e] = bfloat(acc[e]);
+    \\    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tC(
+    \\        Y + ulong(m0) * ldy + n0, dextents<int32_t, 2>(int(ldy), 64));
+    \\    out_bf.store(tC.slice<128, 64>(0, 0));
+    \\    return;
     \\  }
-    \\  if (!sg_live) return;
-    \\  device bfloat* Yr = Y + ulong(r_base) * a.ldy + col0;
-    \\#define SMALL_Q8P_ROW(LIVE, RR, A0, A1, A2, A3, B0, B1, B2, B3) \
-    \\  if (LIVE) { \
-    \\    device bfloat* dst = Yr + ulong(RR) * a.ldy; \
-    \\    if (full_n) { \
-    \\      *(device bfloat4*)(dst + hx) = bfloat4(bfloat(A0), bfloat(A1), bfloat(A2), bfloat(A3)); \
-    \\      *(device bfloat4*)(dst + 16u + hx) = bfloat4(bfloat(B0), bfloat(B1), bfloat(B2), bfloat(B3)); \
-    \\    } else { \
-    \\      const float lo4[4] = {A0, A1, A2, A3}; \
-    \\      const float hi4[4] = {B0, B1, B2, B3}; \
-    \\      TF_UNROLL for (uint e = 0u; e < 4u; ++e) { \
-    \\        if (hx + e < n_rem) dst[hx + e] = bfloat(lo4[e]); \
-    \\        if (16u + hx + e < n_rem) dst[16u + hx + e] = bfloat(hi4[e]); \
-    \\      } \
-    \\    } \
+    \\  for (ushort e = 0; e < acc.get_capacity(); ++e) {
+    \\    if (acc.is_valid_element(e)) {
+    \\      const auto idx = acc.get_multidimensional_index(e);
+    \\      const uint r = m0 + uint(idx[1]), c = n0 + uint(idx[0]);
+    \\      if (r < rows && c < n) Y[ulong(r) * ldy + c] = bfloat(acc[e]);
+    \\    }
     \\  }
-    \\  SMALL_Q8P_ROW(hy < rows_rem, hy, acc0[0], acc0[1], acc0[2], acc0[3], acc0[8], acc0[9], acc0[10], acc0[11]);
-    \\  SMALL_Q8P_ROW(hy + 8u < rows_rem, hy + 8u, acc0[4], acc0[5], acc0[6], acc0[7], acc0[12], acc0[13], acc0[14], acc0[15]);
-    \\  if (has1) {
-    \\    SMALL_Q8P_ROW(hy + 16u < rows_rem, hy + 16u, acc1[0], acc1[1], acc1[2], acc1[3], acc1[8], acc1[9], acc1[10], acc1[11]);
-    \\    SMALL_Q8P_ROW(hy + 24u < rows_rem, hy + 24u, acc1[4], acc1[5], acc1[6], acc1[7], acc1[12], acc1[13], acc1[14], acc1[15]);
-    \\  }
-    \\#undef SMALL_Q8P_ROW
+    \\}
+    \\[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ink2_small_bf16_dyn(
+    \\    const device bfloat* X [[buffer(0)]], const device bfloat* W [[buffer(1)]],
+    \\    device bfloat* Y [[buffer(2)]], constant Ink2Q8DenseArgs& a [[buffer(3)]],
+    \\    uint2 tg [[threadgroup_position_in_grid]]) {
+    \\  ink2_small_bf16_dyn_core(X, W, Y, a.rows, a.n, a.k, a.ldy, tg.y, tg.x);
+    \\}
+    \\[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ink2_small_bf16_dyn3(
+    \\    const device bfloat* x0 [[buffer(0)]], const device bfloat* x1 [[buffer(1)]], const device bfloat* x2 [[buffer(2)]],
+    \\    const device bfloat* W [[buffer(3)]], device bfloat* y0 [[buffer(4)]], device bfloat* y1 [[buffer(5)]],
+    \\    device bfloat* y2 [[buffer(6)]], constant Ink2BfDyn3Args& a [[buffer(7)]],
+    \\    uint2 tg [[threadgroup_position_in_grid]]) {
+    \\  const uint t0 = (a.n0 + 127u) / 128u, t1 = t0 + (a.n1 + 127u) / 128u;
+    \\  if (tg.x < t0) ink2_small_bf16_dyn_core(x0, W, y0, a.rows, a.n0, a.k, a.n0, tg.y, tg.x);
+    \\  else if (tg.x < t1) ink2_small_bf16_dyn_core(x1, W + ulong(a.n0) * a.k, y1, a.rows, a.n1, a.k, a.n1, tg.y, tg.x - t0);
+    \\  else ink2_small_bf16_dyn_core(x2, W + ulong(a.n0 + a.n1) * a.k, y2, a.rows, a.n2, a.k, a.n2, tg.y, tg.x - t1);
     \\}
     \\
     \\// Coalesced 8-lane/vocab transposed Q8/64-phi Small DSpark mode-0 logits (256 threads = 32x8 lanes, 0 stride, 256 vocab/TG).
