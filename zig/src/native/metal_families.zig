@@ -64,6 +64,8 @@ const spark_formats: []const []const u8 = &.{
 pub const entries = [_]Entry{
     .{ .model_type = "kimi_k3", .formats = &.{"mxfp4"} },
     .{ .model_type = "kimi_k31", .formats = &.{"mxfp4"} },
+    .{ .model_type = "bailing_hybrid", .formats = &.{ "bf16", "fp8-block128", "exl3" }, .drafter = true, .vision = true },
+    .{ .model_type = "bailing_moe_v3_vl", .formats = &.{ "bf16", "fp8-block128", "exl3" }, .drafter = true, .vision = true },
     .{ .model_type = "qwen4", .formats = @import("qwen4").family.native_host.formats, .vision = true },
     .{ .model_type = "qwen4_text", .formats = @import("qwen4").family.native_host.formats, .vision = true },
     .{ .model_type = "qwen4_moe", .formats = @import("qwen4").family.native_host.formats, .vision = true },

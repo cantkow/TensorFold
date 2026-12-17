@@ -161,6 +161,20 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const kimi_bytes = embedded(b, if (shaders) kimi_lib else no_shaders, "kimi.metallib");
     engines.addImport("kimi_k3", kimi);
     engines.addImport("kimi_metallib", kimi_bytes);
+    const ling = lingModule(b, target, optimize, metal, mods.engine, mods.lanes);
+    engines.addImport("ling", ling);
+    {
+        const eval_mod = b.createModule(.{
+            .root_source_file = b.path("zig/tests/ling/eval.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "ling", .module = ling } },
+        });
+        const eval_exe = b.addExecutable(.{ .name = "tf-ling-eval", .root_module = eval_mod });
+        b.installArtifact(eval_exe);
+        b.step("tf-ling-eval", "Ling-3.1/3.2 Metal evaluator (logits + greedy decode)").dependOn(&b.addInstallArtifact(eval_exe, .{}).step);
+    }
     const kimi_programs = [_]struct { name: []const u8, path: []const u8, about: []const u8 }{
         .{ .name = "tf-k3-check", .path = "zig/tests/kimi_k3/check.zig", .about = "Kimi K3 kernels and layers on synthetic weights at real shapes" },
         .{ .name = "tf-k3-serve-check", .path = "zig/tests/kimi_k3/serve.zig", .about = "Kimi native lane adapter on a cut-down synthetic Metal graph" },
@@ -554,7 +568,9 @@ pub fn distMetalServer(b: *std.Build, target: std.Build.ResolvedTarget, draft_id
     @import("speech_metal.zig").add(b, target, .fast, m.metal, engines, m.lanes, mlxMetalStd(b), true, no_shaders, null, null);
     engines.addImport("kimi_k3", kimiModule(b, target, .fast, m.metal, m.engine, m.lanes));
     engines.addImport("kimi_metallib", embedded(b, kimiMetallib(b, &flags), "kimi.metallib"));
+    engines.addImport("ling", lingModule(b, target, .fast, m.metal, m.engine, m.lanes));
     return metal_server.nativeServer(b, target, .fast, m.metal, m.engine, m.living, api, engines, build_options, null, null);
 }
 
 pub const kimiModule = @import("metal_kimi.zig").module;
+pub const lingModule = @import("metal_ling.zig").module;
