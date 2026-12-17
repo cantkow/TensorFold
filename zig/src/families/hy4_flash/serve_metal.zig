@@ -8,6 +8,7 @@ const index = @import("metal_index.zig");
 const engram = @import("engram.zig");
 pub const snapshot = @import("serve_snapshot.zig");
 pub const snapshot_layout = @import("serve_snapshot_layout.zig");
+pub const vision = @import("metal_vision.zig");
 const be = lanes.backend;
 
 pub const key_width = 576; // BF16 words in a latent KV slot: 512 latent + 64 rope
@@ -18,11 +19,17 @@ pub const draft_stride: u32 = 2560; // a draft row's keys at most: a recalled li
 
 pub const Options = struct {
     capacity: u32, // slots a stream's caches hold (a multiple of 512)
+    vision: ?vision.Limits = null,
 };
 
 pub const ReleaseHook = struct {
     ctx: *anyopaque,
     kept: *const fn (ctx: *anyopaque, s: *lanes.Stream, stands: u32) void,
+};
+
+pub const TailGroup = struct {
+    slot: u32,
+    pos: [3]i32,
 };
 
 /// One stream's caches.
@@ -37,8 +44,19 @@ pub const Cache = struct {
     logits: []u16, // the last pass's last row
     anchor: u32 = 0, // the row of the last pass whose final hidden the drafter reads (with no kept rows given)
     selected: bool = false, // the last pass's sparse layers attended recalled lists
+    mrope_delta: i32 = 0, // 3D M-RoPE position offset applied after multimodal prompt prefill
+    media: ?vision.SeqMedia = null, // live during multimodal prompt prefill only
+    tail_group: ?TailGroup = null, // exact 3D position for the partial 4-token group straddling prompt end
+    kept_images: [vision.max_images]vision.KeptImage = undefined,
+    kept_image_count: u8 = 0,
+
+    pub fn clearMedia(self: *Cache) void {
+        if (self.media) |*sm| sm.deinit();
+        self.media = null;
+    }
 
     pub fn deinit(self: *Cache, gpa: std.mem.Allocator) void {
+        self.clearMedia();
         for (self.kv) |b| b.deinit();
         for (self.token_keys) |b| if (b) |x| x.deinit();
         for (self.group_keys) |b| if (b) |x| x.deinit();
@@ -56,6 +74,7 @@ pub const Metal = struct {
     queue: mtl.Queue,
     model: target.Model,
     draft: dfly.Draft,
+    vision: ?*vision.Vision = null,
     frame: target.Frame,
     dframe: dfly.Frame,
     capacity: u32,
@@ -112,8 +131,14 @@ pub const Metal = struct {
         out.releasing = null;
         out.draft_ms = 0;
         out.follow = null;
+        out.vision = null;
         out.model = try target.Model.open(gpa, io, device, dir);
         errdefer out.model.deinit();
+        if (options.vision) |vlim| {
+            const xk = if (out.model.common.exl3) |*e| e else null;
+            out.vision = try vision.Vision.open(gpa, io, device, queue, dir, vlim, xk);
+        }
+        errdefer if (out.vision) |v| v.deinit();
         const t = out.model.host.config.value.text_config;
         out.vocab = t.vocab_size;
         out.pad = t.engram_pad_id;
@@ -218,6 +243,7 @@ pub const Metal = struct {
         self.gpa.free(self.sliding);
         self.dframe.deinit();
         self.frame.deinit();
+        if (self.vision) |v| v.deinit();
         self.draft.deinit();
         self.model.deinit();
         self.queue.deinit();
@@ -314,16 +340,40 @@ pub const Metal = struct {
             for (1..engram.order) |lag| {
                 windows[r][lag] = if (lag <= r) tokens[r - lag] else if (lag <= pos) c.hist.items[pos - lag] else self.pad;
             }
+            if (self.vision) |v| {
+                if (tk == v.c.image_token or tk == v.c.video_token) media[r] = 1;
+            }
         }
         try self.frame.stage(&self.model, tokens, windows[0..n], media[0..n]);
     }
 
     /// Positions, write slots and the key lists and ranges of `n` rows at start.., and the indexer's rows.
-    fn layout(self: *Metal, start: u32, n: u32) !void {
+    fn layout(self: *Metal, c: *const Cache, start: u32, n: u32) !void {
         const pos3 = self.positions.slice(i32, prompt_rows * 3);
         const wr = self.writes.slice(i32, prompt_rows);
         const last_end = start + n;
         try self.frame.index.stage(start, n);
+        const use_mrope = c.media != null or c.mrope_delta != 0 or c.tail_group != null;
+        if (use_mrope) {
+            const range = self.frame.index.groupRange();
+            const gpos = self.frame.index.group_positions.slice(i32, range[1] * 3);
+            for (0..range[1]) |g| {
+                const gs: u32 = (range[0] + @as(u32, @intCast(g))) * 4;
+                if (c.media) |*sm| {
+                    if (gs < sm.prompt_len) {
+                        gpos[g * 3 ..][0..3].* = sm.posAt(gs);
+                        continue;
+                    }
+                }
+                if (c.tail_group) |tg| {
+                    if (gs == tg.slot) {
+                        gpos[g * 3 ..][0..3].* = tg.pos;
+                        continue;
+                    }
+                }
+                gpos[g * 3 ..][0..3].* = @splat(@as(i32, @intCast(gs)) + c.mrope_delta);
+            }
+        }
         const lists = self.frame.index.selects();
         const sparse_stride: u32 = if (lists) index.keys_a_row else ((last_end + window - 1) / window) * window;
         const fill_lists = self.model.common.projections.nax == null;
@@ -336,7 +386,19 @@ pub const Metal = struct {
         for (0..n) |r| {
             const pos = start + @as(u32, @intCast(r));
             const end = pos + 1;
-            pos3[r * 3 ..][0..3].* = @splat(@intCast(pos));
+            if (use_mrope) {
+                if (c.media) |*sm| {
+                    if (pos < sm.prompt_len) {
+                        pos3[r * 3 ..][0..3].* = sm.posAt(pos);
+                    } else {
+                        pos3[r * 3 ..][0..3].* = @splat(@as(i32, @intCast(pos)) + sm.delta);
+                    }
+                } else {
+                    pos3[r * 3 ..][0..3].* = @splat(@as(i32, @intCast(pos)) + c.mrope_delta);
+                }
+            } else {
+                pos3[r * 3 ..][0..3].* = @splat(@intCast(pos));
+            }
             wr[r] = @intCast(pos);
             const count = @min(end, window);
             if (fill_lists) {
@@ -364,9 +426,24 @@ pub const Metal = struct {
         if (start + n > self.capacity) return error.Hy4ContextFull;
         self.bind(c);
         try self.stage(c, start, tokens);
-        try self.layout(start, n);
+        try self.layout(c, start, n);
         self.frame.last_logits = !all and n > 1;
         defer self.frame.last_logits = false;
+        self.frame.splice = null;
+        if (self.vision) |v| {
+            if (c.media) |*sm| {
+                if (sm.chunkHasImage(start, n)) {
+                    self.frame.splice = .{
+                        .kernels = &v.tower.k,
+                        .features = sm.features,
+                        .src_idx = sm.src_idx,
+                        .first = start,
+                        .hidden = @intCast(v.c.out_hidden),
+                    };
+                }
+            }
+        }
+        defer self.frame.splice = null;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = self.queue.commandBuffer();
@@ -592,6 +669,7 @@ pub const Metal = struct {
                 k.deinit(self.gpa);
                 self.gpa.destroy(k);
             }
+            cache.clearMedia();
             cache.nheld = 0;
             self.kept = cache;
         }

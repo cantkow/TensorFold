@@ -21,15 +21,24 @@ const Host = struct {
     core: lanes.Engine,
     host: api.LaneHost,
     cache: ?pc.Store = null, // exact prompt/conversation states, with their optional native disk tier
+    markers: [3]u32 = @splat(0),
+
+    fn prepareImage(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+        const v: *const hy4.vision.Vision = @ptrCast(@alignCast(ctx));
+        const p = try v.prepare(a, bytes, max_tokens);
+        return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+    }
 
     fn keepReply(ctx: *anyopaque, s: *lanes.Stream, stands: u32) void {
         const h: *Host = @ptrCast(@alignCast(ctx));
         const store = if (h.cache) |*c| c else return;
+        if (s.images.len > 0) return;
         const prompt: u32 = @intCast(s.prompt_len);
         const tokens = s.context.items;
         if (stands < prompt or tokens.len <= prompt or stands + 1 < tokens.len or stands > tokens.len) return;
         if (s.cache_len != stands) return;
         const cache = h.metal.cacheOf(s) catch return;
+        if (cache.mrope_delta != 0) return;
         if (cache.len != stands or cache.hist.items.len != stands or !std.mem.eql(u32, cache.hist.items, tokens[0..stands])) return;
         api.cache_modes.validate(s.decode_spans) catch return;
         const spans = api.cache_modes.reply(h.gpa, s.decode_spans, prompt, stands) catch |err| {
@@ -71,10 +80,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
         problem.* = "--loops: Hy4-flash has no recurrent loop; serve without --loops";
         return null;
     }
-    if (o.vision != null) {
-        problem.* = "--vision: the native Hy4-flash engine reads text only; serve without --vision";
-        return null;
-    }
+    const vis_limits: ?hy4.vision.Limits = if (o.vision) |v| .{ .image_tokens = v.image_tokens, .max_images = v.max_images } else null;
     if (@import("metal_spill.zig").refusal(o)) |why| {
         problem.* = why;
         return null;
@@ -97,8 +103,17 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     const capacity: u32 = @intCast(((@as(u64, @intCast(asked)) + hy4.max_window + 511) / 512) * 512);
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
-    const metal = hy4.Metal.init(gpa, io, o.dir, .{ .capacity = capacity }) catch |err| {
-        problem.* = try std.fmt.allocPrint(a, "the native Hy4-flash engine cannot load this checkpoint ({s})", .{@errorName(err)});
+    const metal = hy4.Metal.init(gpa, io, o.dir, .{ .capacity = capacity, .vision = vis_limits }) catch |err| {
+        problem.* = switch (err) {
+            error.NoHy4Vision => "--vision: this Hy4-flash checkpoint has no SigLIP2 vision tower",
+            error.UnsupportedHy4Vision => "--vision: unsupported Hy4-flash vision_config geometry or options",
+            error.BadVisionConfig => "--vision: invalid Hy4-flash vision_config or processor_config.json",
+            error.BadImageLimits => "--vision: image_tokens must be >= 2 and max_images in 1..64",
+            error.Hy4VisionRope2dPercent => "--vision: Hy4-flash vision_config requires rope_2d_percent == 1.0",
+            error.Hy4VisionRope2dTheta => "--vision: Hy4-flash vision_config requires rope_2d_theta == 10000.0",
+            error.Hy4VisionFullAttention => "--vision: Hy4-flash vision_config requires vision_full_attention == false",
+            else => try std.fmt.allocPrint(a, "the native Hy4-flash engine cannot load this checkpoint ({s})", .{@errorName(err)}),
+        };
         return null;
     };
     errdefer metal.deinit();
@@ -115,6 +130,20 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
     h.core = lanes.Engine.init(gpa, &h.config, metal.backend(), h.clock.clock());
     errdefer h.core.deinit();
     h.host = api.LaneHost.init(gpa, io, &h.core, .{ .lanes = 1, .context_window = @intCast(asked), .prefill_step = hy4.prompt_rows, .decode_share = o.decode_share, .structures = true, .logprobs = true });
+    if (metal.vision) |vis| {
+        h.markers = vis.mark_ids;
+        h.host.info_.vision = .{
+            .ctx = vis,
+            .prepare = Host.prepareImage,
+            .image_token = vis.marks.image,
+            .markers = &h.markers,
+            .wrap = null,
+            .image_tokens = vis.limits.image_tokens,
+            .max_images = vis.limits.max_images,
+            .image_share = o.vision.?.image_share,
+            .explain = hy4.vision.Vision.explain,
+        };
+    }
     var why: []const u8 = "";
     const plan = cache_fit.budgetBeside(o.prompt_cache_gib, o.prompt_cache_over_cap, metal.device.maxWorkingSet() -| metal.device.allocated() -| cache_fit.MARGIN, 0, a, &why, "") catch |err| {
         if (err == error.CacheOverCap) problem.* = why;
@@ -173,6 +202,7 @@ const LifecycleFixture = if (@hasDecl(mtl, "Record")) struct {
         self.metal.release_hook = null;
         self.metal.releasing = null;
         self.metal.follow = null;
+        self.metal.vision = null;
         self.cache = try self.metal.newCache();
     }
 

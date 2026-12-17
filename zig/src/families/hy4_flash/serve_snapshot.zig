@@ -63,12 +63,16 @@ fn metadata(self: *serve.Metal, c: *const serve.Cache, st: *State) !format.Layou
 
 /// Reset all live cache host fields so a fresh pass from row 0 starts cleanly (pass overwrites slots 0..n-1).
 pub fn resetCache(c: *serve.Cache) void {
+    c.clearMedia();
     c.len = 0;
     c.hist.items.len = 0;
     c.anchor = 0;
     c.selected = false;
     c.nheld = 0;
     c.held = @splat(0);
+    c.mrope_delta = 0;
+    c.tail_group = null;
+    c.kept_image_count = 0;
     @memset(c.logits, 0);
 }
 
@@ -193,6 +197,8 @@ pub fn prepareCache(self: *serve.Metal, s: *lanes.Stream, c: *serve.Cache, ids: 
         var failed: ?anyerror = null;
         if (st.at >= ids.len) {
             failed = error.SnapshotOutOfStep; // a restored pass runs at least one row, rebuilding DFly2's scratch exactly
+        } else if (s.images.len > 0 and st.at > s.images[0].at) {
+            failed = error.KeptWordsDiffer; // snapshots hold pure text prefixes only
         } else {
             restoreChecked(self, c, st, ids[0..st.at]) catch |err| {
                 failed = err;
@@ -212,9 +218,41 @@ pub fn prepareCache(self: *serve.Metal, s: *lanes.Stream, c: *serve.Cache, ids: 
     var same: usize = 0;
     const most = @min(c.hist.items.len, ids.len - 1);
     while (same < most and c.hist.items[same] == ids[same]) same += 1;
+    // Never reuse across a mismatched, new, removed, or split image span.
+    const old_imgs = c.kept_images[0..c.kept_image_count];
+    for (old_imgs) |oi| {
+        if (oi.at >= same) continue;
+        var matched = false;
+        for (s.images) |ni| if (oi.matches(ni) and @as(usize, oi.at) + oi.tokens <= same) {
+            matched = true;
+            break;
+        };
+        if (!matched) same = oi.at;
+    }
+    for (s.images) |ni| {
+        if (ni.at >= same) continue;
+        var matched = false;
+        for (old_imgs) |oi| if (oi.matches(ni) and @as(usize, ni.at) + ni.tokens <= same) {
+            matched = true;
+            break;
+        };
+        if (!matched) same = ni.at;
+    }
     if (same < 64) same = 0;
     c.len = @intCast(same);
     c.hist.items.len = same;
+    var kept_n: u8 = 0;
+    for (old_imgs) |oi| {
+        if (@as(usize, oi.at) + oi.tokens <= same) {
+            c.kept_images[kept_n] = oi;
+            kept_n += 1;
+        }
+    }
+    c.kept_image_count = kept_n;
+    if (kept_n == 0) {
+        c.mrope_delta = 0;
+        c.tail_group = null;
+    }
     return @intCast(same);
 }
 
@@ -233,8 +271,34 @@ pub fn prefill(self: *serve.Metal, s: *lanes.Stream) !void {
         self.gpa.destroy(c);
     }
     const reused = prepareCache(self, s, c, ids);
+    c.clearMedia();
+    if (s.images.len > 0) {
+        const vis = self.vision orelse return error.NoHy4Vision;
+        const xk = if (self.model.common.exl3) |*e| e else null;
+        const sm = try serve.vision.preparePrompt(self.gpa, self.device, vis, xk, ids, s.images, reused);
+        c.media = sm;
+        for (s.images, 0..) |im, i| {
+            c.kept_images[i] = .{ .at = im.at, .tokens = im.tokens, .gh = im.gh, .gw = im.gw, .hash = im.hash };
+        }
+        c.kept_image_count = @intCast(s.images.len);
+        if (ids.len % 4 != 0) {
+            const slot: u32 = @intCast((ids.len / 4) * 4);
+            c.tail_group = .{ .slot = slot, .pos = sm.posAt(slot) };
+        } else {
+            c.tail_group = null;
+        }
+    } else if (self.vision) |vis| {
+        for (ids) |tok| {
+            if (tok == vis.c.video_token) return error.Hy4VideoUnsupported;
+            if (tok == vis.c.image_token) return error.BadImagePlaceholders;
+        }
+        c.mrope_delta = 0;
+        c.tail_group = null;
+        c.kept_image_count = 0;
+    }
     try self.caches.put(self.gpa, s, c);
     errdefer _ = self.caches.remove(s);
+    errdefer c.clearMedia();
     s.cached = reused;
     var at: usize = reused;
     while (at < ids.len) {
@@ -250,7 +314,13 @@ pub fn prefill(self: *serve.Metal, s: *lanes.Stream) !void {
         lanes.prefill_widths.completed(self.gpa, s, end - at);
         at = end;
         s.fill_at.store(@intCast(at), .monotonic);
-        if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(at)) != null) if (s.reuse.hook) |hook| hook.at(hook.ptr, s, @intCast(at));
+        const allow_snap = s.images.len == 0 or at <= s.images[0].at;
+        if (allow_snap and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(at)) != null) if (s.reuse.hook) |hook| hook.at(hook.ptr, s, @intCast(at));
+    }
+    if (c.media) |*sm| {
+        const delta = sm.delta;
+        c.clearMedia();
+        c.mrope_delta = delta;
     }
 }
 

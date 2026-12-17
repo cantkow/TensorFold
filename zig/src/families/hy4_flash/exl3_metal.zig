@@ -615,6 +615,15 @@ pub const Kernels = struct {
 
     /// Direct Metal 4 BF16 GEMM (matmul2d 64x128) for unquantized BF16 projections (Engram, indexer).
     pub fn encodeBfGemmNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: mtl.Buffer, y: Ref, rows: u32, n: u32, k: u32) bool {
+        return self.encodeBfGemmModeNoBarrier(e, x, w, y, rows, n, k, false);
+    }
+
+    /// Direct Metal 4 BF16 x BF16^T -> FP32 GEMM (matmul2d 64x128) for ViT projections.
+    pub fn encodeBfGemmF32NoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: mtl.Buffer, y: Ref, rows: u32, n: u32, k: u32) bool {
+        return self.encodeBfGemmModeNoBarrier(e, x, w, y, rows, n, k, true);
+    }
+
+    fn encodeBfGemmModeNoBarrier(self: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: mtl.Buffer, y: Ref, rows: u32, n: u32, k: u32, output_f32: bool) bool {
         const np = if (self.nax) |*p| p else return false;
         if (n % 128 != 0 or k % 128 != 0) return false;
         const args: x3_nax.BfGemmArgs = .{
@@ -624,7 +633,7 @@ pub const Kernels = struct {
             .x_stride = k,
             .y_stride = n,
             .has_bias = 0,
-            .output_f32 = 0,
+            .output_f32 = @intFromBool(output_f32),
         };
         e.setPipeline(np.bf_gemm);
         e.setBuffer(x.buffer, x.offset, 0);
@@ -633,6 +642,50 @@ pub const Kernels = struct {
         e.setBuffer(y.buffer, y.offset, 3);
         e.setValue(args, 4);
         e.dispatchGroups(mtl.Size.of(n / 128, (rows + 63) / 64, 1), mtl.Size.of(128, 1, 1));
+        return true;
+    }
+
+    /// Dequantize a single 128-aligned EXL3 linear projection into row-major [n_stored, k] BF16 on GPU when NAX supports its codebook/bitwidth.
+    pub fn tryDequantizeBf16(self: *const Kernels, device: mtl.Device, queue: mtl.Queue, p: exl3_weights.Projection, dst: mtl.Buffer, dst_offset: usize) !bool {
+        const np = if (self.nax) |*x| x else return false;
+        const k = p.geometry.k();
+        const n = p.geometry.n();
+        if (k % 128 != 0 or n % 128 != 0) return false;
+        const kind = x3_nax.FastKind.from(p.codebook, @intCast(p.geometry.k2())) orelse return false;
+        const opts = mtl.ResourceOptions.shared;
+        const trellis = try device.buffer(p.parts.trellis.bytes.len, opts);
+        defer trellis.deinit();
+        @memcpy(trellis.contents()[0..p.parts.trellis.bytes.len], p.parts.trellis.bytes);
+        const suh = try device.buffer(p.parts.suh.bytes.len, opts);
+        defer suh.deinit();
+        @memcpy(suh.contents()[0..p.parts.suh.bytes.len], p.parts.suh.bytes);
+        const svh = try device.buffer(p.parts.svh.bytes.len, opts);
+        defer svh.deinit();
+        @memcpy(svh.contents()[0..p.parts.svh.bytes.len], p.parts.svh.bytes);
+        const m: x3.Matrix = .{
+            .trellis = .{ .buffer = trellis },
+            .suh = .{ .buffer = suh },
+            .svh = .{ .buffer = svh },
+            .k = k,
+            .n = n,
+            .width = .{ .halves = @intCast(p.geometry.k2()) },
+            .codebook = p.codebook,
+            .suh_format = .f16,
+            .svh_format = .f16,
+        };
+        try m.validate();
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBuffer();
+        const e = cb.compute(.serial);
+        np.encodeDeqNoBarrier(e, m, kind, .{ .buffer = dst, .offset = dst_offset }) catch |err| {
+            e.end();
+            return err;
+        };
+        e.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure() != null) return error.Hy4GpuFailed;
         return true;
     }
 
