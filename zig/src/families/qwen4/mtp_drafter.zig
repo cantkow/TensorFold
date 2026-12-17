@@ -311,7 +311,6 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
                     return token[0];
                 }
             }
-            }
             try d.e.gpu.submit();
             const row = try d.a.alloc(u16, c.vocab);
             defer d.a.free(row);
