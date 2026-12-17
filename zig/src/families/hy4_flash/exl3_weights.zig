@@ -84,9 +84,19 @@ pub fn hasLinear(source: anytype, prefix: []const u8) bool {
 
 /// One dense projection: the expert's tensor set, outputs padded to whole 128-column blocks.
 pub fn readLinear(source: anytype, prefix: []const u8, k: usize, n_logical: usize) !Projection {
+    return readLinearEx(source, prefix, k, n_logical, false);
+}
+
+/// Like `readLinear`, permitting a separate `{prefix}.bias` tensor (used by ViT projections).
+pub fn readLinearAllowBias(source: anytype, prefix: []const u8, k: usize, n_logical: usize) !Projection {
+    return readLinearEx(source, prefix, k, n_logical, true);
+}
+
+fn readLinearEx(source: anytype, prefix: []const u8, k: usize, n_logical: usize, allow_bias: bool) !Projection {
     if (k == 0 or k % 128 != 0 or n_logical == 0) return error.BadHy4LinearShape;
     if (n_logical > std.math.maxInt(usize) - 127) return error.BadHy4LinearShape;
     for ([_][]const u8{ "bias", "weight", "su", "sv" }) |suffix| {
+        if (allow_bias and std.mem.eql(u8, suffix, "bias")) continue;
         if (hasTensor(source, prefix, suffix)) return error.UnsupportedHy4Linear;
     }
     const has_mul1 = hasTensor(source, prefix, "mul1");

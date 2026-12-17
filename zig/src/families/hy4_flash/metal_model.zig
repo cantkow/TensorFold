@@ -13,6 +13,7 @@ const ihc = @import("ihc.zig");
 const index = @import("metal_index.zig");
 const exl3_metal = @import("exl3_metal.zig");
 const x3 = @import("../../core/exl3_projection.zig");
+const vision = @import("metal_vision.zig");
 
 pub const Ref = dense.Ref;
 
@@ -238,6 +239,10 @@ pub const Model = struct {
         var y = frame.streams[1];
         self.embedRows(e, frame.ids, x, frame.rows * ihc.streams);
         e.barrier();
+        if (frame.splice) |sp| {
+            sp.kernels.encodeSplice(e, sp.features, sp.src_idx, x, sp.first, frame.rows, sp.hidden);
+            e.barrier();
+        }
         var mem_ix: usize = 0;
         // each sub-block's tail writes the next collapse's partials (an Engram layer between them recomputes them)
         var ready = false;
@@ -305,12 +310,22 @@ pub const Model = struct {
 /// A layer's cache rows for a pass; a sparse layer's `index` runs the compressed indexer (beyond the probe's 2,048).
 pub const LayerCache = struct { rows: dense.CacheRows, key_stride: u32, index: ?index.Cache = null };
 
+/// Optional ViT feature splice written over the 4 iHC streams right after token embedding.
+pub const Splice = struct {
+    kernels: *const vision.Kernels,
+    features: mtl.Buffer,
+    src_idx: mtl.Buffer,
+    first: u32,
+    hidden: u32,
+};
+
 pub const Frame = struct {
     own: dense.Buffers,
     capacity: u32,
     rows: u32 = 0,
     /// Read out only the last row's logits (a prompt chunk); they land in logits row 0.
     last_logits: bool = false,
+    splice: ?Splice = null,
     streams: [2]Ref,
     ids: Ref,
     logits: Ref,
