@@ -163,6 +163,8 @@ pub const Text = struct {
     native_deepseek: bool = false,
     /// ERNIE 5.5's tool-call markup is read as calls; set only from a tokenizer that holds its marker tokens.
     native_ernie: bool = false,
+    /// Mistral v15's [TOOL_CALLS]name[ARGS]{...} markup is rewritten as <tool_call> JSON envelopes.
+    native_mistral: bool = false,
     /// The chat template renders ``defer_loading`` and ``tool_reference`` itself (deferred_tools.zig).
     deferred_native: bool = false,
     /// A request without tools renders results without their call ids (Flash Next): the server sorts them by call.
