@@ -16,12 +16,14 @@ const model_file = @import("small_model.zig");
 const Model = model_file.Model;
 
 pub const Ref = state.Ref;
+pub const ImageRows = @import("forward.zig").ImageRows;
 pub const Segment = struct { cache: *state.Cache, rows: usize };
 pub const Options = struct {
     all: bool = false,
     ids: ?Ref = null,
     flight: ?*mtl.CommandBuffer = null,
     taps: ?state.Ref = null,
+    images: []const ImageRows = &.{},
 };
 
 pub const FinalPlan = struct { work_rows: usize, logits_rows: usize, logits_row: usize, capture_rows: usize };
@@ -516,6 +518,14 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
         for (ids) |id| if (id >= m.config.text.vocab) return error.Inkling2Token;
         @memcpy(s.ids.slice(u32, rows), ids);
     }
+    if (options.images.len > 0) {
+        if (options.ids != null) return error.Inkling2ImageRows;
+        for (options.images) |im| {
+            const end = std.math.add(usize, im.row, im.rows) catch return error.Inkling2ImageRows;
+            if (im.rows == 0 or end > rows or im.off > im.buf.length() or im.rows * state.hidden * 2 > im.buf.length() - im.off) return error.Inkling2ImageRows;
+            for (ids[im.row..end]) |id| if (id != m.config.image_token) return error.Inkling2ImageRows;
+        }
+    }
     var base: usize = 0;
     for (segments, 0..) |seg, si| {
         for (0..seg.rows) |i| {
@@ -535,6 +545,10 @@ pub fn runShared(m: *const Model, s: *state.Scratch, segments: []const Segment, 
     const e = cb.compute(if (m.pipes.nax != null) .concurrent else .serial);
     small_ops.embedNorm(&m.pipes.small, e, options.ids orelse at(s.ids, 0), r(m.weights.embed), r(m.weights.embed_norm), at(s.p, 0), @intCast(rows));
     e.barrier();
+    if (options.images.len > 0) {
+        for (options.images) |im| copyBf16(m, e, at(im.buf, im.off), at(s.p, im.row * state.hidden * 2), im.rows * state.hidden);
+        e.barrier();
+    }
     if (m.pipes.nax != null) {
         widen(m, e, at(s.p, 0), at(s.partial, 0), rows * state.hidden);
         e.barrier();
