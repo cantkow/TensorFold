@@ -1,6 +1,7 @@
 //! HTTP headers, JSON responses and errors for the Vulkan server.
 const net = @import("server_net.zig").net;
 const std = @import("std");
+const origin = @import("server_origin.zig");
 
 pub const HttpParseError = error{
     InvalidRequestLine,
@@ -18,6 +19,8 @@ pub const RequestHead = struct {
     content_length: usize,
     header_end: usize,
     total_bytes: usize,
+    /// The request line and headers as received, for the Host and Origin check.
+    head: []const u8 = "",
 };
 
 fn isTokenChar(c: u8) bool {
@@ -146,6 +149,7 @@ pub fn parseRequestHead(raw: []const u8, max_bytes: usize) HttpParseError!?Reque
         .content_length = content_len,
         .header_end = header_end,
         .total_bytes = total_bytes,
+        .head = raw[0..header_end],
     };
 }
 
@@ -206,6 +210,38 @@ pub fn sendError(sock: net.Socket, status: u16, err_type: []const u8, msg: []con
     sendJson(sock, status, formatErrorBody(&buf, err_type, msg));
 }
 
+/// After a stream's SSE header, a failure is an SSE error event and [DONE], never a second HTTP response.
+pub fn sendFailureWith(
+    ctx: anytype,
+    comptime sendFn: fn (@TypeOf(ctx), []const u8) bool,
+    a: std.mem.Allocator,
+    streaming: bool,
+    status: u16,
+    err_type: []const u8,
+    msg: []const u8,
+) void {
+    var buf: [512]u8 = undefined;
+    const body = formatErrorBody(&buf, err_type, msg);
+    if (!streaming) return sendJsonWith(ctx, sendFn, a, status, body);
+    var sse: [buf.len + 32]u8 = undefined;
+    _ = sendFn(ctx, std.fmt.bufPrint(&sse, "data: {s}\n\ndata: [DONE]\n\n", .{body}) catch return);
+}
+
+pub fn sendFailure(sock: net.Socket, streaming: bool, status: u16, err_type: []const u8, msg: []const u8) void {
+    sendFailureWith(sock, net.sendAll, std.heap.c_allocator, streaming, status, err_type, msg);
+}
+
+/// The reply for a handler error; device-memory failures with recorded details are reported by the caller.
+pub fn sendRequestFailureWith(ctx: anytype, comptime sendFn: fn (@TypeOf(ctx), []const u8) bool, a: std.mem.Allocator, streaming: bool, err: anyerror) void {
+    const r: struct { u16, []const u8, []const u8 } = switch (err) {
+        error.OutOfDeviceMemory => .{ 503, "out_of_memory", "device memory exhausted; allocation details unavailable" },
+        error.OutOfMemory, error.StreamMemoryBudgetExceeded => .{ 503, "stream_memory_budget_exceeded", "stream memory/KV admission failed" },
+        error.StreamKvBudgetExceeded => .{ 400, "stream_kv_budget_exceeded", "stream delta exceeds suffix KV capacity" },
+        else => .{ 500, "internal_error", "internal server error" },
+    };
+    sendFailureWith(ctx, sendFn, a, streaming, r[0], r[1], r[2]);
+}
+
 pub const stack_coalesce_cap: usize = 4096;
 
 pub fn sendJsonWith(
@@ -219,13 +255,14 @@ pub fn sendJsonWith(
     const status_txt = switch (status) {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
         503 => "Service Unavailable",
         else => "Internal Server Error",
     };
-    const hdr = std.fmt.bufPrint(stack_buf[0..256], "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", .{
-        status, status_txt, body.len,
+    const hdr = std.fmt.bufPrint(stack_buf[0..256], "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n", .{
+        status, status_txt, body.len, origin.corsLines(),
     }) catch return;
 
     // Fast path: coalesce header and small body into the stack buffer with zero heap allocation.

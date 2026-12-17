@@ -9,6 +9,8 @@ import { Icon, type IconName } from '../lib/icons'
 import { FileGlyph } from '../lib/fileicon'
 import { mdComponents } from '../lib/highlight'
 import { remarkBoundedMath } from './reading/math-markdown'
+import { RenderErrorBoundary } from './RenderErrorBoundary'
+import { formatApprovalSubjectForDisplay } from './ApprovalCard'
 import { useStore } from '../lib/store'
 import { reasoningDisplayState } from '../lib/activity-grouping'
 import { api } from '../lib/ipc'
@@ -130,11 +132,11 @@ export const AssistantMessage = memo(function AssistantMessage({ text, active, m
   const stop = () => { stopSpeaking(); setSpeaking(false) }
   return (
     <div className={clsx('group relative fade-in max-w-none', simple ? 'prose-tf' : 'space-y-4')}>
-      <div ref={contentRef}>{segments.map((segment, i) => (
+      <div ref={contentRef}><RenderErrorBoundary resetKey={text} fallbackText={text}>{segments.map((segment, i) => (
         segment.type === 'markdown'
           ? <div key={i} className={simple ? undefined : 'prose-tf'}><ReactMarkdown remarkPlugins={[remarkGfm, remarkCitationAutolinks, remarkBoundedMath]} components={mdComponents}>{segment.text}</ReactMarkdown></div>
           : <VisualizationCard key={i} spec={segment.spec} />
-      ))}</div>
+      ))}</RenderErrorBoundary></div>
       {!active && meta && !isEstimatedThroughputMeta(meta) && <div className="mt-1.5 text-[13px] leading-4 text-ink-4">{meta}</div>}
       {!active && footer && text.trim().length === 0 && <div className="mt-2">{footer}</div>}
       {!active && text.trim().length > 0 && (
@@ -281,6 +283,7 @@ export function ToolCard({ item, foldDiff, forceExpanded = false }: { item: Time
   const resolveAppAction = useStore((s) => s.resolveAppAction)
   const view = useStore((s) => s.view)
   const threadId = view.name === 'thread' ? view.id : ''
+  const projectedThread = useStore((s) => Boolean(threadId && s.threads.find((t) => t.id === threadId)?.orchestratorHostId))
   const settingProposal = item.appAction?.kind === 'change_setting' && item.appAction.payload?.key && item.appAction.payload?.value ? item.appAction : null
 
   const icon = toolIcon(item.tool)
@@ -297,7 +300,7 @@ export function ToolCard({ item, foldDiff, forceExpanded = false }: { item: Time
           ? <FileGlyph path={item.path} size={14} />
           : <Icon name={icon} size={14} className="shrink-0 text-ink-3" />}
         <span className={clsx('shrink-0 text-[13px]', item.state === 'error' ? 'text-danger' : 'text-ink-2')}>{item.title}</span>
-        <code className="min-w-0 flex-1 truncate font-mono text-[13px] text-ink-3">{item.command || item.path}</code>
+        <code dir={item.command ? 'ltr' : 'auto'} className="min-w-0 flex-1 truncate font-mono text-[13px] text-ink-3">{formatApprovalSubjectForDisplay(item.command || item.path || '')}</code>
         {shortToolMeta(item.meta) && <span className="shrink-0 font-mono text-[12px] text-ink-4">{shortToolMeta(item.meta)}</span>}
         <span className="flex w-4 shrink-0 items-center justify-center"><StateGlyph state={item.state} /></span>
         {hasBody && <Icon name={effectiveOpen ? 'chevronDown' : 'chevronRight'} size={13} className="shrink-0 text-ink-4 opacity-0 transition-opacity group-hover:opacity-100" />}
@@ -342,7 +345,7 @@ export function ToolCard({ item, foldDiff, forceExpanded = false }: { item: Time
       )}
 
       {/* #42 — confirm-first chip for a chat-requested setting change. */}
-      {settingProposal && (!settingProposal.state || settingProposal.state === 'pending') && threadId && (
+      {settingProposal && (!settingProposal.state || settingProposal.state === 'pending') && threadId && !projectedThread && (
         <div className="ml-[22px] mt-1.5 flex items-center gap-2 rounded-xl border border-line-strong bg-card px-3 py-2.5 shadow-card">
           <Icon name="settings" size={14} className="text-ink-2" />
           <span className="flex-1 text-[13px] text-ink-2">{tx("Set ")}<span className="font-medium text-ink">{String(settingProposal.payload?.key)}</span> {tx("to ")}<span className="font-mono text-ink">{String(settingProposal.payload?.value)}</span>?</span>

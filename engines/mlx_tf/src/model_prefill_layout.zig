@@ -117,7 +117,7 @@ pub fn moeScratchForLayers(c: owner.ModelConfig, max_rows: u32, layers: []const 
 }
 
 /// Computes GDN verify/prefill workspace offsets identically to `gdn`, refusing any `usize` overflow.
-pub fn gdnChecked(c: owner.ModelConfig, rows: u32) LayoutError!owner.GdnVerifyLayout {
+pub fn gdnChecked(c: owner.ModelConfig, rows: u32) (LayoutError || error{UnsupportedGdnGeometry})!owner.GdnVerifyLayout {
     const r: usize = @as(usize, rows);
     const key_dim = try mulChecked(c.gdn_k_heads, c.gdn_k_dim);
     const val_dim = try mulChecked(c.gdn_v_heads, c.gdn_v_dim);
@@ -138,6 +138,10 @@ pub fn gdnChecked(c: owner.ModelConfig, rows: u32) LayoutError!owner.GdnVerifyLa
     off = try addChecked(off, try align256Checked(try mul3Checked(r, qkv_dim, 2)));
     const corr = off;
     off = try addChecked(off, try align256Checked(try mul3Checked(r, val_dim, 4)));
+    // gdn_ops.metal hard-codes 128-wide K and V heads and reads value head h's key head as h / (nv / nk).
+    if (c.gdn_k_heads != 0 or c.gdn_v_heads != 0) {
+        if (c.gdn_k_dim != 128 or c.gdn_v_dim != 128 or c.gdn_k_heads == 0 or c.gdn_v_heads % c.gdn_k_heads != 0) return error.UnsupportedGdnGeometry;
+    }
     return .{
         .q_off = q,
         .k_off = k,
@@ -177,6 +181,60 @@ fn testConfig() owner.ModelConfig {
         .rope_dims = 32,
         .rope_theta = 1_000_000.0,
     };
+}
+
+pub const KvScratchBytes = struct {
+    kv_layer_stride: usize,
+    kv_cache_bytes: usize,
+    attn_q_bytes: usize,
+    partial_acc_bytes: usize,
+    partial_ml_bytes: usize,
+    kv_tmp_bytes: usize,
+    ergo_local_ring_size: u32,
+    ergo_local_kv_stride: usize,
+};
+
+/// Computes checked KV cache and O(1) tiled FlashAttention scratch sizes, refusing zero context or usize overflow.
+pub fn kvScratchChecked(
+    c: owner.ModelConfig,
+    max_context: u32,
+    max_rows: u32,
+    verify_rows: u32,
+    max_splits: u32,
+) LayoutError!KvScratchBytes {
+    if (max_context == 0 or max_rows == 0) return error.LayoutOverflow;
+    const kv_width = c.maxKvWidth();
+    const kv_stride = try align256Checked(try mul3Checked(@as(usize, max_context), kv_width, 2));
+    const n_full = if (c.arch == .ergo) c.numErgoGlobalLayers() else c.numFullLayers();
+    const kv_cache = @max(@as(usize, 256), try mulChecked(n_full, kv_stride));
+    const attn_q = try mul3Checked(@as(usize, max_rows), c.maxAttnOutDim(), 2);
+    const partial_acc = try mul3Checked(@as(usize, max_splits), c.maxAttnOutDim(), 4);
+    const partial_ml = try mul3Checked(@as(usize, max_splits), c.num_heads, 8);
+    const kv_tmp = try mul3Checked(@as(usize, verify_rows), kv_width, 2);
+    var ergo_ring: u32 = 0;
+    var ergo_stride: usize = 0;
+    if (c.arch == .ergo) {
+        const ring_usize = try addChecked(c.local_attention_window, @as(usize, max_rows));
+        ergo_ring = std.math.cast(u32, ring_usize) orelse return error.LayoutOverflow;
+        ergo_stride = try align256Checked(try mul3Checked(ring_usize, c.kvProjOut(), 2));
+    }
+    return .{
+        .kv_layer_stride = kv_stride,
+        .kv_cache_bytes = kv_cache,
+        .attn_q_bytes = attn_q,
+        .partial_acc_bytes = partial_acc,
+        .partial_ml_bytes = partial_ml,
+        .kv_tmp_bytes = kv_tmp,
+        .ergo_local_ring_size = ergo_ring,
+        .ergo_local_kv_stride = ergo_stride,
+    };
+}
+
+/// Refuses empty or out-of-bounds KV slot writes before dispatching Metal attention/KV-store kernels.
+pub fn checkForwardContext(pos: u32, rows: u32, max_context: u32) error{ContextLengthExceeded}!void {
+    if (rows == 0 or @as(u64, pos) + @as(u64, rows) > @as(u64, max_context)) {
+        return error.ContextLengthExceeded;
+    }
 }
 
 test "prefill layout: groupsForDim and align256Checked stay exact across usize extremes" {
@@ -229,4 +287,19 @@ test "prefill layout: checked MoE and GDN layouts match baseline and refuse over
     bad_gdn_off.gdn_v_heads = 1;
     bad_gdn_off.gdn_v_dim = max_u / 8;
     try std.testing.expectError(error.LayoutOverflow, gdnChecked(bad_gdn_off, 4));
+}
+
+test "prefill layout: GDN geometry the 128-wide kernels cannot index refuses" {
+    const base = testConfig();
+    try std.testing.expectEqual(gdn(base, 128), try gdnChecked(base, 128));
+    var dense = base;
+    dense.gdn_k_heads = 0;
+    dense.gdn_v_heads = 0;
+    dense.gdn_k_dim = 64;
+    _ = try gdnChecked(dense, 128);
+    inline for (.{ .{ "gdn_k_dim", 64 }, .{ "gdn_v_dim", 256 }, .{ "gdn_k_heads", 0 }, .{ "gdn_k_heads", 3 }, .{ "gdn_k_heads", 64 } }) |bad| {
+        var cfg = base;
+        @field(cfg, bad[0]) = bad[1];
+        try std.testing.expectError(error.UnsupportedGdnGeometry, gdnChecked(cfg, 128));
+    }
 }

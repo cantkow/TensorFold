@@ -134,9 +134,10 @@ pub fn listTffp5Files(a: std.mem.Allocator, dir: []const u8) ![][]u8 {
     }
 
     while (std.c.readdir(dp)) |ent| {
-        const name = ent.name[0..ent.namlen];
+        const name = if (@hasField(@TypeOf(ent.*), "namlen")) ent.name[0..ent.namlen] else std.mem.sliceTo(&ent.name, 0);
         if (std.mem.endsWith(u8, name, ".tffp5")) {
-            try out.append(a, try a.dupe(u8, name));
+            try out.ensureUnusedCapacity(a, 1);
+            out.appendAssumeCapacity(try a.dupe(u8, name));
         }
     }
     std.mem.sort([]u8, out.items, {}, struct {
@@ -216,6 +217,31 @@ pub fn checkedRowblkResize(cur_rates: usize, cur_woffs: usize, rows: u32) !Rowbl
     const next_woffs = std.math.add(usize, cur_woffs, woffs_add) catch return error.Tfq5BadBounds;
     _ = std.math.mul(usize, next_woffs, @sizeOf(u64)) catch return error.Tfq5BadBounds;
     return .{ .nbr = nbr, .r_off = r_off, .w_off = w_off, .next_rates = next_rates, .next_woffs = next_woffs };
+}
+
+/// Fills a dense shard's rowblock tables, validating each meta before its R sizes them (a forged R asks ~300 MB).
+pub fn fillDenseRowblkTables(
+    a: std.mem.Allocator,
+    hdr: *const tfq5.Tfp5Header,
+    file_bytes: []const u8,
+    metas: []const Tfp5TensorMeta,
+    r_offs: []u32,
+    w_offs: []u32,
+    rb_rates: *std.ArrayList(u8),
+    rb_woffs: *std.ArrayList(u64),
+) !void {
+    for (metas, 0..) |*m, mi| {
+        try validateTfp5TensorMeta(hdr, file_bytes, m, null, null);
+        r_offs[mi] = 0;
+        w_offs[mi] = 0;
+        if (!m.isPerRowblkRate()) continue;
+        const rb = try checkedRowblkResize(rb_rates.items.len, rb_woffs.items.len, m.R);
+        r_offs[mi] = rb.r_off;
+        w_offs[mi] = rb.w_off;
+        try rb_rates.resize(a, rb.next_rates);
+        try rb_woffs.resize(a, rb.next_woffs);
+        try validateTfp5TensorMeta(hdr, file_bytes, m, rb_rates.items[rb.r_off..][0..rb.nbr], rb_woffs.items[rb.w_off..][0 .. rb.nbr + 1]);
+    }
 }
 
 pub const Store = struct {
@@ -361,26 +387,7 @@ pub const Store = struct {
                 const w_offs = try a.alloc(u32, metas.len);
                 defer a.free(w_offs);
 
-                for (metas, 0..) |*m, mi| {
-                    if (m.isPerRowblkRate()) {
-                        const rb = try checkedRowblkResize(rb_rates.items.len, rb_woffs.items.len, m.R);
-                        r_offs[mi] = rb.r_off;
-                        w_offs[mi] = rb.w_off;
-                        try rb_rates.resize(a, rb.next_rates);
-                        try rb_woffs.resize(a, rb.next_woffs);
-                        try validateTfp5TensorMeta(
-                            &hdr,
-                            mf.bytes,
-                            m,
-                            rb_rates.items[rb.r_off..][0..rb.nbr],
-                            rb_woffs.items[rb.w_off..][0 .. rb.nbr + 1],
-                        );
-                    } else {
-                        r_offs[mi] = 0;
-                        w_offs[mi] = 0;
-                        try validateTfp5TensorMeta(&hdr, mf.bytes, m, null, null);
-                    }
-                }
+                try fillDenseRowblkTables(a, &hdr, mf.bytes, metas, r_offs, w_offs, &rb_rates, &rb_woffs);
 
                 const rb_r_buf = try allocOrCopySlice(ctx, u8, rb_rates.items);
                 var own_rb_r: ?Buffer = rb_r_buf;
@@ -559,4 +566,24 @@ test "tfq5_store: checkedRowblkResize refuses unaligned rows and u32/usize overf
     if (@bitSizeOf(usize) > 32) {
         try std.testing.expectError(error.Tfq5BadBounds, checkedRowblkResize(@as(usize, std.math.maxInt(u32)) + 1, 0, 128));
     }
+}
+
+test "tfq5_store: listing releases names at every allocation refusal" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.tffp5", .data = "" });
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+    const listOne = struct {
+        fn run(a: std.mem.Allocator, path: []const u8) !void {
+            const names = try listTffp5Files(a, path);
+            defer {
+                for (names) |n| a.free(n);
+                a.free(names);
+            }
+            try std.testing.expectEqual(@as(usize, 1), names.len);
+            try std.testing.expectEqualStrings("a.tffp5", names[0]);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, listOne, .{dir});
 }

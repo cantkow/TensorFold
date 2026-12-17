@@ -38,6 +38,7 @@ pub inline fn bf16ToF32(b: u16) f32 {
 
 pub inline fn f32ToBf16(x: f32) u16 {
     const u: u32 = @bitCast(x);
+    if ((u & 0x7fffffff) > 0x7f800000) return @intCast((u >> 16) | 0x0040);
     const lsb = (u >> 16) & 1;
     return @intCast((u +% 0x7FFF +% lsb) >> 16);
 }
@@ -286,6 +287,7 @@ pub const VisionEncoder = struct {
             const orig = try img.probeImageSize(raw_bytes);
             const factor: u32 = @intCast(c.patch_size * c.spatial_merge_size);
             const hw = img.smartResizeQwen(orig[1], orig[0], factor, c.min_pixels, c.max_pixels);
+            if (hw[0] == 0 or hw[1] == 0) return error.InvalidImage;
             const rgb = try img.decodeAndResize(a, raw_bytes, hw[1], hw[0]);
             defer rgb.deinit(a);
             const patches = try img.packQwenPatchesF32(a, rgb, @intCast(c.patch_size), @intCast(c.spatial_merge_size));
@@ -303,6 +305,7 @@ pub const VisionEncoder = struct {
     }
 
     pub fn encodePatchesBf16(self: *VisionEncoder, a: std.mem.Allocator, patches_bf16: []const u16, grid_h: u32, grid_w: u32) !EncodedImage {
+        _ = try self.c.validatePatchShape(patches_bf16.len, grid_h, grid_w);
         const patches_f32 = try a.alloc(f32, patches_bf16.len);
         defer a.free(patches_f32);
         for (patches_bf16, 0..) |v, i| patches_f32[i] = bf16ToF32(v);
@@ -312,7 +315,7 @@ pub const VisionEncoder = struct {
     // Run the Vulkan ViT pipeline on pre-packed F32 patches [grid_h * grid_w, 3 * P * P].
     pub fn encodePatches(self: *VisionEncoder, a: std.mem.Allocator, patches_f32: []const f32, grid_h: u32, grid_w: u32) !EncodedImage {
         const c = self.c;
-        const n_patches: usize = @as(usize, grid_h) * grid_w;
+        const n_patches = try c.validatePatchShape(patches_f32.len, grid_h, grid_w);
         const vh = c.hidden_size;
         const vi = c.intermediate_size;
         const hd = c.headDim();
@@ -580,4 +583,10 @@ test "vision spirv kernels validate and qwen 2d pos/rope tables" {
     computeQwenRopeTables(vc, cos_t, sin_t, 2, 2);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), cos_t[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), sin_t[0], 1e-6);
+}
+
+test "vision BF16 preserves NaNs and RNE bits" {
+    const bits = [_]u32{ 0x7f800001, 0xff800001, 0x7fffffff, 0xffffffff, 0x7fc01234, 0xffc01234, 0, 0x80000000, 0x7f800000, 0xff800000, 0x3f808000, 0x3f818000 };
+    const want = [_]u16{ 0x7fc0, 0xffc0, 0x7fff, 0xffff, 0x7fc0, 0xffc0, 0, 0x8000, 0x7f80, 0xff80, 0x3f80, 0x3f82 };
+    for (bits, want) |b, w| try std.testing.expectEqual(w, f32ToBf16(@bitCast(b)));
 }

@@ -1,8 +1,10 @@
 //! Single-write HTTP JSON framing, strict request-head parsing, and JSON helpers for mlx_tf.
 const std = @import("std");
+const origin = @import("server_origin.zig");
 
 pub const stack_frame_bytes: usize = 4096;
 pub const max_request_bytes: usize = 16 * 1024 * 1024;
+pub const request_timeout_ms: f64 = 30_000.0;
 
 pub const RequestHeadError = error{
     InvalidRequestLine,
@@ -16,6 +18,8 @@ pub const RequestHeadError = error{
 pub const ReadRequestError = RequestHeadError || error{
     OutOfMemory,
     RequestTooLarge,
+    IncompleteBody,
+    RequestTimeout,
 };
 
 pub const ByteSpan = struct {
@@ -63,6 +67,7 @@ pub fn statusText(status: u16) []const u8 {
     return switch (status) {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
         503 => "Service Unavailable",
@@ -73,8 +78,8 @@ pub fn statusText(status: u16) []const u8 {
 pub fn formatJsonHeader(buf: []u8, status: u16, body_len: usize) ![]const u8 {
     return std.fmt.bufPrint(
         buf,
-        "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-        .{ status, statusText(status), body_len },
+        "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n",
+        .{ status, statusText(status), body_len, origin.corsLines() },
     );
 }
 
@@ -178,6 +183,10 @@ pub fn parseRequestHead(headers: []const u8, max_body_bytes: usize) RequestHeadE
     };
 }
 
+fn zeroClock(_: void) f64 {
+    return 0.0;
+}
+
 /// Incrementally read HTTP headers and body into `req_buf`; offsets stay valid across buffer growth.
 pub fn readRequestWith(
     a: std.mem.Allocator,
@@ -185,15 +194,31 @@ pub fn readRequestWith(
     req_buf: *std.ArrayList(u8),
     max_bytes: usize,
 ) ReadRequestError!?FramedRequest {
+    return readRequestWithDeadline(a, reader, req_buf, max_bytes, std.math.inf(f64), {}, zeroClock);
+}
+
+/// Incrementally read HTTP headers and body with an overall wall-clock deadline in milliseconds.
+pub fn readRequestWithDeadline(
+    a: std.mem.Allocator,
+    reader: anytype,
+    req_buf: *std.ArrayList(u8),
+    max_bytes: usize,
+    timeout_ms: f64,
+    clock_ctx: anytype,
+    comptime nowMsFn: anytype,
+) ReadRequestError!?FramedRequest {
     var chunk: [8192]u8 = undefined;
     var header_end: ?usize = null;
     var req_head: ?RequestHead = null;
+    const start_ms = nowMsFn(clock_ctx);
     // Bytes before this offset cannot begin the header terminator, so each read searches only what it could complete.
     var scan_from: usize = 0;
 
     while (true) {
+        if (nowMsFn(clock_ctx) - start_ms > timeout_ms) return error.RequestTimeout;
         const n = reader.readSome(&chunk);
         if (n == 0) break;
+        if (nowMsFn(clock_ctx) - start_ms > timeout_ms) return error.RequestTimeout;
         try req_buf.appendSlice(a, chunk[0..n]);
         if (header_end == null) {
             if (std.mem.indexOfPos(u8, req_buf.items, scan_from, "\r\n\r\n")) |pos| {
@@ -206,11 +231,14 @@ pub fn readRequestWith(
         if (header_end) |he| {
             if (hasCompleteBody(req_buf.items.len, he, req_head.?.content_length)) break;
         }
-        if (req_buf.items.len > max_bytes) return error.RequestTooLarge;
+        // Only an unterminated head is capped here: a parsed head has already bounded the body by Content-Length.
+        if (header_end == null and req_buf.items.len > max_bytes) return error.RequestTooLarge;
     }
 
     const he = header_end orelse return null;
     const head = req_head orelse return null;
+    // A peer that closes before sending Content-Length bytes sent an incomplete message, never a shorter request.
+    if (!hasCompleteBody(req_buf.items.len, he, head.content_length)) return error.IncompleteBody;
     return .{ .head = head, .header_end = he };
 }
 
@@ -463,6 +491,20 @@ const FragmentReader = struct {
     }
 };
 
+test "readRequestWith frames a request within the body limit the same way however its reads are split" {
+    const a = std.testing.allocator;
+    const body: [60]u8 = @splat('x');
+    const wire = "POST /v1/completions HTTP/1.1\r\nContent-Length: 60\r\n\r\n" ++ body;
+    for ([_]usize{ 128, 16, 1 }) |step| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        var reader = FragmentReader{ .data = wire, .first_chunk_len = step, .next_chunk_len = step };
+        const got = readRequestWith(a, &reader, &buf, 64) catch |err| return std.testing.expectEqual(@as(?ReadRequestError, null), err);
+        const framed = got orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(&body, framed.body(buf.items));
+    }
+}
+
 test "readRequestWith keeps method and path valid across req_buf reallocation during fragmented body reads" {
     const a = std.testing.allocator;
     const body_len: usize = 65536;
@@ -521,4 +563,25 @@ test "readRequestWith keeps method and path valid across req_buf reallocation du
         .next_chunk_len = 64,
     };
     try std.testing.expectError(error.RequestTooLarge, readRequestWith(a, &big_reader, &err_buf, 64));
+}
+
+test "readRequestWith refuses a body cut short of its Content-Length instead of serving the prefix" {
+    const a = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var short = FragmentReader{
+        .data = "POST /v1/completions HTTP/1.1\r\nContent-Length: 64\r\n\r\n{\"prompt\":\"hi\"}",
+        .first_chunk_len = 16,
+        .next_chunk_len = 16,
+    };
+    try std.testing.expectError(error.IncompleteBody, readRequestWith(a, &short, &buf, max_request_bytes));
+
+    buf.clearRetainingCapacity();
+    var whole = FragmentReader{
+        .data = "POST /v1/completions HTTP/1.1\r\nContent-Length: 15\r\n\r\n{\"prompt\":\"hi\"}",
+        .first_chunk_len = 16,
+        .next_chunk_len = 16,
+    };
+    const framed = (try readRequestWith(a, &whole, &buf, max_request_bytes)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("{\"prompt\":\"hi\"}", framed.body(buf.items));
 }

@@ -92,14 +92,27 @@ pub fn detectTensorSpec(rq: RawQuant, k: usize, keep_bf16: bool) !TensorSpec {
         }
         return .{ .affine = as };
     }
-    if (keep_bf16 or k % qk_gs != 0) return .bf16;
-    return .qk4;
+    const w = rq.w orelse return error.InvalidCheckpoint;
+    if (rq.s != null or rq.b != null or w.rank != 2 or w.shape[0] != rq.n or w.shape[1] != k)
+        return error.InvalidCheckpoint;
+    const width: usize = switch (w.dtype) {
+        .bf16, .f16 => 2,
+        .f32 => 4,
+        else => return error.InvalidCheckpoint,
+    };
+    const count = std.math.mul(usize, rq.n, k) catch return error.InvalidCheckpoint;
+    // pack_validate checks the qk4 byte span; packBf16Concat copies whatever bytes the tensor holds.
+    if (!keep_bf16 and k % qk_gs == 0) return .qk4;
+    const bytes = std.math.mul(usize, count, width) catch return error.InvalidCheckpoint;
+    if (w.bytes.len != bytes) return error.InvalidCheckpoint;
+    return .bf16;
 }
 
 /// Null when the source has no affine metadata; present but malformed metadata refuses instead of falling back.
 pub fn affineSpecOf(rq: RawQuant, k: usize) !?AffineSpec {
     if (rq.tfq5 != null or rq.tfq3 != null or rq.s == null or rq.b == null) return null;
     const w_t = rq.w orelse return error.InvalidCheckpoint;
+    if (w_t.dtype != .u32) return error.InvalidCheckpoint;
     const s = rq.s.?;
     const b = rq.b.?;
     if (rq.n == 0 or s.rank == 0 or s.rank > s.shape.len or b.rank == 0 or b.rank > b.shape.len) return error.InvalidCheckpoint;
@@ -133,11 +146,18 @@ pub fn affineByteSize(n: usize, k: usize, spec: AffineSpec) usize {
 }
 
 pub fn copyRawAsBf16(dst_ptr: [*]u8, t: st.Tensor) !void {
+    const n = try t.checkedElemCount();
+    const width: usize = switch (t.dtype) {
+        .bf16, .f16 => 2,
+        .f32 => 4,
+        else => return error.InvalidCheckpoint,
+    };
+    const need = std.math.mul(usize, n, width) catch return error.InvalidCheckpoint;
+    if (t.bytes.len != need) return error.InvalidCheckpoint;
     if (t.dtype == .bf16) {
         @memcpy(dst_ptr[0..t.bytes.len], t.bytes);
         return;
     }
-    const n = t.elemCount();
     const dst: [*]u16 = @ptrCast(@alignCast(dst_ptr));
     if (t.dtype == .f16) {
         const src = t.asSlice(u16);
@@ -145,11 +165,9 @@ pub fn copyRawAsBf16(dst_ptr: [*]u8, t: st.Tensor) !void {
             const h: f16 = @bitCast(src[i]);
             dst[i] = f32ToBf16(@floatCast(h));
         }
-    } else if (t.dtype == .f32) {
+    } else {
         const src = t.asSlice(f32);
         for (0..n) |i| dst[i] = f32ToBf16(src[i]);
-    } else {
-        return error.InvalidCheckpoint;
     }
 }
 
@@ -438,4 +456,66 @@ test "affineSpecOf refuses scale dtypes and group counts the packed layout canno
     // 48 groups over k = 64 is no whole group size: affineByteSize would read 64 groups a row.
     const s48 = testTensor(&sb, .bf16, 2, 48);
     try expectAffineRefused(.{ .w = w, .s = s48, .b = s48, .n = 2 }, 64);
+}
+
+test "raw packing refuses model and payload geometry mismatches before sizing a copy" {
+    const t = std.testing;
+    const bytes: [128]u8 = @splat(0);
+    const bad = [_]st.Tensor{
+        testTensor(&bytes, .bf16, 1, 64),
+        testTensor(bytes[0..4], .bf16, 2, 1),
+        testTensor(bytes[0..2], .bf16, 1, 2),
+        testTensor(bytes[0..4], .u32, 1, 2),
+    };
+    for (bad) |w| {
+        const rq = RawQuant{ .w = w, .n = 1 };
+        try t.expectError(error.InvalidCheckpoint, measureLinear(&.{rq}, 1, 2, true));
+    }
+    const half = testTensor(bytes[0..4], .bf16, 1, 2);
+    try t.expectError(error.InvalidCheckpoint, detectTensorSpec(.{ .w = half, .s = half, .n = 1 }, 2, true));
+    try t.expectError(error.InvalidCheckpoint, detectTensorSpec(.{ .n = 1 }, 2, true));
+    for ([_]st.DType{ .bf16, .f16, .f32 }) |dtype| {
+        const len: usize = if (dtype == .f32) 8 else 4;
+        const rq = RawQuant{ .w = testTensor(bytes[0..len], dtype, 1, 2), .n = 1 };
+        try t.expect((try detectTensorSpec(rq, 2, true)) == .bf16);
+        try t.expectEqual(@as(usize, 64), try measureLinear(&.{rq}, 1, 2, true));
+    }
+    const wide = RawQuant{ .w = testTensor(&bytes, .bf16, 1, 64), .n = 1 };
+    try t.expect((try detectTensorSpec(wide, 64, false)) == .qk4);
+    try t.expect((try detectTensorSpec(wide, 64, true)) == .bf16);
+}
+
+test "affineSpecOf and copyRawAsBf16 refuse non-u32 codes and mismatched tensor spans" {
+    const t = std.testing;
+    var codes: [2 * 8 * 4]u8 = @splat(0);
+    var sb: [2 * 1 * 2]u8 = @splat(0);
+    const s1 = testTensor(&sb, .bf16, 2, 1);
+
+    // Affine packed codes must use u32 storage; non-u32 weights paired with scales/biases must refuse.
+    for ([_]st.DType{ .bf16, .f16, .f32, .other }) |bad_dt| {
+        try expectAffineRefused(.{ .w = testTensor(&codes, bad_dt, 2, 8), .s = s1, .b = s1, .n = 2 }, 64);
+    }
+
+    // copyRawAsBf16 must refuse misaligned, truncated, oversized, and rank-overflowing tensors without panicking.
+    var dst: [16]u8 = @splat(0xaa);
+    const odd3 = [_]u8{ 0, 0, 0 };
+    try t.expectError(error.InvalidCheckpoint, copyRawAsBf16(&dst, .{ .bytes = &odd3, .dtype = .bf16, .shape = .{ 1, 1, 0, 0, 0, 0 }, .rank = 2 }));
+    try t.expectError(error.InvalidCheckpoint, copyRawAsBf16(&dst, .{ .bytes = &odd3, .dtype = .f16, .shape = .{ 1, 1, 0, 0, 0, 0 }, .rank = 2 }));
+    try t.expectError(error.InvalidCheckpoint, copyRawAsBf16(&dst, .{ .bytes = &odd3, .dtype = .f32, .shape = .{ 1, 1, 0, 0, 0, 0 }, .rank = 2 }));
+    const short_f16 = [_]u8{ 0x00, 0x3c };
+    try t.expectError(error.InvalidCheckpoint, copyRawAsBf16(&dst, testTensor(&short_f16, .f16, 2, 2)));
+    const bad_rank = st.Tensor{ .bytes = &short_f16, .dtype = .f16, .shape = .{ 1, 0, 0, 0, 0, 0 }, .rank = 7 };
+    try t.expectError(error.InvalidCheckpoint, copyRawAsBf16(&dst, bad_rank));
+
+    // Valid f16 and f32 tensors convert bit-identically into dst.
+    var f16_in: [2]u8 = undefined;
+    std.mem.writeInt(u16, &f16_in, @bitCast(@as(f16, -2.0)), .little);
+    var out_u16: [2]u16 align(4) = @splat(0);
+    try copyRawAsBf16(std.mem.sliceAsBytes(&out_u16).ptr, testTensor(&f16_in, .f16, 1, 1));
+    try t.expectEqual(@as(u16, 0xc000), out_u16[0]);
+
+    var f32_in: [4]u8 = undefined;
+    std.mem.writeInt(u32, &f32_in, @bitCast(@as(f32, 1.5)), .little);
+    try copyRawAsBf16(std.mem.sliceAsBytes(&out_u16).ptr, testTensor(&f32_in, .f32, 1, 1));
+    try t.expectEqual(@as(u16, 0x3fc0), out_u16[0]);
 }

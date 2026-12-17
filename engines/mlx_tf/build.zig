@@ -134,6 +134,14 @@ pub fn build(b: *std.Build) void {
     const request_shape_step = b.step("test-request-shape-host", "Check HTTP request-shape refusals without Metal");
     request_shape_step.dependOn(&b.addRunArtifact(request_shape_test).step);
 
+    const server_origin_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/server_origin.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    }) });
+    b.step("test-server-origin-host", "Check the HTTP server's Host and Origin refusals and its CORS lines without Metal")
+        .dependOn(&b.addRunArtifact(server_origin_test).step);
+
     const config_malformed_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/config_json_malformed_test.zig"),
         .target = b.graph.host,
@@ -245,7 +253,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .Debug,
         .link_libc = true,
         .imports = &.{.{ .name = "shaders", .module = shaders_mod }},
-    }), .filters = &.{"TFQ codebook training"} }));
+    }), .filters = &.{ "TFQ codebook training", "TFQ convert bits:" } }));
     b.step("test-tfq3-codebook-host", "Check codebook training allocation ownership without Metal").dependOn(&codebook.step);
     test_step.dependOn(&codebook.step);
     test_step.dependOn(&prefill_layout_safety.step);
