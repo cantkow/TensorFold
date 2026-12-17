@@ -129,7 +129,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .lanes = streams,
         .context_window = capacity,
         .prefill_step = family.backend.gpu_rows,
-        .structures = false,
+        .structures = true,
         .thinking_budget = false,
         .reasoning = true,
         .reasoning_optional = true,

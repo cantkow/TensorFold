@@ -83,6 +83,7 @@ pub const Mistral5Text = struct {
             .template_source = source,
             .special = special,
             .added = added,
+            .grammar_tokenizer_json = grammarTokenizerJson,
         } };
     }
 
@@ -196,6 +197,67 @@ pub const Mistral5Text = struct {
         return id < t.tok.num_special and t.tok.special_is_control[id];
     }
 
+    fn byteToUnicode(b: u8) u21 {
+        if ((b >= 33 and b <= 126) or (b >= 161 and b <= 172) or b >= 174) return b;
+        if (b <= 32) return 256 + @as(u21, b);
+        if (b <= 160) return 289 + @as(u21, b - 127);
+        return 323; // 0xAD
+    }
+
+    fn appendByteLevelJson(a: A, out: *std.ArrayList(u8), raw: []const u8) A.Error!void {
+        var u8buf: [4]u8 = undefined;
+        for (raw) |b| {
+            const cp = byteToUnicode(b);
+            if (cp == '"') {
+                try out.appendSlice(a, "\\\"");
+            } else if (cp == '\\') {
+                try out.appendSlice(a, "\\\\");
+            } else {
+                const n = std.unicode.utf8Encode(cp, &u8buf) catch unreachable;
+                try out.appendSlice(a, u8buf[0..n]);
+            }
+        }
+    }
+
+    /// Synthesizes a minimal HF ByteLevel tokenizer.json for xgrammar (Tekken has no tokenizer.json).
+    /// Non-EOS control/special tokens are omitted so xgrammar masks them out whenever a grammar is active;
+    /// `[TOOL_CALLS]` and `[ARGS]` stay present so required/optional tool grammars match native tokens.
+    fn grammarTokenizerJson(ctx: *anyopaque, a: A) A.Error![]u8 {
+        const t = self(ctx);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.ensureTotalCapacity(a, @as(usize, t.tok.vocab_size) * 40 + 128);
+        try out.appendSlice(a, "{\"version\":\"1.0\",\"model\":{\"vocab\":{}},\"added_tokens\":[");
+        var first = true;
+        var num_buf: [16]u8 = undefined;
+        for (0..t.tok.num_special) |i| {
+            const id: u32 = @intCast(i);
+            const s = t.tok.specials[i];
+            const keep = (id == t.eos[0]) or std.mem.eql(u8, s, "[TOOL_CALLS]") or std.mem.eql(u8, s, "[ARGS]");
+            if (!keep) continue;
+            if (!first) try out.append(a, ',');
+            first = false;
+            try out.appendSlice(a, "{\"id\":");
+            try out.appendSlice(a, std.fmt.bufPrint(&num_buf, "{d}", .{id}) catch unreachable);
+            try out.appendSlice(a, ",\"content\":\"");
+            try appendByteLevelJson(a, &out, s);
+            try out.appendSlice(a, "\"}");
+        }
+        var id: u32 = @intCast(t.tok.num_special);
+        while (id < t.tok.vocab_size) : (id += 1) {
+            const raw = t.tok.tokenBytes(id) orelse continue;
+            if (!first) try out.append(a, ',');
+            first = false;
+            try out.appendSlice(a, "{\"id\":");
+            try out.appendSlice(a, std.fmt.bufPrint(&num_buf, "{d}", .{id}) catch unreachable);
+            try out.appendSlice(a, ",\"content\":\"");
+            try appendByteLevelJson(a, &out, raw);
+            try out.appendSlice(a, "\"}");
+        }
+        try out.appendSlice(a, "],\"decoder\":{\"type\":\"ByteLevel\"}}");
+        return out.toOwnedSlice(a);
+    }
+
     fn source(_: *anyopaque) []const u8 {
         return "enable_thinking reasoning_effort [\"none\", \"low\", \"high\", \"max\"] <think> </think> native Mistral v15";
     }
@@ -277,7 +339,7 @@ pub const Mistral5Text = struct {
                                     wrote_field = true;
                                 };
                             } else if (std.mem.eql(u8, rft, "json_object")) {
-                                try pushCtrl(a, &out, "\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}");
+                                try pushCtrl(a, &out, "\"json_schema\": {\"type\": \"object\"}");
                                 wrote_field = true;
                             }
                         }
