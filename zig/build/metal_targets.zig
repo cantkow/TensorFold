@@ -221,6 +221,17 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         }),
     });
     b.step("tf-m5-smoke", "Mistral 5 (NemoChonk) Metal smoke test").dependOn(&b.addInstallArtifact(m5_smoke_exe, .{}).step);
+    const m5_bench_exe = b.addExecutable(.{
+        .name = "tf-m5-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("zig/tests/mistral5_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{ .{ .name = "mistral5", .module = m5_mod }, .{ .name = "tekken", .module = tekken_mod }, .{ .name = "metal", .module = metal } },
+        }),
+    });
+    b.step("tf-m5-bench", "Mistral 5 (NemoChonk) Metal benchmark and profiler").dependOn(&b.addInstallArtifact(m5_bench_exe, .{}).step);
 
     // The cluster layer: inventory, membership, planner, loading and converged rounds over the lane core.
     const lanes = mods.lanes;

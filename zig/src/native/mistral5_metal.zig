@@ -93,13 +93,17 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
 
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
+    const q8_bytes: u64 = if (m.q8) |qs| qs.bytes else 0;
+    const mode_label: []const u8 = if (m.q8 != null) "MXFP4/BF16+Q8" else "MXFP4/BF16";
     const startup = try std.fmt.allocPrint(
         gpa,
-        "Metal: Mistral 5 (NemoChonk) MXFP4/BF16; {d} stream(s), context {d}, {d:.2} GiB weights, {d:.2} GiB state, {d:.2} GiB scratch",
+        "Metal: Mistral 5 (NemoChonk) {s}; {d} stream(s), context {d}, {d:.2} GiB weights (+{d:.2} GiB Q8), {d:.2} GiB state, {d:.2} GiB scratch",
         .{
+            mode_label,
             streams,
             capacity,
             @as(f64, @floatFromInt(m.model.total_bytes)) / GiB,
+            @as(f64, @floatFromInt(q8_bytes)) / GiB,
             @as(f64, @floatFromInt(m.state_bytes)) / GiB,
             @as(f64, @floatFromInt(m.scratch.total_bytes)) / GiB,
         },
