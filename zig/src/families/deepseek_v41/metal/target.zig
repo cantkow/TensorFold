@@ -25,6 +25,7 @@ const round_prof = @import("round_prof.zig");
 const pool_ = @import("pool.zig");
 const pool_bufs = @import("pool_bufs.zig");
 const pooled = @import("target_pool.zig");
+const taps_ = @import("target_taps.zig");
 const tail_target = @import("tail_target.zig");
 const iface = host.iface;
 const lanes = host.lanes;
@@ -129,7 +130,7 @@ pub const Target = struct {
         var made: usize = 0;
         errdefer for (slots[0..made]) |*s| s.deinit(a);
         const cap: u32 = if (t.front != null) 1 else try prompt.tailRows(c, opt.prompt);
-        const ptb = @max(4, @as(usize, ringRows(c)) * tapWidth(c) * 2);
+        const ptb = @max(4, @as(usize, taps_.ringRows(c)) * taps_.tapWidth(c) * 2);
         for (slots) |*s| {
             var st = if (t.front != null)
                 try kv.Slot.initTail(a, env.device, c, opt.limit, env.model.first_layer)
@@ -142,7 +143,7 @@ pub const Target = struct {
             errdefer tail.deinit();
             const ptaps = try env.device.buffer(ptb, mtl.ResourceOptions.shared);
             errdefer ptaps.deinit();
-            const ring = try a.alloc(u16, @as(usize, ringRows(c)) * tapWidth(c));
+            const ring = try a.alloc(u16, @as(usize, taps_.ringRows(c)) * taps_.tapWidth(c));
             @memset(ring, 0);
             s.* = .{ .kv = st, .tail = tail, .ring = ring, .ptaps = ptaps };
             made += 1;
@@ -190,16 +191,8 @@ pub const Target = struct {
         t.a.free(t.pick_ids);
         t.a.destroy(t);
     }
-    /// The taps ring's rows: the drafter's context window.
-    fn ringRows(c: *const Config) u32 {
-        return c.window;
-    }
-    /// Values in a taps row: every target layer's hidden.
-    fn tapWidth(c: *const Config) usize {
-        return c.dspark_targets.len * c.hidden;
-    }
-    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit, .scored_prompt = scoredPrompt, .prompt_rows = promptRows, .first_mask = firstMask };
-    const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn };
+    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps_.taps, .release = release, .resumed = resumedFn, .history = taps_.history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit, .scored_prompt = scoredPrompt, .prompt_rows = promptRows, .first_mask = firstMask };
+    const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps_.taps, .release = release, .resumed = resumedFn, .history = taps_.history, .images = imagesFn };
     pub fn target(t: *Target) iface.Target {
         return .{ .ptr = t, .vtable = if (t.front != null) &tail_vtable else &full_vtable };
     }
@@ -208,20 +201,13 @@ pub const Target = struct {
     }
 
     /// The drafter's queued work done before the target writes what it reads.
-    fn drainBehind(t: *Target) !void {
+    pub fn drainBehind(t: *Target) !void {
         if (t.behind) |b| try b.drain(b.ctx);
     }
 
     /// The device buffer and offset of an address a `taps` named (the pass's ingest reads it there).
-    pub fn bufferOf(t: *const Target, address: u64) ?struct { buf: mtl.Buffer, off: usize } {
-        for (t.slots) |s| {
-            const bufs = [_]?mtl.Buffer{ s.ptaps, s.kv.taps };
-            for (bufs) |ob| if (ob) |b| {
-                const lo = @intFromPtr(b.contents());
-                if (address >= lo and address < lo + b.length()) return .{ .buf = b, .off = @intCast(address - lo) };
-            };
-        }
-        return null;
+    pub fn bufferOf(t: *const Target, address: u64) ?taps_.BufferRef {
+        return taps_.bufferOf(t, address);
     }
 
     // prompts ------------------------------------------------------------------------------------------------------
@@ -344,10 +330,7 @@ pub const Target = struct {
 
     /// The taps rows the last prompt run wrote, its rows before `end`, into the ring.
     pub fn ringTaps(t: *const Target, s: *Slot, end: u32) void {
-        const c = t.env.c;
-        const p = &t.pr.?;
-        const tr = p.tapRows(c);
-        for (0..p.taps) |i| t.ringPut(s, end - p.taps + i, tr[i * tapWidth(c) ..][0..tapWidth(c)]);
+        taps_.ringTaps(t, s, end);
     }
 
     /// The prompt's rows are in (`hit`: a kept state's logits, else the prompt head's): taps, choice, the slot live.
@@ -395,24 +378,9 @@ pub const Target = struct {
         const e = t.env;
         return .{ .c = e.c, .p = e.p, .tables = e.tables, .model = e.model, .lookup = e.lookup, .queue = e.queue };
     }
-    fn ringPut(t: *const Target, s: *Slot, pos: u64, row: []const u16) void {
-        const w = tapWidth(t.env.c);
-        if (w == 0) return;
-        const at: usize = @intCast(pos % ringRows(t.env.c));
-        @memcpy(s.ring[at * w ..][0..w], row);
-    }
-
     /// The taps of the prompt's last rows (the ring's, up to `ring rows`) in order, for `taps` after a prefill.
     pub fn fillPromptTaps(t: *const Target, s: *Slot, n: u32) void {
-        const c = t.env.c;
-        const w = tapWidth(c);
-        s.after_prompt = true;
-        s.ptaps_rows = if (w == 0) 0 else @min(n, ringRows(c));
-        const out = s.ptaps.slice(u16, @as(usize, s.ptaps_rows) * w);
-        for (0..s.ptaps_rows) |i| {
-            const pos = n - s.ptaps_rows + i;
-            @memcpy(out[i * w ..][0..w], s.ring[(pos % ringRows(c)) * w ..][0..w]);
-        }
+        taps_.fillPromptTaps(t, s, n);
     }
 
     pub fn fail(t: *Target, e: anyerror) anyerror {
@@ -547,35 +515,7 @@ pub const Target = struct {
 
     /// The ring takes the first `m` rows of the slot's last window (its kept rows); rows not kept never land in it.
     pub fn commitTaps(t: *const Target, s: *Slot, m: u32) void {
-        const tb = s.kv.taps orelse return;
-        const w = tapWidth(t.env.c);
-        for (0..m) |r| t.ringPut(s, s.base + r, tb.slice(u16, @as(usize, s.rows) * w)[r * w ..][0..w]);
-    }
-
-    /// Committed rows' taps [start, start + rows) from the ring, in order, in the prompt-taps buffer.
-    fn history(ptr: *anyopaque, slot: u32, start: u64, rows: u32) ?iface.Taps {
-        const t = self(ptr);
-        if (slot >= t.slots.len) return null;
-        // the rows land in the prompt-taps buffer a queued ingest may still read
-        t.drainBehind() catch return null;
-        const s = &t.slots[slot];
-        const c = t.env.c;
-        const w = tapWidth(c);
-        const end: u64 = if (s.open) s.base else s.hist.items.len;
-        if (w == 0 or s.after_prompt or rows == 0 or start + rows > end or start + ringRows(c) < end) return null;
-        const out = s.ptaps.slice(u16, @as(usize, rows) * w);
-        for (0..rows) |i| @memcpy(out[i * w ..][0..w], s.ring[((start + i) % ringRows(c)) * w ..][0..w]);
-        t.stats.history_rows += rows;
-        return .{ .address = @intFromPtr(s.ptaps.contents()), .rows = rows, .stride = @intCast(w) };
-    }
-
-    fn taps(ptr: *anyopaque, slot: u32) iface.Taps {
-        const t = self(ptr);
-        const s = &t.slots[slot];
-        const w: u32 = @intCast(tapWidth(t.env.c));
-        if (s.after_prompt) return .{ .address = @intFromPtr(s.ptaps.contents()), .rows = s.ptaps_rows, .stride = w };
-        const tb = s.kv.taps orelse return .{ .address = 0, .rows = 0, .stride = w };
-        return .{ .address = @intFromPtr(tb.contents()), .rows = s.rows, .stride = w, .map = t.tree.map(slot) };
+        taps_.commitTaps(t, s, m);
     }
 
     /// The request ended: its state is kept (the prompt cache) when every launch of it completed.

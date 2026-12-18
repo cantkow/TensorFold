@@ -136,7 +136,6 @@ fn draw(item: Item, out: []u8, rng: std.Random) void {
     }
 }
 
-/// The layers' tensors under the release's names (an EXL3 pack's when `c` says so), drawn from `seed`, as one image.
 /// Optional uniform EXL3 quantization (dense + routed experts) matching production MCG/MUL1 NAX checkpoints.
 pub const Exl3Uniform = struct {
     dense_halves: u16,
@@ -145,6 +144,7 @@ pub const Exl3Uniform = struct {
     expert_book: x3fx.Book,
 };
 
+/// The layers' tensors under the release's names (an EXL3 pack's when `c` says so), drawn from `seed`, as one image.
 fn imageWith(a: std.mem.Allocator, c: *const Config, seed: u64, uniform: ?Exl3Uniform) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -170,7 +170,7 @@ fn imageWith(a: std.mem.Allocator, c: *const Config, seed: u64, uniform: ?Exl3Un
             try b.add(full, dtype, shape, gen, if (s.rank == 2) dims[1] else 1);
         }
         const kg = c.heads / c.o_groups * c.head_dim;
-        // an EXL3 pack holds every linear as a trellis group, its widths and codebooks cycled (or uniform for NAX parity)
+        // EXL3 packs store each linear as a trellis group with cycled (or uniform NAX parity) widths/codebooks.
         if (c.format == .exl3) {
             var gs: std.ArrayList(x3fx.Group) = .empty;
             try x3fx.groups(b.a, c, block, l, &gs, &turn);

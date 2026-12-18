@@ -26,6 +26,7 @@ test {
     _ = @import("tile_test.zig");
     _ = @import("exl3_test.zig");
     _ = @import("exl3_fast_test.zig");
+    _ = @import("exl3_fast_prefill_test.zig");
     _ = @import("vision_test.zig");
     _ = @import("select_test.zig");
     _ = @import("index_longctx_test.zig");
