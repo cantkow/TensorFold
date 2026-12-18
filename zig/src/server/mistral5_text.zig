@@ -314,7 +314,7 @@ pub const Mistral5Text = struct {
 
             if (is_sys) {
                 try pushCtrl(a, &out, "[SYSTEM_PROMPT]");
-                try appendContent(a, &out, &spans, msg.get("content") orelse .null, false, problem);
+                try appendContent(a, &out, &spans, msg.get("content") orelse .null, false, false, problem);
                 try pushCtrl(a, &out, "[/SYSTEM_PROMPT]");
             } else if (is_user) {
                 if (!settings_emitted) {
@@ -352,7 +352,7 @@ pub const Mistral5Text = struct {
                     settings_emitted = true;
                 }
                 try pushCtrl(a, &out, "[INST]");
-                try appendContent(a, &out, &spans, msg.get("content") orelse .null, false, problem);
+                try appendContent(a, &out, &spans, msg.get("content") orelse .null, false, options.images, problem);
                 try pushCtrl(a, &out, "[/INST]");
             } else if (is_asst) {
                 const reason = msg.get("reasoning_content") orelse msg.get("reasoning");
@@ -361,7 +361,7 @@ pub const Mistral5Text = struct {
                     try pushData(a, &out, &spans, rv.string);
                     try pushCtrl(a, &out, "[/THINK]");
                 };
-                try appendContent(a, &out, &spans, msg.get("content") orelse .null, true, problem);
+                try appendContent(a, &out, &spans, msg.get("content") orelse .null, true, false, problem);
                 if (msg.get("tool_calls")) |tc| if (tc == .array) {
                     for (tc.array) |call| {
                         const func = call.get("function") orelse call;
@@ -380,7 +380,7 @@ pub const Mistral5Text = struct {
                 try pushCtrl(a, &out, "</s>");
             } else if (is_tool) {
                 try pushCtrl(a, &out, "[TOOL_RESULTS]");
-                try appendContent(a, &out, &spans, msg.get("content") orelse .null, false, problem);
+                try appendContent(a, &out, &spans, msg.get("content") orelse .null, false, options.images, problem);
                 try pushCtrl(a, &out, "[/TOOL_RESULTS]");
             } else {
                 problem.* = "unsupported message role for Mistral v15";
@@ -390,7 +390,7 @@ pub const Mistral5Text = struct {
         return .{ .text = out.items, .spans = spans.items };
     }
 
-    fn appendContent(a: A, out: *std.ArrayList(u8), spans: *std.ArrayList(mt.Span), v: V, allow_think: bool, problem: *[]const u8) mt.Error!void {
+    fn appendContent(a: A, out: *std.ArrayList(u8), spans: *std.ArrayList(mt.Span), v: V, allow_think: bool, allow_images: bool, problem: *[]const u8) mt.Error!void {
         if (v == .null) return;
         if (v == .string) {
             if (v.string.len > 0) {
@@ -404,11 +404,36 @@ pub const Mistral5Text = struct {
             problem.* = "message content must be a string, list, or null";
             return error.Template;
         }
-        for (v.array) |part| {
+        // Match Mistral v15 template: when content has one trailing image preceded only by text, place [IMG] first.
+        var img_idx: ?usize = null;
+        var reorder_single_img = allow_images;
+        var has_text = false;
+        if (allow_images) {
+            for (v.array, 0..) |part, i| {
+                const ptype = part.strField("type") orelse "";
+                if (std.mem.eql(u8, ptype, "text")) {
+                    if (part.strField("text")) |tx| if (tx.len > 0) {
+                        if (img_idx != null) reorder_single_img = false else has_text = true;
+                    };
+                } else if ((std.mem.eql(u8, ptype, "image") or std.mem.eql(u8, ptype, "image_url")) and img_idx == null) {
+                    img_idx = i;
+                } else {
+                    reorder_single_img = false;
+                }
+            }
+            if (img_idx == null or !has_text) reorder_single_img = false;
+        }
+        if (reorder_single_img) try out.appendSlice(a, "[IMG]");
+        for (v.array, 0..) |part, i| {
+            if (reorder_single_img and i == img_idx.?) continue;
             const ptype = part.strField("type") orelse "";
             if (std.mem.eql(u8, ptype, "image") or std.mem.eql(u8, ptype, "image_url")) {
-                problem.* = "Mistral 5 text adapter does not support image input yet";
-                return error.Template;
+                if (!allow_images) {
+                    problem.* = "Mistral 5: image input requires serving with --vision";
+                    return error.Template;
+                }
+                try out.appendSlice(a, "[IMG]");
+                continue;
             }
             if (allow_think and std.mem.eql(u8, ptype, "thinking")) {
                 const th = part.strField("thinking") orelse part.strField("text") orelse "";

@@ -51,6 +51,29 @@ pub const Config = struct {
     num_residuals: u32 = 3,
     max_forget: f32 = 0.1,
 
+    // Multi-Token Prediction (MTP) drafter
+    has_mtp: bool = false,
+    mtp_n_layers: u32 = 0,
+    mtp_depth: u32 = 0,
+    mtp_dsa_topk: u32 = 2048,
+
+    // Pixtral-style vision encoder + 2x2 patch-merge projector
+    has_vision: bool = false,
+    vis_hidden: u32 = 2048,
+    vis_layers: u32 = 30,
+    vis_heads: u32 = 16,
+    vis_head_dim: u32 = 128,
+    vis_intermediate: u32 = 6144,
+    vis_patch: u32 = 14,
+    vis_max_size: u32 = 1540,
+    vis_merge: u32 = 2,
+    vis_rope_theta: f32 = 10000.0,
+    vis_img_token: u32 = 10,
+    vis_img_break_token: u32 = 12,
+    vis_img_end_token: u32 = 13,
+    vis_pre_proj_norm: bool = true,
+    vis_gelu_tanh: bool = true,
+
     // Derived counts
     n_blocks: u32 = 0,
     n_gdp: u32 = 0,
@@ -219,6 +242,51 @@ pub fn parse(a: Allocator, bytes: []const u8) !Config {
             }
         } else return error.BadMistral5Config;
     }
+
+    if (o.get("mtp")) |mv| if (mv == .object) {
+        const mo = mv.object;
+        const nl = try reqU32(mo, "n_layers");
+        const depth = try reqU32(mo, "depth");
+        const is_moe = if (mo.get("is_moe")) |v| (v == .bool and v.bool) else false;
+        const sc_moe = if (mo.get("shortcut_moe")) |v| (v == .bool and v.bool) else false;
+        if (nl == 1 and depth >= 1 and depth <= 8 and is_moe and sc_moe) {
+            c.has_mtp = true;
+            c.mtp_n_layers = nl;
+            c.mtp_depth = depth;
+            if (mo.get("dsa")) |dv| if (dv == .object) {
+                c.mtp_dsa_topk = if (dv.object.get("topk")) |_| try reqU32(dv.object, "topk") else c.dsa_topk;
+            };
+        }
+    };
+
+    if (o.get("vision_encoder")) |vv| if (vv == .object) {
+        const vo = vv.object;
+        const vh = try reqU32(vo, "hidden_size");
+        const vl = try reqU32(vo, "num_hidden_layers");
+        const vheads = try reqU32(vo, "num_attention_heads");
+        const vi = try reqU32(vo, "intermediate_size");
+        const vp = try reqU32(vo, "patch_size");
+        const vm = if (vo.get("spatial_merge_size")) |_| try reqU32(vo, "spatial_merge_size") else 2;
+        const vmax = if (vo.get("max_image_size")) |_| try reqU32(vo, "max_image_size") else try reqU32(vo, "image_size");
+        if (vheads > 0 and vh % vheads == 0 and vp == 14 and vm == 2 and vh / vheads == 128 and vh % 256 == 0 and vi % 256 == 0 and vmax >= 28 and vmax <= 1540) {
+            c.has_vision = true;
+            c.vis_hidden = vh;
+            c.vis_layers = vl;
+            c.vis_heads = vheads;
+            c.vis_head_dim = vh / vheads;
+            c.vis_intermediate = vi;
+            c.vis_patch = vp;
+            c.vis_max_size = vmax;
+            c.vis_merge = vm;
+            c.vis_rope_theta = if (vo.get("rope_theta")) |_| try reqF32(vo, "rope_theta") else 10000.0;
+            c.vis_img_token = if (vo.get("image_token_id")) |_| try reqU32(vo, "image_token_id") else 10;
+            c.vis_img_break_token = if (vo.get("image_break_token_id")) |_| try reqU32(vo, "image_break_token_id") else 12;
+            c.vis_img_end_token = if (vo.get("image_end_token_id")) |_| try reqU32(vo, "image_end_token_id") else 13;
+            c.vis_pre_proj_norm = if (vo.get("add_pre_mm_projector_layer_norm")) |v| (v == .bool and v.bool) else true;
+            c.vis_gelu_tanh = if (vo.get("projector_gelu_tanh_approximate")) |v| (v == .bool and v.bool) else true;
+        }
+    };
+
     return c;
 }
 

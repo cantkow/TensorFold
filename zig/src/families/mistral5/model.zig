@@ -84,6 +84,44 @@ pub const BlockWeights = struct {
     ffn: FfnWeights,
 };
 
+pub const MtpWeights = struct {
+    norm_e: mtl.Buffer, // [D] bf16
+    norm_h: mtl.Buffer, // [D] bf16
+    linear: mtl.Buffer, // [D, 2*D] bf16
+    norm: mtl.Buffer, // [D] bf16
+    attn_norm: mtl.Buffer, // [D] bf16
+    attn: FullAttnWeights,
+    moe: MoeWeights, // wide conn unused in single-stream MTP block
+    bytes: u64 = 0,
+};
+
+pub const vis_patch_pad: u32 = 640; // 3 * 14 * 14 = 588 padded to multiple of 64 for NAX GEMM
+
+pub const VisionLayerWeights = struct {
+    attn_norm: mtl.Buffer, // [VD] bf16
+    wqkv: mtl.Buffer, // [3*VD, VD] bf16 (wq, wk, wv)
+    wo: mtl.Buffer, // [VD, VD] bf16
+    ffn_norm: mtl.Buffer, // [VD] bf16
+    w13: mtl.Buffer, // [2*VI, VD] bf16 (w1 gate, w3 up)
+    w2: mtl.Buffer, // [VD, VI] bf16
+};
+
+pub const VisionWeights = struct {
+    patch_conv: mtl.Buffer, // [VD, vis_patch_pad] bf16
+    ln_pre: mtl.Buffer, // [VD] bf16
+    layers: []VisionLayerWeights,
+    pre_proj_norm: ?mtl.Buffer = null, // [VD] bf16
+    patch_merger: mtl.Buffer, // [VD, 4*VD] bf16
+    adapter_in: mtl.Buffer, // [D, VD] bf16
+    adapter_out: mtl.Buffer, // [D, D] bf16
+    bytes: u64 = 0,
+};
+
+pub const LoadOptions = struct {
+    load_mtp: bool = true,
+    load_vision: bool = false,
+};
+
 pub const Model = struct {
     gpa: Allocator,
     c: Config,
@@ -94,11 +132,14 @@ pub const Model = struct {
     norm: mtl.Buffer, // [D] bf16
     lm_head: mtl.Buffer, // [vocab, D] bf16
     blocks: []BlockWeights,
+    mtp: ?MtpWeights = null,
+    vision: ?VisionWeights = null,
 
     pub fn deinit(m: *Model) void {
         for (m.owned.items) |b| b.deinit();
         m.owned.deinit(m.gpa);
         m.gpa.free(m.blocks);
+        if (m.vision) |v| m.gpa.free(v.layers);
     }
 
     pub fn buffers(m: *const Model, out: *std.ArrayList(mtl.Buffer), a: Allocator) !void {
@@ -106,6 +147,10 @@ pub const Model = struct {
     }
 
     pub fn load(gpa: Allocator, io: std.Io, device: mtl.Device, dir: []const u8) !Model {
+        return loadWith(gpa, io, device, dir, .{});
+    }
+
+    pub fn loadWith(gpa: Allocator, io: std.Io, device: mtl.Device, dir: []const u8, opts: LoadOptions) !Model {
         var tmp = std.heap.ArenaAllocator.init(gpa);
         defer tmp.deinit();
         const ta = tmp.allocator();
@@ -113,6 +158,10 @@ pub const Model = struct {
         const p_path = try std.fs.path.join(ta, &.{ dir, "params.json" });
         const p_bytes = try std.Io.Dir.cwd().readFileAlloc(io, p_path, ta, .limited(4 << 20));
         const c = try cfg.parse(gpa, p_bytes);
+        const eff_opts: LoadOptions = .{
+            .load_mtp = opts.load_mtp and c.has_mtp,
+            .load_vision = opts.load_vision and c.has_vision,
+        };
 
         const i_path = try std.fs.path.join(ta, &.{ dir, "consolidated.safetensors.index.json" });
         const i_bytes = try std.Io.Dir.cwd().readFileAlloc(io, i_path, ta, .limited(64 << 20));
@@ -127,7 +176,7 @@ pub const Model = struct {
 
         var file_by_name: std.StringHashMapUnmanaged(u32) = .empty;
         for (wm.keys(), wm.values()) |name, val| {
-            if (!wantTensor(name)) continue;
+            if (!wantTensor(name, eff_opts)) continue;
             if (val != .string) return error.InvalidSafetensorsIndex;
             const fname = val.string;
             const gop = try file_by_name.getOrPut(ta, fname);
@@ -139,6 +188,17 @@ pub const Model = struct {
             try loader.where.put(ta, name, gop.value_ptr.*);
         }
 
+        var pref_list: std.ArrayList([]const u8) = .empty;
+        try pref_list.appendSlice(ta, &.{
+            "tok_embeddings.",
+            "norm.",
+            "output.",
+            "wide_residual_readout.",
+            "layers.",
+        });
+        if (eff_opts.load_mtp) try pref_list.appendSlice(ta, &.{ "mtp_layers.", "mtp_linear.", "mtp_norm" });
+        if (eff_opts.load_vision) try pref_list.appendSlice(ta, &.{ "vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm." });
+
         // Open and mmap all needed shards; parsed headers live in `tmp` arena and are freed after load.
         for (loader.shards.items) |*sh| {
             sh.map = try mtl.MappedFile.open(sh.path);
@@ -148,13 +208,7 @@ pub const Model = struct {
             if (hlen_u64 == 0 or hlen_u64 > (256 << 20) or hlen_u64 > raw.len - 8) return error.InvalidSafetensors;
             const hlen: usize = @intCast(hlen_u64);
             sh.data_off = 8 + hlen;
-            sh.header = try st.parseHeaderPrefixes(ta, raw[8..sh.data_off], raw.len - sh.data_off, &.{
-                "tok_embeddings.",
-                "norm.",
-                "output.",
-                "wide_residual_readout.",
-                "layers.",
-            });
+            sh.header = try st.parseHeaderPrefixes(ta, raw[8..sh.data_off], raw.len - sh.data_off, pref_list.items);
         }
 
         var m = Model{
@@ -182,28 +236,9 @@ pub const Model = struct {
             bw.attn_norm = try loader.copyFmt(&m, "layers.{d}.attention_norm.weight", .{ml}, .bf16, &.{c.dim});
 
             if (spec.is_full_attn) {
-                const qd = c.n_heads * c.head_dim;
-                const kd = c.n_kv_heads * c.head_dim;
-                const wqkv = try loader.allocBuf(&m, @as(usize, qd + kd + kd) * c.dim * 2);
-                const dst = wqkv.contents();
-                var off: usize = 0;
-                off += try loader.copyIntoFmt(dst[off..], "layers.{d}.attention.wq.weight", .{ml}, .bf16, &.{ qd, c.dim });
-                off += try loader.copyIntoFmt(dst[off..], "layers.{d}.attention.wk.weight", .{ml}, .bf16, &.{ kd, c.dim });
-                _ = try loader.copyIntoFmt(dst[off..], "layers.{d}.attention.wv.weight", .{ml}, .bf16, &.{ kd, c.dim });
-
-                bw.mixer = .{ .full = .{
-                    .wqkv = wqkv,
-                    .wo = try loader.copyFmt(&m, "layers.{d}.attention.wo.weight", .{ml}, .bf16, &.{ c.dim, qd }),
-                    .indexer = .{
-                        .q_in_norm_w = try loader.copyFmt(&m, "layers.{d}.attention.indexer.q_input_norm.weight", .{ml}, .bf16, &.{c.dim}),
-                        .q_in_norm_b = try loader.copyFmt(&m, "layers.{d}.attention.indexer.q_input_norm.bias", .{ml}, .bf16, &.{c.dim}),
-                        .wq_b = try loader.copyFmt(&m, "layers.{d}.attention.indexer.wq_b.weight", .{ml}, .bf16, &.{ c.dsa_n_heads * c.dsa_head_dim, c.dim }),
-                        .wk = try loader.copyFmt(&m, "layers.{d}.attention.indexer.wk.weight", .{ml}, .bf16, &.{ c.dsa_head_dim, c.dim }),
-                        .weights_proj = try loader.copyFmt(&m, "layers.{d}.attention.indexer.weights_proj.weight", .{ml}, .bf16, &.{ c.dsa_n_heads, c.dim }),
-                        .k_norm_w = try loader.copyFmt(&m, "layers.{d}.attention.indexer.k_norm.weight", .{ml}, .bf16, &.{c.dsa_head_dim}),
-                        .k_norm_b = try loader.copyFmt(&m, "layers.{d}.attention.indexer.k_norm.bias", .{ml}, .bf16, &.{c.dsa_head_dim}),
-                    },
-                } };
+                var pbuf: [32]u8 = undefined;
+                const pfx = try std.fmt.bufPrint(&pbuf, "layers.{d}", .{ml});
+                bw.mixer = .{ .full = try loader.loadFullAttn(&m, &c, pfx) };
             } else {
                 const qd = c.gdpQDim();
                 const kd = c.gdpKDim();
@@ -252,62 +287,117 @@ pub const Model = struct {
                     } };
                 },
                 .moe => {
-                    const E = c.num_experts;
-                    const L = c.expert_latent_dim;
-                    const I = c.expert_hidden_dim;
-                    const w1q_one = @as(usize, I) * (L / 2);
-                    const w1s_one = @as(usize, I) * (L / 32);
-                    const w2q_one = @as(usize, L) * (I / 2);
-                    const w2s_one = @as(usize, L) * (I / 32);
-                    const e_w1_q = try loader.allocBuf(&m, @as(usize, E) * w1q_one);
-                    const e_w1_s = try loader.allocBuf(&m, @as(usize, E) * w1s_one);
-                    const e_w2_q = try loader.allocBuf(&m, @as(usize, E) * w2q_one);
-                    const e_w2_s = try loader.allocBuf(&m, @as(usize, E) * w2s_one);
-
-                    const p_w1q = e_w1_q.contents();
-                    const p_w1s = e_w1_s.contents();
-                    const p_w2q = e_w2_q.contents();
-                    const p_w2s = e_w2_s.contents();
-                    for (0..E) |e| {
-                        const eu: u32 = @intCast(e);
-                        _ = try loader.copyIntoFmt(p_w1q[e * w1q_one ..], "layers.{d}.experts.{d}.w1.weight", .{ fl, eu }, .u8, &.{ I, L / 2 });
-                        _ = try loader.copyIntoFmt(p_w1s[e * w1s_one ..], "layers.{d}.experts.{d}.w1.weight_scale", .{ fl, eu }, .u8, &.{ I, L / 32 });
-                        _ = try loader.copyIntoFmt(p_w2q[e * w2q_one ..], "layers.{d}.experts.{d}.w2.weight", .{ fl, eu }, .u8, &.{ L, I / 2 });
-                        _ = try loader.copyIntoFmt(p_w2s[e * w2s_one ..], "layers.{d}.experts.{d}.w2.weight_scale", .{ fl, eu }, .u8, &.{ L, I / 32 });
-                    }
-
+                    var pbuf: [32]u8 = undefined;
+                    const pfx = try std.fmt.bufPrint(&pbuf, "layers.{d}", .{fl});
+                    var mw = try loader.loadMoe(&m, &c, pfx);
                     var name_buf: [128]u8 = undefined;
                     const sc_name = try std.fmt.bufPrint(&name_buf, "layers.{d}.shortcut_moe_reader.read_logit", .{fl});
-                    bw.ffn = .{ .moe = .{
-                        .conn = try loader.readConn(fl, "ffn_connection", c.max_forget),
-                        .norm = try loader.copyFmt(&m, "layers.{d}.ffn_norm.weight", .{fl}, .bf16, &.{c.dim}),
-                        .shortcut_read = try loader.readSigmoid3(sc_name),
-                        .shortcut_norm = try loader.copyFmt(&m, "layers.{d}.shortcut_moe_pre_norm.weight", .{fl}, .bf16, &.{c.dim}),
-                        .gate = try loader.copyFmt(&m, "layers.{d}.gate.weight", .{fl}, .bf16, &.{ E, c.dim }),
-                        .router_biases = try loader.copyFmt(&m, "layers.{d}.router_biases", .{fl}, .f32, &.{E}),
-                        .down_proj = try loader.copyFmt(&m, "layers.{d}.routed_expert_down_proj.weight", .{fl}, .bf16, &.{ L, c.dim }),
-                        .routed_norm = try loader.copyFmt(&m, "layers.{d}.routed_expert_norm.weight", .{fl}, .bf16, &.{L}),
-                        .up_proj = try loader.copyFmt(&m, "layers.{d}.routed_expert_up_proj.weight", .{fl}, .bf16, &.{ c.dim, L }),
-                        .sh_w1 = try loader.copyFmt(&m, "layers.{d}.shared_experts.w1.weight", .{fl}, .bf16, &.{ I, c.dim }),
-                        .sh_w2 = try loader.copyFmt(&m, "layers.{d}.shared_experts.w2.weight", .{fl}, .bf16, &.{ c.dim, I }),
-                        .e_w1_q = e_w1_q,
-                        .e_w1_s = e_w1_s,
-                        .e_w2_q = e_w2_q,
-                        .e_w2_s = e_w2_s,
-                    } };
+                    mw.conn = try loader.readConn(fl, "ffn_connection", c.max_forget);
+                    mw.shortcut_read = try loader.readSigmoid3(sc_name);
+                    bw.ffn = .{ .moe = mw };
                 },
             }
             m.blocks[bi] = bw;
         }
+
+        if (eff_opts.load_mtp) {
+            const b0 = m.total_bytes;
+            const norm_e = try loader.copyOne(&m, "mtp_norm_e.weight", .bf16, &.{c.dim});
+            const norm_h = try loader.copyOne(&m, "mtp_norm_h.weight", .bf16, &.{c.dim});
+            const linear = try loader.copyOne(&m, "mtp_linear.weight", .bf16, &.{ c.dim, c.dim * 2 });
+            const norm = try loader.copyOne(&m, "mtp_norm.weight", .bf16, &.{c.dim});
+            const attn_norm = try loader.copyOne(&m, "mtp_layers.0.attention_norm.weight", .bf16, &.{c.dim});
+            const attn = try loader.loadFullAttn(&m, &c, "mtp_layers.0");
+            const moe = try loader.loadMoe(&m, &c, "mtp_layers.0");
+            m.mtp = .{
+                .norm_e = norm_e,
+                .norm_h = norm_h,
+                .linear = linear,
+                .norm = norm,
+                .attn_norm = attn_norm,
+                .attn = attn,
+                .moe = moe,
+                .bytes = m.total_bytes - b0,
+            };
+        }
+
+        if (eff_opts.load_vision) {
+            const b0 = m.total_bytes;
+            const VD = c.vis_hidden;
+            const VI = c.vis_intermediate;
+            const raw_pw: usize = 3 * @as(usize, c.vis_patch) * c.vis_patch;
+            const pc_src = try loader.sliceOf("vision_encoder.patch_conv.weight", .bf16, &.{ VD, 3, c.vis_patch, c.vis_patch });
+            const pc_buf = try loader.allocBuf(&m, @as(usize, VD) * vis_patch_pad * 2);
+            const pc_dst = pc_buf.contents();
+            @memset(pc_dst[0 .. @as(usize, VD) * vis_patch_pad * 2], 0);
+            for (0..VD) |r| {
+                @memcpy(
+                    pc_dst[r * vis_patch_pad * 2 .. r * vis_patch_pad * 2 + raw_pw * 2],
+                    pc_src[r * raw_pw * 2 .. (r + 1) * raw_pw * 2],
+                );
+            }
+            const ln_pre = try loader.copyOne(&m, "vision_encoder.ln_pre.weight", .bf16, &.{VD});
+            const vlayers = try gpa.alloc(VisionLayerWeights, c.vis_layers);
+            errdefer gpa.free(vlayers);
+            for (0..c.vis_layers) |li| {
+                const wqkv = try loader.allocBuf(&m, 3 * @as(usize, VD) * VD * 2);
+                const qdst = wqkv.contents();
+                var qoff: usize = 0;
+                qoff += try loader.copyIntoFmt(qdst[qoff..], "vision_encoder.transformer.layers.{d}.attention.wq.weight", .{li}, .bf16, &.{ VD, VD });
+                qoff += try loader.copyIntoFmt(qdst[qoff..], "vision_encoder.transformer.layers.{d}.attention.wk.weight", .{li}, .bf16, &.{ VD, VD });
+                _ = try loader.copyIntoFmt(qdst[qoff..], "vision_encoder.transformer.layers.{d}.attention.wv.weight", .{li}, .bf16, &.{ VD, VD });
+
+                const w13 = try loader.allocBuf(&m, 2 * @as(usize, VI) * VD * 2);
+                const fdst = w13.contents();
+                const foff = try loader.copyIntoFmt(fdst, "vision_encoder.transformer.layers.{d}.feed_forward.w1.weight", .{li}, .bf16, &.{ VI, VD });
+                _ = try loader.copyIntoFmt(fdst[foff..], "vision_encoder.transformer.layers.{d}.feed_forward.w3.weight", .{li}, .bf16, &.{ VI, VD });
+
+                vlayers[li] = .{
+                    .attn_norm = try loader.copyFmt(&m, "vision_encoder.transformer.layers.{d}.attention_norm.weight", .{li}, .bf16, &.{VD}),
+                    .wqkv = wqkv,
+                    .wo = try loader.copyFmt(&m, "vision_encoder.transformer.layers.{d}.attention.wo.weight", .{li}, .bf16, &.{ VD, VD }),
+                    .ffn_norm = try loader.copyFmt(&m, "vision_encoder.transformer.layers.{d}.ffn_norm.weight", .{li}, .bf16, &.{VD}),
+                    .w13 = w13,
+                    .w2 = try loader.copyFmt(&m, "vision_encoder.transformer.layers.{d}.feed_forward.w2.weight", .{li}, .bf16, &.{ VD, VI }),
+                };
+            }
+            const pre_proj = if (c.vis_pre_proj_norm) try loader.copyOne(&m, "pre_mm_projector_norm.weight", .bf16, &.{VD}) else null;
+            const merger = try loader.copyOne(&m, "patch_merger.merging_layer.weight", .bf16, &.{ VD, VD * 4 });
+            const a_in = try loader.copyOne(&m, "vision_language_adapter.w_in.weight", .bf16, &.{ c.dim, VD });
+            const a_out = try loader.copyOne(&m, "vision_language_adapter.w_out.weight", .bf16, &.{ c.dim, c.dim });
+            m.vision = .{
+                .patch_conv = pc_buf,
+                .ln_pre = ln_pre,
+                .layers = vlayers,
+                .pre_proj_norm = pre_proj,
+                .patch_merger = merger,
+                .adapter_in = a_in,
+                .adapter_out = a_out,
+                .bytes = m.total_bytes - b0,
+            };
+        }
+
         const elapsed_s = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e9;
-        std.log.info("mistral5: loaded {d} blocks ({d:.2} GiB aligned Metal weights) in {d:.1}s", .{ c.n_blocks, @as(f64, @floatFromInt(m.total_bytes)) / (1 << 30), elapsed_s });
+        std.log.info("mistral5: loaded {d} blocks ({d:.2} GiB aligned Metal weights; mtp={d:.2} GiB, vision={d:.2} GiB) in {d:.1}s", .{
+            c.n_blocks,
+            @as(f64, @floatFromInt(m.total_bytes)) / (1 << 30),
+            @as(f64, @floatFromInt(if (m.mtp) |mt| mt.bytes else 0)) / (1 << 30),
+            @as(f64, @floatFromInt(if (m.vision) |vw| vw.bytes else 0)) / (1 << 30),
+            elapsed_s,
+        });
         return m;
     }
 };
 
-fn wantTensor(name: []const u8) bool {
+fn wantTensor(name: []const u8, opts: LoadOptions) bool {
     if (std.mem.endsWith(u8, name, ".qscale_weight") or std.mem.endsWith(u8, name, ".qscale_act")) return false;
     if (std.mem.startsWith(u8, name, "layers.")) return true;
+    if (opts.load_mtp) {
+        if (std.mem.startsWith(u8, name, "mtp_layers.") or std.mem.startsWith(u8, name, "mtp_linear.") or std.mem.startsWith(u8, name, "mtp_norm")) return true;
+    }
+    if (opts.load_vision) {
+        if (std.mem.startsWith(u8, name, "vision_encoder.") or std.mem.startsWith(u8, name, "vision_language_adapter.") or std.mem.startsWith(u8, name, "patch_merger.") or std.mem.startsWith(u8, name, "pre_mm_projector_norm.")) return true;
+    }
     return std.mem.eql(u8, name, "tok_embeddings.weight") or
         std.mem.eql(u8, name, "norm.weight") or
         std.mem.eql(u8, name, "output.weight") or
@@ -413,6 +503,73 @@ const Loader = struct {
             sigmoid(bf16ToF32(src[0], src[1])),
             sigmoid(bf16ToF32(src[2], src[3])),
             sigmoid(bf16ToF32(src[4], src[5])),
+        };
+    }
+
+    fn loadFullAttn(l: *Loader, m: *Model, c: *const Config, pfx: []const u8) !FullAttnWeights {
+        const qd = c.n_heads * c.head_dim;
+        const kd = c.n_kv_heads * c.head_dim;
+        const wqkv = try l.allocBuf(m, @as(usize, qd + kd + kd) * c.dim * 2);
+        const dst = wqkv.contents();
+        var off: usize = 0;
+        off += try l.copyIntoFmt(dst[off..], "{s}.attention.wq.weight", .{pfx}, .bf16, &.{ qd, c.dim });
+        off += try l.copyIntoFmt(dst[off..], "{s}.attention.wk.weight", .{pfx}, .bf16, &.{ kd, c.dim });
+        _ = try l.copyIntoFmt(dst[off..], "{s}.attention.wv.weight", .{pfx}, .bf16, &.{ kd, c.dim });
+        return .{
+            .wqkv = wqkv,
+            .wo = try l.copyFmt(m, "{s}.attention.wo.weight", .{pfx}, .bf16, &.{ c.dim, qd }),
+            .indexer = .{
+                .q_in_norm_w = try l.copyFmt(m, "{s}.attention.indexer.q_input_norm.weight", .{pfx}, .bf16, &.{c.dim}),
+                .q_in_norm_b = try l.copyFmt(m, "{s}.attention.indexer.q_input_norm.bias", .{pfx}, .bf16, &.{c.dim}),
+                .wq_b = try l.copyFmt(m, "{s}.attention.indexer.wq_b.weight", .{pfx}, .bf16, &.{ c.dsa_n_heads * c.dsa_head_dim, c.dim }),
+                .wk = try l.copyFmt(m, "{s}.attention.indexer.wk.weight", .{pfx}, .bf16, &.{ c.dsa_head_dim, c.dim }),
+                .weights_proj = try l.copyFmt(m, "{s}.attention.indexer.weights_proj.weight", .{pfx}, .bf16, &.{ c.dsa_n_heads, c.dim }),
+                .k_norm_w = try l.copyFmt(m, "{s}.attention.indexer.k_norm.weight", .{pfx}, .bf16, &.{c.dsa_head_dim}),
+                .k_norm_b = try l.copyFmt(m, "{s}.attention.indexer.k_norm.bias", .{pfx}, .bf16, &.{c.dsa_head_dim}),
+            },
+        };
+    }
+
+    fn loadMoe(l: *Loader, m: *Model, c: *const Config, pfx: []const u8) !MoeWeights {
+        const E = c.num_experts;
+        const L = c.expert_latent_dim;
+        const I = c.expert_hidden_dim;
+        const w1q_one = @as(usize, I) * (L / 2);
+        const w1s_one = @as(usize, I) * (L / 32);
+        const w2q_one = @as(usize, L) * (I / 2);
+        const w2s_one = @as(usize, L) * (I / 32);
+        const e_w1_q = try l.allocBuf(m, @as(usize, E) * w1q_one);
+        const e_w1_s = try l.allocBuf(m, @as(usize, E) * w1s_one);
+        const e_w2_q = try l.allocBuf(m, @as(usize, E) * w2q_one);
+        const e_w2_s = try l.allocBuf(m, @as(usize, E) * w2s_one);
+
+        const p_w1q = e_w1_q.contents();
+        const p_w1s = e_w1_s.contents();
+        const p_w2q = e_w2_q.contents();
+        const p_w2s = e_w2_s.contents();
+        for (0..E) |e| {
+            const eu: u32 = @intCast(e);
+            _ = try l.copyIntoFmt(p_w1q[e * w1q_one ..], "{s}.experts.{d}.w1.weight", .{ pfx, eu }, .u8, &.{ I, L / 2 });
+            _ = try l.copyIntoFmt(p_w1s[e * w1s_one ..], "{s}.experts.{d}.w1.weight_scale", .{ pfx, eu }, .u8, &.{ I, L / 32 });
+            _ = try l.copyIntoFmt(p_w2q[e * w2q_one ..], "{s}.experts.{d}.w2.weight", .{ pfx, eu }, .u8, &.{ L, I / 2 });
+            _ = try l.copyIntoFmt(p_w2s[e * w2s_one ..], "{s}.experts.{d}.w2.weight_scale", .{ pfx, eu }, .u8, &.{ L, I / 32 });
+        }
+        return .{
+            .conn = .{ .read = .{ 1, 0, 0 }, .write = .{ 1, 0, 0 }, .ret = .{ 1, 1, 1 } },
+            .norm = try l.copyFmt(m, "{s}.ffn_norm.weight", .{pfx}, .bf16, &.{c.dim}),
+            .shortcut_read = .{ 1, 0, 0 },
+            .shortcut_norm = try l.copyFmt(m, "{s}.shortcut_moe_pre_norm.weight", .{pfx}, .bf16, &.{c.dim}),
+            .gate = try l.copyFmt(m, "{s}.gate.weight", .{pfx}, .bf16, &.{ E, c.dim }),
+            .router_biases = try l.copyFmt(m, "{s}.router_biases", .{pfx}, .f32, &.{E}),
+            .down_proj = try l.copyFmt(m, "{s}.routed_expert_down_proj.weight", .{pfx}, .bf16, &.{ L, c.dim }),
+            .routed_norm = try l.copyFmt(m, "{s}.routed_expert_norm.weight", .{pfx}, .bf16, &.{L}),
+            .up_proj = try l.copyFmt(m, "{s}.routed_expert_up_proj.weight", .{pfx}, .bf16, &.{ c.dim, L }),
+            .sh_w1 = try l.copyFmt(m, "{s}.shared_experts.w1.weight", .{pfx}, .bf16, &.{ I, c.dim }),
+            .sh_w2 = try l.copyFmt(m, "{s}.shared_experts.w2.weight", .{pfx}, .bf16, &.{ c.dim, I }),
+            .e_w1_q = e_w1_q,
+            .e_w1_s = e_w1_s,
+            .e_w2_q = e_w2_q,
+            .e_w2_s = e_w2_s,
         };
     }
 
