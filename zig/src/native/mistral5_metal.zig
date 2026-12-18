@@ -5,6 +5,7 @@ const api = @import("engine_api");
 const tf = @import("tensorfold");
 const lanes = tf.lanes;
 const family = tf.mistral5;
+const cache_fit = @import("cache_fit.zig");
 const A = std.mem.Allocator;
 const GiB: u64 = 1 << 30;
 
@@ -17,6 +18,7 @@ const Host = struct {
     clock: lanes.backend.WallClock,
     core: lanes.Engine,
     host: api.LaneHost,
+    cache: ?api.prompt_cache.Store = null,
     startup: []const u8,
     started: bool = false,
     vis_markers: [3]u32 = .{ 10, 12, 13 },
@@ -121,6 +123,7 @@ const Host = struct {
     fn close(ptr: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(ptr));
         if (h.started) h.host.stop();
+        if (h.cache) |*store| store.deinit();
         h.core.deinit();
         h.config.deinit(h.a);
         h.metal.deinit();
@@ -155,6 +158,8 @@ pub fn refusal(a: A, o: api.Open) !?[]const u8 {
     if (o.speed_up != null or o.policy.len != 0) return "Mistral 5: --speed-up and --policy are unsupported";
     const count = requestedLanes(o);
     if (count == 0 or count > 8) return "Mistral 5: --parallel must be 1 through 8";
+    if (o.keep) |n| if (n < 0) return "Mistral 5: --checkpoint-slots must be nonnegative";
+    if (o.prompt_cache_gib) |n| if (!std.math.isFinite(n) or n < 0 or n > 1024) return "Mistral 5: --prompt-cache-gib must be a finite budget from 0 through 1024";
     return null;
 }
 
@@ -214,6 +219,20 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     });
     errdefer m.deinit();
 
+    var cache_why: []const u8 = "";
+    const cache_plan = cache_fit.budgetBeside(
+        o.prompt_cache_gib,
+        o.prompt_cache_over_cap,
+        m.device.maxWorkingSet() -| m.device.allocated() -| cache_fit.MARGIN,
+        0,
+        a,
+        &cache_why,
+        "",
+    ) catch |err| {
+        if (err == error.CacheOverCap) problem.* = cache_why;
+        return err;
+    };
+
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);
     const q8_bytes: u64 = if (m.q8) |qs| qs.bytes else 0;
@@ -221,13 +240,14 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const mode_label: []const u8 = if (m.q8 != null) "MXFP4/BF16+Q8" else "MXFP4/BF16";
     const startup = try std.fmt.allocPrint(
         gpa,
-        "Metal: Mistral 5 (NemoChonk) {s}; {d} stream(s), context {d}, mtp={d}, vision={s}, {d:.2} GiB weights (+{d:.2} GiB Q8), {d:.2} GiB state, {d:.2} GiB scratch",
+        "Metal: Mistral 5 (NemoChonk) {s}; {d} stream(s), context {d}, mtp={d}, vision={s}, cache={d:.1} GiB, {d:.2} GiB weights (+{d:.2} GiB Q8), {d:.2} GiB state, {d:.2} GiB scratch",
         .{
             mode_label,
             streams,
             capacity,
             m.mtp_depth,
             if (load_vis) "on" else "off",
+            @as(f64, @floatFromInt(cache_plan.budget_bytes)) / GiB,
             @as(f64, @floatFromInt(m.model.total_bytes)) / GiB,
             @as(f64, @floatFromInt(q8_bytes)) / GiB,
             @as(f64, @floatFromInt(m.state_bytes)) / GiB,
@@ -247,6 +267,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .clock = .{ .io = io },
         .core = undefined,
         .host = undefined,
+        .cache = null,
         .startup = startup,
         .vis_markers = .{ c.vis_img_token, c.vis_img_break_token, c.vis_img_end_token },
         .vis_max_size = c.vis_max_size,
@@ -260,15 +281,45 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .context_window = capacity,
         .prefill_step = family.backend.gpu_rows,
         .structures = true,
-        .thinking_budget = false,
+        .thinking_budget = true,
         .reasoning = true,
         .reasoning_optional = true,
-        .prompt_cache = false,
+        .prompt_cache = cache_plan.budget_bytes > 0,
+        .warm_turns = cache_plan.budget_bytes > 0,
         .plain_only = (m.mtp_depth == 0),
         .loop_guard = false,
         .answer_limit = false,
         .startup = h.startup,
     });
+    h.host.info_.prompt_cache_plan = cache_plan;
+    if (cache_plan.budget_bytes > 0) {
+        const S = family.snapshot;
+        const rules: api.prompt_cache.Rules = .{
+            .lookahead = 1,
+            .chunk = family.backend.gpu_rows,
+            .warm = .on,
+            .min_prompt = 0,
+            .repeat_min = 1,
+        };
+        h.cache = api.prompt_cache.Store.init(gpa, .{
+            .ptr = m,
+            .vtable = &.{
+                .bytes = S.snapBytes,
+                .save = S.snapSave,
+                .restore = S.snapRestore,
+                .drop = S.snapDrop,
+                .charged = S.snapCharged,
+            },
+        }, rules, cache_plan.budget_bytes);
+        if (o.keep) |n| h.cache.?.most = @intCast(n);
+        h.host.cache = &h.cache.?;
+        h.host.info_.prompt_cache_capacity = .{
+            .budget_bytes = cache_plan.budget_bytes,
+            .minimum_state_bytes = S.snapBytes(m, 1),
+        };
+    }
+    errdefer if (h.cache) |*store| store.deinit();
+    h.host.advertiseCache(if (h.cache) |*store| store else null);
     if (load_vis) {
         h.host.info_.vision = .{
             .ctx = h,

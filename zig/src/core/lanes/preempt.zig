@@ -410,6 +410,8 @@ pub fn resumeEdited(
     s.answer_long_loop.deinit(e.gpa);
     s.answer_long_loop = .{};
     s.think_open = s.initial_think_open;
+    s.think_opened = s.initial_think_open;
+    s.think_from = 0;
     s.answer_from = null;
     s.think_seen = false;
     s.loop_period = null;

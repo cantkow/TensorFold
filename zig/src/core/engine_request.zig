@@ -54,6 +54,8 @@ pub const Request = struct {
     /// Most reply tokens inside a think block before the engine writes ``think_close`` (0: no limit).
     think_budget: u32 = 0,
     think_close: []const u32 = &.{},
+    /// Optional opener token for reasoning-optional families: the budget waits until it is emitted at token 0.
+    think_start: ?u32 = null,
     think_end: ?u32 = null,
     /// Reply token cap after ``think_end``, within ``max_tokens`` (0: ``max_tokens`` alone; Info.answer_limit).
     answer_max: u32 = 0,
