@@ -286,10 +286,10 @@ test "prompt scratch: cmask covers every chunk row across index sources" {
     var s: Scratch = .{ .units = true };
     const small = try s.layout(&c, 4096, 64, 262_144);
     try std.testing.expectEqual(@as(usize, 134_217_728), cmaskBytes(4096, 262_144));
-    try std.testing.expectEqual(@as(usize, 2_860_206_080), small);
+    try std.testing.expectEqual(@as(usize, 3_069_540_432), small);
     const big = try s.layout(&c, 4096, 64, 1_048_576);
     try std.testing.expectEqual(@as(usize, 536_870_912), cmaskBytes(4096, 1_048_576));
-    try std.testing.expectEqual(@as(usize, 3_489_351_680), big);
+    try std.testing.expectEqual(@as(usize, 3_698_686_032), big);
     // A 64-row ring would be 2/8 MiB, but layer 20's masks must survive for layers 24, 28, 32 and 36.
     try std.testing.expectEqual(@as(usize, 2_097_152), cmaskBytes(64, 262_144));
     try std.testing.expectEqual(@as(usize, 8_388_608), cmaskBytes(64, 1_048_576));

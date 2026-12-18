@@ -53,7 +53,8 @@ fn covers(p: funnel.Plan, ls: []const Launch) !void {
 test "dsv41 shared nax funnel: constants are the decode kernels' own" {
     try t.expectEqual(funnel.exact_rows, fp8_rows.max_rows);
     try t.expectEqual(funnel.exact_rows, fp8_tile.max_rows);
-    try t.expectEqual(funnel.exact_rows, pipelines.max_rows);
+    try t.expect(funnel.exact_rows <= pipelines.max_rows);
+    try t.expectEqual(@as(u32, 64), pipelines.max_rows);
     try t.expectEqual(funnel.nax_tile, fp8_mma.nax_tile);
     var k: u32 = 32;
     while (k <= funnel.max_k) : (k += 32) {

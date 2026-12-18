@@ -211,7 +211,7 @@ test "EXL3 DSpark bytes: 128 four-bit experts are 2,270,627,328 a block, 6,811,8
 
 test "EXL3 DSpark rows: a block of 5 or 7 verifies 6 or 8, inside the fast-decode 8-row invariant" {
     const c = try published();
-    try testing.expectEqual(@as(u32, 16), @import("pipelines.zig").max_rows);
+    try testing.expectEqual(@as(u32, 64), @import("pipelines.zig").max_rows);
     try testing.expectEqual(@as(u32, 5), c.dspark_block);
     try testing.expect(c.dspark_block + 1 <= 8);
     try testing.expectEqual(@as(u32, 7), boot.default_block);
@@ -232,18 +232,18 @@ test "EXL3 DSpark scratch: the main_proj ingest fits the lane's one scratch at e
     try testing.expectEqual(@as(usize, 64), w8.tileWords());
 }
 
-test "EXL3 DSpark verify cap: eight rows for EXL3, sixteen for the release" {
+test "EXL3 DSpark verify cap: eight rows for EXL3, sixty-four for the release" {
     const c = try published();
     const serve = @import("serve.zig");
-    try testing.expectEqual(@as(u32, 16), @import("pipelines.zig").max_rows);
+    try testing.expectEqual(@as(u32, 64), @import("pipelines.zig").max_rows);
     try testing.expectEqual(@as(u32, 8), serve.exl3_forward_rows);
     try testing.expectEqual(@as(u32, 8), serve.forwardRows(&c));
     // a block of seven drafts verifies eight rows: inside the cap
     try testing.expect(c.dspark_block + 1 <= serve.forwardRows(&c));
-    // the cap is the format's, not the checkpoint's: the release keeps its sixteen rows
+    // the cap is the format's, not the checkpoint's: the release keeps pipelines.max_rows (64)
     var fp8 = c;
     fp8.format = .release_fp8;
-    try testing.expectEqual(@as(u32, 16), serve.forwardRows(&fp8));
+    try testing.expectEqual(@as(u32, 64), serve.forwardRows(&fp8));
     // an eight-draft block would verify nine rows, so the cap keeps the window at eight
     var wide = c;
     wide.dspark_block = 8;
