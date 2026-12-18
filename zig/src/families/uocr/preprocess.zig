@@ -65,6 +65,9 @@ pub fn decode(io: std.Io, a: std.mem.Allocator, bytes: []const u8) picture.Error
         .png => try picture.png.decodeWithLimits(a, bytes, .{}),
         .jpeg => try picture.jpeg.decodeWithLimits(io, a, bytes, .{}),
         .webp => try picture.webp.decodeWithLimits(io, a, bytes, .{}),
+        .gif => try picture.gif.decodeWithLimits(a, bytes, .{}),
+        .bmp => try picture.bmp.decodeWithLimits(a, bytes, .{}),
+        .tiff => try picture.tiff.decodeWithLimits(a, bytes, .{}),
         .unknown => return error.Invalid,
     };
     defer a.free(s.data);
