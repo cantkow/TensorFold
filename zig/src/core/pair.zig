@@ -19,18 +19,19 @@ pub const command_words = 262144 + 64;
 const CMD_BYTES = pages(8 + 4 * command_words);
 const JOBS = 4096;
 
-/// The window on both Macs: parts in and out by parity (a page before each out), commands in and out, flags, GPU words.
+/// The window on both Macs: parts in and out by slot ring (page before each out), commands, flags, GPU words.
 const Layout = struct {
     slot: usize,
+    slots: usize = 2,
 
     fn recv(l: Layout, x: u64) usize {
-        return @as(usize, @intCast(x % 2)) * l.slot;
+        return @as(usize, @intCast(x % l.slots)) * l.slot;
     }
     fn send(l: Layout, x: u64) usize {
-        return 2 * l.slot + @as(usize, @intCast(x % 2)) * (PAGE + l.slot) + PAGE;
+        return l.slots * l.slot + @as(usize, @intCast(x % l.slots)) * (PAGE + l.slot) + PAGE;
     }
     fn cmdIn(l: Layout) usize {
-        return 4 * l.slot + 2 * PAGE;
+        return 2 * l.slots * l.slot + l.slots * PAGE;
     }
     fn cmdOut(l: Layout) usize {
         return l.cmdIn() + CMD_BYTES + PAGE;
@@ -112,10 +113,19 @@ pub const Pair = struct {
     /// Beats this Mac sent; and how long a beating peer may stay silent (tests shorten it).
     beats: u64 = 0,
     silent_ms: u64 = peer_silent_ms,
+    /// Optional Metal SharedEvent pair for async pipelined seams (MTL4 queue signal/wait without GPU busy-spin).
+    posted: ?mtl.SharedEvent = null,
+    landed: ?mtl.SharedEvent = null,
+    use_events: std.atomic.Value(bool) = .init(false),
 
     /// Connect to the peer named in `settings_path` (speed-up mode's file), exchanges up to `bytes`, and start sending.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, settings_path: []const u8, bytes: usize) !*Pair {
-        const l: Layout = .{ .slot = pages(bytes) };
+        return initSlots(gpa, io, device, settings_path, bytes, 2);
+    }
+
+    /// Connect with a custom `slots`-deep ring (`>= 4` makes A/B micro-batch ping-pong RDMA overlap race-free).
+    pub fn initSlots(gpa: std.mem.Allocator, io: std.Io, device: mtl.Device, settings_path: []const u8, bytes: usize, slots: usize) !*Pair {
+        const l: Layout = .{ .slot = pages(bytes), .slots = @max(slots, 2) };
         const text = try std.Io.Dir.cwd().readFileAlloc(io, settings_path, gpa, .limited(1 << 20));
         const s = try settings.read(gpa, text);
         if (s.rank > 1 or s.links.len != 1) return error.PairTwoRanksOneLink;
@@ -136,7 +146,7 @@ pub const Pair = struct {
             .peer_probe = failure.probe(ep),
             .rd = rd,
             .win = win,
-            .wbuf = try device.bufferNoCopy(win.ptr, win.len, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked),
+            .wbuf = try device.bufferNoCopy(win.ptr, win.len, mtl.ResourceOptions.shared),
             .add_rms = try mtl.Pipeline.init(device, lib_m, "pair_add_rms", false),
             .argmax_pipe = try mtl.Pipeline.init(device, lib_m, "pair_argmax", false),
             .pick_pipe = try mtl.Pipeline.init(device, lib_m, "pair_pick", false),
@@ -147,6 +157,17 @@ pub const Pair = struct {
         errdefer if (p.benchmark_group) |b| gpa.free(b);
         p.thread = try std.Thread.spawn(.{}, service, .{p});
         return p;
+    }
+
+    /// Enable async MTLSharedEvent pipelining on `service()` before starting any exchanges.
+    pub fn enableEventSeam(p: *Pair, device: mtl.Device) !void {
+        const posted = try device.sharedEvent();
+        errdefer posted.deinit();
+        const landed = try device.sharedEvent();
+        errdefer landed.deinit();
+        p.posted = posted;
+        p.landed = landed;
+        p.use_events.store(true, .release);
     }
 
     /// One Mac, no link: the exchange slots stage in a private buffer and `addRms`/`argmax` fold them locally.
@@ -187,7 +208,10 @@ pub const Pair = struct {
             if (p.rank == 0 and !p.failed.load(.acquire)) p.send(0, &.{}) catch {};
             p.rd.flush() catch {};
             p.stop.store(true, .release);
+            if (p.landed) |ev| ev.set(std.math.maxInt(u64));
             if (p.thread) |t| t.join();
+            if (p.posted) |ev| ev.deinit();
+            if (p.landed) |ev| ev.deinit();
             p.ep.deinit();
         }
         if (p.benchmark_allocator) |a| if (p.benchmark_group) |b| a.free(b);
@@ -209,6 +233,89 @@ pub const Pair = struct {
     /// Where the next exchange's part goes (rows x width fp32, rows packed): the producer writes it here.
     pub fn part(p: *const Pair) Ref {
         return .{ .buf = p.wbuf, .off = p.l.send(p.x + 1) };
+    }
+
+    /// Buffer offsets for a custom GPU-fused RDMA exchange (such as Ergo's spherical residual).
+    pub const Exchange = struct {
+        x: u32,
+        x64: u64 = 0,
+        wbuf: mtl.Buffer,
+        send_off: usize,
+        recv_off: usize,
+        sync_off: usize,
+        flag_off: usize,
+        rank: u32,
+    };
+
+    /// Spin-wait a short Metal CB up to `spin_ms` (zero nanosleep overshoot) before falling back to `cb.wait()`.
+    pub fn spinWait(cb: mtl.CommandBuffer, spin_ms: u64) void {
+        const t0 = platform.machAbsoluteTime();
+        const limit = spin_ms * ticks_per_ms;
+        var spins: usize = 0;
+        while (true) {
+            const st = cb.status();
+            if (st == .completed or st == .@"error") return;
+            spins += 1;
+            if ((spins & 255) == 0 and platform.machAbsoluteTime() -% t0 >= limit) break;
+            std.atomic.spinLoopHint();
+        }
+        cb.wait();
+    }
+
+    /// Async pipelined seam: signal `posted=x` on producer CB, commit, open consumer CB waiting on `landed=x`.
+    pub fn asyncExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) Exchange {
+        const ex = p.postExchange(q, cb, bytes);
+        cb.waitFor(p.landed.?, ex.x64);
+        return ex;
+    }
+
+    /// Post an async RDMA exchange without stalling the next CB (for A/B micro-batch ping-pong overlap).
+    pub fn postExchange(p: *Pair, q: mtl.Queue, cb: *mtl.CommandBuffer, bytes: usize) Exchange {
+        const x = p.queue(bytes);
+        const x64 = p.x;
+        cb.signal(p.posted.?, x64);
+        cb.commitBare();
+        cb.* = q.commandBuffer();
+        return .{ .x = x, .x64 = x64, .wbuf = p.wbuf, .send_off = p.l.send(x64), .recv_off = p.l.recv(x64), .sync_off = p.l.sync(), .flag_off = p.l.flags() + FLAG, .rank = p.rank };
+    }
+
+    /// Wait on `cb` until a previously posted exchange has landed from the peer.
+    pub fn waitLanded(p: *Pair, cb: mtl.CommandBuffer, ex: Exchange) void {
+        cb.waitFor(p.landed.?, ex.x64);
+    }
+
+    /// Final async exchange (no follow-up GPU CB): signal `posted=x`, commit, and spin-wait `landed>=x` on host.
+    pub fn finishExchange(p: *Pair, cb: mtl.CommandBuffer, bytes: usize) !Exchange {
+        raise();
+        const x = p.queue(bytes);
+        const x64 = p.x;
+        cb.signal(p.posted.?, x64);
+        cb.commit();
+        const ev = p.landed.?;
+        const t0 = platform.machAbsoluteTime();
+        var spins: usize = 0;
+        while (ev.value() < x64) {
+            spins += 1;
+            if ((spins & 255) == 0) {
+                try failure.checkFailed(p);
+                if (p.stop.load(.acquire)) return error.PairStopped;
+                if (platform.machAbsoluteTime() -% t0 > cmd_ack_ms * ticks_per_ms) {
+                    failure.note(p, error.PairPeerSilent);
+                    return error.PairPeerSilent;
+                }
+            }
+            std.atomic.spinLoopHint();
+        }
+        try failure.checkFailed(p);
+        return .{
+            .x = x,
+            .wbuf = p.wbuf,
+            .send_off = p.l.send(x64),
+            .recv_off = p.l.recv(x64),
+            .sync_off = p.l.sync(),
+            .flag_off = p.l.flags() + FLAG,
+            .rank = p.rank,
+        };
     }
 
     fn queue(p: *Pair, bytes: usize) u32 {
@@ -353,15 +460,21 @@ pub const Pair = struct {
     fn service(p: *Pair) void {
         raise();
         var next_x: u32 = 1;
+        var next_ev: u64 = 1;
+        var armed: u64 = 0;
         var idle: usize = 0;
         var beat_at: u64 = 0;
         var probe_at: u64 = 0;
         while (!p.stop.load(.acquire)) {
             const now = platform.machAbsoluteTime();
+            const use_ev = p.use_events.load(.acquire);
             if (now -% probe_at >= 24_000) {
                 probe_at = now;
-                if (failure.poll(p, p.word64(p.l.flags() + FLAG), next_x -% 1)) |err|
+                const done_x: u32 = if (use_ev) @truncate(next_ev - 1) else next_x -% 1;
+                if (failure.poll(p, p.word64(p.l.flags() + FLAG), done_x)) |err| {
                     std.log.err("pair rank {d}: peer lost: {s}", .{ p.rank, @errorName(err) });
+                    if (p.landed) |ev| ev.set(std.math.maxInt(u64));
+                }
             }
             if (!p.failed.load(.acquire) and (beat_at == 0 or now -% beat_at > beat_ms * ticks_per_ms)) {
                 beat_at = now;
@@ -369,7 +482,59 @@ pub const Pair = struct {
                 p.rd.signal(p.peer, p.l.flags() + BEAT, p.beats) catch |err| {
                     std.log.err("pair rank {d}: beat {d} failed: {s}", .{ p.rank, p.beats, @errorName(err) });
                     failure.note(p, err);
+                    if (p.landed) |ev| ev.set(std.math.maxInt(u64));
                 };
+            }
+            if (use_ev) {
+                const ev_posted = p.posted.?;
+                const ev_landed = p.landed.?;
+                if (p.failed.load(.acquire)) {
+                    ev_landed.set(std.math.maxInt(u64));
+                    return;
+                }
+                const q_now = p.queued.load(.acquire);
+                const p_now = ev_posted.value();
+                if (p_now < next_ev or !reached(q_now, @truncate(next_ev))) {
+                    if (reached(q_now, @truncate(next_ev))) {
+                        if (armed == 0) armed = now;
+                        if (now -% armed > 15_000 * ticks_per_ms) {
+                            std.log.err("pair rank {d}: GPU stalled before seam {d} (posted={d} queued={d} flag={d})", .{ p.rank, next_ev, p_now, q_now, @atomicLoad(u64, p.word64(p.l.flags() + FLAG), .acquire) });
+                            failure.note(p, error.PairPeerSilent);
+                            ev_landed.set(std.math.maxInt(u64));
+                            return;
+                        }
+                        std.atomic.spinLoopHint();
+                        continue;
+                    }
+                    armed = 0;
+                    idle += 1;
+                    if (idle > 1_000_000) {
+                        const ts: platform.c.timespec = .{ .sec = 0, .nsec = 20_000 };
+                        _ = platform.c.nanosleep(&ts, null);
+                    } else std.atomic.spinLoopHint();
+                    continue;
+                }
+                armed = 0;
+                idle = 0;
+                p.ep.writeSignalFrom(p.peer, p.l.send(next_ev), p.l.recv(next_ev), p.bytes[next_ev % JOBS], p.l.flags() + FLAG, next_ev) catch |err| {
+                    std.log.err("pair rank {d}: event exchange {d} failed: {s}", .{ p.rank, next_ev, @errorName(err) });
+                    failure.note(p, err);
+                    ev_landed.set(std.math.maxInt(u64));
+                    return;
+                };
+                const flag_ptr = p.word64(p.l.flags() + FLAG);
+                const t1 = platform.machAbsoluteTime();
+                while (@atomicLoad(u64, flag_ptr, .acquire) < next_ev) {
+                    if (p.stop.load(.acquire) or p.failed.load(.acquire) or platform.machAbsoluteTime() -% t1 > cmd_ack_ms * ticks_per_ms) {
+                        if (!p.stop.load(.acquire)) failure.note(p, error.PairPeerSilent);
+                        ev_landed.set(std.math.maxInt(u64));
+                        return;
+                    }
+                    std.atomic.spinLoopHint();
+                }
+                ev_landed.set(next_ev);
+                next_ev += 1;
+                continue;
             }
             const posted = @atomicLoad(u32, p.word32(p.l.sync()), .acquire);
             if (!reached(posted, next_x) or !reached(p.queued.load(.acquire), next_x)) {

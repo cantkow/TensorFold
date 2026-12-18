@@ -1,7 +1,7 @@
 //! Two-Mac uneven split (176/80 experts) and split-invariant canonical reduction for Ergo (#5951).
 const std = @import("std");
 const canon = @import("canon");
-const Config = @import("config.zig").Config;
+const Config = @import("synthetic_config.zig").Config;
 
 pub const max_cover = 16;
 

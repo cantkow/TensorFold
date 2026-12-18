@@ -1,6 +1,7 @@
 //! A family's marker tokens read as the spellings the server parses: Hy4-flash's (hf_hy4.zig) and ERNIE 5.5's.
 const std = @import("std");
 const hy4 = @import("hf_hy4.zig");
+const ergo = @import("hf_ergo.zig");
 
 /// ERNIE 5.5's think and tool-call tokens, and the Qwen spellings the reply parser reads (tool_ernie.zig, the calls).
 const ernie = [_][2][]const u8{
@@ -18,6 +19,7 @@ pub fn ernieActive(tok: anytype) bool {
 /// The token a server spelling stands for in `tok`'s family, else `piece` as it is.
 pub fn spelled(tok: anytype, piece: []const u8) []const u8 {
     if (hy4.active(tok)) return hy4.spelling(piece) orelse piece;
+    if (ergo.active(tok)) return ergo.spelling(piece) orelse piece;
     if (ernieActive(tok)) for (ernie) |pair| if (std.mem.eql(u8, piece, pair[1])) return pair[0];
     return piece;
 }
@@ -25,6 +27,7 @@ pub fn spelled(tok: anytype, piece: []const u8) []const u8 {
 /// `raw` decoded text with the family's marker tokens in the server's spellings.
 pub fn mapped(tok: anytype, a: std.mem.Allocator, raw: []u8) std.mem.Allocator.Error![]u8 {
     if (hy4.active(tok)) return hy4.decode(a, raw);
+    if (ergo.active(tok)) return ergo.decode(a, raw);
     return if (ernieActive(tok)) decodeErnie(a, raw) else raw;
 }
 
