@@ -123,8 +123,9 @@ pub const Spec = struct {
     yield_check: ?CancelCheck = null, // a background prompt pass: real work waits, so it keeps what it has and stops
     think_budget: u32 = 0,
     think_close: []const u32 = &.{},
+    think_start: i64 = -1, // >= 0: reasoning-optional opener; arms only if emitted at emitted index 0
     think_end: i64 = -1,
-    think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+    think_open: ?bool = null, // null: open when a budget is set and no think_start gate is given
     answer_max: u32 = 0, // reply tokens after `think_end` at most, within `max_new` (0: `max_new` alone)
     loop_guard: bool = false,
     loop_stop: bool = false, // with loop_guard: finish where it fires instead of forcing the close
@@ -164,8 +165,11 @@ pub const Stream = struct {
     yield_check: ?CancelCheck,
     think_budget: u32,
     think_close: []const u32,
+    think_start: i64 = -1,
     think_end: i64,
     think_open: bool,
+    think_opened: bool = false, // true once the initial think block opened or closed, preventing re-arming mid-answer
+    think_from: usize = 0, // emitted() index immediately after think_start (0 when prompt opened the block)
     initial_think_open: bool = false,
     answer_max: u32,
     answer_from: ?usize = null, // emitted() index after the first `think_end`: the answer starts there
@@ -262,7 +266,7 @@ pub const Stream = struct {
     draft_chances_cut: ?usize = null, // first chance a cut left unknown (null: measured); a chances hook marks it
     copy_width: ?u32 = null,
     pub fn init(gpa: Allocator, spec: Spec) !Stream {
-        const init_think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0));
+        const init_think_open = spec.think_open orelse (spec.think_start < 0 and (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)));
         var s: Stream = .{
             .id = spec.id,
             .prompt_len = spec.prompt.len,
@@ -280,8 +284,10 @@ pub const Stream = struct {
             .yield_check = spec.yield_check,
             .think_budget = spec.think_budget,
             .think_close = spec.think_close,
+            .think_start = spec.think_start,
             .think_end = spec.think_end,
             .think_open = init_think_open,
+            .think_opened = init_think_open,
             .initial_think_open = init_think_open,
             .answer_max = spec.answer_max,
             .loop_guard = spec.loop_guard,
@@ -425,31 +431,50 @@ pub const Stream = struct {
         return s.think_open and s.think_budget > 0 and s.think_close.len > 0;
     }
 
-    /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first.
+    fn thinkSpent(s: *const Stream) usize {
+        return s.emitted().len -| s.think_from;
+    }
+
+    /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first or never opened.
     pub fn thinkCut(s: *const Stream, tokens: anytype) ?usize {
-        if (!s.budgetActive()) return null;
-        const done = s.emitted().len;
+        if (s.think_budget == 0 or s.think_close.len == 0) return null;
+        var open = s.think_open;
+        var opened = s.think_opened;
+        var from = s.think_from;
+        const base = s.emitted().len;
+        if (!open and (opened or s.think_start < 0 or base > 0)) return null;
         for (tokens, 0..) |t, i| {
-            if (done + i + 1 >= s.think_budget) return i;
-            if (@as(i64, t) == s.think_end) return null;
+            if (open) {
+                if ((base + i) -| from + 1 >= s.think_budget) return i;
+                if (@as(i64, t) == s.think_end) return null;
+            } else if (!opened and base + i == 0) {
+                opened = true;
+                if (@as(i64, t) == s.think_start) {
+                    open = true;
+                    from = 1;
+                } else {
+                    return null;
+                }
+            }
         }
         return null;
     }
 
     /// The thinking budget's cut falls within the next `rows` tokens.
     pub fn budgetWithin(s: *const Stream, rows: usize) bool {
-        return s.budgetActive() and s.emitted().len + rows >= s.think_budget;
+        return s.budgetActive() and s.thinkSpent() + rows >= s.think_budget;
     }
 
     /// Python `think_cut([-1]) == 0`: the next position is the budget's cut.
     pub fn cutsNext(s: *const Stream) bool {
-        return s.budgetActive() and s.emitted().len + 1 >= s.think_budget;
+        return s.budgetActive() and s.thinkSpent() + 1 >= s.think_budget;
     }
 
     /// Begin the thinking budget's close: its first token now, the rest forced after it.
     pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
         try s.force.ensureTotalCapacity(gpa, s.think_close.len - 1);
         s.think_open = false;
+        s.think_opened = true;
         s.force.clearRetainingCapacity();
         s.force.appendSliceAssumeCapacity(s.think_close[1..]);
         return s.think_close[0];
@@ -458,7 +483,7 @@ pub const Stream = struct {
     /// Tokens a round may commit before the length limit or the thinking budget's cut.
     pub fn draftRoom(s: *const Stream) i64 {
         var room = s.budgetLeft();
-        if (s.budgetActive()) room = @min(room, @as(i64, s.think_budget) - @as(i64, @intCast(s.emitted().len)));
+        if (s.budgetActive()) room = @min(room, @as(i64, s.think_budget) - @as(i64, @intCast(s.thinkSpent())));
         return room;
     }
 
@@ -508,9 +533,16 @@ pub const Stream = struct {
             landed += 1;
             if (@as(i64, t) == s.think_end) {
                 s.think_open = false;
+                s.think_opened = true;
                 if (s.answer_from == null) {
                     s.answer_from = s.emitted().len;
                     s.answer_long_loop.reset();
+                }
+            } else if (!s.think_opened and s.think_start >= 0 and s.emitted().len == 1) {
+                s.think_opened = true;
+                if (@as(i64, t) == s.think_start) {
+                    s.think_open = true;
+                    s.think_from = 1;
                 }
             }
             if (s.grammar) |g| {
@@ -570,6 +602,36 @@ pub const Stream = struct {
         return s.force.orderedRemove(0);
     }
 };
+
+test "optional think_start gates think_budget to replies opening with think_start" {
+    const a = std.testing.allocator;
+    const close = [_]u32{ 90, 91, 92 };
+    // Direct answer (no opener at token 0): budget never activates, even if opener appears later.
+    var direct = try Stream.init(a, .{ .id = "direct", .prompt = &.{1}, .max_new = 16, .think_budget = 2, .think_close = &close, .think_start = 88, .think_end = 91 });
+    defer direct.deinit(a);
+    try std.testing.expect(!direct.think_open);
+    try std.testing.expectEqual(@as(?usize, null), direct.thinkCut(&[_]u32{ 5, 6, 7 }));
+    try std.testing.expectEqual(@as(usize, 2), try direct.commit(a, &.{ 5, 88 }, &.{}));
+    try std.testing.expect(!direct.think_open);
+    try std.testing.expectEqual(@as(?usize, null), direct.thinkCut(&[_]u32{ 9, 10, 11 }));
+    // Thinking reply (opener at token 0): budget counts tokens after opener, including inside the first verify batch.
+    var think = try Stream.init(a, .{ .id = "think", .prompt = &.{1}, .max_new = 16, .think_budget = 2, .think_close = &close, .think_start = 88, .think_end = 91 });
+    defer think.deinit(a);
+    try std.testing.expectEqual(@as(?usize, 2), think.thinkCut(&[_]u32{ 88, 10, 11, 12 }));
+    try std.testing.expectEqual(@as(u32, 90), try think.startClose(a));
+    try std.testing.expectEqual(@as(usize, 3), try think.commit(a, &.{ 88, 10, 90 }, &.{}));
+    try std.testing.expect(!think.think_open);
+    try std.testing.expectEqualSlices(u32, &.{ 91, 92 }, think.force.items);
+    // Natural close before budget: thinkCut returns null and does not cut after think_end.
+    var natural = try Stream.init(a, .{ .id = "natural", .prompt = &.{1}, .max_new = 16, .think_budget = 4, .think_close = &close, .think_start = 88, .think_end = 91 });
+    defer natural.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), try natural.commit(a, &.{88}, &.{}));
+    try std.testing.expect(natural.think_open);
+    try std.testing.expectEqual(@as(i64, 4), natural.draftRoom());
+    try std.testing.expectEqual(@as(?usize, null), natural.thinkCut(&[_]u32{ 10, 91, 12, 13 }));
+    try std.testing.expectEqual(@as(usize, 2), try natural.commit(a, &.{ 10, 91 }, &.{}));
+    try std.testing.expect(!natural.think_open);
+}
 
 test {
     _ = @import("commit_storage_test.zig");

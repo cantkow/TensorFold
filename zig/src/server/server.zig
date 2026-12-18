@@ -96,6 +96,7 @@ pub const Server = struct {
     video_decoder: bool = false, // libtfvideo loaded in `init`: with the video offer it decides video input (#3004)
     eos: []const u32 = &.{},
     think_close: []const u32 = &.{},
+    think_close_start: ?u32 = null,
     think_close_end: ?u32 = null,
     /// Template's empty system turn prefix (`<|im_start|>system\n<|im_end|>\n`), stripped when Folded Memory fires.
     empty_system_prefix: []const u32 = &.{},
@@ -246,6 +247,7 @@ pub const Server = struct {
             const lead = try text.encode(a, "\n", false);
             const trail = try text.encode(a, "\n\n", false);
             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
+            srv.think_close_start = if (srv.markers.optional) text.tokenId(if (minimax) "<mm:think>" else "<think>") else null;
             srv.think_close_end = end;
         }
         // the header a memory prompt strips, encoded only where the engine serves learning

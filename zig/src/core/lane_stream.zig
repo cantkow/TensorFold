@@ -112,6 +112,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         .yield_check = if (r.background and r.max_tokens == 0) .{ .ptr = job, .check = LaneHost.yieldsTo } else null,
         .think_budget = r.think_budget,
         .think_close = r.think_close,
+        .think_start = if (r.think_start) |t| t else -1,
         .think_end = if (r.think_end) |t| t else -1,
         .answer_max = r.answer_max,
         .logprobs = r.logprobs,

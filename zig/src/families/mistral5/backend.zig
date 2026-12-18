@@ -460,6 +460,7 @@ pub const Metal = struct {
     mtp_step_ms: f64 = 0,
     resident: mtl.ResidencySet,
     resident_arr: [1]mtl.ResidencySet,
+    snap_resident: mtl.ResidencySet,
     keep_buf: mtl.Buffer,
     sample_buf: []f32,
     answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
@@ -582,6 +583,10 @@ pub const Metal = struct {
         for (bufs.items) |b| resident.add(b);
         resident.commit();
         queue.addResidencySet(resident);
+        const snap_resident = try device.residencySet(16);
+        errdefer snap_resident.deinit();
+        snap_resident.commit();
+        queue.addResidencySet(snap_resident);
 
         m.* = .{
             .a = a,
@@ -617,6 +622,7 @@ pub const Metal = struct {
             .conv_slot_bytes = conv_slot_bytes,
             .resident = resident,
             .resident_arr = .{resident},
+            .snap_resident = snap_resident,
             .keep_buf = keep_buf,
             .sample_buf = sample_buf,
             .state_bytes = state_bytes,
@@ -625,6 +631,8 @@ pub const Metal = struct {
     }
 
     pub fn deinit(m: *Metal) void {
+        m.queue.removeResidencySet(m.snap_resident);
+        m.snap_resident.deinit();
         m.queue.removeResidencySet(m.resident);
         m.resident.deinit();
         m.keep_buf.deinit();
@@ -672,6 +680,7 @@ pub const Metal = struct {
         all_logits: bool = false,
         save_hist: bool = false,
         save_last_h: bool = false,
+        allow_q8: bool = true,
         mtp_follow: []const u32 = &.{},
     };
 
@@ -754,7 +763,7 @@ pub const Metal = struct {
         }
         for (specs, 0..) |spec, bi| {
             const bw = &m.model.blocks[bi];
-            const q8b: ?*const Q8Block = if (m.q8) |*qs| &qs.blocks[bi] else null;
+            const q8b: ?*const Q8Block = if (opts.allow_q8) (if (m.q8) |*qs| &qs.blocks[bi] else null) else null;
             const is_moe = (spec.ffn_kind == .moe);
             const has_next = (bi + 1 < specs.len);
             const next_bw: ?*const mdl.BlockWeights = if (has_next) &m.model.blocks[bi + 1] else null;
@@ -1219,8 +1228,8 @@ pub const Metal = struct {
                 if (mlen > 0 and m.model.mtp != null) e.barrier();
             }
             if (mlen > 0) if (m.model.mtp) |*mt| {
-                const q8_mlin: ?Q8Mat = if (m.q8) |*qs| qs.mtp_linear else null;
-                const q8_mblk: ?*const Q8Block = if (m.q8) |*qs| &qs.mtp_block else null;
+                const q8_mlin: ?Q8Mat = if (opts.allow_q8) (if (m.q8) |*qs| qs.mtp_linear else null) else null;
+                const q8_mblk: ?*const Q8Block = if (opts.allow_q8) (if (m.q8) |*qs| &qs.mtp_block else null) else null;
                 encodeMtpFuse(k, e, sc.mtp_ids, 0, m.model.embed, sc.raw_h, 0, mt.norm_e, mt.norm_h, sc.mtp_cat, mlen, D, 0, 0, c.norm_eps);
                 e.barrier();
                 lin(k, e, sc.mtp_cat, mt.linear, q8_mlin, sc.mtp_h, false, mlen, D, D * 2, 0, 0);
@@ -1305,7 +1314,7 @@ pub const Metal = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
-    fn find(m: *Metal, s: *lanes.Stream) !u32 {
+    pub fn find(m: *const Metal, s: *const lanes.Stream) !u32 {
         for (m.slots, 0..) |sl, i| if (sl.stream == s) return @intCast(i);
         return error.UnknownMistral5Stream;
     }
@@ -1320,10 +1329,26 @@ pub const Metal = struct {
         for (m.slots, 0..) |*sl, i| if (sl.stream == null) {
             const slot: u32 = @intCast(i);
             m.resetSlot(slot);
-            if (s.images.len > 0) try m.encodeSlotImages(slot, s.images, s.prompt_len);
+            errdefer m.resetSlot(slot);
+            if (s.reuse.saved) |saved| {
+                const snap_mod = @import("snapshot.zig");
+                const snap: *const snap_mod.Snap = @ptrCast(@alignCast(saved));
+                if (snap_mod.restore(m, slot, snap, s)) {
+                    s.cached = snap.at;
+                    s.fill_at.store(snap.at, .release);
+                } else |err| {
+                    m.resetSlot(slot);
+                    s.cached = 0;
+                    s.fill_at.store(0, .release);
+                    s.reuse_failed = true;
+                    s.reuse_error = err;
+                }
+            } else {
+                s.cached = 0;
+                s.fill_at.store(0, .release);
+            }
+            if (s.images.len > 0) try m.encodeSlotImages(slot, s.images, s.prompt_len, s.cached);
             sl.stream = s;
-            s.cached = 0;
-            s.fill_at.store(0, .release);
             return slot;
         };
         return error.Mistral5NoStreamSlot;
@@ -1337,26 +1362,49 @@ pub const Metal = struct {
         const m = self(ptr);
         const slot = m.find(s) catch try m.acquire(s);
         const pos = m.slots[slot].pos;
-        if (s.isCancelled()) return error.Cancelled;
+        if (s.isCancelled()) {
+            s.keepInterruptedPrefill(pos);
+            return error.Cancelled;
+        }
+        if (s.yields()) {
+            s.keepInterruptedPrefill(pos);
+            return error.Yielded;
+        }
         if (pos == s.prompt_len) return true;
         const limit = if (max_rows == 0) gpu_rows else @min(gpu_rows, max_rows);
-        const end = @min(s.prompt_len, pos + limit);
+        var end = @min(s.prompt_len, pos + limit);
+        for (s.chunks) |cut| if (cut > pos) {
+            end = @min(end, cut);
+            break;
+        };
+        for (s.reuse.marks) |cut| if (cut > pos) {
+            end = @min(end, cut);
+            break;
+        };
         const rows: u32 = @intCast(end - pos);
         const is_last = (end == s.prompt_len);
         const want_mtp = m.mtp_depth > 0 and s.drafts and m.model.mtp != null;
         const mtp_end = if (want_mtp) @min(end, s.prompt_len - 1) else pos;
         const mtp_follow: []const u32 = if (want_mtp and mtp_end > pos) s.prompt()[pos + 1 .. mtp_end + 1] else &.{};
         try m.forwardSlotEx(slot, s.prompt()[pos..end], .{
-            .need_logits = is_last,
-            .save_last_h = want_mtp and is_last,
+            .need_logits = is_last and s.max_new > 0,
+            .save_last_h = want_mtp and is_last and s.max_new > 0,
+            .allow_q8 = false,
             .mtp_follow = mtp_follow,
         });
         lanes.prefill_widths.completed(m.a, s, rows);
         s.fill_at.store(@intCast(end), .release);
+        if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null) {
+            if (s.reuse.hook) |hook| hook.at(hook.ptr, s, @intCast(end));
+        }
         return is_last;
     }
 
-    fn cancelPrefill(_: *anyopaque, _: *lanes.Stream) !void {}
+    fn cancelPrefill(ptr: *anyopaque, s: *lanes.Stream) !void {
+        const m = self(ptr);
+        const slot = m.find(s) catch return;
+        s.keepInterruptedPrefill(m.slots[slot].pos);
+    }
 
     fn drawRow(m: *Metal, s: *lanes.Stream, slot: u32, row: u32, pos: u64, mask: []const u32) !u32 {
         const need_sample = if (s.sampling) |samp| samp.temperature > 0 else false;
@@ -1606,7 +1654,7 @@ pub const Metal = struct {
         m.slots[slot].vis_spans.clearRetainingCapacity();
     }
 
-    fn encodeSlotImages(m: *Metal, slot: u32, imgs: []const lanes.stream.Image, prompt_len: usize) !void {
+    fn encodeSlotImages(m: *Metal, slot: u32, imgs: []const lanes.stream.Image, prompt_len: usize, skip_before: u32) !void {
         const vw = &(m.model.vision orelse return error.Mistral5TextOnly);
         const vs = &(m.vis_scratch orelse return error.Mistral5TextOnly);
         const sl = &m.slots[slot];
@@ -1618,8 +1666,9 @@ pub const Metal = struct {
         var cur_base: u32 = 0;
         var cur_off: u32 = 0;
         var cur_total: u32 = 0;
+        var skip_cur = false;
         var last_end: usize = 0;
-        for (imgs) |im| {
+        for (imgs, 0..) |im, idx| {
             if (im.at < last_end or im.at > prompt_len or im.tokens > prompt_len - im.at) return error.BadImageSpan;
             last_end = @as(usize, im.at) + im.tokens;
             if (im.pixels.len > 0) {
@@ -1628,15 +1677,23 @@ pub const Metal = struct {
                 const n_patches: u32 = im.gh * im.gw;
                 if (n_patches > vs.cap_patches or im.pixels.len != @as(usize, n_patches) * raw_pw) return error.BadImagePatches;
                 const total_tok: u32 = (im.gh / 2) * (im.gw / 2);
-                if (emb_cursor + total_tok > m.vis_image_tokens) return error.ImageTokensExceeded;
-                try m.encodeVisionImage(vw, vs, vemb, emb_cursor, im.pixels, im.gh, im.gw);
-                cur_base = emb_cursor;
+                var img_end: usize = last_end;
+                for (imgs[idx + 1 ..]) |nxt| {
+                    if (nxt.pixels.len > 0) break;
+                    img_end = @max(img_end, @as(usize, nxt.at) + nxt.tokens);
+                }
+                skip_cur = (img_end <= skip_before);
+                if (!skip_cur) {
+                    if (emb_cursor + total_tok > m.vis_image_tokens) return error.ImageTokensExceeded;
+                    try m.encodeVisionImage(vw, vs, vemb, emb_cursor, im.pixels, im.gh, im.gw);
+                    cur_base = emb_cursor;
+                    emb_cursor += total_tok;
+                }
                 cur_off = 0;
                 cur_total = total_tok;
-                emb_cursor += total_tok;
             }
             if (cur_off + im.tokens > cur_total) return error.BadImageSpan;
-            try sl.vis_spans.append(m.a, .{ .at = im.at, .tokens = im.tokens, .src_off = cur_base + cur_off });
+            if (!skip_cur) try sl.vis_spans.append(m.a, .{ .at = im.at, .tokens = im.tokens, .src_off = cur_base + cur_off });
             cur_off += im.tokens;
         }
         if (cur_off != cur_total) return error.BadImageSpan;
