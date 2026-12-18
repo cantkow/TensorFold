@@ -73,6 +73,8 @@ pub const Model = struct {
     spec_default: bool = false,
     /// speculative nucleus passes while TF_DSV41_SPEC_NUCLEUS is unset (backends with GPU filtered early picks)
     spec_nucleus_default: bool = false,
+    /// true when the backend's prefix prompt cache has a nonzero byte budget
+    prompt_cache: bool = false,
 };
 
 /// The replies' share of wall time beside a prompt in steps when neither --decode-share nor the env names one.
@@ -152,6 +154,7 @@ pub const Served = struct {
         std.log.info("dsv41 draft costs: {t}{s}{s}, verify 1 / 16 rows {d:.3} / {d:.3} ms, pass {d:.3} ms", .{ cal.source, if (cal.path != null) " " else "", cal.path orelse "", s.costs.windowMs(1), s.costs.windowMs(16), s.costs.draft });
         var pass = backend.pass(backend.ptr) orelse s.nd.pass();
         var tgt = backend.target(backend.ptr);
+        const structures = tgt.masks();
         s.phases = try ph.Phases.fromEnv(gpa);
         if (s.phases) |x| {
             if (backend.sync) |sync| x.sync = sync;
@@ -177,10 +180,11 @@ pub const Served = struct {
         s.core = lanes.Engine.init(gpa, &s.cfg, s.x.backend(), s.clock.clock());
         s.x.attach(&s.core);
         const context_window: u32 = std.math.cast(u32, window) orelse return error.ContextTooLarge;
-        s.host = api.LaneHost.init(gpa, io, &s.core, .{ .name = backend.name, .draft_kv = backend.draft_kv, .lanes = backend.slots, .context_window = context_window, .prefill_step = backend.prefill_step, .vision = backend.vision, .decode_share = backend.decode_share });
+        s.host = api.LaneHost.init(gpa, io, &s.core, .{ .name = backend.name, .draft_kv = backend.draft_kv, .lanes = backend.slots, .context_window = context_window, .prefill_step = backend.prefill_step, .vision = backend.vision, .decode_share = backend.decode_share, .structures = structures });
         applyShare(&s.host, backend);
         if (backend.steps) std.log.info("dsv41 prompts: {d} rows a step between the other streams' rounds, prompts {d:.2} of wall time beside replies", .{ backend.prefill_step, s.host.share.p });
         s.host.info_.logprobs = tgt.vtable.scored_prompt != null;
+        s.host.info_.prompt_cache = backend.prompt_cache;
         // whole prompts only: steps, planned rounds and the phase wrapper run pieces that never score the prompt rows
         s.host.info_.prompt_logprobs = s.core.backend.vtable.prompt_rows and backend.rounds == null;
         s.host.info_.draft_sources = draftSources(dspark_on, s.cfg.max_copy > 0);

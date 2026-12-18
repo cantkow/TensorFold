@@ -198,7 +198,7 @@ pub const Target = struct {
     fn tapWidth(c: *const Config) usize {
         return c.dspark_targets.len * c.hidden;
     }
-    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit, .scored_prompt = scoredPrompt, .prompt_rows = promptRows };
+    const full_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .begin = steps.begin, .piece = steps.piece, .finish = steps.finish, .images = imagesFn, .admit = pooled.admit, .scored_prompt = scoredPrompt, .prompt_rows = promptRows, .first_mask = firstMask };
     const tail_vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .resumed = resumedFn, .history = history, .images = imagesFn };
     pub fn target(t: *Target) iface.Target {
         return .{ .ptr = t, .vtable = if (t.front != null) &tail_vtable else &full_vtable };
@@ -242,6 +242,10 @@ pub const Target = struct {
         const t = self(ptr);
         return if (slot < t.slots.len) t.slots[slot].resumed else 0;
     }
+    fn firstMask(ptr: *anyopaque, slot: u32, bits: []const u32) void {
+        const t = self(ptr);
+        if (slot < t.slots.len) t.slots[slot].first_mask = bits;
+    }
 
     /// `ids` with each image position replaced by its virtual id (the prompt cache's and the Engram hash's view of it).
     fn withVids(t: *Target, ids: []const u32, images: []const vrows.Image) ![]u32 {
@@ -265,6 +269,9 @@ pub const Target = struct {
     }
     fn prefill(ptr: *anyopaque, slot: u32, ids: []const u32, smp: ?lanes.Sampling, draw: u64) anyerror!u32 {
         const t = self(ptr);
+        defer if (slot < t.slots.len) {
+            t.slots[slot].first_mask = &.{};
+        };
         if (t.front) |fs| return tail_target.prefill(t, fs, slot, ids, smp, draw);
         const st = try t.startPrompt(slot, ids);
         errdefer pooled.giveBackAll(t, slot);
@@ -300,10 +307,7 @@ pub const Target = struct {
         t.tree.forget(slot);
         try pooled.place(t, slot, ids.len);
         errdefer pooled.giveBackAll(t, slot);
-        s.whole = false;
-        s.open = false;
-        s.rows = 0;
-        s.hit_on = false;
+        s.resetRun();
         t.pr.?.forget(&s.tail);
         t.stats.prompts += 1;
         // a kept state that starts this prompt (not one that ends inside an image's span), else a cleared slot
@@ -363,7 +367,7 @@ pub const Target = struct {
             t.ringTaps(s, n);
         }
         t.fillPromptTaps(s, n);
-        const choice = try pick.choose(t, logits, draw, smp);
+        const choice = try pick.chooseMasked(t, logits, s.takeFirstMask(), draw, smp);
         try logprob.promptRow(t.prompt_row, t.prompt_k, logits, choice);
         s.base = n;
         s.live = true;
@@ -462,6 +466,7 @@ pub const Target = struct {
             // the decode forward runs consecutive positions: a tree's rows must be one chain
             if (g.parents) |ps| for (ps, 0..) |q, r| if (q != @as(i32, @intCast(r)) - 1) return error.TreeWindow;
             for (g.tokens) |id| if (id >= c.vocab) return error.BadToken;
+            _ = try picks.maskWords(g.masks, n);
             total += @intCast(n);
         }
         var rec: ?round_prof.Round = if (t.prof) |p| p.begin(@intCast(group.len), total) else null;
@@ -479,10 +484,7 @@ pub const Target = struct {
         for (group, choices) |g, out| {
             const s = &t.slots[g.slot];
             const n = g.tokens.len;
-            const keyed = if (g.sampling) |smp| smp.temperature > 0 and n > 1 else false;
-            if (keyed) try picks.keyed(lg[r0 * V ..][0 .. n * V], g.draws, g.sampling.?, t.pick_vals, t.pick_ids, out[0..n]) else {
-                for (0..n) |r| out[r] = try pick.choose(t, lg[(r0 + r) * V ..][0..V], g.draws[r], g.sampling);
-            }
+            try pick.chooseWindow(t, lg[r0 * V ..][0 .. n * V], g.masks, g.draws, g.sampling, out[0..n]);
             s.base = g.start;
             s.rows = @intCast(n);
             s.open = true;
@@ -582,6 +584,7 @@ pub const Target = struct {
         if (t.front) |fs| return tail_target.release(t, fs, slot);
         if (slot >= t.slots.len) return;
         const s = &t.slots[slot];
+        s.first_mask = &.{};
         defer s.prompt_rows_mode = false;
         if (s.filling) steps.abandon(t, s, slot);
         defer pooled.giveBack(t, slot);

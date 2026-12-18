@@ -36,6 +36,13 @@ void tf_exl3_repack_k(const device uchar* src [[buffer(0)]], device uchar* dst [
 
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 struct TfExl3NaxArgs { uint rows, k, n, pad0; };
+struct TfExl3NaxBatchArgs {
+  uint rows, k, n, groups;
+  ulong trellis[16];
+  ulong rot_off[16];
+  ulong sum_off[16];
+};
+static_assert(sizeof(TfExl3NaxBatchArgs) == 400, "TfExl3NaxBatchArgs ABI mismatch");
 
 inline short2 tf_exl3_nax_frag_home(ushort l) {
   return short2(short((l & 8) + ((l & 1) << 2)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
@@ -45,6 +52,14 @@ inline half tf_exl3_nax_mcg_half(uint s) {
   const uint x = ((s * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u;
   const half2 p = as_type<half2>(x);
   return p.x + p.y;
+}
+
+// 0-ULP exact paired mcg codebook using a single half2 SIMD addition.
+inline half2 tf_exl3_nax_mcg_h2(uint s0, uint s1) {
+  const uint x0 = ((s0 * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+  const uint x1 = ((s1 * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+  const half2 p0 = as_type<half2>(x0), p1 = as_type<half2>(x1);
+  return half2(p0.x, p1.x) + half2(p0.y, p1.y);
 }
 
 // 0-ULP exact paired mul1 codebook via ushort2 byte-sum and FP16 exponent bit-trick (0x6400 + sum).
@@ -84,7 +99,7 @@ inline void tf_exl3_nax_decode(const threadgroup uint* st, uint w32, uint s0, ui
   }
   constexpr uint H = HALVES, O1 = (H + 1u) >> 1;
   auto pair = [&](uint sa, uint sb) -> half2 {
-    if constexpr (IS_MCG) return half2(tf_exl3_nax_mcg_half(sa), tf_exl3_nax_mcg_half(sb));
+    if constexpr (IS_MCG) return tf_exl3_nax_mcg_h2(sa, sb);
     else return tf_exl3_nax_mul1_h2(sa, sb);
   };
   half2 p;
@@ -109,7 +124,7 @@ inline void tf_exl3_nax_decode(const threadgroup uint* st, uint w32, uint s0, ui
 // Double-buffered uint4 TG-SRAM Metal 4 NAX dense decode for rows <= MAX_M (8 or 16): SK=8, 2x K-unroll + odd tail.
 template <uint HALVES, bool IS_MCG, uint MAX_M>
 inline void tf_exl3_nax_small_impl(const device half* X, const device uchar* trellis_k, device float* sums,
-                                   constant TfExl3NaxArgs& a, uint tg_x, ushort sg, ushort lane,
+                                   TfExl3NaxArgs a, uint tg_x, ushort sg, ushort lane,
                                    threadgroup float* part, threadgroup uint* smem) {
   constexpr uint SK = 8u, W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1;
   constexpr uint TILE_B = 32u * HALVES, U4P = 4u * HALVES, U4S = 2u * HALVES;
@@ -186,6 +201,7 @@ inline void tf_exl3_nax_small_impl(const device half* X, const device uchar* tre
     }
     op.run(left, right, acc);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   auto flush8 = [&](bool live, uint row_off, uint n_rows, short base_e) {
     if (live) {
       const uint b = (uint(sg) * 8u + hy) * 32u + hx;
@@ -205,12 +221,12 @@ inline void tf_exl3_nax_small_impl(const device half* X, const device uchar* tre
   if (MAX_M > 8u && count > 8u) { threadgroup_barrier(mem_flags::mem_threadgroup); flush8(live1, 8u, count - 8u, 4); }
 }
 
-// 1x-weight-read SK=8 dense EXL3 NAX for 17..32 (M_BANKS=2) and 33..64 (M_BANKS=4) rows, 0-ULP exact to m16.
-template <uint HALVES, bool IS_MCG, uint M_BANKS>
+// 1x-weight-read SK-parameterized dense EXL3 NAX for 17..32 (M_BANKS=2, SK=4) and 33..64 (M_BANKS=4, SK=4).
+template <uint HALVES, bool IS_MCG, uint M_BANKS, uint SK>
 inline void tf_exl3_nax_wide_impl(const device half* X, const device uchar* trellis_k, device float* sums,
-                                  constant TfExl3NaxArgs& a, uint tg_x, ushort sg, ushort lane,
+                                  TfExl3NaxArgs a, uint tg_x, ushort sg, ushort lane,
                                   threadgroup float* part, threadgroup uint* smem) {
-  constexpr uint SK = 8u, W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1;
+  constexpr uint W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1;
   constexpr uint TILE_B = 32u * HALVES, U4P = 4u * HALVES, U4S = 2u * HALVES;
   const uint count = a.rows, w0 = 32u * tg_x, K = a.k, k_tiles = K >> 4;
   const uint steps = k_tiles / SK, k_sg = uint(sg) * steps;
@@ -301,6 +317,7 @@ inline void tf_exl3_nax_wide_impl(const device half* X, const device uchar* trel
     tf_exl3_nax_decode<HALVES, IS_MCG>(st, W32, s0, s1, s2, s3, s4, rs, right);
     mma_all(0u);
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   auto flush8 = [&](bool live, uint row_off, uint n_rows, uint bank, short base_e, bool pre_bar) {
     if (pre_bar) threadgroup_barrier(mem_flags::mem_threadgroup);
     if (live) {
@@ -337,7 +354,7 @@ inline void tf_exl3_nax_wide_impl(const device half* X, const device uchar* trel
 // Dense M_TILE=32 SK=4 double-buffered uint4 TG-SRAM EXL3 prefill (grid=(N/32, ceil(rows/32))).
 template <uint HALVES, bool IS_MCG>
 inline void tf_exl3_nax_prefill_impl(const device half* X, const device uchar* trellis_k, device float* sums,
-                                     constant TfExl3NaxArgs& a, uint2 tg, ushort sg, ushort lane,
+                                     TfExl3NaxArgs a, uint2 tg, ushort sg, ushort lane,
                                      threadgroup float* part, threadgroup uint* smem) {
   constexpr uint SK = 4u, W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1;
   constexpr uint TILE_B = 32u * HALVES, U4P = 4u * HALVES;
@@ -407,7 +424,9 @@ inline void tf_exl3_nax_prefill_impl(const device half* X, const device uchar* t
     simdgroup_barrier(mem_flags::mem_threadgroup);
     x0 += 32u; x1 += 32u; x2 += 32u; x3 += 32u;
   }
-  auto flush8 = [&](bool live, uint row_off, uint n_rows, bool hi, short base_e) {
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto flush8 = [&](bool live, uint row_off, uint n_rows, bool hi, short base_e, bool pre_bar) {
+    if (pre_bar) threadgroup_barrier(mem_flags::mem_threadgroup);
     if (live) {
       const uint b = (uint(sg) * 8u + hy) * 32u + hx;
       for (short e = 0; e < 4; ++e) {
@@ -421,20 +440,24 @@ inline void tf_exl3_nax_prefill_impl(const device half* X, const device uchar* t
       for (uint o = 1u; o < SK; ++o) v += part[(o * 8u + r) * 32u + lane];
       sums[ulong(m0 + row_off + r) * a.n + w0 + lane] = v;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   };
-  flush8(live0, 0u, min(8u, chunk), false, 0);
-  if (chunk > 8u) flush8(live1, 8u, min(8u, chunk - 8u), false, 4);
-  if (chunk > 16u) flush8(live2, 16u, min(8u, chunk - 16u), true, 0);
-  if (chunk > 24u) flush8(live3, 24u, chunk - 24u, true, 4);
+  flush8(live0, 0u, min(8u, chunk), false, 0, false);
+  if (chunk > 8u) flush8(live1, 8u, min(8u, chunk - 8u), false, 4, true);
+  if (chunk > 16u) flush8(live2, 16u, min(8u, chunk - 16u), true, 0, true);
+  if (chunk > 24u) flush8(live3, 24u, chunk - 24u, true, 4, true);
 }
 
 #define TF_EXL3_NAX_SET(NAME, H, MCG) \
-  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m8(const device half* X [[buffer(0)]], const device uchar* w [[buffer(1)]], device float* s [[buffer(2)]], constant TfExl3NaxArgs& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup uint sm[8u*16u*(H)]; threadgroup float pt[8u*8u*32u]; tf_exl3_nax_small_impl<(H),(MCG),8u>(X,w,s,a,tg,sg,ln,pt,sm); } \
-  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m16(const device half* X [[buffer(0)]], const device uchar* w [[buffer(1)]], device float* s [[buffer(2)]], constant TfExl3NaxArgs& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup uint sm[8u*16u*(H)]; threadgroup float pt[8u*8u*32u]; tf_exl3_nax_small_impl<(H),(MCG),16u>(X,w,s,a,tg,sg,ln,pt,sm); } \
-  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m32(const device half* X [[buffer(0)]], const device uchar* w [[buffer(1)]], device float* s [[buffer(2)]], constant TfExl3NaxArgs& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup uint sm[8u*16u*(H)]; threadgroup float pt[8u*8u*32u]; tf_exl3_nax_wide_impl<(H),(MCG),2u>(X,w,s,a,tg,sg,ln,pt,sm); } \
-  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m64(const device half* X [[buffer(0)]], const device uchar* w [[buffer(1)]], device float* s [[buffer(2)]], constant TfExl3NaxArgs& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup uint sm[8u*16u*(H)]; threadgroup float pt[8u*8u*32u]; tf_exl3_nax_wide_impl<(H),(MCG),4u>(X,w,s,a,tg,sg,ln,pt,sm); } \
-  [[kernel, max_total_threads_per_threadgroup(128)]] void tf_exl3_nax_##NAME##_prefill(const device half* X [[buffer(0)]], const device uchar* w [[buffer(1)]], device float* s [[buffer(2)]], constant TfExl3NaxArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup uint sm[4u*16u*(H)]; threadgroup float pt[4u*8u*32u]; tf_exl3_nax_prefill_impl<(H),(MCG)>(X,w,s,a,tg,sg,ln,pt,sm); }
+  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m8(const device half* X [[buffer(0)]], const device uchar* w [[buffer(1)]], device float* s [[buffer(2)]], constant TfExl3NaxArgs& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*8u*32u]; } u; tf_exl3_nax_small_impl<(H),(MCG),8u>(X,w,s,a,tg,sg,ln,u.pt,u.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m16(const device half* X [[buffer(0)]], const device uchar* w [[buffer(1)]], device float* s [[buffer(2)]], constant TfExl3NaxArgs& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*8u*32u]; } u; tf_exl3_nax_small_impl<(H),(MCG),16u>(X,w,s,a,tg,sg,ln,u.pt,u.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m32(const device half* X [[buffer(0)]], const device uchar* w [[buffer(1)]], device float* s [[buffer(2)]], constant TfExl3NaxArgs& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*8u*32u]; } u; tf_exl3_nax_wide_impl<(H),(MCG),2u,8u>(X,w,s,a,tg,sg,ln,u.pt,u.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m64(const device half* X [[buffer(0)]], const device uchar* w [[buffer(1)]], device float* s [[buffer(2)]], constant TfExl3NaxArgs& a [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*8u*32u]; } u; tf_exl3_nax_wide_impl<(H),(MCG),4u,8u>(X,w,s,a,tg,sg,ln,u.pt,u.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void tf_exl3_nax_##NAME##_prefill(const device half* X [[buffer(0)]], const device uchar* w [[buffer(1)]], device float* s [[buffer(2)]], constant TfExl3NaxArgs& a [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { threadgroup union { uint sm[4u*16u*(H)]; float pt[4u*8u*32u]; } u; tf_exl3_nax_prefill_impl<(H),(MCG)>(X,w,s,a,tg,sg,ln,u.pt,u.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m8_b(device uchar* sc [[buffer(0)]], constant TfExl3NaxBatchArgs& ba [[buffer(1)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { const uint g = tg.y; if (g >= ba.groups) return; threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*8u*32u]; } u; tf_exl3_nax_small_impl<(H),(MCG),8u>(reinterpret_cast<const device half*>(sc+ba.rot_off[g]), reinterpret_cast<const device uchar*>(ba.trellis[g]), reinterpret_cast<device float*>(sc+ba.sum_off[g]), {ba.rows,ba.k,ba.n,0u}, tg.x, sg, ln, u.pt, u.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m16_b(device uchar* sc [[buffer(0)]], constant TfExl3NaxBatchArgs& ba [[buffer(1)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { const uint g = tg.y; if (g >= ba.groups) return; threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*8u*32u]; } u; tf_exl3_nax_small_impl<(H),(MCG),16u>(reinterpret_cast<const device half*>(sc+ba.rot_off[g]), reinterpret_cast<const device uchar*>(ba.trellis[g]), reinterpret_cast<device float*>(sc+ba.sum_off[g]), {ba.rows,ba.k,ba.n,0u}, tg.x, sg, ln, u.pt, u.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m32_b(device uchar* sc [[buffer(0)]], constant TfExl3NaxBatchArgs& ba [[buffer(1)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { const uint g = tg.y; if (g >= ba.groups) return; threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*8u*32u]; } u; tf_exl3_nax_wide_impl<(H),(MCG),2u,8u>(reinterpret_cast<const device half*>(sc+ba.rot_off[g]), reinterpret_cast<const device uchar*>(ba.trellis[g]), reinterpret_cast<device float*>(sc+ba.sum_off[g]), {ba.rows,ba.k,ba.n,0u}, tg.x, sg, ln, u.pt, u.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_nax_##NAME##_m64_b(device uchar* sc [[buffer(0)]], constant TfExl3NaxBatchArgs& ba [[buffer(1)]], uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { const uint g = tg.y; if (g >= ba.groups) return; threadgroup union { uint sm[8u*16u*(H)]; float pt[8u*8u*32u]; } u; tf_exl3_nax_wide_impl<(H),(MCG),4u,8u>(reinterpret_cast<const device half*>(sc+ba.rot_off[g]), reinterpret_cast<const device uchar*>(ba.trellis[g]), reinterpret_cast<device float*>(sc+ba.sum_off[g]), {ba.rows,ba.k,ba.n,0u}, tg.x, sg, ln, u.pt, u.sm); } \
+  [[kernel, max_total_threads_per_threadgroup(128)]] void tf_exl3_nax_##NAME##_prefill_b(device uchar* sc [[buffer(0)]], constant TfExl3NaxBatchArgs& ba [[buffer(1)]], uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort ln [[thread_index_in_simdgroup]]) { const uint g = tg.z; if (g >= ba.groups) return; threadgroup union { uint sm[4u*16u*(H)]; float pt[4u*8u*32u]; } u; tf_exl3_nax_prefill_impl<(H),(MCG)>(reinterpret_cast<const device half*>(sc+ba.rot_off[g]), reinterpret_cast<const device uchar*>(ba.trellis[g]), reinterpret_cast<device float*>(sc+ba.sum_off[g]), {ba.rows,ba.k,ba.n,0u}, uint2(tg.x, tg.y), sg, ln, u.pt, u.sm); }
 
 TF_EXL3_NAX_SET(mul1_6,  6u,  false)
 TF_EXL3_NAX_SET(mcg_6,   6u,  true)

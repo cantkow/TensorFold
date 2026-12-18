@@ -241,6 +241,9 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
     vis_run.has_side_effects = true;
     const vis_step = b.step("test-dsv41-metal-vision", "DeepSeek-V4.1 Metal vision: the tower against float64, image rows in prompts");
     vis_step.dependOn(&vis_run.step);
+    const exl3_run = b.addRunArtifact(b.addTest(.{ .root_module = tests, .filters = &.{"dsv41 metal exl3 fast"} }));
+    exl3_run.has_side_effects = true;
+    b.step("test-dsv41-metal-exl3-fast", "DeepSeek-V4.1 Metal EXL3 fast + NAX parity against exact TwoSum").dependOn(&exl3_run.step);
     const prepare_run = b.addRunArtifact(b.addTest(.{ .root_module = p.pkg, .filters = &.{"prepare"} }));
     const prepare_test_mod = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_metal/vision_prepare_test.zig"),
@@ -267,6 +270,9 @@ pub fn steps(b: *std.Build, metal: *std.Build.Module, sources: *std.Build.Module
     step.dependOn(&serve_run.step);
     const serve_step = b.step("test-dsv41-metal-serve", "DeepSeek-V4.1 Metal served through LaneHost: concurrent, drafted, cached, seeded, cancelled, in steps");
     serve_step.dependOn(&serve_run.step);
+    const grammar_run = b.addRunArtifact(b.addTest(.{ .root_module = serve, .filters = &.{"dsv41 metal structured output"} }));
+    grammar_run.has_side_effects = true;
+    b.step("test-dsv41-metal-grammar", "DeepSeek-V4.1 Metal structured output: first_mask, window/tree masks, early skip and cache isolation").dependOn(&grammar_run.step);
     const prompt_rows_mod = b.createModule(.{
         .root_source_file = b.path("zig/tests/dsv41_metal/prompt_rows_test.zig"),
         .target = b.graph.host,

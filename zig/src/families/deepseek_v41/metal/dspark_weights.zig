@@ -111,11 +111,29 @@ fn readConf(a: std.mem.Allocator, io: std.Io, pack: *const Pack, name: []const u
     return out;
 }
 
+/// True when `pack` stores DSpark stages as native FP8/MXFP4 and keeps a bf16 `head.weight` sibling.
+pub fn hasFp8Drafts(pack: *const Pack) bool {
+    const p = host.projection.read(pack, "mtp.0.attn.wq_a") catch return false;
+    if (p != .fp8_block) return false;
+    const hw = pack.get("head.weight") orelse return false;
+    return hw.dtype == .bf16;
+}
+
 /// Every DSpark block and head of `pack`; the stages are the release's mtp.i in order.
 pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config) !Weights {
     if (c.mtp_layers == 0 or c.dspark_targets.len == 0) return error.NoDspark;
-    // the DSpark stages run the FP8 kernels; an EXL3 pack's trellis blocks are refused, not read as FP8
+    // Admits release FP8, native EXL3, and hybrid EXL3 packs carrying native FP8/MXFP4 `mtp.*` stages.
     try admission.checkDrafts(c, true);
+    return loadImpl(a, io, device, pack, c);
+}
+
+/// As `load`, admitting hybrid EXL3 checkpoints that carry native FP8/MXFP4 `mtp.*` stages and bf16 `head.weight`.
+pub fn loadAdmitted(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config) !Weights {
+    return load(a, io, device, pack, c);
+}
+
+fn loadImpl(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const Pack, c: *const Config) !Weights {
+    const hybrid_fp8 = c.format == .exl3 and hasFp8Drafts(pack);
     var w: Weights = undefined;
     w.a = a;
     w.main_proj_x3 = null;
@@ -124,7 +142,11 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const P
     var made: usize = 0;
     errdefer for (w.stages[0..made]) |*s| s.deinit();
     for (w.stages, 0..) |*s, i| {
-        s.* = try weights.load(a, io, device, pack, c, c.layers + @as(u32, @intCast(i)));
+        const layer_idx = c.layers + @as(u32, @intCast(i));
+        s.* = if (hybrid_fp8)
+            try weights.loadFp8Layer(a, io, device, pack, c, layer_idx)
+        else
+            try weights.load(a, io, device, pack, c, layer_idx);
         made = i + 1;
     }
     var l: weights.Loader = .{ .a = a, .pack = pack };
@@ -135,10 +157,10 @@ pub fn load(a: std.mem.Allocator, io: std.Io, device: mtl.Device, pack: *const P
     const b0 = try blockOf(0, &first);
     const bl = try blockOf(c.mtp_layers - 1, &last);
     const main_k = @as(u32, @intCast(c.dspark_targets.len)) * c.hidden;
-    // an EXL3 pack keeps main_proj as a trellis group; the release keeps it as an FP8 projection
+    // a native EXL3 pack keeps main_proj as a trellis group; release FP8 and hybrid EXL3 drafts keep it as FP8
     var proj: weights.Fp8Place = undefined;
     var proj3: ?x3w.Placed = null;
-    if (c.format == .exl3) {
+    if (c.format == .exl3 and !hybrid_fp8) {
         proj3 = try x3w.group(&l, try std.fmt.bufPrint(&mb, "{s}.{s}", .{ b0, host.names.dspark_main_proj }), main_k, c.hidden);
     } else {
         proj = try l.fp8(b0, host.names.dspark_main_proj, main_k, c.hidden);

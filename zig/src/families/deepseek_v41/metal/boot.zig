@@ -139,10 +139,17 @@ pub const Boot = struct {
         defer pack.deinit();
         const has_tfq6 = try @import("weights_tfq6.zig").detectActive(io, dir, c, first_layer, o.bound != null);
         if (has_tfq6) try b.p.enableTfq6(b.device);
-        b.w = try model_weights.Model.loadRangeWith(a, io, b.device, b.queue, &pack, c, first_layer, null, has_tfq6);
+        const res_limit: ?u64 = blk: {
+            const ws = b.device.maxWorkingSet();
+            const ram = mtl.ResidencySet.totalRam() orelse break :blk null;
+            const def = ram / 100 * mtl.ResidencySet.share_percent;
+            break :blk if (ws > def) @min(ws, ram) else null;
+        };
+        b.w = try model_weights.Model.loadRangeWith(a, io, b.device, b.queue, &pack, c, first_layer, res_limit, has_tfq6);
         errdefer b.w.deinit();
+        if (b.p.x3) |*x3p| try prepareExl3Nax(a, io, b.device, b.queue, x3p, b.w);
         if (ps) |x| try fits(b.device, c, x, slots);
-        if (o.drafts and c.mtp_layers > 0) b.ds = try dspark.loadWeights(a, io, b.device, &pack, c);
+        if (o.drafts and c.mtp_layers > 0) b.ds = try dspark.loadWeightsAdmitted(a, io, b.device, &pack, c);
         errdefer if (b.ds) |*w| w.deinit();
         if (!tail) try b.loadVision(io, dir, &pack, o);
         errdefer b.closeVision();
@@ -169,7 +176,9 @@ pub const Boot = struct {
         const markov_topk = try environment.read(u32, "TF_DSV41_MARKOV_TOPK", 64);
         const front_timing = try environment.read(bool, "TF_DSV41_3NODE_TIMING", false);
         if (o.bound) |bn| try bn.referenced();
-        const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = if (tail) 0 else o.cache_bytes, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .markov_topk = markov_topk, .identity = try identity(a, io, dir, b.device, b.ds != null, o.bound) });
+        const wide_chunk = c.format == .exl3 and b.device.hasMetal4() and b.p.x3 != null and b.p.x3.?.nax_moe != null and b.device.maxWorkingSet() >= b.device.allocated() + (32 << 30);
+        const prompt_opts: @import("prompt.zig").Opts = if (wide_chunk) .{ .chunk = 8192 } else .{};
+        const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = if (tail) 0 else o.cache_bytes, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .prompt = prompt_opts, .markov_topk = markov_topk, .identity = try identity(a, io, dir, b.device, b.ds != null, o.bound) });
         front_owned = false;
         return served;
     }
@@ -200,6 +209,26 @@ pub const Boot = struct {
         if (b.kit) |*k| k.deinit();
         b.vw = null;
         b.kit = null;
+    }
+
+    fn prepareExl3Nax(a: Allocator, io: std.Io, device: mtl.Device, queue: mtl.Queue, x3p: *pipelines.exl3.Pipes, m: *const model_weights.Model) !void {
+        if (x3p.nax == null) return;
+        const Mat = pipelines.exl3.Matrix;
+        var mats: std.ArrayList(Mat) = .empty;
+        defer mats.deinit(a);
+        for (m.layers) |l| {
+            const x = l.x3 orelse continue;
+            const d = x.m;
+            try mats.appendSlice(a, &.{ d.wq_a, d.wkv, d.wq_b, d.wo_b, d.shared[0], d.shared[1], d.shared[2] });
+            for (d.wo_a) |o| if (o) |mat| try mats.append(a, mat);
+            if (d.comp_wkv) |mat| try mats.append(a, mat);
+            if (d.comp_wgate) |mat| try mats.append(a, mat);
+            if (d.ix_wk) |mat| try mats.append(a, mat);
+            if (d.ix_wq_b) |mat| try mats.append(a, mat);
+            if (d.engram_wkv) |mat| try mats.append(a, mat);
+        }
+        if (m.top.head_x3) |mat| try mats.append(a, mat);
+        try x3p.prepareNaxMatrices(a, io, device, queue, mats.items);
     }
 
     /// TF_DSV41_DSPARK_BLOCK's passes: `wide` after a window of the checkpoint's block, else `narrow` (0: all wide).
