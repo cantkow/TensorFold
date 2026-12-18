@@ -1,5 +1,4 @@
-// Hy4-flash SigLIP2 vision tower and iHC 4-stream splice kernels for Metal.
-// Matches zig/src/families/hy4_flash/fp8/vision.zig per-op BF16 rounding with FP32 GEMM accumulation.
+// Hy4-flash SigLIP2 vision tower and iHC 4-stream splice Metal kernels (per-op BF16, FP32 GEMM accumulate).
 #include <metal_stdlib>
 using namespace metal;
 

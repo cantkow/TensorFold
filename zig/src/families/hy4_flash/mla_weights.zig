@@ -84,9 +84,7 @@ pub fn splitF16(a: std.mem.Allocator, raw: []const u8, count: usize) !Weights {
     return split(a, .{ .f16 = raw }, count);
 }
 
-/// Per-channel symmetric int8 kv_b weights:
-/// `key` holds `[heads, 512, 192]` int8 (transposed W_UK) followed by `[heads, 512]` f32 scales;
-/// `value` holds `[heads, 256, 512]` int8 (W_UV) followed by `[heads, 256]` f32 scales.
+/// Per-channel symmetric int8 kv_b weights: key [H, 512, 192] and value [H, 256, 512], each plus f32 scales.
 pub const Q8Weights = struct {
     key: []u8,
     value: []u8,
@@ -114,7 +112,7 @@ fn quantizeRowI8(src: []const f32, dst: []i8) f32 {
     return scale;
 }
 
-/// On-load symmetric per-channel int8 quantization of absorbed MLA `wk` (transposed to `[H, 512, 192]`) and `wv` (`[H, 256, 512]`).
+/// Symmetric per-channel int8 quantization of absorbed MLA wk ([H, 512, 192]) and wv ([H, 256, 512]) at load.
 pub fn quantizeQ8(a: std.mem.Allocator, w: Weights, heads: usize) !Q8Weights {
     if (heads == 0 or heads > max_heads or w.key.len != heads * nope * latent or w.value.len != heads * value_width * latent)
         return error.BadHy4MlaWeight;

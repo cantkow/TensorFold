@@ -27,7 +27,7 @@ pub fn run(self: *Metal, c: *Cache, anchor_row: u32, bonus: u32, depth: u32) !vo
         pos3[i * 3 ..][0..3].* = @splat(@as(i32, @intCast(at)) + c.mrope_delta);
         wr[i] = @intCast(at);
     }
-    // each block's keys: contiguous ranges up to 2,048 on NAX, or past 2,048 the anchor's recalled list plus the draft's own rows
+    // Keys: contiguous ranges up to 2,048 on NAX; past 2,048, the anchor's recalled list plus the draft's rows.
     if (!c.selected and self.model.common.projections.nax != null) {
         const ranges = self.d_ranges.slice([2]u32, w);
         for (0..w) |i| ranges[i] = .{ 0, p + @as(u32, @intCast(i)) + 1 };

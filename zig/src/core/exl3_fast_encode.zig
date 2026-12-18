@@ -150,7 +150,7 @@ pub fn encodeDenseRotateOut(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matri
     e.barrier();
 }
 
-/// Fast 4-warp dense Split-K reduce + rotate_out (`partials[splits][rows][n]` fp32 -> `y` bf16/fp32) without a trailing barrier.
+/// 4-warp dense Split-K reduce + rotate_out (fp32 partials -> bf16/fp32 y) without a trailing barrier.
 pub fn encodeDenseRotateOutReduceNoBarrier(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, partials: View, y: View, r: Rows, splits: u32) !void {
     try m.validate();
     var a = try baseArgs(m.k, m.n, r);

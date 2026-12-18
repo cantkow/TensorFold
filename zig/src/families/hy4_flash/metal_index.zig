@@ -307,7 +307,7 @@ pub fn encodeGroupRotateNoBarrier(p: Pass, project: mla_gpu.Projections, e: mtl.
     try project.rotate(e, g_rot, s.group_table, g_rot, .{ .rows = range[1], .heads = 1, .input_stride = width, .output_stride = width });
 }
 
-/// Overlapped indexer tail (only when `selects()` is true and `s.query` is complete): RoPE query + score + select + barrier.
+/// Overlapped indexer tail (when selects() is true and s.query is ready): RoPE query, score, select, barrier.
 pub fn encodeSelectTail(p: Pass, project: mla_gpu.Projections, e: mtl.ComputeEncoder, table: Ref) !void {
     const k = p.kernels;
     const s = p.scratch;

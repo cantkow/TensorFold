@@ -294,7 +294,7 @@ pub const Pipelines = struct {
         e.dispatchGroups(mtl.Size.of(m.k / 16, m.n / 32, 1), mtl.Size.of(32, 1, 1));
     }
 
-    /// Runs Metal 4 NAX K-contiguous matmul with optional grid Split-K (`splits > 1` for `rows <= 16`) without a trailing barrier.
+    /// Metal 4 NAX K-contiguous matmul with optional grid Split-K (splits > 1, rows <= 16), no trailing barrier.
     pub fn encodeMatmulSplitsNoBarrier(
         self: *const Pipelines,
         e: mtl.ComputeEncoder,

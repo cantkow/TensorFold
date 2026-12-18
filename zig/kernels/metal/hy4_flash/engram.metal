@@ -169,7 +169,7 @@ struct Hy4EngramExl3Args {
     uint pad0;
 };
 
-// Fused GPU EXL3 n-gram gather + mul1 decode + head_bias + per-head RMSNorm (matches CPU gather + tf_hy4_engram_lookup bit-for-bit).
+// Fused GPU EXL3 n-gram gather, mul1 decode, head_bias, and per-head RMSNorm (matches CPU gather bit-for-bit).
 kernel void tf_hy4_engram_lookup_exl3(
     const device ushort *trellis [[buffer(0)]],
     const device half *head_bias [[buffer(1)]],

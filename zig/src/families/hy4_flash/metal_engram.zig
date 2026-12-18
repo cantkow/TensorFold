@@ -39,7 +39,7 @@ pub const Layer = struct {
     value: common.Linear,
     value_bias: mtl.Buffer,
     value_gain: mtl.Buffer,
-    /// Stacked exact BF16 [value, key0..3] ([5*hidden, k] BF16) for single-dispatch Metal 4 NAX decode and direct prefill GEMM.
+    /// Stacked BF16 [value, key0..3] ([5*hidden, k]) for single-dispatch NAX decode and direct prefill GEMM.
     proj_stacked: ?ProjStacked = null,
     fp8: bool,
     hidden: u32,
@@ -118,7 +118,7 @@ pub const Layer = struct {
         const val_bf16 = try exl3_metal.asBf16(a, val_t);
         defer a.free(val_bf16);
 
-        // On Metal 4, stack exact BF16 [value, key0..3] ([5*h, input]) into one buffer for 1-dispatch NAX decode and direct bf_gemm prefill.
+        // On Metal 4, stack BF16 [value, key0..3] ([5*h, input]) for 1-dispatch NAX decode and bf_gemm prefill.
         const use_stacked = d.hasMetal4();
         var keys: [ihc.streams]common.Linear = undefined;
         var val_lin: common.Linear = undefined;

@@ -275,7 +275,7 @@ inline void tf_moe_nax_kloop(const device uchar* r0, ulong ks, ulong ns, uint st
         run_k(0u);
       }
     } else if ((ulong(r0) & 15ul) == 0ul) {
-      // 16B-aligned HALVES=7 (3.5bpw, U4S=14) and HALVES=8 (4.0bpw, U4S=16): 1 uint4 load per lane instead of 4 uint loads.
+      // 16B-aligned HALVES=7 (U4S=14) and HALVES=8 (U4S=16): 1 uint4 load per lane instead of 4 uint loads.
       const bool lane_hi = lane >= 16u;
       const uint ll = lane & 15u;
       const bool is_vec = ll < U4S;

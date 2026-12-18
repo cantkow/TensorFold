@@ -13,12 +13,12 @@ pub const hy4_flash_mla_project = @embedFile("hy4_flash/mla_project.metal");
 pub const hy4_flash_mla_attention = @embedFile("hy4_flash/mla_attention.metal");
 pub const hy4_flash_ihc = @embedFile("hy4_flash/ihc.metal");
 pub const hy4_flash_rows = @embedFile("hy4_flash/rows.metal");
-pub const hy4_flash_mla_nax = @embedFile("hy4_flash/mla_nax.metal");
+pub const hy4_flash_mla_nax = @embedFile("hy4_flash/mla_nax.metal") ++ "\n" ++ @embedFile("hy4_flash/mla_nax_decode.metal");
 pub const hy4_flash_route_rows = @embedFile("hy4_flash/route_rows.metal");
 pub const hy4_flash_engram = @embedFile("hy4_flash/engram.metal");
 pub const hy4_flash_affine_experts = @embedFile("hy4_flash/affine_experts.metal");
 pub const hy4_flash_tensor_dispatch = @embedFile("hy4_flash/tensor_dispatch.metal");
-pub const hy4_flash_exl3_aux = @embedFile("hy4_flash/exl3_aux.metal");
+pub const hy4_flash_exl3_aux = @embedFile("hy4_flash/exl3_aux.metal") ++ "\n" ++ @embedFile("hy4_flash/exl3_aux_mla_draft.metal");
 pub const hy4_flash_vision = @embedFile("hy4_flash/vision.metal");
 
 /// Nemotron's generated kernels (tools/zig/gen_nemotron_kernels.py).

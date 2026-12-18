@@ -113,9 +113,7 @@ pub const Nax = struct {
         e.dispatchGroups(mtl.Size.of(shape.heads, shape.rows, 1), mtl.Size.of(128, 1, 1));
     }
 
-    /// Head-batched (16 heads/TG) Split-K decode flash attention over contiguous ranges (8 splits) or sparse lists (16 splits).
-    /// Fixed split count per mode ensures per-row bit-invariance between rows=1 and rows=6 (exact greedy parity).
-    /// Optionally overlaps deferred EXL3 `gates` matmul with flash attention and `gates` rotate_out with `combine`.
+    /// Head-batched (16 heads/TG) Split-K decode flash attention (8 or 16 splits), optionally overlapping gates.
     pub fn flashDecode(self: Nax, e: mtl.ComputeEncoder, b: Attention.Buffers, ranges: ?KeyRanges, shape: attention.Shape, overlap_gates: ?GatesOverlap) !void {
         const n: u32 = if (ranges != null) 8 else max_splits;
         const parts = b.flash_parts.?;
@@ -408,7 +406,7 @@ pub const MlaPass = struct {
     values: Ref,
     /// When true, caller already populated `rotary_table` for `positions` (e.g. overlapped EXL3 indexer wave).
     skip_rotary_table: bool = false,
-    /// When true, `key_weights` and `value_weights` hold symmetric per-channel Q8 + f32 scales (`mla_weights.quantizeQ8`).
+    /// When true, key_weights and value_weights hold per-channel Q8 + f32 scales (mla_weights.quantizeQ8).
     kv_b_q8: bool = false,
     /// Optional deferred EXL3 `gates` matmul + rotate_out to overlap with decode flash attention.
     overlap_gates: ?GatesOverlap = null,
@@ -429,7 +427,7 @@ pub fn forward(project: Projections, attend: Attention, e: mtl.ComputeEncoder, b
         else
             Nax.run(n.absorb, e, &.{ b.query, b.key_weights, b.attention.query }, shape.rows, shape.heads, weights.latent / 128);
     } else try project.absorb(e, b.query, b.key_weights, b.attention.query, shape.rows, shape.heads);
-    // When caller precomputed rotary_table, q_rope and cacheKeys are completely independent of absorb -> overlap in 1 wave!
+    // With precomputed rotary_table, q_rope and cacheKeys are independent of absorb and overlap in one wave.
     if (!b.skip_rotary_table) e.barrier();
     const input: Ref = .{ .buffer = b.query.buffer, .offset = b.query.offset + weights.nope * 2 };
     const output: Ref = .{

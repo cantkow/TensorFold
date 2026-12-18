@@ -121,7 +121,7 @@ inline void tf_exl3_nax_decode(const threadgroup uint* st, uint w32, uint s0, ui
   right[14] = p.x; right[15] = p.y;
 }
 
-// Double-buffered uint4 TG-SRAM Metal 4 NAX dense decode for rows <= MAX_M (8 or 16): SK=8 (+ optional grid Split-K), 2x K-unroll + odd tail.
+// Double-buffered TG-SRAM NAX dense decode for rows <= MAX_M (8 or 16): SK=8, optional grid Split-K, 2x K-unroll.
 template <uint HALVES, bool IS_MCG, uint MAX_M>
 inline void tf_exl3_nax_small_impl(const device half* X, const device uchar* trellis_k, device float* sums,
                                    TfExl3NaxArgs a, uint tg_x, uint split_idx, ushort sg, ushort lane,
