@@ -304,7 +304,7 @@ test "dsv41 exl3 suite: fast decode env parsing and tensorops dispatch parity" {
                 try rig.finish(p1);
                 const after_proj = lane.x3_to.stats().tensorops;
                 const p2 = rig.begin();
-                try lane.projWave(&p, p2.e, m, lr(x), lr(yw), rows, false, lr(scr));
+                try lane.projWaveSingle(&p, p2.e, m, lr(x), lr(yw), rows, false, lr(scr));
                 try rig.finish(p2);
                 const after_wave = lane.x3_to.stats().tensorops;
                 var items = [_]lane.Wave{
