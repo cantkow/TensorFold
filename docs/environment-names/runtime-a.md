@@ -171,6 +171,10 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_GLM_DRAFT_NOISE` | release, tool, test | other |
 | `TF_GLM_DRAFT_SPLIT` | release, tool, test | other |
 | `TF_GLM_DSA_COLUMNS` | release, tool, test | other |
+| `TF_GLM_DSA_CORE_QUANT` | release, tool, test | other |
+| `TF_GLM_DSA_INDEX_COVERAGE` | release, tool, test | other |
+| `TF_GLM_DSA_KV_FP8` | release, tool, test | other |
+| `TF_GLM_DSA_M5` | release, tool, test | other |
 | `TF_GLM_DSCORES` | release, tool, test | other |
 | `TF_GLM_DSEL` | release, tool, test | other |
 | `TF_GLM_EXPERT_FORM` | release, tool, test | other |

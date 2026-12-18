@@ -150,6 +150,10 @@ pub const rules = [_]Rule{
     .{ .name = "TF_DFLASH2_PRUNED_VOCAB", .scope = .metal, .kind = .u32, .blank_default = false, .zero_ok = true, .forms = "0 or a positive vocabulary cap (default 0 preserves the legacy draft head)" },
     .{ .name = "TF_X_DECODE_FEEDBACK", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 is refused until a CUDA family decodes through the token feedback ring)" },
     .{ .name = "TF_METAL4_SPIN_US", .scope = .metal, .kind = .u32, .min = 1, .max = 50_000, .zero_ok = true, .blank_default = false, .forms = "0 (default, off) or a Metal 4 event spin-wait ceiling in microseconds from 1 to 50000" },
+    .{ .name = "TF_GLM_DSA_KV_FP8", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 stores GLM-5.3 EXL3 latent and index caches as FP8)" },
+    .{ .name = "TF_GLM_DSA_CORE_QUANT", .scope = .metal, .kind = .word, .words = &.{ "bf16", "fp8", "int4" }, .blank_default = false, .forms = "bf16, fp8 or int4 (unset: bf16, the GLM-5.3 EXL3 checkpoint's stored core weights)" },
+    .{ .name = "TF_GLM_DSA_M5", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 runs GLM-5.3's M5 NAX kernels on a Mac with tensor units)" },
+    .{ .name = "TF_GLM_DSA_INDEX_COVERAGE", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 scores every visible key in GLM-5.3's legacy blocked index scan)" },
 } ++ @import("environment_metal_idle_hold_rules.zig").rules;
 
 pub fn cases(comptime Case: type) @TypeOf(Cases(Case).all) {
