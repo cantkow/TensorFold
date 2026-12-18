@@ -247,6 +247,7 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_HY4_DFLY_FP8_HEAD` | release, tool, test | other |
 | `TF_HY4_DFLY_GRAPH` | release, tool, test | other |
 | `TF_HY4_DRAFT_BITS` | release, tool, test | other |
+| `TF_HY4_DRAFT_HEAD_Q3` | release, tool, test | other |
 | `TF_HY4_ENGRAM` | release, tool, test | other |
 | `TF_HY4_ENGRAM_CACHE` | release, tool, test | other |
 | `TF_HY4_ENGRAM_DIR` | release, tool, test | loads |
