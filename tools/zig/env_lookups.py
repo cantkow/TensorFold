@@ -181,6 +181,7 @@ NOT_READ: dict[str, str] = {
         "CUDA_ERROR_UNKNOWN_CODE")},
     **{n: "an NVML peer-to-peer status name" for n in (
         "CHIPSET_NOT_SUPPORTED", "DISABLED_BY_REGKEY", "GPU_NOT_SUPPORTED", "IOH_TOPOLOGY_NOT_SUPPORTED", "NOT_SUPPORTED")},
+    **{n: "a Mistral 5 params.json router renorm_strategy value" for n in ("NORMALIZED_SIGMOID",)},
     **{n: "a kernel compile constant" for n in (
         "BLOCK_E", "BLOCK_N", "CONF_T", "HAS_BIAS", "HAS_CONF", "HAS_GATE", "HAS_INJ", "HAS_KEEP", "HAS_R", "HAS_W",
         "MIN_K", "MIN_W", "NORM_FIRST", "POST_ON", "S_COPIES", "TAP_ON", "WRITE_PROB")},

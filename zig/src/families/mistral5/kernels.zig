@@ -2,7 +2,17 @@
 const std = @import("std");
 const mtl = @import("metal");
 
-pub const metal_source: []const u8 = @embedFile("mistral5.metal");
+pub const metal_source: []const u8 =
+    @embedFile("metal_common.metal") ++
+    @embedFile("metal_linear_bf16.metal") ++
+    @embedFile("metal_linear_quant.metal") ++
+    @embedFile("metal_gdp.metal") ++
+    @embedFile("metal_gdp_chunk.metal") ++
+    @embedFile("metal_dsa.metal") ++
+    @embedFile("metal_mqa.metal") ++
+    @embedFile("metal_moe_decode.metal") ++
+    @embedFile("metal_moe_nax.metal") ++
+    @embedFile("metal_mtp_vis.metal");
 
 pub const Ref = struct {
     buf: mtl.Buffer,
@@ -190,7 +200,7 @@ pub const Kernels = struct {
                 @field(k, name) = null;
             }
         }
-        const no_nax = if (std.c.getenv("TF_M5_NO_NAX")) |v| v[0] == '1' else false;
+        const no_nax = if (@import("sys").environment.rawText("TF_M5_NO_NAX")) |v| v.len > 0 and v[0] == '1' else false;
         if (device.tensorUnits() and !no_nax) {
             var all_ok = true;
             inline for (@typeInfo(Kernels).@"struct".field_names, @typeInfo(Kernels).@"struct".field_types) |name, T| {

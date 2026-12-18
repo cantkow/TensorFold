@@ -193,45 +193,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     b.installArtifact(tok_exe);
     b.step("tf-k3-tokenizer", "Kimi K3's tiktoken tokenizer over parity cases").dependOn(&b.addInstallArtifact(tok_exe, .{}).step);
 
-    // Mistral 5 (NemoChonk) standalone smoke executable.
-    const m5_mod = b.createModule(.{
-        .root_source_file = b.path("zig/src/families/mistral5/mistral5.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "metal", .module = metal },
-            .{ .name = "lanes", .module = mods.lanes },
-            .{ .name = "safetensors", .module = b.createModule(.{
-                .root_source_file = b.path("zig/src/core/safetensors.zig"),
-                .target = target,
-                .optimize = optimize,
-            }) },
-        },
-    });
-    const tekken_mod = b.createModule(.{ .root_source_file = b.path("zig/src/core/tokenizer/tekken.zig"), .target = target, .optimize = optimize });
-    const m5_smoke_exe = b.addExecutable(.{
-        .name = "tf-m5-smoke",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("zig/tests/mistral5_smoke.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{ .{ .name = "mistral5", .module = m5_mod }, .{ .name = "tekken", .module = tekken_mod } },
-        }),
-    });
-    b.step("tf-m5-smoke", "Mistral 5 (NemoChonk) Metal smoke test").dependOn(&b.addInstallArtifact(m5_smoke_exe, .{}).step);
-    const m5_bench_exe = b.addExecutable(.{
-        .name = "tf-m5-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("zig/tests/mistral5_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{ .{ .name = "mistral5", .module = m5_mod }, .{ .name = "tekken", .module = tekken_mod }, .{ .name = "metal", .module = metal } },
-        }),
-    });
-    b.step("tf-m5-bench", "Mistral 5 (NemoChonk) Metal benchmark and profiler").dependOn(&b.addInstallArtifact(m5_bench_exe, .{}).step);
+    @import("mistral5_targets.zig").add(b, target, optimize, metal, mods.lanes);
 
     // The cluster layer: inventory, membership, planner, loading and converged rounds over the lane core.
     const lanes = mods.lanes;

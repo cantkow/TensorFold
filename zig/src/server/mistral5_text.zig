@@ -219,9 +219,7 @@ pub const Mistral5Text = struct {
         }
     }
 
-    /// Synthesizes a minimal HF ByteLevel tokenizer.json for xgrammar (Tekken has no tokenizer.json).
-    /// Non-EOS control/special tokens are omitted so xgrammar masks them out whenever a grammar is active;
-    /// `[TOOL_CALLS]` and `[ARGS]` stay present so required/optional tool grammars match native tokens.
+    /// Synthesizes a minimal HF ByteLevel tokenizer.json for xgrammar keeping tool tags and omitting non-EOS controls.
     fn grammarTokenizerJson(ctx: *anyopaque, a: A) A.Error![]u8 {
         const t = self(ctx);
         var out: std.ArrayList(u8) = .empty;

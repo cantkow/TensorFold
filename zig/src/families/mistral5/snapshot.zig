@@ -1,4 +1,4 @@
-//! Exact Mistral 5 (NemoChonk) prompt-cache snapshots: GDP recurrent state, full-attention KV/indexer prefixes, and optional MTP KV/indexer prefixes.
+//! Exact Mistral 5 prompt-cache snapshots: GDP state, full-attention KV/indexer prefixes, and MTP KV/indexer prefixes.
 const std = @import("std");
 const mtl = @import("metal");
 const lanes = @import("lanes");

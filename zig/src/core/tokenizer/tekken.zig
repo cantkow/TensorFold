@@ -82,11 +82,7 @@ fn upperRun(t: Text, j: usize) ?usize {
     return if (e == j) null else t.run(e, lowerish);
 }
 
-/// Tekken v15 split pattern:
-/// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
-/// |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
-/// |\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
-/// | ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+/// Tekken v15 regex pre-tokenizer (word/number/punct/newline/whitespace piece boundaries).
 pub fn piece(t: Text, i: usize) ?usize {
     const c = t.at(i) orelse return null;
     inline for (.{ upperThenLower, upperRun }) |word| {
