@@ -1035,4 +1035,3 @@ void tf_hy4_draft_argmax_reduce(
         out_tokens[a.out_col] = bi;
     }
 }
-
