@@ -28,15 +28,30 @@ pub const InitOptions = struct {
 pub const Q8Mat = struct {
     q: mtl.Buffer,
     s: mtl.Buffer,
+    is_q4: bool = false,
+};
+
+const Q8Mode = enum {
+    none,
+    q8,
+    q4_ffn,
+    q4_gdp_ffn,
+    q4_aggr,
 };
 
 const Q8Block = struct {
     wqkv_gate: ?Q8Mat = null,
+    w_db: ?Q8Mat = null,
+    wk: ?Q8Mat = null,
+    wq_b: ?Q8Mat = null,
     wo: ?Q8Mat = null,
     w1: ?Q8Mat = null,
     w2: ?Q8Mat = null,
     sh_w1: ?Q8Mat = null,
     sh_w2: ?Q8Mat = null,
+    gate: ?Q8Mat = null,
+    down_proj: ?Q8Mat = null,
+    up_proj: ?Q8Mat = null,
 };
 
 const Q8Store = struct {
@@ -58,7 +73,7 @@ const Q8Store = struct {
     ) !Q8Mat {
         std.debug.assert(K % 512 == 0);
         const qb_sz = ((@as(usize, N) * K) + 63) & ~@as(usize, 63);
-        const sb_sz = ((@as(usize, N) * (K / 64) * 4) + 63) & ~@as(usize, 63);
+        const sb_sz = ((@as(usize, N) * (K / 64) * 2) + 63) & ~@as(usize, 63);
         const qb = try dev.buffer(@max(qb_sz, 64), shared_opts);
         errdefer qb.deinit();
         const sb = try dev.buffer(@max(sb_sz, 64), shared_opts);
@@ -82,7 +97,7 @@ const Q8Store = struct {
         K: u32,
         tot: *u64,
     ) !Q8Mat {
-        std.debug.assert(K % 1024 == 0);
+        std.debug.assert(K % 32 == 0);
         const qb_sz = ((@as(usize, N) * (K / 2)) + 63) & ~@as(usize, 63);
         const sb_sz = ((@as(usize, N) * (K / 32) * 2) + 63) & ~@as(usize, 63);
         const qb = try dev.buffer(@max(qb_sz, 64), shared_opts);
@@ -96,12 +111,28 @@ const Q8Store = struct {
         e.setValue(krn.Q8QuantArgs{ .N = N, .K = K }, 3);
         e.dispatchGroups(mtl.Size.of(K / 32, N, 1), mtl.Size.of(32, 1, 1));
         tot.* += qb_sz + sb_sz;
-        return .{ .q = qb, .s = sb };
+        return .{ .q = qb, .s = sb, .is_q4 = true };
     }
 
-    fn build(a: Allocator, dev: mtl.Device, queue: mtl.Queue, k: *const Kernels, model: *const Model) !Q8Store {
+    fn quantMat(
+        dev: mtl.Device,
+        e: mtl.ComputeEncoder,
+        k: *const Kernels,
+        w: mtl.Buffer,
+        N: u32,
+        K: u32,
+        use_q4: bool,
+        tot: *u64,
+    ) !Q8Mat {
+        return if (use_q4) quantOneQ4(dev, e, k, w, N, K, tot) else quantOne(dev, e, k, w, N, K, tot);
+    }
+
+    fn build(a: Allocator, dev: mtl.Device, queue: mtl.Queue, k: *const Kernels, model: *const Model, mode: Q8Mode) !Q8Store {
         const c = &model.c;
         const D = c.dim;
+        const q4_ffn = (mode != .q8);
+        const q4_gdp_qkv = (mode == .q4_gdp_ffn or mode == .q4_aggr);
+        const q4_wo = (mode == .q4_aggr);
         const blks = try a.alloc(Q8Block, model.blocks.len);
         @memset(blks, .{});
         var st: Q8Store = .{ .blocks = blks };
@@ -111,23 +142,31 @@ const Q8Store = struct {
         for (model.blocks, 0..) |*bw, i| {
             switch (bw.mixer) {
                 .gdp => |*gw| {
-                    blks[i].wqkv_gate = try quantOne(dev, e, k, gw.wqkv_gate, c.gdpQkvDim() + c.gdpOutDim(), D, &st.bytes);
-                    blks[i].wo = try quantOne(dev, e, k, gw.wo, D, c.gdpOutDim(), &st.bytes);
+                    blks[i].wqkv_gate = try quantMat(dev, e, k, gw.wqkv_gate, c.gdpQkvDim() + c.gdpOutDim(), D, q4_gdp_qkv, &st.bytes);
+                    blks[i].w_db = try quantOne(dev, e, k, gw.w_decay_beta, c.gdp_n_heads * (1 + c.gdp_num_householder), D, &st.bytes);
+                    blks[i].wo = try quantMat(dev, e, k, gw.wo, D, c.gdpOutDim(), q4_wo, &st.bytes);
                 },
                 .full => |*fw| {
                     blks[i].wqkv_gate = try quantOne(dev, e, k, fw.wqkv, c.n_heads * 256 + 512, D, &st.bytes);
-                    blks[i].wo = try quantOne(dev, e, k, fw.wo, D, c.n_heads * 256, &st.bytes);
+                    blks[i].wk = try quantOne(dev, e, k, fw.indexer.wk, 128, D, &st.bytes);
+                    blks[i].wq_b = try quantOne(dev, e, k, fw.indexer.wq_b, c.dsa_n_heads * c.dsa_head_dim, D, &st.bytes);
+                    blks[i].wo = try quantMat(dev, e, k, fw.wo, D, c.n_heads * 256, q4_wo, &st.bytes);
                 },
             }
             switch (bw.ffn) {
                 .none => {},
                 .dense => |*dw| {
-                    blks[i].w1 = try quantOne(dev, e, k, dw.w1, c.hidden_dim, D, &st.bytes);
-                    blks[i].w2 = try quantOne(dev, e, k, dw.w2, D, c.hidden_dim, &st.bytes);
+                    blks[i].w1 = try quantMat(dev, e, k, dw.w1, c.hidden_dim, D, q4_ffn, &st.bytes);
+                    blks[i].w2 = try quantMat(dev, e, k, dw.w2, D, c.hidden_dim, q4_ffn, &st.bytes);
                 },
                 .moe => |*mw| {
-                    blks[i].sh_w1 = try quantOne(dev, e, k, mw.sh_w1, c.expert_hidden_dim, D, &st.bytes);
-                    blks[i].sh_w2 = try quantOne(dev, e, k, mw.sh_w2, D, c.expert_hidden_dim, &st.bytes);
+                    blks[i].sh_w1 = try quantMat(dev, e, k, mw.sh_w1, c.expert_hidden_dim, D, q4_ffn, &st.bytes);
+                    blks[i].sh_w2 = try quantMat(dev, e, k, mw.sh_w2, D, c.expert_hidden_dim, q4_ffn, &st.bytes);
+                    blks[i].gate = try quantOne(dev, e, k, mw.gate, c.num_experts, D, &st.bytes);
+                    blks[i].down_proj = try quantOne(dev, e, k, mw.down_proj, c.expert_latent_dim, D, &st.bytes);
+                    if (c.expert_latent_dim % 512 == 0) {
+                        blks[i].up_proj = try quantOne(dev, e, k, mw.up_proj, D, c.expert_latent_dim, &st.bytes);
+                    }
                 },
             }
         }
@@ -137,9 +176,14 @@ const Q8Store = struct {
             st.mtp_block.wo = try quantOne(dev, e, k, mt.attn.wo, D, c.n_heads * 256, &st.bytes);
             st.mtp_block.sh_w1 = try quantOne(dev, e, k, mt.moe.sh_w1, c.expert_hidden_dim, D, &st.bytes);
             st.mtp_block.sh_w2 = try quantOne(dev, e, k, mt.moe.sh_w2, D, c.expert_hidden_dim, &st.bytes);
+            st.mtp_block.gate = try quantOne(dev, e, k, mt.moe.gate, c.num_experts, D, &st.bytes);
+            st.mtp_block.down_proj = try quantOne(dev, e, k, mt.moe.down_proj, c.expert_latent_dim, D, &st.bytes);
+            if (c.expert_latent_dim % 512 == 0) {
+                st.mtp_block.up_proj = try quantOne(dev, e, k, mt.moe.up_proj, D, c.expert_latent_dim, &st.bytes);
+            }
         }
         st.lm_head = try quantOne(dev, e, k, model.lm_head, c.vocab_size, D, &st.bytes);
-        if (model.mtp != null and D % 1024 == 0) {
+        if (model.mtp != null and D % 32 == 0) {
             st.lm_head_q4 = try quantOneQ4(dev, e, k, model.lm_head, c.vocab_size, D, &st.bytes);
         }
         e.end();
@@ -151,25 +195,25 @@ const Q8Store = struct {
 
     fn collect(st: *const Q8Store, out: *std.ArrayList(mtl.Buffer), a: Allocator) !void {
         for (st.blocks) |b| {
-            inline for (.{ b.wqkv_gate, b.wo, b.w1, b.w2, b.sh_w1, b.sh_w2 }) |om| {
+            inline for (.{ b.wqkv_gate, b.w_db, b.wk, b.wq_b, b.wo, b.w1, b.w2, b.sh_w1, b.sh_w2, b.gate, b.down_proj, b.up_proj }) |om| {
                 if (om) |m| try out.appendSlice(a, &.{ m.q, m.s });
             }
         }
-        inline for (.{ st.mtp_linear, st.mtp_block.wqkv_gate, st.mtp_block.wo, st.mtp_block.sh_w1, st.mtp_block.sh_w2, st.lm_head, st.lm_head_q4 }) |om| {
+        inline for (.{ st.mtp_linear, st.mtp_block.wqkv_gate, st.mtp_block.wo, st.mtp_block.sh_w1, st.mtp_block.sh_w2, st.mtp_block.gate, st.mtp_block.down_proj, st.mtp_block.up_proj, st.lm_head, st.lm_head_q4 }) |om| {
             if (om) |m| try out.appendSlice(a, &.{ m.q, m.s });
         }
     }
 
     fn deinit(st: *Q8Store, a: Allocator) void {
         for (st.blocks) |b| {
-            inline for (.{ b.wqkv_gate, b.wo, b.w1, b.w2, b.sh_w1, b.sh_w2 }) |om| {
+            inline for (.{ b.wqkv_gate, b.w_db, b.wk, b.wq_b, b.wo, b.w1, b.w2, b.sh_w1, b.sh_w2, b.gate, b.down_proj, b.up_proj }) |om| {
                 if (om) |m| {
                     m.q.deinit();
                     m.s.deinit();
                 }
             }
         }
-        inline for (.{ st.mtp_linear, st.mtp_block.wqkv_gate, st.mtp_block.wo, st.mtp_block.sh_w1, st.mtp_block.sh_w2, st.lm_head, st.lm_head_q4 }) |om| {
+        inline for (.{ st.mtp_linear, st.mtp_block.wqkv_gate, st.mtp_block.wo, st.mtp_block.sh_w1, st.mtp_block.sh_w2, st.mtp_block.gate, st.mtp_block.down_proj, st.mtp_block.up_proj, st.lm_head, st.lm_head_q4 }) |om| {
             if (om) |m| {
                 m.q.deinit();
                 m.s.deinit();
@@ -217,6 +261,7 @@ fn gdpChunkLayout(c: *const Config, rows: u32, nc: u32) struct { args: krn.GdpCh
             .qkv_stride = c.gdpQkvDim() + c.gdpOutDim(),
             .db_stride = c.gdp_n_heads * (1 + c.gdp_num_householder),
             .nc = nc,
+            .decay_lower_bound = c.gdp_decay_lower_bound,
             .off_q = off_q,
             .off_k = off_k,
             .off_v = off_v,
@@ -492,12 +537,18 @@ pub const Metal = struct {
         const want_mtp = opts.load_mtp and (opts.mtp_depth orelse 1) > 0;
         var model = try Model.loadWith(a, io, device, dir, .{ .load_mtp = want_mtp, .load_vision = opts.load_vision });
         errdefer model.deinit();
-        const want_q8 = if (std.c.getenv("TF_M5_Q8")) |v| v[0] == '1' else false;
+        const q8_mode: Q8Mode = if (std.c.getenv("TF_M5_Q8")) |v| switch (v[0]) {
+            '1' => .q8,
+            '4' => .q4_ffn,
+            '5' => .q4_aggr,
+            '6' => .q4_gdp_ffn,
+            else => .none,
+        } else .none;
         var q8: ?Q8Store = null;
         errdefer if (q8) |*qs| qs.deinit(a);
-        if (want_q8) {
-            q8 = try Q8Store.build(a, device, queue, &k, &model);
-            std.log.info("mistral5: Q8 decode weights quantized ({d:.2} GiB, BF16 kept for prefill)", .{@as(f64, @floatFromInt(q8.?.bytes)) / (1 << 30)});
+        if (q8_mode != .none) {
+            q8 = try Q8Store.build(a, device, queue, &k, &model, q8_mode);
+            std.log.info("mistral5: decode weights quantized ({s}, {d:.2} GiB, BF16 kept for prefill)", .{ @tagName(q8_mode), @as(f64, @floatFromInt(q8.?.bytes)) / (1 << 30) });
         }
         const c = model.c;
         if (max_ctx > c.max_position_embeddings) return error.Mistral5ContextLimit;
@@ -603,7 +654,32 @@ pub const Metal = struct {
             .score_stride = if (max_ctx > c.dsa_topk) max_ctx else 16,
             .mtp_depth = mtp_depth,
             .vis_image_tokens = vis_tokens,
-            .win_costs = if (q8 != null) .{
+            .win_costs = if (c.dim > 4096) switch (q8_mode) {
+                .q4_aggr, .q4_gdp_ffn => .{
+                    .{ .width = 1, .ms = 19.00 },
+                    .{ .width = 2, .ms = 22.00 },
+                    .{ .width = 3, .ms = 25.60 },
+                    .{ .width = 4, .ms = 30.80 },
+                },
+                .q4_ffn => .{
+                    .{ .width = 1, .ms = 24.40 },
+                    .{ .width = 2, .ms = 26.60 },
+                    .{ .width = 3, .ms = 28.90 },
+                    .{ .width = 4, .ms = 33.00 },
+                },
+                .q8 => .{
+                    .{ .width = 1, .ms = 26.41 },
+                    .{ .width = 2, .ms = 28.58 },
+                    .{ .width = 3, .ms = 30.97 },
+                    .{ .width = 4, .ms = 34.34 },
+                },
+                .none => .{
+                    .{ .width = 1, .ms = 49.00 },
+                    .{ .width = 2, .ms = 51.00 },
+                    .{ .width = 3, .ms = 55.00 },
+                    .{ .width = 4, .ms = 60.00 },
+                },
+            } else (if (q8 != null) .{
                 .{ .width = 1, .ms = 8.62 },
                 .{ .width = 2, .ms = 9.63 },
                 .{ .width = 3, .ms = 10.71 },
@@ -613,9 +689,9 @@ pub const Metal = struct {
                 .{ .width = 2, .ms = 14.90 },
                 .{ .width = 3, .ms = 16.20 },
                 .{ .width = 4, .ms = 17.70 },
-            },
+            }),
             .has_win_costs = true,
-            .mtp_step_ms = if (q8 != null) 0.60 else 1.80,
+            .mtp_step_ms = if (c.dim > 4096) (if (q8 != null) 1.38 else 3.50) else (if (q8 != null) 0.60 else 1.80),
             .ssm_bytes = ssm_bytes,
             .conv_bytes = conv_bytes,
             .ssm_slot_bytes = ssm_slot_bytes,
@@ -771,6 +847,7 @@ pub const Metal = struct {
 
             // Helper: MoE routed expert stages launched alongside mixer waves (all read sc.shortcut, disjoint buffers!).
             const use_grp = rows > 1;
+            const use_ver = use_grp and rows <= max_verify_rows;
             const use_nax_moe = use_grp and k.use_nax and rows > max_verify_rows;
             const use_m64 = use_nax_moe and rows > 1024;
             const tile_m: u32 = if (!use_nax_moe) 0 else if (use_m64) 64 else 32;
@@ -778,6 +855,7 @@ pub const Metal = struct {
             const topk = c.num_experts_per_tok;
             const L = c.expert_latent_dim;
             const I = c.expert_hidden_dim;
+            const late_plan = use_grp;
             const max_tiles: u32 = @min(E, rows * topk) + if (tile_m > 0) (rows * topk) / tile_m else 0;
 
             if (spec.is_full_attn) {
@@ -791,27 +869,27 @@ pub const Metal = struct {
 
                 // Wave 2: wqkv, indexer wk, (+ indexer q_in LN & weights_proj if sparse), (+ MoE gate & down_proj)
                 lin(k, e, sc.normed, fw.wqkv, if (q8b) |q| q.wqkv_gate else null, sc.qkv_gate, false, rows, qkv_dim, D, 0, 0);
-                k.linear(e, .{ .buf = sc.normed }, .{ .buf = iw.wk }, .{ .buf = sc.idx_k_raw }, false, rows, 128, D, 0, 0, 0, 0);
+                lin(k, e, sc.normed, iw.wk, if (q8b) |q| q.wk else null, sc.idx_k_raw, false, rows, 128, D, 0, 0);
                 if (need_dsa) {
                     k.layerNorm(e, .{ .buf = sc.normed }, .{ .buf = iw.q_in_norm_w }, .{ .buf = iw.q_in_norm_b }, .{ .buf = sc.idx_q_in }, rows, D, D, D, c.dsa_norm_eps);
-                    k.linear(e, .{ .buf = sc.normed }, .{ .buf = iw.weights_proj }, .{ .buf = sc.idx_w }, true, rows, 4, D, 0, 0, 0, 0);
+                    k.linear(e, .{ .buf = sc.normed }, .{ .buf = iw.weights_proj }, .{ .buf = sc.idx_w }, true, rows, c.dsa_n_heads, D, 0, 0, 0, 0);
                 }
                 if (is_moe) {
                     const mw = &bw.ffn.moe;
-                    k.linear(e, .{ .buf = sc.shortcut }, .{ .buf = mw.gate }, .{ .buf = sc.router_logits }, true, rows, E, D, 0, 0, 0, 0);
-                    k.linear(e, .{ .buf = sc.shortcut }, .{ .buf = mw.down_proj }, .{ .buf = sc.latent_in }, false, rows, L, D, 0, 0, 0, 0);
+                    lin(k, e, sc.shortcut, mw.gate, if (q8b) |q| q.gate else null, sc.router_logits, true, rows, E, D, 0, 0);
+                    lin(k, e, sc.shortcut, mw.down_proj, if (q8b) |q| q.down_proj else null, sc.latent_in, false, rows, L, D, 0, 0);
                 }
                 e.barrier();
 
                 // Wave 3: k_norm LN, (+ wq_b if sparse), (+ MoE route_topk)
                 k.layerNorm(e, .{ .buf = sc.idx_k_raw }, .{ .buf = iw.k_norm_w }, .{ .buf = iw.k_norm_b }, .{ .buf = sc.idx_k }, rows, 128, 128, 128, c.dsa_norm_eps);
                 if (need_dsa) {
-                    k.linear(e, .{ .buf = sc.idx_q_in }, .{ .buf = iw.wq_b }, .{ .buf = sc.idx_q }, false, rows, 512, D, 0, 0, 0, 0);
+                    lin(k, e, sc.idx_q_in, iw.wq_b, if (q8b) |q| q.wq_b else null, sc.idx_q, false, rows, c.dsa_n_heads * c.dsa_head_dim, D, 0, 0);
                 }
-                if (is_moe) encodeRouteTopk(k, e, sc, &bw.ffn.moe, rows, E, topk, c.routed_scale);
+                if (is_moe) encodeRouteTopk(k, e, sc, &bw.ffn.moe, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
                 e.barrier();
 
-                // Wave 4: kv_store (+ MoE route_plan or mxfp4_mv1_w1)
+                // Wave 4: kv_store (+ MoE route_plan if late_plan, else mxfp4_w1)
                 e.setPipeline(k.kv_store);
                 e.setBuffer(sc.qkv_gate, 0, 0);
                 e.setBuffer(sc.idx_k, 0, 1);
@@ -822,12 +900,13 @@ pub const Metal = struct {
                 e.dispatchGroups(mtl.Size.of(1, rows, 1), mtl.Size.of(256, 1, 1));
                 if (is_moe) {
                     const mw = &bw.ffn.moe;
-                    if (use_grp) encodeRoutePlan(k, e, sc, rows * topk, E, tile_m) else encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, false, false, false, 0);
+                    if (late_plan) encodeRoutePlan(k, e, sc, rows * topk, E, tile_m) else encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
                 }
                 e.barrier();
 
-                // Wave 5: DSA indexer scores + topk (if sparse), (+ MoE mxfp4_w1 if grp, or w2 if mv1)
+                // Wave 5: DSA indexer scores + topk (if sparse), (+ MoE mxfp4_w1 if late_plan, else w2)
                 if (need_dsa) {
+                    const dsa_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.dsa_head_dim * c.dsa_n_heads)));
                     var roff: u32 = 0;
                     var launched_moe = false;
                     while (roff < rows) : (roff += dsa_batch_rows) {
@@ -840,7 +919,7 @@ pub const Metal = struct {
                             e.setBuffer(sc.idx_w, 0, 1);
                             e.setBuffer(sl.ik_cache, iko, 2);
                             e.setBuffer(sc.dsa_scores, 0, 3);
-                            e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = m.score_stride }, 4);
+                            e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = m.score_stride, .n_heads = c.dsa_n_heads, .scale = dsa_scale }, 4);
                             e.dispatchGroups(mtl.Size.of((max_kv + 127) / 128, (br + 15) / 16, 1), mtl.Size.of(128, 1, 1));
                         } else {
                             e.setPipeline(k.dsa_scores);
@@ -848,12 +927,12 @@ pub const Metal = struct {
                             e.setBuffer(sc.idx_w, 0, 1);
                             e.setBuffer(sl.ik_cache, iko, 2);
                             e.setBuffer(sc.dsa_scores, 0, 3);
-                            e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = m.score_stride }, 4);
+                            e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = m.score_stride, .n_heads = c.dsa_n_heads, .scale = dsa_scale }, 4);
                             e.dispatchGroups(mtl.Size.of((max_kv + 3) / 4, br, 1), mtl.Size.of(128, 1, 1));
                         }
                         if (is_moe and !launched_moe) {
                             const mw = &bw.ffn.moe;
-                            if (use_grp) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, 0);
+                            if (late_plan) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
                             launched_moe = true;
                         }
                         e.barrier();
@@ -867,12 +946,12 @@ pub const Metal = struct {
                     }
                     if (is_moe and !launched_moe) {
                         const mw = &bw.ffn.moe;
-                        if (use_grp) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, 0);
+                        if (late_plan) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
                         e.barrier();
                     }
                 } else if (is_moe) {
                     const mw = &bw.ffn.moe;
-                    if (use_grp) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, 0);
+                    if (late_plan) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
                     e.barrier();
                 }
 
@@ -892,7 +971,7 @@ pub const Metal = struct {
                     e.setValue(mqa_args, 6);
                     e.dispatchGroups(mtl.Size.of((c.n_heads + 3) / 4, splits, rows), mtl.Size.of(128, 1, 1));
                     if (is_moe) {
-                        if (use_grp) encodeMxfp4W2(k, e, sc, &bw.ffn.moe, L, I, topk, true, use_nax_moe, use_m64, max_tiles) else encodeMoeCombine(k, e, sc, &bw.ffn.moe, rows, L, topk, false, c.norm_eps);
+                        if (late_plan) encodeMxfp4W2(k, e, sc, &bw.ffn.moe, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles) else encodeMoeCombine(k, e, sc, &bw.ffn.moe, rows, L, topk, use_grp, c.norm_eps);
                     }
                     e.barrier();
 
@@ -902,7 +981,7 @@ pub const Metal = struct {
                     e.setBuffer(sc.attn_out, 0, 2);
                     e.setValue(mqa_args, 3);
                     e.dispatchGroups(mtl.Size.of(c.n_heads, rows, 1), mtl.Size.of(256, 1, 1));
-                    if (is_moe and !use_grp) k.linear(e, .{ .buf = sc.latent_out }, .{ .buf = bw.ffn.moe.up_proj }, .{ .buf = sc.extra }, false, rows, D, L, 0, 0, 0, 0);
+                    if (is_moe and !late_plan) lin(k, e, sc.latent_out, bw.ffn.moe.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
                     e.barrier();
                 } else {
                     if (k.use_nax and rows >= 16) {
@@ -913,7 +992,7 @@ pub const Metal = struct {
                         e.setBuffer(sc.topk_idx, 0, 3);
                         e.setBuffer(sc.attn_out, 0, 4);
                         e.setValue(mqa_args, 5);
-                        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(128, 1, 1));
+                        e.dispatchGroups(mtl.Size.of(c.n_heads / 16, rows, 1), mtl.Size.of(128, 1, 1));
                     } else {
                         e.setPipeline(k.mqa_attn);
                         e.setBuffer(sc.qkv_gate, 0, 0);
@@ -924,18 +1003,18 @@ pub const Metal = struct {
                         e.setValue(mqa_args, 5);
                         e.dispatchGroups(mtl.Size.of((c.n_heads + 3) / 4, rows, 1), mtl.Size.of(128, 1, 1));
                     }
-                    if (is_moe) encodeMxfp4W2(k, e, sc, &bw.ffn.moe, L, I, topk, true, use_nax_moe, use_m64, max_tiles);
+                    if (is_moe) encodeMxfp4W2(k, e, sc, &bw.ffn.moe, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles);
                     e.barrier();
                 }
 
-                // Wave 7: attn wo (+ MoE combine if grp)
+                // Wave 7: attn wo (+ MoE combine if late_plan)
                 lin(k, e, sc.attn_out, fw.wo, if (q8b) |q| q.wo else null, sc.upd, false, rows, D, qd, 0, 0);
-                if (is_moe and use_grp) encodeMoeCombine(k, e, sc, &bw.ffn.moe, rows, L, topk, true, c.norm_eps);
+                if (is_moe and late_plan) encodeMoeCombine(k, e, sc, &bw.ffn.moe, rows, L, topk, true, c.norm_eps);
                 e.barrier();
 
-                // Wave 8: fused write mixer update + read next sub-block (+ MoE up_proj if grp)
+                // Wave 8: fused write mixer update + read next sub-block (+ MoE up_proj if late_plan)
                 encodePostMixerWriteRead(k, e, sc, bw, next_bw, next_moe, rows, D, c.norm_eps);
-                if (is_moe and use_grp) k.linear(e, .{ .buf = sc.latent_out }, .{ .buf = bw.ffn.moe.up_proj }, .{ .buf = sc.extra }, false, rows, D, L, 0, 0, 0, 0);
+                if (is_moe and late_plan) lin(k, e, sc.latent_out, bw.ffn.moe.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
                 e.barrier();
             } else {
                 const gw = &bw.mixer.gdp;
@@ -949,11 +1028,11 @@ pub const Metal = struct {
 
                 // Wave 2: wqkv_gate, w_decay_beta (+ MoE gate, down_proj)
                 lin(k, e, sc.normed, gw.wqkv_gate, if (q8b) |q| q.wqkv_gate else null, sc.qkv_gate, false, rows, tot_qkv, D, 0, 0);
-                k.linear(e, .{ .buf = sc.normed }, .{ .buf = gw.w_decay_beta }, .{ .buf = sc.db }, true, rows, db_dim, D, 0, 0, 0, 0);
+                lin(k, e, sc.normed, gw.w_decay_beta, if (q8b) |q| q.w_db else null, sc.db, true, rows, db_dim, D, 0, 0);
                 if (is_moe) {
                     const mw = &bw.ffn.moe;
-                    k.linear(e, .{ .buf = sc.shortcut }, .{ .buf = mw.gate }, .{ .buf = sc.router_logits }, true, rows, E, D, 0, 0, 0, 0);
-                    k.linear(e, .{ .buf = sc.shortcut }, .{ .buf = mw.down_proj }, .{ .buf = sc.latent_in }, false, rows, L, D, 0, 0, 0, 0);
+                    lin(k, e, sc.shortcut, mw.gate, if (q8b) |q| q.gate else null, sc.router_logits, true, rows, E, D, 0, 0);
+                    lin(k, e, sc.shortcut, mw.down_proj, if (q8b) |q| q.down_proj else null, sc.latent_in, false, rows, L, D, 0, 0);
                 }
                 e.barrier();
 
@@ -973,7 +1052,7 @@ pub const Metal = struct {
                     e.setBuffer(sc.gdp_chunk, 0, 6);
                     e.setValue(layout.args, 7);
                     e.dispatchGroups(mtl.Size.of(c.gdp_n_heads, n_tok_tgs, 1), mtl.Size.of(128, 1, 1));
-                    if (is_moe) encodeRouteTopk(k, e, sc, &bw.ffn.moe, rows, E, topk, c.routed_scale);
+                    if (is_moe) encodeRouteTopk(k, e, sc, &bw.ffn.moe, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
                     e.barrier();
 
                     // Wave 4: WY prep + conv1d_tail (+ MoE route_plan)
@@ -996,7 +1075,7 @@ pub const Metal = struct {
                     e.setBuffer(sc.attn_out, 0, 2);
                     e.setValue(layout.args, 3);
                     e.dispatchGroups(mtl.Size.of(2, c.gdp_n_heads, 1), mtl.Size.of(128, 1, 1));
-                    if (is_moe) encodeMxfp4W1(k, e, sc, &bw.ffn.moe, L, I, topk, c.clamp_scale, true, use_nax_moe, use_m64, max_tiles);
+                    if (is_moe) encodeMxfp4W1(k, e, sc, &bw.ffn.moe, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles);
                     e.barrier();
 
                     // Wave 6: rmsnorm_gated (+ MoE mxfp4_w2)
@@ -1006,7 +1085,7 @@ pub const Metal = struct {
                     e.setBuffer(gw.o_norm, 0, 2);
                     e.setValue(krn.GatedNormArgs{ .rows = rows, .n_heads = c.gdp_n_heads, .qkv_stride = tot_qkv, .gate_off = qkv_c, .eps = c.norm_eps }, 3);
                     e.dispatchGroups(mtl.Size.of(c.gdp_n_heads, rows, 1), mtl.Size.of(32, 1, 1));
-                    if (is_moe) encodeMxfp4W2(k, e, sc, &bw.ffn.moe, L, I, topk, true, use_nax_moe, use_m64, max_tiles);
+                    if (is_moe) encodeMxfp4W2(k, e, sc, &bw.ffn.moe, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles);
                     e.barrier();
 
                     // Wave 7: gdp wo (+ MoE combine)
@@ -1016,7 +1095,7 @@ pub const Metal = struct {
 
                     // Wave 8: fused write mixer update + read next sub-block (+ MoE up_proj)
                     encodePostMixerWriteRead(k, e, sc, bw, next_bw, next_moe, rows, D, c.norm_eps);
-                    if (is_moe) k.linear(e, .{ .buf = sc.latent_out }, .{ .buf = bw.ffn.moe.up_proj }, .{ .buf = sc.extra }, false, rows, D, L, 0, 0, 0, 0);
+                    if (is_moe) lin(k, e, sc.latent_out, bw.ffn.moe.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
                     e.barrier();
                 } else {
                     const do_save = opts.save_hist and rows > 1 and rows <= max_verify_rows and sl.conv_hist != null and sl.ssm_hist != null;
@@ -1048,89 +1127,121 @@ pub const Metal = struct {
                         e.setValue(krn.ConvArgs{ .rows = rows, .C = qkv_c, .qkv_stride = tot_qkv }, 4);
                         e.dispatchGroups(mtl.Size.of((qkv_c + 255) / 256, rows, 1), mtl.Size.of(256, 1, 1));
                     }
-                    if (is_moe) encodeRouteTopk(k, e, sc, &bw.ffn.moe, rows, E, topk, c.routed_scale);
+                    if (is_moe) encodeRouteTopk(k, e, sc, &bw.ffn.moe, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
                     e.barrier();
 
-                    // Wave 4: gdp_recur (+ conv1d_tail if pf) (+ MoE route_plan or mxfp4_mv1_w1)
-                    if (rows > 16) {
-                        e.setPipeline(k.conv1d_tail);
-                        e.setBuffer(sc.qkv_gate, 0, 0);
-                        e.setBuffer(sl.conv, co, 1);
-                        e.setValue(krn.ConvArgs{ .rows = rows, .C = qkv_c, .qkv_stride = tot_qkv }, 2);
-                        e.dispatchGroups(mtl.Size.of((qkv_c + 255) / 256, 1, 1), mtl.Size.of(256, 1, 1));
-                    }
-                    if (do_save) {
-                        e.setPipeline(k.gdp_recur_r4_save);
+                    // Wave 4+5: fused gdp_recur_gated for non-MoE decode/verify (eliminates rmsnorm_gated dispatch & barrier)
+                    if (!is_moe and rows <= 16) {
+                        e.setPipeline(if (do_save) k.gdp_recur_gated_save else k.gdp_recur_gated);
                         e.setBuffer(sc.qkv_conv, 0, 0);
                         e.setBuffer(sc.db, 0, 1);
                         e.setBuffer(gw.a_log, 0, 2);
                         e.setBuffer(gw.dt_bias, 0, 3);
                         e.setBuffer(sl.ssm, so, 4);
-                        e.setBuffer(sl.ssm_hist.?, so, 5);
-                        e.setBuffer(sc.attn_out, 0, 6);
-                        e.setValue(krn.GdpSaveArgs{
+                        e.setBuffer(if (do_save) sl.ssm_hist.? else sl.ssm, if (do_save) so else 0, 5);
+                        e.setBuffer(sc.qkv_gate, 0, 6);
+                        e.setBuffer(gw.o_norm, 0, 7);
+                        e.setBuffer(sc.attn_out, 0, 8);
+                        e.setValue(krn.GdpGatedArgs{
                             .rows = rows,
                             .n_heads = c.gdp_n_heads,
                             .num_hh = c.gdp_num_householder,
                             .q_dim = c.gdpQDim(),
                             .k_dim = c.gdpKDim(),
                             .qkv_c = qkv_c,
+                            .qkv_stride = tot_qkv,
+                            .gate_off = qkv_c,
                             .db_stride = db_dim,
-                            .hist_stride_f4 = m.ssm_slot_bytes / 16,
-                        }, 7);
-                        e.dispatchGroups(mtl.Size.of(4, c.gdp_n_heads, 1), mtl.Size.of(128, 1, 1));
+                            .decay_lower_bound = c.gdp_decay_lower_bound,
+                            .eps = c.norm_eps,
+                            .hist_stride_f4 = if (do_save) m.ssm_slot_bytes / 16 else 0,
+                        }, 9);
+                        e.dispatchGroups(mtl.Size.of(1, c.gdp_n_heads, 1), mtl.Size.of(256, 1, 1));
+                        e.barrier();
                     } else {
-                        const gdp_args = krn.GdpArgs{
-                            .rows = rows,
-                            .n_heads = c.gdp_n_heads,
-                            .num_hh = c.gdp_num_householder,
-                            .q_dim = c.gdpQDim(),
-                            .k_dim = c.gdpKDim(),
-                            .qkv_c = qkv_c,
-                            .db_stride = db_dim,
-                        };
-                        e.setPipeline(if (rows >= 32) k.gdp_recur_r1 else k.gdp_recur_r4);
-                        e.setBuffer(sc.qkv_conv, 0, 0);
-                        e.setBuffer(sc.db, 0, 1);
-                        e.setBuffer(gw.a_log, 0, 2);
-                        e.setBuffer(gw.dt_bias, 0, 3);
-                        e.setBuffer(sl.ssm, so, 4);
-                        e.setBuffer(sc.attn_out, 0, 5);
-                        e.setValue(gdp_args, 6);
-                        e.dispatchGroups(mtl.Size.of(if (rows >= 32) @as(usize, 16) else @as(usize, 4), c.gdp_n_heads, 1), mtl.Size.of(128, 1, 1));
-                    }
-                    if (is_moe) {
-                        const mw = &bw.ffn.moe;
-                        if (use_grp) encodeRoutePlan(k, e, sc, rows * topk, E, tile_m) else encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, false, false, false, 0);
-                    }
-                    e.barrier();
+                        // Wave 4: gdp_recur (+ conv1d_tail if pf) (+ MoE route_plan if late_plan, else mxfp4_w1)
+                        if (rows > 16) {
+                            e.setPipeline(k.conv1d_tail);
+                            e.setBuffer(sc.qkv_gate, 0, 0);
+                            e.setBuffer(sl.conv, co, 1);
+                            e.setValue(krn.ConvArgs{ .rows = rows, .C = qkv_c, .qkv_stride = tot_qkv }, 2);
+                            e.dispatchGroups(mtl.Size.of((qkv_c + 255) / 256, 1, 1), mtl.Size.of(256, 1, 1));
+                        }
+                        if (do_save) {
+                            e.setPipeline(k.gdp_recur_r4_save);
+                            e.setBuffer(sc.qkv_conv, 0, 0);
+                            e.setBuffer(sc.db, 0, 1);
+                            e.setBuffer(gw.a_log, 0, 2);
+                            e.setBuffer(gw.dt_bias, 0, 3);
+                            e.setBuffer(sl.ssm, so, 4);
+                            e.setBuffer(sl.ssm_hist.?, so, 5);
+                            e.setBuffer(sc.attn_out, 0, 6);
+                            e.setValue(krn.GdpSaveArgs{
+                                .rows = rows,
+                                .n_heads = c.gdp_n_heads,
+                                .num_hh = c.gdp_num_householder,
+                                .q_dim = c.gdpQDim(),
+                                .k_dim = c.gdpKDim(),
+                                .qkv_c = qkv_c,
+                                .db_stride = db_dim,
+                                .decay_lower_bound = c.gdp_decay_lower_bound,
+                                .hist_stride_f4 = m.ssm_slot_bytes / 16,
+                            }, 7);
+                            e.dispatchGroups(mtl.Size.of(4, c.gdp_n_heads, 1), mtl.Size.of(128, 1, 1));
+                        } else {
+                            const gdp_args = krn.GdpArgs{
+                                .rows = rows,
+                                .n_heads = c.gdp_n_heads,
+                                .num_hh = c.gdp_num_householder,
+                                .q_dim = c.gdpQDim(),
+                                .k_dim = c.gdpKDim(),
+                                .qkv_c = qkv_c,
+                                .db_stride = db_dim,
+                                .decay_lower_bound = c.gdp_decay_lower_bound,
+                            };
+                            e.setPipeline(if (rows >= 32) k.gdp_recur_r1 else k.gdp_recur_r4);
+                            e.setBuffer(sc.qkv_conv, 0, 0);
+                            e.setBuffer(sc.db, 0, 1);
+                            e.setBuffer(gw.a_log, 0, 2);
+                            e.setBuffer(gw.dt_bias, 0, 3);
+                            e.setBuffer(sl.ssm, so, 4);
+                            e.setBuffer(sc.attn_out, 0, 5);
+                            e.setValue(gdp_args, 6);
+                            e.dispatchGroups(mtl.Size.of(if (rows >= 32) @as(usize, 16) else @as(usize, 4), c.gdp_n_heads, 1), mtl.Size.of(128, 1, 1));
+                        }
+                        if (is_moe) {
+                            const mw = &bw.ffn.moe;
+                            if (late_plan) encodeRoutePlan(k, e, sc, rows * topk, E, tile_m) else encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
+                        }
+                        e.barrier();
 
-                    // Wave 5: rmsnorm_gated (+ MoE mxfp4_w1 if grp, or w2 if mv1)
-                    e.setPipeline(k.rmsnorm_gated);
-                    e.setBuffer(sc.attn_out, 0, 0);
-                    e.setBuffer(sc.qkv_gate, 0, 1);
-                    e.setBuffer(gw.o_norm, 0, 2);
-                    e.setValue(krn.GatedNormArgs{ .rows = rows, .n_heads = c.gdp_n_heads, .qkv_stride = tot_qkv, .gate_off = qkv_c, .eps = c.norm_eps }, 3);
-                    e.dispatchGroups(mtl.Size.of(c.gdp_n_heads, rows, 1), mtl.Size.of(32, 1, 1));
-                    if (is_moe) {
-                        const mw = &bw.ffn.moe;
-                        if (use_grp) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, 0);
+                        // Wave 5: rmsnorm_gated (+ MoE mxfp4_w1 if late_plan, else w2)
+                        e.setPipeline(k.rmsnorm_gated);
+                        e.setBuffer(sc.attn_out, 0, 0);
+                        e.setBuffer(sc.qkv_gate, 0, 1);
+                        e.setBuffer(gw.o_norm, 0, 2);
+                        e.setValue(krn.GatedNormArgs{ .rows = rows, .n_heads = c.gdp_n_heads, .qkv_stride = tot_qkv, .gate_off = qkv_c, .eps = c.norm_eps }, 3);
+                        e.dispatchGroups(mtl.Size.of(c.gdp_n_heads, rows, 1), mtl.Size.of(32, 1, 1));
+                        if (is_moe) {
+                            const mw = &bw.ffn.moe;
+                            if (late_plan) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
+                        }
+                        e.barrier();
                     }
-                    e.barrier();
 
-                    // Wave 6: gdp wo (+ MoE w2 if grp, or combine if mv1)
+                    // Wave 6: gdp wo (+ MoE w2 if late_plan, else combine)
                     lin(k, e, sc.attn_out, gw.wo, if (q8b) |q| q.wo else null, sc.upd, false, rows, D, od, 0, 0);
                     if (is_moe) {
                         const mw = &bw.ffn.moe;
-                        if (use_grp) encodeMxfp4W2(k, e, sc, mw, L, I, topk, true, use_nax_moe, use_m64, max_tiles) else encodeMoeCombine(k, e, sc, mw, rows, L, topk, false, c.norm_eps);
+                        if (late_plan) encodeMxfp4W2(k, e, sc, mw, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles) else encodeMoeCombine(k, e, sc, mw, rows, L, topk, use_grp, c.norm_eps);
                     }
                     e.barrier();
 
-                    // Wave 7: fused write mixer update + read next sub-block (+ MoE combine if grp, or up_proj if mv1)
+                    // Wave 7: fused write mixer update + read next sub-block (+ MoE combine if late_plan, else up_proj)
                     encodePostMixerWriteRead(k, e, sc, bw, next_bw, next_moe, rows, D, c.norm_eps);
                     if (is_moe) {
                         const mw = &bw.ffn.moe;
-                        if (use_grp) encodeMoeCombine(k, e, sc, mw, rows, L, topk, true, c.norm_eps) else k.linear(e, .{ .buf = sc.latent_out }, .{ .buf = mw.up_proj }, .{ .buf = sc.extra }, false, rows, D, L, 0, 0, 0, 0);
+                        if (late_plan) encodeMoeCombine(k, e, sc, mw, rows, L, topk, true, c.norm_eps) else lin(k, e, sc.latent_out, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
                     }
                     e.barrier();
                 }
@@ -1149,9 +1260,9 @@ pub const Metal = struct {
                 },
                 .moe => |*mw| {
                     lin(k, e, sc.normed, mw.sh_w1, if (q8b) |q| q.sh_w1 else null, sc.sh_mid, false, rows, I, D, krn.lin_act, c.clamp_scale);
-                    const need_late_up = !spec.is_full_attn and use_grp and !(k.use_nax and rows >= 32 and c.gdp_num_householder == 3);
+                    const need_late_up = !spec.is_full_attn and late_plan and !(k.use_nax and rows >= 32 and c.gdp_num_householder == 3);
                     if (need_late_up) {
-                        k.linear(e, .{ .buf = sc.latent_out }, .{ .buf = mw.up_proj }, .{ .buf = sc.extra }, false, rows, D, L, 0, 0, 0, 0);
+                        lin(k, e, sc.latent_out, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
                     }
                     e.barrier();
                     lin(k, e, sc.sh_mid, mw.sh_w2, if (q8b) |q| q.sh_w2 else null, sc.upd, false, rows, D, I, 0, 0);
@@ -1889,6 +2000,7 @@ fn encodeMtpLayer(
     const dsa_topk = c.mtp_dsa_topk;
     const need_dsa = pos + rows > dsa_topk;
     const use_grp = rows > 1;
+    const use_ver = use_grp and rows <= max_verify_rows;
     const use_nax_moe = use_grp and k.use_nax and rows > max_verify_rows;
     const use_m64 = use_nax_moe and rows > 1024;
     const tile_m: u32 = if (!use_nax_moe) 0 else if (use_m64) 64 else 32;
@@ -1896,33 +2008,41 @@ fn encodeMtpLayer(
     const fw = &mt.attn;
     const iw = &fw.indexer;
     const mw = &mt.moe;
+    const has_sc = c.mtp_shortcut_moe;
+    const dsa_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.dsa_head_dim * c.dsa_n_heads)));
 
-    // Entry dual RMSNorm for attention and shortcut routed MoE
-    e.setPipeline(k.rmsnorm_pair);
-    e.setBuffer(x_buf, 0, 0);
-    e.setBuffer(mt.attn_norm, 0, 1);
-    e.setBuffer(mw.shortcut_norm, 0, 2);
-    e.setBuffer(sc.normed, 0, 3);
-    e.setBuffer(sc.shortcut, 0, 4);
-    e.setValue(krn.RmsArgs{ .rows = rows, .D = D, .eps = c.norm_eps }, 5);
-    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    // Entry RMSNorm: dual norm if shortcut MoE (Nano), single norm if sequential MoE (Flash).
+    if (has_sc) {
+        e.setPipeline(k.rmsnorm_pair);
+        e.setBuffer(x_buf, 0, 0);
+        e.setBuffer(mt.attn_norm, 0, 1);
+        e.setBuffer(mw.shortcut_norm.?, 0, 2);
+        e.setBuffer(sc.normed, 0, 3);
+        e.setBuffer(sc.shortcut, 0, 4);
+        e.setValue(krn.RmsArgs{ .rows = rows, .D = D, .eps = c.norm_eps }, 5);
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    } else {
+        encodeRmsNorm(k, e, x_buf, 0, mt.attn_norm, sc.normed, 0, rows, D, c.norm_eps);
+    }
     e.barrier();
 
     lin(k, e, sc.normed, fw.wqkv, if (q8b) |q| q.wqkv_gate else null, sc.qkv_gate, false, rows, qkv_dim, D, 0, 0);
     k.linear(e, .{ .buf = sc.normed }, .{ .buf = iw.wk }, .{ .buf = sc.idx_k_raw }, false, rows, 128, D, 0, 0, 0, 0);
     if (need_dsa) {
         k.layerNorm(e, .{ .buf = sc.normed }, .{ .buf = iw.q_in_norm_w }, .{ .buf = iw.q_in_norm_b }, .{ .buf = sc.idx_q_in }, rows, D, D, D, c.dsa_norm_eps);
-        k.linear(e, .{ .buf = sc.normed }, .{ .buf = iw.weights_proj }, .{ .buf = sc.idx_w }, true, rows, 4, D, 0, 0, 0, 0);
+        k.linear(e, .{ .buf = sc.normed }, .{ .buf = iw.weights_proj }, .{ .buf = sc.idx_w }, true, rows, c.dsa_n_heads, D, 0, 0, 0, 0);
     }
-    k.linear(e, .{ .buf = sc.shortcut }, .{ .buf = mw.gate }, .{ .buf = sc.router_logits }, true, rows, E, D, 0, 0, 0, 0);
-    k.linear(e, .{ .buf = sc.shortcut }, .{ .buf = mw.down_proj }, .{ .buf = sc.latent_in }, false, rows, L, D, 0, 0, 0, 0);
+    if (has_sc) {
+        lin(k, e, sc.shortcut, mw.gate, if (q8b) |q| q.gate else null, sc.router_logits, true, rows, E, D, 0, 0);
+        lin(k, e, sc.shortcut, mw.down_proj, if (q8b) |q| q.down_proj else null, sc.latent_in, false, rows, L, D, 0, 0);
+    }
     e.barrier();
 
     k.layerNorm(e, .{ .buf = sc.idx_k_raw }, .{ .buf = iw.k_norm_w }, .{ .buf = iw.k_norm_b }, .{ .buf = sc.idx_k }, rows, 128, 128, 128, c.dsa_norm_eps);
     if (need_dsa) {
-        k.linear(e, .{ .buf = sc.idx_q_in }, .{ .buf = iw.wq_b }, .{ .buf = sc.idx_q }, false, rows, 512, D, 0, 0, 0, 0);
+        k.linear(e, .{ .buf = sc.idx_q_in }, .{ .buf = iw.wq_b }, .{ .buf = sc.idx_q }, false, rows, c.dsa_n_heads * c.dsa_head_dim, D, 0, 0, 0, 0);
     }
-    encodeRouteTopk(k, e, sc, mw, rows, E, topk, c.routed_scale);
+    if (has_sc) encodeRouteTopk(k, e, sc, mw, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
     e.barrier();
 
     e.setPipeline(k.kv_store);
@@ -1933,7 +2053,9 @@ fn encodeMtpLayer(
     e.setBuffer(ik_cache, 0, 4);
     e.setValue(krn.KvStoreArgs{ .rows = rows, .pos = pos, .qkv_stride = qkv_dim, .q_dim = qd }, 5);
     e.dispatchGroups(mtl.Size.of(1, rows, 1), mtl.Size.of(256, 1, 1));
-    if (use_grp) encodeRoutePlan(k, e, sc, rows * topk, E, tile_m) else encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, false, false, false, 0);
+    if (has_sc) {
+        if (use_grp) encodeRoutePlan(k, e, sc, rows * topk, E, tile_m) else encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, false, false, false, false, 0);
+    }
     e.barrier();
 
     if (need_dsa) {
@@ -1949,7 +2071,7 @@ fn encodeMtpLayer(
                 e.setBuffer(sc.idx_w, 0, 1);
                 e.setBuffer(ik_cache, 0, 2);
                 e.setBuffer(sc.dsa_scores, 0, 3);
-                e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = score_stride }, 4);
+                e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = score_stride, .n_heads = c.dsa_n_heads, .scale = dsa_scale }, 4);
                 e.dispatchGroups(mtl.Size.of((max_kv + 127) / 128, (br + 15) / 16, 1), mtl.Size.of(128, 1, 1));
             } else {
                 e.setPipeline(k.dsa_scores);
@@ -1957,11 +2079,11 @@ fn encodeMtpLayer(
                 e.setBuffer(sc.idx_w, 0, 1);
                 e.setBuffer(ik_cache, 0, 2);
                 e.setBuffer(sc.dsa_scores, 0, 3);
-                e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = score_stride }, 4);
+                e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = score_stride, .n_heads = c.dsa_n_heads, .scale = dsa_scale }, 4);
                 e.dispatchGroups(mtl.Size.of((max_kv + 3) / 4, br, 1), mtl.Size.of(128, 1, 1));
             }
-            if (!launched_moe) {
-                if (use_grp) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, 0);
+            if (has_sc and !launched_moe) {
+                if (use_grp) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, false, 0);
                 launched_moe = true;
             }
             e.barrier();
@@ -1972,12 +2094,12 @@ fn encodeMtpLayer(
             e.dispatchGroups(mtl.Size.of(br, 1, 1), mtl.Size.of(256, 1, 1));
             e.barrier();
         }
-        if (!launched_moe) {
-            if (use_grp) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, 0);
+        if (has_sc and !launched_moe) {
+            if (use_grp) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, false, 0);
             e.barrier();
         }
-    } else {
-        if (use_grp) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, 0);
+    } else if (has_sc) {
+        if (use_grp) encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, false, 0);
         e.barrier();
     }
 
@@ -1995,7 +2117,9 @@ fn encodeMtpLayer(
         e.setBuffer(sc.mqa_part_ml, 0, 5);
         e.setValue(mqa_args, 6);
         e.dispatchGroups(mtl.Size.of((c.n_heads + 3) / 4, splits, rows), mtl.Size.of(128, 1, 1));
-        if (use_grp) encodeMxfp4W2(k, e, sc, mw, L, I, topk, true, use_nax_moe, use_m64, max_tiles) else encodeMoeCombine(k, e, sc, mw, rows, L, topk, false, c.norm_eps);
+        if (has_sc) {
+            if (use_grp) encodeMxfp4W2(k, e, sc, mw, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles) else encodeMoeCombine(k, e, sc, mw, rows, L, topk, false, c.norm_eps);
+        }
         e.barrier();
 
         e.setPipeline(k.mqa_merge);
@@ -2004,7 +2128,7 @@ fn encodeMtpLayer(
         e.setBuffer(sc.attn_out, 0, 2);
         e.setValue(mqa_args, 3);
         e.dispatchGroups(mtl.Size.of(c.n_heads, rows, 1), mtl.Size.of(256, 1, 1));
-        if (!use_grp) k.linear(e, .{ .buf = sc.latent_out }, .{ .buf = mw.up_proj }, .{ .buf = sc.extra }, false, rows, D, L, 0, 0, 0, 0);
+        if (has_sc and !use_grp) lin(k, e, sc.latent_out, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
         e.barrier();
     } else {
         if (k.use_nax and rows >= 16) {
@@ -2015,7 +2139,7 @@ fn encodeMtpLayer(
             e.setBuffer(sc.topk_idx, 0, 3);
             e.setBuffer(sc.attn_out, 0, 4);
             e.setValue(mqa_args, 5);
-            e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(128, 1, 1));
+            e.dispatchGroups(mtl.Size.of(c.n_heads / 16, rows, 1), mtl.Size.of(128, 1, 1));
         } else {
             e.setPipeline(k.mqa_attn);
             e.setBuffer(sc.qkv_gate, 0, 0);
@@ -2026,30 +2150,68 @@ fn encodeMtpLayer(
             e.setValue(mqa_args, 5);
             e.dispatchGroups(mtl.Size.of((c.n_heads + 3) / 4, rows, 1), mtl.Size.of(128, 1, 1));
         }
-        encodeMxfp4W2(k, e, sc, mw, L, I, topk, true, use_nax_moe, use_m64, max_tiles);
+        if (has_sc) encodeMxfp4W2(k, e, sc, mw, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles);
         e.barrier();
     }
 
     lin(k, e, sc.attn_out, fw.wo, if (q8b) |q| q.wo else null, sc.upd, false, rows, D, qd, 0, 0);
-    if (use_grp) encodeMoeCombine(k, e, sc, mw, rows, L, topk, true, c.norm_eps);
+    if (has_sc and use_grp) encodeMoeCombine(k, e, sc, mw, rows, L, topk, true, c.norm_eps);
     e.barrier();
 
     encodeAddRmsNorm(k, e, x_buf, sc.upd, sc.upd, mw.norm, sc.normed, false, rows, D, c.norm_eps);
-    if (use_grp) k.linear(e, .{ .buf = sc.latent_out }, .{ .buf = mw.up_proj }, .{ .buf = sc.extra }, false, rows, D, L, 0, 0, 0, 0);
+    if (has_sc and use_grp) lin(k, e, sc.latent_out, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
     e.barrier();
 
-    lin(k, e, sc.normed, mw.sh_w1, if (q8b) |q| q.sh_w1 else null, sc.sh_mid, false, rows, I, D, krn.lin_act, c.clamp_scale);
-    e.barrier();
-    lin(k, e, sc.sh_mid, mw.sh_w2, if (q8b) |q| q.sh_w2 else null, sc.upd, false, rows, D, I, 0, 0);
-    e.barrier();
-    encodeAddInplace(k, e, x_buf, sc.upd, sc.extra, true, rows, D);
-    e.barrier();
+    if (!has_sc) {
+        // Sequential MoE (Flash MTP): routed experts and shared expert both consume post-attention sc.normed.
+        lin(k, e, sc.normed, mw.sh_w1, if (q8b) |q| q.sh_w1 else null, sc.sh_mid, false, rows, I, D, krn.lin_act, c.clamp_scale);
+        lin(k, e, sc.normed, mw.gate, if (q8b) |q| q.gate else null, sc.router_logits, true, rows, E, D, 0, 0);
+        lin(k, e, sc.normed, mw.down_proj, if (q8b) |q| q.down_proj else null, sc.latent_in, false, rows, L, D, 0, 0);
+        e.barrier();
+
+        lin(k, e, sc.sh_mid, mw.sh_w2, if (q8b) |q| q.sh_w2 else null, sc.upd, false, rows, D, I, 0, 0);
+        encodeRouteTopk(k, e, sc, mw, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
+        e.barrier();
+
+        if (use_grp) {
+            encodeRoutePlan(k, e, sc, rows * topk, E, tile_m);
+            e.barrier();
+            encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles);
+            e.barrier();
+            encodeMxfp4W2(k, e, sc, mw, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles);
+            e.barrier();
+            encodeMoeCombine(k, e, sc, mw, rows, L, topk, true, c.norm_eps);
+            e.barrier();
+        } else {
+            encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, false, false, false, false, 0);
+            e.barrier();
+            encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, false, 0);
+            e.barrier();
+            encodeMoeCombine(k, e, sc, mw, rows, L, topk, false, c.norm_eps);
+            e.barrier();
+        }
+        lin(k, e, sc.latent_out, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
+        e.barrier();
+        encodeAddInplace(k, e, x_buf, sc.upd, sc.extra, true, rows, D);
+        e.barrier();
+    } else {
+        lin(k, e, sc.normed, mw.sh_w1, if (q8b) |q| q.sh_w1 else null, sc.sh_mid, false, rows, I, D, krn.lin_act, c.clamp_scale);
+        e.barrier();
+        lin(k, e, sc.sh_mid, mw.sh_w2, if (q8b) |q| q.sh_w2 else null, sc.upd, false, rows, D, I, 0, 0);
+        e.barrier();
+        encodeAddInplace(k, e, x_buf, sc.upd, sc.extra, true, rows, D);
+        e.barrier();
+    }
 }
 
 fn lin(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, w: mtl.Buffer, q8: ?Q8Mat, y: mtl.Buffer, f32_out: bool, M: u32, N: u32, K: u32, flags: u32, clamp_scale: f32) void {
     if (M <= max_verify_rows) {
         if (q8) |qm| {
-            k.linearQ8(e, .{ .buf = x }, qm.q, qm.s, .{ .buf = y }, f32_out, M, N, K, flags, clamp_scale);
+            if (qm.is_q4) {
+                k.linearQ4(e, .{ .buf = x }, qm.q, qm.s, .{ .buf = y }, f32_out, M, N, K, flags, clamp_scale);
+            } else {
+                k.linearQ8(e, .{ .buf = x }, qm.q, qm.s, .{ .buf = y }, f32_out, M, N, K, flags, clamp_scale);
+            }
             return;
         }
     }
@@ -2062,7 +2224,7 @@ fn encodeBlockEntryRead(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const Scr
         e.setPipeline(k.wide_read_norm_pair);
         e.setBuffer(sc.streams, 0, 0);
         e.setBuffer(bw.attn_norm, 0, 1);
-        e.setBuffer(mw.shortcut_norm, 0, 2);
+        e.setBuffer(mw.shortcut_norm.?, 0, 2);
         e.setBuffer(sc.normed, 0, 3);
         e.setBuffer(sc.shortcut, 0, 4);
         e.setValue(krn.WideReadPairArgs{
@@ -2119,7 +2281,7 @@ fn encodeWriteToNextBlock(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const S
         e.setBuffer(sc.upd, 0, 1);
         e.setBuffer(if (has_extra) sc.extra else sc.upd, 0, 2);
         e.setBuffer(nb.attn_norm, 0, 3);
-        e.setBuffer(nmw.shortcut_norm, 0, 4);
+        e.setBuffer(nmw.shortcut_norm.?, 0, 4);
         e.setBuffer(sc.normed, 0, 5);
         e.setBuffer(sc.shortcut, 0, 6);
         e.setValue(krn.WideWriteReadPairArgs{
@@ -2154,13 +2316,13 @@ fn encodePostMixerWriteRead(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const
     }
 }
 
-fn encodeRouteTopk(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const Scratch, mw: *const mdl.MoeWeights, rows: u32, E: u32, topk: u32, routed_scale: f32) void {
+fn encodeRouteTopk(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const Scratch, mw: *const mdl.MoeWeights, rows: u32, E: u32, topk: u32, bias_in_logit: bool, routed_scale: f32) void {
     e.setPipeline(k.route_topk);
     e.setBuffer(sc.router_logits, 0, 0);
     e.setBuffer(mw.router_biases, 0, 1);
     e.setBuffer(sc.topk_ids, 0, 2);
     e.setBuffer(sc.topk_w, 0, 3);
-    e.setValue(krn.RouteArgs{ .rows = rows, .E = E, .topk = topk, .routed_scale = routed_scale }, 4);
+    e.setValue(krn.RouteArgs{ .rows = rows, .E = E, .topk = topk, .bias_in_logit = @intFromBool(bias_in_logit), .routed_scale = routed_scale }, 4);
     e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(128, 1, 1));
 }
 
@@ -2175,7 +2337,7 @@ fn encodeRoutePlan(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const Scratch,
     e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(512, 1, 1));
 }
 
-fn encodeMxfp4W1(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const Scratch, mw: *const mdl.MoeWeights, L: u32, I: u32, topk: u32, clamp_scale: f32, grp: bool, nax: bool, m64: bool, max_tiles: u32) void {
+fn encodeMxfp4W1(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const Scratch, mw: *const mdl.MoeWeights, L: u32, I: u32, topk: u32, clamp_scale: f32, grp: bool, ver: bool, nax: bool, m64: bool, max_tiles: u32) void {
     if (!grp) {
         e.setPipeline(k.mxfp4_mv1_w1_c2);
         e.setBuffer(sc.latent_in, 0, 0);
@@ -2185,6 +2347,17 @@ fn encodeMxfp4W1(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const Scratch, m
         e.setBuffer(sc.moe_mid, 0, 4);
         e.setValue(krn.Mxfp4Args{ .K = L, .N = I, .topk = topk, .clamp_scale = clamp_scale }, 5);
         e.dispatchGroups(mtl.Size.of((I + 31) / 32, topk, 1), mtl.Size.of(128, 1, 1));
+    } else if (ver) {
+        e.setPipeline(k.mxfp4_ver_w1);
+        e.setBuffer(sc.latent_in, 0, 0);
+        e.setBuffer(mw.e_w1_q, 0, 1);
+        e.setBuffer(mw.e_w1_s, 0, 2);
+        e.setBuffer(sc.plan_slots, 0, 3);
+        e.setBuffer(sc.plan_nslots, 0, 4);
+        e.setBuffer(sc.plan_pairs, 0, 5);
+        e.setBuffer(sc.moe_mid, 0, 6);
+        e.setValue(krn.Mxfp4Args{ .K = L, .N = I, .topk = topk, .clamp_scale = clamp_scale }, 7);
+        e.dispatchGroups(mtl.Size.of((I + 31) / 32, max_tiles, 1), mtl.Size.of(128, 1, 1));
     } else if (nax) {
         e.setPipeline(if (m64) k.mxfp4_nax64_w1.? else k.mxfp4_nax_w1.?);
         e.setBuffer(sc.latent_in, 0, 0);
@@ -2210,16 +2383,27 @@ fn encodeMxfp4W1(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const Scratch, m
     }
 }
 
-fn encodeMxfp4W2(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const Scratch, mw: *const mdl.MoeWeights, L: u32, I: u32, topk: u32, grp: bool, nax: bool, m64: bool, max_tiles: u32) void {
+fn encodeMxfp4W2(k: *const Kernels, e: mtl.ComputeEncoder, sc: *const Scratch, mw: *const mdl.MoeWeights, L: u32, I: u32, topk: u32, grp: bool, ver: bool, nax: bool, m64: bool, max_tiles: u32) void {
     if (!grp) {
-        e.setPipeline(k.mxfp4_mv1_w2);
+        e.setPipeline(k.mxfp4_mv1_w2_c2);
         e.setBuffer(sc.moe_mid, 0, 0);
         e.setBuffer(mw.e_w2_q, 0, 1);
         e.setBuffer(mw.e_w2_s, 0, 2);
         e.setBuffer(sc.topk_ids, 0, 3);
         e.setBuffer(sc.moe_out, 0, 4);
         e.setValue(krn.Mxfp4Args{ .K = I, .N = L, .topk = topk, .clamp_scale = 0 }, 5);
-        e.dispatchGroups(mtl.Size.of((L + 15) / 16, topk, 1), mtl.Size.of(128, 1, 1));
+        e.dispatchGroups(mtl.Size.of((L + 31) / 32, topk, 1), mtl.Size.of(128, 1, 1));
+    } else if (ver) {
+        e.setPipeline(k.mxfp4_ver_w2);
+        e.setBuffer(sc.moe_mid, 0, 0);
+        e.setBuffer(mw.e_w2_q, 0, 1);
+        e.setBuffer(mw.e_w2_s, 0, 2);
+        e.setBuffer(sc.plan_slots, 0, 3);
+        e.setBuffer(sc.plan_nslots, 0, 4);
+        e.setBuffer(sc.plan_pairs, 0, 5);
+        e.setBuffer(sc.moe_out, 0, 6);
+        e.setValue(krn.Mxfp4Args{ .K = I, .N = L, .topk = topk, .clamp_scale = 0 }, 7);
+        e.dispatchGroups(mtl.Size.of((L + 31) / 32, max_tiles, 1), mtl.Size.of(128, 1, 1));
     } else if (nax) {
         e.setPipeline(if (m64) k.mxfp4_nax64_w2.? else k.mxfp4_nax_w2.?);
         e.setBuffer(sc.moe_mid, 0, 0);

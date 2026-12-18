@@ -56,7 +56,7 @@ pub const MoeWeights = struct {
     conn: WideConn,
     norm: mtl.Buffer, // [D] bf16
     shortcut_read: [3]f32,
-    shortcut_norm: mtl.Buffer, // [D] bf16
+    shortcut_norm: ?mtl.Buffer = null, // [D] bf16 (null on sequential MTP MoE)
     gate: mtl.Buffer, // [E, D] bf16
     router_biases: mtl.Buffer, // [E] f32
     down_proj: mtl.Buffer, // [L, D] bf16
@@ -289,7 +289,7 @@ pub const Model = struct {
                 .moe => {
                     var pbuf: [32]u8 = undefined;
                     const pfx = try std.fmt.bufPrint(&pbuf, "layers.{d}", .{fl});
-                    var mw = try loader.loadMoe(&m, &c, pfx);
+                    var mw = try loader.loadMoe(&m, &c, pfx, true);
                     var name_buf: [128]u8 = undefined;
                     const sc_name = try std.fmt.bufPrint(&name_buf, "layers.{d}.shortcut_moe_reader.read_logit", .{fl});
                     mw.conn = try loader.readConn(fl, "ffn_connection", c.max_forget);
@@ -308,7 +308,7 @@ pub const Model = struct {
             const norm = try loader.copyOne(&m, "mtp_norm.weight", .bf16, &.{c.dim});
             const attn_norm = try loader.copyOne(&m, "mtp_layers.0.attention_norm.weight", .bf16, &.{c.dim});
             const attn = try loader.loadFullAttn(&m, &c, "mtp_layers.0");
-            const moe = try loader.loadMoe(&m, &c, "mtp_layers.0");
+            const moe = try loader.loadMoe(&m, &c, "mtp_layers.0", c.mtp_shortcut_moe);
             m.mtp = .{
                 .norm_e = norm_e,
                 .norm_h = norm_h,
@@ -530,7 +530,7 @@ const Loader = struct {
         };
     }
 
-    fn loadMoe(l: *Loader, m: *Model, c: *const Config, pfx: []const u8) !MoeWeights {
+    fn loadMoe(l: *Loader, m: *Model, c: *const Config, pfx: []const u8, has_shortcut: bool) !MoeWeights {
         const E = c.num_experts;
         const L = c.expert_latent_dim;
         const I = c.expert_hidden_dim;
@@ -558,7 +558,7 @@ const Loader = struct {
             .conn = .{ .read = .{ 1, 0, 0 }, .write = .{ 1, 0, 0 }, .ret = .{ 1, 1, 1 } },
             .norm = try l.copyFmt(m, "{s}.ffn_norm.weight", .{pfx}, .bf16, &.{c.dim}),
             .shortcut_read = .{ 1, 0, 0 },
-            .shortcut_norm = try l.copyFmt(m, "{s}.shortcut_moe_pre_norm.weight", .{pfx}, .bf16, &.{c.dim}),
+            .shortcut_norm = if (has_shortcut) try l.copyFmt(m, "{s}.shortcut_moe_pre_norm.weight", .{pfx}, .bf16, &.{c.dim}) else null,
             .gate = try l.copyFmt(m, "{s}.gate.weight", .{pfx}, .bf16, &.{ E, c.dim }),
             .router_biases = try l.copyFmt(m, "{s}.router_biases", .{pfx}, .f32, &.{E}),
             .down_proj = try l.copyFmt(m, "{s}.routed_expert_down_proj.weight", .{pfx}, .bf16, &.{ L, c.dim }),

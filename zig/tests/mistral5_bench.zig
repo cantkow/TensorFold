@@ -208,9 +208,11 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("micro {s} ({d}x{d}x{d}): {d:.3} ms | {d:.1} GB/s | {d:.2} TFLOPS\n", .{ label, M, N, K, ms, bytes / (ms * 1e6), flops / (ms * 1e9) });
         }
     }.f;
-    runLinearBench(io, m, "wqkv_mv1", blk0_w, sc.qkv_gate, false, 1, 18432, 3072, 100);
-    runLinearBench(io, m, "lm_mv1", lm_w, m.slots[0].logits, true, 1, 262144, 3072, 30);
-    runLinearBench(io, m, "wqkv_mm", blk0_w, sc.qkv_gate, false, m5.backend.gpu_rows, 18432, 3072, 20);
+    const c = &m.model.c;
+    const wqkv_n = c.gdpQkvDim() + c.gdpOutDim();
+    runLinearBench(io, m, "wqkv_mv1", blk0_w, sc.qkv_gate, false, 1, wqkv_n, c.dim, 100);
+    runLinearBench(io, m, "lm_mv1", lm_w, m.slots[0].logits, true, 1, c.vocab_size, c.dim, 30);
+    runLinearBench(io, m, "wqkv_mm", blk0_w, sc.qkv_gate, false, m5.backend.gpu_rows, wqkv_n, c.dim, 20);
     const benchMv = struct {
         fn bf(io_: std.Io, m_: *m5.backend.Metal, label: []const u8, p: mtl.Pipeline, rptg: u32, w: mtl.Buffer, y: mtl.Buffer, N: u32, K: u32, iters: usize) void {
             const la: m5.kernels.LinearArgs = .{ .M = 1, .N = N, .K = K, .x_stride = K, .y_stride = N, .flags = 0, .clamp_scale = 0 };
@@ -273,7 +275,8 @@ pub fn main(init: std.process.Init) !void {
             cb.commit();
             cb.wait();
             const ms = @as(f64, @floatFromInt(nowNs(io_) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
-            const bytes = @as(f64, @floatFromInt(N)) * @as(f64, @floatFromInt(K)) * (1.0 + 4.0 / 64.0);
+            const bpw: f64 = if (qm.is_q4) (0.5 + 2.0 / 32.0) else (1.0 + 2.0 / 64.0);
+            const bytes = @as(f64, @floatFromInt(N)) * @as(f64, @floatFromInt(K)) * bpw;
             std.debug.print("  mv {s}: {d:.3} ms | {d:.1} GB/s\n", .{ label, ms, bytes / (ms * 1e6) });
         }
         fn fp4(io_: std.Io, m_: *m5.backend.Metal, label: []const u8, p: mtl.Pipeline, rptg: u32, x: mtl.Buffer, wq: mtl.Buffer, ws: mtl.Buffer, y: mtl.Buffer, K: u32, N: u32, iters: usize) void {
@@ -315,20 +318,27 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("  mv {s}: {d:.3} ms | {d:.1} GB/s\n", .{ label, ms, bytes / (ms * 1e6) });
         }
     };
-    benchMv.bf(io, m, "bf16_wqkv_c1", m.k.bf16_mv_bf16_c1, 4, blk0_w, sc.qkv_gate, 18432, 3072, 80);
-    benchMv.bf(io, m, "bf16_wqkv_c2", m.k.bf16_mv_bf16_c2, 8, blk0_w, sc.qkv_gate, 18432, 3072, 80);
-    benchMv.bf(io, m, "bf16_wqkv_c4", m.k.bf16_mv_bf16_c4, 16, blk0_w, sc.qkv_gate, 18432, 3072, 80);
-    benchMv.bf(io, m, "bf16_wqkv_8l", m.k.bf16_mv_bf16_8l, 16, blk0_w, sc.qkv_gate, 18432, 3072, 80);
-    benchMv.bf(io, m, "bf16_lm_c1", m.k.bf16_mv_f32_c1, 4, lm_w, m.slots[0].logits, 262144, 3072, 20);
-    benchMv.bf(io, m, "bf16_lm_c2", m.k.bf16_mv_f32_c2, 8, lm_w, m.slots[0].logits, 262144, 3072, 20);
-    benchMv.bf(io, m, "bf16_lm_8l", m.k.bf16_mv_f32_8l, 16, lm_w, m.slots[0].logits, 262144, 3072, 20);
+    benchMv.bf(io, m, "bf16_wqkv_c1", m.k.bf16_mv_bf16_c1, 4, blk0_w, sc.qkv_gate, wqkv_n, c.dim, 80);
+    benchMv.bf(io, m, "bf16_wqkv_c2", m.k.bf16_mv_bf16_c2, 8, blk0_w, sc.qkv_gate, wqkv_n, c.dim, 80);
+    benchMv.bf(io, m, "bf16_wqkv_c4", m.k.bf16_mv_bf16_c4, 16, blk0_w, sc.qkv_gate, wqkv_n, c.dim, 80);
+    benchMv.bf(io, m, "bf16_wqkv_8l", m.k.bf16_mv_bf16_8l, 16, blk0_w, sc.qkv_gate, wqkv_n, c.dim, 80);
+    benchMv.bf(io, m, "bf16_lm_c1", m.k.bf16_mv_f32_c1, 4, lm_w, m.slots[0].logits, c.vocab_size, c.dim, 20);
+    benchMv.bf(io, m, "bf16_lm_c2", m.k.bf16_mv_f32_c2, 8, lm_w, m.slots[0].logits, c.vocab_size, c.dim, 20);
+    benchMv.bf(io, m, "bf16_lm_8l", m.k.bf16_mv_f32_8l, 16, lm_w, m.slots[0].logits, c.vocab_size, c.dim, 20);
     if (m.q8) |*qs| {
-        benchMv.q8(io, m, "q8_wqkv_c1", m.k.q8_mv_bf16_c1, 4, qs.blocks[0].wqkv_gate.?, sc.qkv_gate, 18432, 3072, 80);
-        benchMv.q8(io, m, "q8_wqkv_c2", m.k.q8_mv_bf16_c2, 8, qs.blocks[0].wqkv_gate.?, sc.qkv_gate, 18432, 3072, 80);
-        benchMv.q8(io, m, "q8_wqkv_c4", m.k.q8_mv_bf16_c4, 16, qs.blocks[0].wqkv_gate.?, sc.qkv_gate, 18432, 3072, 80);
-        benchMv.q8(io, m, "q8_lm_c1", m.k.q8_mv_f32_c1, 4, qs.lm_head.?, m.slots[0].logits, 262144, 3072, 30);
-        benchMv.q8(io, m, "q8_lm_c2", m.k.q8_mv_f32_c2, 8, qs.lm_head.?, m.slots[0].logits, 262144, 3072, 30);
-        benchMv.q8(io, m, "q8_lm_c4", m.k.q8_mv_f32_c4, 16, qs.lm_head.?, m.slots[0].logits, 262144, 3072, 30);
+        const wq0 = qs.blocks[0].wqkv_gate.?;
+        if (wq0.is_q4) {
+            benchMv.q8(io, m, "q4_wqkv_c1", m.k.q4_mv_bf16_c1, 4, wq0, sc.qkv_gate, wqkv_n, c.dim, 80);
+            benchMv.q8(io, m, "q4_wqkv_c2", m.k.q4_mv_bf16_c2, 8, wq0, sc.qkv_gate, wqkv_n, c.dim, 80);
+            benchMv.q8(io, m, "q4_wqkv_c4", m.k.q4_mv_bf16_c4, 16, wq0, sc.qkv_gate, wqkv_n, c.dim, 80);
+        } else {
+            benchMv.q8(io, m, "q8_wqkv_c1", m.k.q8_mv_bf16_c1, 4, wq0, sc.qkv_gate, wqkv_n, c.dim, 80);
+            benchMv.q8(io, m, "q8_wqkv_c2", m.k.q8_mv_bf16_c2, 8, wq0, sc.qkv_gate, wqkv_n, c.dim, 80);
+            benchMv.q8(io, m, "q8_wqkv_c4", m.k.q8_mv_bf16_c4, 16, wq0, sc.qkv_gate, wqkv_n, c.dim, 80);
+        }
+        benchMv.q8(io, m, "q8_lm_c1", m.k.q8_mv_f32_c1, 4, qs.lm_head.?, m.slots[0].logits, c.vocab_size, c.dim, 30);
+        benchMv.q8(io, m, "q8_lm_c2", m.k.q8_mv_f32_c2, 8, qs.lm_head.?, m.slots[0].logits, c.vocab_size, c.dim, 30);
+        benchMv.q8(io, m, "q8_lm_c4", m.k.q8_mv_f32_c4, 16, qs.lm_head.?, m.slots[0].logits, c.vocab_size, c.dim, 30);
     }
     for (m.model.blocks) |*bw| {
         if (bw.ffn == .moe) {
@@ -341,6 +351,74 @@ pub fn main(init: std.process.Init) !void {
             benchMv.fp4(io, m, "fp4_w2_c1", m.k.mxfp4_mv1_w2, 16, sc.moe_mid, mw.e_w2_q, mw.e_w2_s, sc.moe_out, I, L, 100);
             benchMv.fp4(io, m, "fp4_w2_c2", m.k.mxfp4_mv1_w2_c2, 32, sc.moe_mid, mw.e_w2_q, mw.e_w2_s, sc.moe_out, I, L, 100);
             benchMv.fp4(io, m, "fp4_w2_c4", m.k.mxfp4_mv1_w2_c4, 64, sc.moe_mid, mw.e_w2_q, mw.e_w2_s, sc.moe_out, I, L, 100);
+            if (m.k.use_nax) {
+                const M_mm: u32 = m5.backend.gpu_rows;
+                // MXFP4 NAX grouped prefill microbench (uses synthetic uniform routing: 64 pairs/expert across 256 experts)
+                const pairs_tot = M_mm * c.num_experts_per_tok;
+                const mt: u32 = @min(c.num_experts, pairs_tot) + pairs_tot / 64;
+                const sl_buf = sc.plan_slots.slice(u32, mt * 3);
+                const ns_buf = sc.plan_nslots.slice(u32, 1);
+                const pr_buf = sc.plan_pairs.slice(u32, pairs_tot);
+                for (0..pairs_tot) |pi| pr_buf[pi] = @intCast(pi);
+                var ti_u: u32 = 0;
+                const per_e: u32 = pairs_tot / c.num_experts;
+                for (0..c.num_experts) |ei| {
+                    var rem = per_e;
+                    var off: u32 = @intCast(ei * per_e);
+                    while (rem > 0) {
+                        const rn = @min(rem, 64);
+                        sl_buf[ti_u * 3 + 0] = @intCast(ei);
+                        sl_buf[ti_u * 3 + 1] = off;
+                        sl_buf[ti_u * 3 + 2] = rn;
+                        ti_u += 1;
+                        off += rn;
+                        rem -= rn;
+                    }
+                }
+                ns_buf[0] = ti_u;
+                inline for (.{
+                    .{ "moe_w1_tg64", m.k.mxfp4_nax64_w1.?, sc.latent_in, mw.e_w1_q, mw.e_w1_s, sc.moe_mid, L, I, 64, 128 },
+                    .{ "moe_w2_tg64", m.k.mxfp4_nax64_w2.?, sc.moe_mid, mw.e_w2_q, mw.e_w2_s, sc.moe_out, I, L, 64, 128 },
+                }) |mc| {
+                    const ma: m5.kernels.Mxfp4Args = .{ .K = mc[6], .N = mc[7], .topk = c.num_experts_per_tok, .clamp_scale = c.clamp_scale };
+                    for (0..2) |_| {
+                        const cb = m.queue.commandBuffer();
+                        const e = cb.compute(.serial);
+                        e.setPipeline(mc[1]);
+                        e.setBuffer(mc[2], 0, 0);
+                        e.setBuffer(mc[3], 0, 1);
+                        e.setBuffer(mc[4], 0, 2);
+                        e.setBuffer(sc.plan_slots, 0, 3);
+                        e.setBuffer(sc.plan_nslots, 0, 4);
+                        e.setBuffer(sc.plan_pairs, 0, 5);
+                        e.setBuffer(mc[5], 0, 6);
+                        e.setValue(ma, 7);
+                        e.dispatchGroups(mtl.Size.of((mc[7] + mc[8] - 1) / mc[8], ti_u, 1), mtl.Size.of(mc[9], 1, 1));
+                        e.end();
+                        cb.commit();
+                        cb.wait();
+                    }
+                    const ta = nowNs(io);
+                    const cb = m.queue.commandBuffer();
+                    const e = cb.compute(.serial);
+                    e.setPipeline(mc[1]);
+                    e.setBuffer(mc[2], 0, 0);
+                    e.setBuffer(mc[3], 0, 1);
+                    e.setBuffer(mc[4], 0, 2);
+                    e.setBuffer(sc.plan_slots, 0, 3);
+                    e.setBuffer(sc.plan_nslots, 0, 4);
+                    e.setBuffer(sc.plan_pairs, 0, 5);
+                    e.setBuffer(mc[5], 0, 6);
+                    e.setValue(ma, 7);
+                    for (0..10) |_| e.dispatchGroups(mtl.Size.of((mc[7] + mc[8] - 1) / mc[8], ti_u, 1), mtl.Size.of(mc[9], 1, 1));
+                    e.end();
+                    cb.commit();
+                    cb.wait();
+                    const ms = @as(f64, @floatFromInt(nowNs(io) - ta)) / 1e6 / 10.0;
+                    const tflops = 2.0 * @as(f64, @floatFromInt(pairs_tot)) * @as(f64, @floatFromInt(mc[6])) * @as(f64, @floatFromInt(mc[7])) / (ms * 1e9);
+                    std.debug.print("  mm {s}: {d:.3} ms | {d:.2} TFLOPS\n", .{ mc[0], ms, tflops });
+                }
+            }
             break;
         }
     }
@@ -539,9 +617,11 @@ fn checkMtpPrompt(gpa: std.mem.Allocator, io: std.Io, m: *m5.backend.Metal, labe
     const r1 = if (prop[1] > 0) 100.0 * @as(f64, @floatFromInt(acc[1])) / @as(f64, @floatFromInt(prop[1])) else 0;
     const r2 = if (prop[2] > 0) 100.0 * @as(f64, @floatFromInt(acc[2])) / @as(f64, @floatFromInt(prop[2])) else 0;
     std.debug.print("mtp {s} ({d} tok, {d} rnd, {d:.2} tok/rnd): exact={} plain={d:.1} tok/s spec={d:.1} tok/s ({d:.2}x) d0={d}/{d}({d:.0}%) d1={d}/{d}({d:.0}%) d2={d}/{d}({d:.0}%)\n", .{
-        label, n_gen, rounds, @as(f64, @floatFromInt(n_gen - 1)) / @as(f64, @floatFromInt(rounds)),
-        mismatches == 0, p_tps, s_tps, s_tps / p_tps,
-        acc[0], prop[0], r0, acc[1], prop[1], r1, acc[2], prop[2], r2,
+        label,           n_gen,   rounds, @as(f64, @floatFromInt(n_gen - 1)) / @as(f64, @floatFromInt(rounds)),
+        mismatches == 0, p_tps,   s_tps,  s_tps / p_tps,
+        acc[0],          prop[0], r0,     acc[1],
+        prop[1],         r1,      acc[2], prop[2],
+        r2,
     });
     if (mismatches != 0) return error.MtpParityMismatch;
 }
