@@ -468,19 +468,8 @@ inline void q4_nax_moe_impl(
     q4_nax_moe_impl<IS_MCG, HALVES, 4u, MAX_M>(act_rot, desc_d, picks, buckets, bucket_pairs, bucket_count, sums_d, a.moe_inter, a.hidden, a.num_experts, tg.x, tg.y, sg, lane, part); \
 }
 
-#define Q4_NAX_DECODE_SET(TAG, IS_MCG, H) \
-    Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_##TAG, IS_MCG, H, 1u, 256u) \
-    Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_##TAG, IS_MCG, H, 8u, 2048u) \
-    Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_##TAG, IS_MCG, H, 16u, 4096u) \
-    Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_##TAG, IS_MCG, H, 1u, 128u) \
-    Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_##TAG, IS_MCG, H, 8u, 1024u) \
-    Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_##TAG, IS_MCG, H, 16u, 2048u)
+// Decode kernels live verbatim in moe_exl3_nax_fused.metal so every symbol is literal in nax_source.
 
-Q4_NAX_DECODE_SET(mcg, true, 8u)
-Q4_NAX_DECODE_SET(mul1, false, 8u)
-Q4_NAX_DECODE_SET(mul1_8bpw, false, 16u)
-Q4_NAX_DECODE_SET(mul1_5bpw, false, 10u)
-Q4_NAX_DECODE_SET(mul1_6bpw, false, 12u)
 // Prefill grouped EXL3 NAX matmul (IS_P64: bmax=64 double-buffered Xs[2][64][36]; else bmax=32 Xs[32][20]).
 template <bool IS_MCG, uint HALVES, bool IS_P64>
 static inline void q4_nax_moe_prefill_impl(

@@ -1,6 +1,37 @@
 // Fused raw-BF16 Hadamard input rotation + grouped EXL3 NAX gate/up prefill matmul (appended to moe_exl3_nax.metal).
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mcg, true, 8u, 1u, 256u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mcg, true, 8u, 8u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mcg, true, 8u, 16u, 4096u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mcg, true, 8u, 1u, 128u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mcg, true, 8u, 8u, 1024u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mcg, true, 8u, 16u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mul1, false, 8u, 1u, 256u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mul1, false, 8u, 8u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mul1, false, 8u, 16u, 4096u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mul1, false, 8u, 1u, 128u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mul1, false, 8u, 8u, 1024u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mul1, false, 8u, 16u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mul1_8bpw, false, 16u, 1u, 256u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mul1_8bpw, false, 16u, 8u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mul1_8bpw, false, 16u, 16u, 4096u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mul1_8bpw, false, 16u, 1u, 128u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mul1_8bpw, false, 16u, 8u, 1024u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mul1_8bpw, false, 16u, 16u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mul1_5bpw, false, 10u, 1u, 256u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mul1_5bpw, false, 10u, 8u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mul1_5bpw, false, 10u, 16u, 4096u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mul1_5bpw, false, 10u, 1u, 128u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mul1_5bpw, false, 10u, 8u, 1024u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mul1_5bpw, false, 10u, 16u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mul1_6bpw, false, 12u, 1u, 256u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mul1_6bpw, false, 12u, 8u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mul1_6bpw, false, 12u, 16u, 4096u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mul1_6bpw, false, 12u, 1u, 128u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mul1_6bpw, false, 12u, 8u, 1024u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mul1_6bpw, false, 12u, 16u, 2048u)
+
 #define Q4_NAX_GU_P_KERNEL(NAME, IS_MCG, HALVES, IS_P64, XS_N) \
 [[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
     const device half* x_rot_g [[buffer(0)]], const device half* x_rot_u [[buffer(1)]], \
@@ -25,17 +56,26 @@
     q4_nax_moe_prefill_impl<IS_MCG, HALVES, IS_P64>(act_rot, desc_d, buckets, bucket_pairs, bucket_count, sums_d, a.moe_inter, a.hidden, tg.x, tg.y, sg, lane, tid, Xs); \
 }
 
-#define Q4_NAX_PREFILL_SET(TAG, IS_MCG, H) \
-    Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_##TAG, IS_MCG, H, false, 32u * 20u) \
-    Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_##TAG, IS_MCG, H, false, 32u * 20u) \
-    Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_##TAG, IS_MCG, H, true, 2u * 64u * 36u) \
-    Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_##TAG, IS_MCG, H, true, 2u * 64u * 36u)
-
-Q4_NAX_PREFILL_SET(mcg, true, 8u)
-Q4_NAX_PREFILL_SET(mul1, false, 8u)
-Q4_NAX_PREFILL_SET(mul1_8bpw, false, 16u)
-Q4_NAX_PREFILL_SET(mul1_5bpw, false, 10u)
-Q4_NAX_PREFILL_SET(mul1_6bpw, false, 12u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mcg, true, 8u, false, 32u * 20u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mcg, true, 8u, false, 32u * 20u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_mcg, true, 8u, true, 2u * 64u * 36u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_mcg, true, 8u, true, 2u * 64u * 36u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1, false, 8u, false, 32u * 20u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mul1, false, 8u, false, 32u * 20u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1, false, 8u, true, 2u * 64u * 36u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_mul1, false, 8u, true, 2u * 64u * 36u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_8bpw, false, 16u, false, 32u * 20u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mul1_8bpw, false, 16u, false, 32u * 20u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_8bpw, false, 16u, true, 2u * 64u * 36u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_mul1_8bpw, false, 16u, true, 2u * 64u * 36u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_5bpw, false, 10u, false, 32u * 20u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mul1_5bpw, false, 10u, false, 32u * 20u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_5bpw, false, 10u, true, 2u * 64u * 36u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_mul1_5bpw, false, 10u, true, 2u * 64u * 36u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_6bpw, false, 12u, false, 32u * 20u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mul1_6bpw, false, 12u, false, 32u * 20u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_6bpw, false, 12u, true, 2u * 64u * 36u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_mul1_6bpw, false, 12u, true, 2u * 64u * 36u)
 
 inline float q4_nax_su_scale(const device ushort* p, uint i, uint signs) {
     if (signs) return ((p[i >> 4] >> (i & 15u)) & 1u) ? -1.0f : 1.0f;
@@ -172,15 +212,16 @@ static inline void q4_nax_moe_prefill_gu_fused_impl(
     else q4_nax_moe_prefill_gu_fused_impl<IS_MCG, HALVES, IS_P64>(x_raw, desc_u, buckets, bucket_pairs, bucket_count, sums_u, a.hidden, a.moe_inter, a.top_k, tg.x, tg.y, sg, lane, tid, Xs, row_ids); \
 }
 
-#define Q4_NAX_PFUSED_SET(TAG, IS_MCG, H) \
-    Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_##TAG##_fused, IS_MCG, H, false, 32u) \
-    Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_##TAG##_fused, IS_MCG, H, true, 64u)
-
-Q4_NAX_PFUSED_SET(mcg, true, 8u)
-Q4_NAX_PFUSED_SET(mul1, false, 8u)
-Q4_NAX_PFUSED_SET(mul1_8bpw, false, 16u)
-Q4_NAX_PFUSED_SET(mul1_5bpw, false, 10u)
-Q4_NAX_PFUSED_SET(mul1_6bpw, false, 12u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mcg_fused, true, 8u, false, 32u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mcg_fused, true, 8u, true, 64u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_fused, false, 8u, false, 32u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_fused, false, 8u, true, 64u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_8bpw_fused, false, 16u, false, 32u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_8bpw_fused, false, 16u, true, 64u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_5bpw_fused, false, 10u, false, 32u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_5bpw_fused, false, 10u, true, 64u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_6bpw_fused, false, 12u, false, 32u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_6bpw_fused, false, 12u, true, 64u)
 
 // Device-coherent last-arriving-TG barrier with automatic counter reset to 0.
 inline bool q4_nax_last_tg(device atomic_uint* c, uint expect, uint tid, threadgroup uint* flag) {
