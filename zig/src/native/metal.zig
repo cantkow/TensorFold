@@ -587,15 +587,12 @@ test "--slide is accepted by Nemotron and Qwen3.5/Qwen3.8 and refused by unsuppo
 test "qwen27 rope policy: --rope-yarn and resolved ceiling refusals" {
     try @import("slide_open_test.zig").qwen27RopeChecks(open);
 }
-
 test "--loops is refused by non-Qwen4 Metal families before any load" {
     try @import("loops_open_test.zig").check(refusal, open);
 }
-
 test "--hc-cascade and --hc-cascade-mode are refused by non-Qwen4 Metal families before any load" {
     try @import("loops_open_test.zig").checkHcCascade(refusal, open);
 }
-
 test "HC-Cascade Metal refusal: early and post-qwen4 families" {
     try @import("loops_open_test.zig").checkHcCascadeRefusals(earlyHcCascadeRefusal, refusal);
 }

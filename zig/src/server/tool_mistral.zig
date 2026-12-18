@@ -13,8 +13,7 @@ pub fn rewriteFor(srv: anytype, a: Allocator, text: []const u8, tools: []const V
     return if (srv.text.native_mistral) rewrite(a, text, tools, finished) else text;
 }
 
-/// Complete `[TOOL_CALLS]name[ARGS]{...}` calls as `<tool_call>{"name":...,"arguments":...}</tool_call>`.
-/// While streaming (`!finished`), holds back an incomplete call or trailing partial `[TOOL_CALLS]` prefix.
+/// Rewrites complete `[TOOL_CALLS]name[ARGS]{...}` calls as `<tool_call>` envelopes, holding partial prefixes.
 pub fn rewrite(a: Allocator, text: []const u8, tools: []const Value, finished: bool) Allocator.Error![]const u8 {
     if (tools.len == 0 or text.len == 0) return text;
     var at = std.mem.indexOf(u8, text, open) orelse {
