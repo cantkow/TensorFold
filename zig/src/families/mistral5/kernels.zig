@@ -28,8 +28,9 @@ pub const LinearArgs = extern struct { M: u32, N: u32, K: u32, x_stride: u32, y_
 pub const Q8QuantArgs = extern struct { N: u32, K: u32 };
 pub const ConvArgs = extern struct { rows: u32, C: u32, qkv_stride: u32 };
 pub const ConvSaveArgs = extern struct { rows: u32, C: u32, qkv_stride: u32, _pad: u32 = 0, hist_stride: u64 };
-pub const GdpArgs = extern struct { rows: u32, n_heads: u32, num_hh: u32, q_dim: u32, k_dim: u32, qkv_c: u32, db_stride: u32 };
-pub const GdpSaveArgs = extern struct { rows: u32, n_heads: u32, num_hh: u32, q_dim: u32, k_dim: u32, qkv_c: u32, db_stride: u32, _pad: u32 = 0, hist_stride_f4: u64 };
+pub const GdpArgs = extern struct { rows: u32, n_heads: u32, num_hh: u32, q_dim: u32, k_dim: u32, qkv_c: u32, db_stride: u32, decay_lower_bound: f32 };
+pub const GdpSaveArgs = extern struct { rows: u32, n_heads: u32, num_hh: u32, q_dim: u32, k_dim: u32, qkv_c: u32, db_stride: u32, decay_lower_bound: f32, hist_stride_f4: u64 };
+pub const GdpGatedArgs = extern struct { rows: u32, n_heads: u32, num_hh: u32, q_dim: u32, k_dim: u32, qkv_c: u32, qkv_stride: u32, gate_off: u32, db_stride: u32, decay_lower_bound: f32, eps: f32, _pad: u32 = 0, hist_stride_f4: u64 = 0 };
 pub const GdpChunkArgs = extern struct {
     rows: u32,
     n_heads: u32,
@@ -39,6 +40,8 @@ pub const GdpChunkArgs = extern struct {
     qkv_stride: u32,
     db_stride: u32,
     nc: u32,
+    decay_lower_bound: f32,
+    _pad: u32 = 0,
     off_q: u64,
     off_k: u64,
     off_v: u64,
@@ -52,10 +55,10 @@ pub const GdpChunkArgs = extern struct {
 };
 pub const GatedNormArgs = extern struct { rows: u32, n_heads: u32, qkv_stride: u32, gate_off: u32, eps: f32 };
 pub const KvStoreArgs = extern struct { rows: u32, pos: u32, qkv_stride: u32, q_dim: u32 };
-pub const DsaScoreArgs = extern struct { rows: u32, pos: u32, row_off: u32, stride: u32 };
+pub const DsaScoreArgs = extern struct { rows: u32, pos: u32, row_off: u32, stride: u32, n_heads: u32, scale: f32 };
 pub const DsaTopkArgs = extern struct { rows: u32, pos: u32, row_off: u32, stride: u32, topk: u32 };
 pub const MqaArgs = extern struct { rows: u32, pos: u32, n_heads: u32, qkv_stride: u32, topk: u32, splits: u32, scale: f32 };
-pub const RouteArgs = extern struct { rows: u32, E: u32, topk: u32, routed_scale: f32 };
+pub const RouteArgs = extern struct { rows: u32, E: u32, topk: u32, bias_in_logit: u32, routed_scale: f32 };
 pub const PlanArgs = extern struct { pairs: u32, E: u32, tile_m: u32 };
 pub const Mxfp4Args = extern struct { K: u32, N: u32, topk: u32, clamp_scale: f32 };
 pub const CombineArgs = extern struct { rows: u32, D: u32, topk: u32, use_where: u32, eps: f32 };
@@ -103,12 +106,25 @@ pub const Kernels = struct {
     q8_mv_f32_c1: mtl.Pipeline,
     q8_mv_f32_c2: mtl.Pipeline,
     q8_mv_f32_c4: mtl.Pipeline,
+    q8_mv_bf16_r2: mtl.Pipeline,
+    q8_mv_f32_r2: mtl.Pipeline,
+    q8_mv_bf16_r3: mtl.Pipeline,
+    q8_mv_f32_r3: mtl.Pipeline,
     q8_mv_bf16_r4: mtl.Pipeline,
     q8_mv_f32_r4: mtl.Pipeline,
     q4_quant: mtl.Pipeline,
+    q4_mv_bf16_c1: mtl.Pipeline,
+    q4_mv_bf16_c2: mtl.Pipeline,
+    q4_mv_bf16_c4: mtl.Pipeline,
     q4_mv_f32_c1: mtl.Pipeline,
     q4_mv_f32_c2: mtl.Pipeline,
     q4_mv_f32_c4: mtl.Pipeline,
+    q4_mv_bf16_r2: mtl.Pipeline,
+    q4_mv_f32_r2: mtl.Pipeline,
+    q4_mv_bf16_r3: mtl.Pipeline,
+    q4_mv_f32_r3: mtl.Pipeline,
+    q4_mv_bf16_r4: mtl.Pipeline,
+    q4_mv_f32_r4: mtl.Pipeline,
     bf16_mv_bf16_r4: mtl.Pipeline,
     bf16_mv_f32_r4: mtl.Pipeline,
     bf16_mv_f32_r8: mtl.Pipeline,
@@ -121,6 +137,8 @@ pub const Kernels = struct {
     gdp_recur_r4: mtl.Pipeline,
     gdp_recur_r4_save: mtl.Pipeline,
     gdp_recur_r1: mtl.Pipeline,
+    gdp_recur_gated: mtl.Pipeline,
+    gdp_recur_gated_save: mtl.Pipeline,
     rmsnorm_gated: mtl.Pipeline,
     kv_store: mtl.Pipeline,
     dsa_scores: mtl.Pipeline,
@@ -136,6 +154,8 @@ pub const Kernels = struct {
     mxfp4_mv1_w2_c2: mtl.Pipeline,
     mxfp4_mv1_w1_c4: mtl.Pipeline,
     mxfp4_mv1_w2_c4: mtl.Pipeline,
+    mxfp4_ver_w1: mtl.Pipeline,
+    mxfp4_ver_w2: mtl.Pipeline,
     mxfp4_grp_w1: mtl.Pipeline,
     mxfp4_grp_w2: mtl.Pipeline,
     moe_combine_norm: mtl.Pipeline,
@@ -289,10 +309,52 @@ pub const Kernels = struct {
         e.setValue(args, 4);
         if (M == 1) {
             e.setPipeline(if (f32_out) k.q8_mv_f32_c1 else k.q8_mv_bf16_c1);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        } else if (M == 2) {
+            e.setPipeline(if (f32_out) k.q8_mv_f32_r2 else k.q8_mv_bf16_r2);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        } else if (M == 3) {
+            e.setPipeline(if (f32_out) k.q8_mv_f32_r3 else k.q8_mv_bf16_r3);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
         } else {
             e.setPipeline(if (f32_out) k.q8_mv_f32_r4 else k.q8_mv_bf16_r4);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
         }
-        e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn linearQ4(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        x: Ref,
+        wq: mtl.Buffer,
+        ws: mtl.Buffer,
+        y: Ref,
+        f32_out: bool,
+        M: u32,
+        N: u32,
+        K: u32,
+        flags: u32,
+        clamp_scale: f32,
+    ) void {
+        const args: LinearArgs = .{ .M = M, .N = N, .K = K, .x_stride = K, .y_stride = N, .flags = flags, .clamp_scale = clamp_scale };
+        e.setBuffer(x.buf, x.off, 0);
+        e.setBuffer(wq, 0, 1);
+        e.setBuffer(ws, 0, 2);
+        e.setBuffer(y.buf, y.off, 3);
+        e.setValue(args, 4);
+        if (M == 1) {
+            e.setPipeline(if (f32_out) k.q4_mv_f32_c1 else k.q4_mv_bf16_c1);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        } else if (M == 2) {
+            e.setPipeline(if (f32_out) k.q4_mv_f32_r2 else k.q4_mv_bf16_r2);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        } else if (M == 3) {
+            e.setPipeline(if (f32_out) k.q4_mv_f32_r3 else k.q4_mv_bf16_r3);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        } else {
+            e.setPipeline(if (f32_out) k.q4_mv_f32_r4 else k.q4_mv_bf16_r4);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        }
     }
 
     pub fn layerNorm(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, b: Ref, y: Ref, rows: u32, D: u32, x_stride: u32, y_stride: u32, eps: f32) void {

@@ -39,6 +39,7 @@ pub const Config = struct {
     expert_hidden_dim: u32 = 4096,
     expert_latent_dim: u32 = 768,
     num_shared_experts: u32 = 1,
+    router_bias_in_logit: bool = false,
 
     // GDP linear attention
     gdp_n_heads: u32 = 24,
@@ -46,6 +47,7 @@ pub const Config = struct {
     gdp_v_head_dim: u32 = 64,
     gdp_conv_kernel: u32 = 4,
     gdp_num_householder: u32 = 3,
+    gdp_decay_lower_bound: f32 = -std.math.inf(f32),
 
     // Wide residual
     num_residuals: u32 = 3,
@@ -56,6 +58,7 @@ pub const Config = struct {
     mtp_n_layers: u32 = 0,
     mtp_depth: u32 = 0,
     mtp_dsa_topk: u32 = 2048,
+    mtp_shortcut_moe: bool = false,
 
     // Pixtral-style vision encoder + 2x2 patch-merge projector
     has_vision: bool = false,
@@ -181,7 +184,12 @@ pub fn parse(a: Allocator, bytes: []const u8) !Config {
     c.expert_latent_dim = try reqU32(moe, "expert_latent_dim");
     c.num_shared_experts = try reqU32(moe, "num_shared_experts");
     if (!std.mem.eql(u8, try reqStr(moe, "renorm_strategy"), "NORMALIZED_SIGMOID")) return error.UnsupportedMistral5Config;
-    if (!std.mem.eql(u8, try reqStr(moe, "router_bias_space"), "score")) return error.UnsupportedMistral5Config;
+    const bias_space = try reqStr(moe, "router_bias_space");
+    if (std.mem.eql(u8, bias_space, "score")) {
+        c.router_bias_in_logit = false;
+    } else if (std.mem.eql(u8, bias_space, "logit")) {
+        c.router_bias_in_logit = true;
+    } else return error.UnsupportedMistral5Config;
     if (moe.get("shortcut_moe_pos1")) |v| if (v != .bool or !v.bool) return error.UnsupportedMistral5Config;
     if (moe.get("expert_latent_rms_norm")) |v| if (v != .bool or !v.bool) return error.UnsupportedMistral5Config;
 
@@ -192,6 +200,15 @@ pub fn parse(a: Allocator, bytes: []const u8) !Config {
     c.gdp_v_head_dim = try reqU32(gdp, "v_head_dim");
     c.gdp_conv_kernel = try reqU32(gdp, "conv_kernel_size");
     c.gdp_num_householder = try reqU32(gdp, "num_householder");
+    if (gdp.get("decay")) |dv| if (dv == .object) {
+        if (dv.object.get("activation")) |av| if (av != .string or !std.mem.eql(u8, av.string, "softplus")) return error.UnsupportedMistral5Config;
+        if (dv.object.get("lower_bound")) |lb| switch (lb) {
+            .null => c.gdp_decay_lower_bound = -std.math.inf(f32),
+            .float => |f| c.gdp_decay_lower_bound = @floatCast(f),
+            .integer => |iv| c.gdp_decay_lower_bound = @floatFromInt(iv),
+            else => return error.BadMistral5Config,
+        };
+    };
     if (c.gdp_conv_kernel != 4 or c.gdp_qk_head_dim != 128 or c.gdp_v_head_dim != 64) return error.UnsupportedMistral5Config;
 
     const res = try reqObj(o, "residual");
@@ -201,8 +218,11 @@ pub fn parse(a: Allocator, bytes: []const u8) !Config {
     c.max_forget = try reqF32(ret, "max_forget");
     if (c.num_residuals != 3) return error.UnsupportedMistral5Config;
 
-    if (c.head_dim != 256 or c.n_kv_heads != 1 or c.dsa_n_heads != 4 or c.dsa_head_dim != 128) return error.UnsupportedMistral5Config;
-    if (c.num_shared_experts != 1 or c.dim % 256 != 0 or c.expert_latent_dim != 768 or c.expert_hidden_dim != 4096) return error.UnsupportedMistral5Config;
+    if (c.head_dim != 256 or c.n_kv_heads != 1 or c.n_heads == 0 or c.n_heads % 16 != 0) return error.UnsupportedMistral5Config;
+    if (c.dsa_n_heads == 0 or c.dsa_n_heads > 16 or c.dsa_head_dim != 128) return error.UnsupportedMistral5Config;
+    if (c.num_shared_experts != 1 or c.dim == 0 or c.dim % 256 != 0 or c.dim > 8192) return error.UnsupportedMistral5Config;
+    if (c.expert_latent_dim == 0 or c.expert_latent_dim % 256 != 0 or c.expert_latent_dim > 2048) return error.UnsupportedMistral5Config;
+    if (c.expert_hidden_dim == 0 or c.expert_hidden_dim % 256 != 0) return error.UnsupportedMistral5Config;
     if (c.num_experts > 1024 or c.num_experts_per_tok == 0 or c.num_experts_per_tok > 32) return error.UnsupportedMistral5Config;
     if (c.dsa_topk == 0 or c.dsa_topk > 8192) return error.UnsupportedMistral5Config;
 
@@ -249,10 +269,11 @@ pub fn parse(a: Allocator, bytes: []const u8) !Config {
         const depth = try reqU32(mo, "depth");
         const is_moe = if (mo.get("is_moe")) |v| (v == .bool and v.bool) else false;
         const sc_moe = if (mo.get("shortcut_moe")) |v| (v == .bool and v.bool) else false;
-        if (nl == 1 and depth >= 1 and depth <= 8 and is_moe and sc_moe) {
+        if (nl == 1 and depth >= 1 and depth <= 8 and is_moe) {
             c.has_mtp = true;
             c.mtp_n_layers = nl;
             c.mtp_depth = depth;
+            c.mtp_shortcut_moe = sc_moe;
             if (mo.get("dsa")) |dv| if (dv == .object) {
                 c.mtp_dsa_topk = if (dv.object.get("topk")) |_| try reqU32(dv.object, "topk") else c.dsa_topk;
             };
