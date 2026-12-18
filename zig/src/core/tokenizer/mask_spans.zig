@@ -16,6 +16,14 @@ pub fn mapsSpans(n: *const steps.Normalizer) bool {
     };
 }
 
+/// Normalizes `text` when `added` and `spans` need remapping across a byte-shifting normalizer, else returns null.
+pub fn normalize(norm: ?*const steps.Normalizer, ctx: *steps.Context, text: []const u8, first: bool, added: bool, zero: *usize, spans: *[]const Span) steps.Error!?[]const u8 {
+    const n = norm orelse return null;
+    if (!added or spans.*.len == 0 or n.preservesBytes() or !mapsSpans(n)) return null;
+    zero.* = if (first) unicode.decodeAt(text, 0).len else 0;
+    return try apply(n, ctx, text, zero, spans);
+}
+
 /// Normalizes `s` with `n` and remaps sorted, disjoint request byte `spans` into output offsets.
 pub fn apply(n: *const steps.Normalizer, ctx: *steps.Context, s: []const u8, zero: *usize, spans: *[]const Span) steps.Error![]const u8 {
     switch (n.*) {

@@ -49,7 +49,7 @@ pub fn steps(b: *std.Build, test_optimize: std.builtin.OptimizeMode) void {
         handoff.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
     const ergo_mod = b.createModule(.{
-        .root_source_file = b.path("zig/src/families/ergo/ergo.zig"),
+        .root_source_file = b.path("zig/src/families/ergo/host_tests.zig"),
         .target = host,
         .imports = &.{ .{ .name = "canon", .module = canon_mod }, .{ .name = "config_fields", .module = b.createModule(.{ .root_source_file = b.path("zig/src/core/config_fields.zig"), .target = host }) } },
     });

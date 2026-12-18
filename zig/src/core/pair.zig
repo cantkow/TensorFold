@@ -10,39 +10,39 @@ const settings = @import("tp_settings.zig");
 pub const Settings = settings.Settings;
 pub const Ref = @import("exlr8_projection.zig").Ref;
 
-const PAGE = 16384;
-fn pages(n: usize) usize {
+pub const PAGE = 16384;
+pub fn pages(n: usize) usize {
     return (n + PAGE - 1) / PAGE * PAGE;
 }
 /// A command's words at most: a 262,144-token prompt and its head.
 pub const command_words = 262144 + 64;
-const CMD_BYTES = pages(8 + 4 * command_words);
+pub const CMD_BYTES = pages(8 + 4 * command_words);
 const JOBS = 4096;
 
 /// The window on both Macs: parts in and out by slot ring (page before each out), commands, flags, GPU words.
-const Layout = struct {
+pub const Layout = struct {
     slot: usize,
     slots: usize = 2,
 
-    fn recv(l: Layout, x: u64) usize {
+    pub fn recv(l: Layout, x: u64) usize {
         return @as(usize, @intCast(x % l.slots)) * l.slot;
     }
-    fn send(l: Layout, x: u64) usize {
+    pub fn send(l: Layout, x: u64) usize {
         return l.slots * l.slot + @as(usize, @intCast(x % l.slots)) * (PAGE + l.slot) + PAGE;
     }
-    fn cmdIn(l: Layout) usize {
+    pub fn cmdIn(l: Layout) usize {
         return 2 * l.slots * l.slot + l.slots * PAGE;
     }
-    fn cmdOut(l: Layout) usize {
+    pub fn cmdOut(l: Layout) usize {
         return l.cmdIn() + CMD_BYTES + PAGE;
     }
-    fn flags(l: Layout) usize {
+    pub fn flags(l: Layout) usize {
         return l.cmdOut() + CMD_BYTES;
     }
     fn sync(l: Layout) usize {
         return l.flags() + PAGE;
     }
-    fn window(l: Layout) usize {
+    pub fn window(l: Layout) usize {
         return l.sync() + PAGE;
     }
 };
@@ -50,8 +50,8 @@ const FLAG = 0; // u64 in the flag page: the last exchange whose peer part has l
 const HELLO = 64;
 const CMD_FLAG = 128; // u64, at rank 1: the last command rank 0 has written
 const CMD_ACK = 192; // u64, at rank 0: the last command rank 1 has copied out
-const READY = 256; // u64: the peer has loaded its model
-const BEAT = 320; // u64: the peer's sending thread beats here once a second while it runs
+pub const READY = 256; // u64: the peer has loaded its model
+pub const BEAT = 320; // u64: the peer's sending thread beats here once a second while it runs
 
 /// Mach's clock: 24 MHz, so a millisecond is 24,000 ticks.
 const ticks_per_ms: u64 = 24_000;
@@ -72,7 +72,7 @@ pub fn raise() void {
 }
 
 /// Whether 32-bit counter a has reached b across the wrap.
-fn reached(a: u32, b: u32) bool {
+pub fn reached(a: u32, b: u32) bool {
     return @as(i32, @bitCast(a -% b)) >= 0;
 }
 
@@ -217,7 +217,7 @@ pub const Pair = struct {
         if (p.benchmark_allocator) |a| if (p.benchmark_group) |b| a.free(b);
     }
 
-    fn word64(p: *const Pair, off: usize) *u64 {
+    pub fn word64(p: *const Pair, off: usize) *u64 {
         return @ptrCast(@alignCast(p.win.ptr + off));
     }
     fn word32(p: *const Pair, off: usize) *u32 {
@@ -421,7 +421,7 @@ pub const Pair = struct {
     }
 
     /// Until this Mac's word at `off` reaches `value`: 60 s (`.deadline`), or while a peer that beat still beats.
-    fn reach(p: *Pair, off: usize, value: u64, bound: Bound) !void {
+    pub fn reach(p: *Pair, off: usize, value: u64, bound: Bound) !void {
         return p.reachWith(@import("../families/flashnext/tp_request_wait.zig").Clock, off, value, bound);
     }
     pub const Bound = enum { deadline, peer_alive };
@@ -556,105 +556,6 @@ pub const Pair = struct {
     }
 };
 
-test "the window's regions do not overlap and its words sit on their pages" {
-    const l: Layout = .{ .slot = pages(256 * 6144 * 4) };
-    try std.testing.expect(l.send(1) >= l.recv(1) + l.slot and l.send(0) >= 2 * l.slot + PAGE and l.send(0) + l.slot <= l.send(1));
-    try std.testing.expect(l.cmdIn() >= l.send(1) + l.slot and l.cmdOut() >= l.cmdIn() + CMD_BYTES + 64);
-    try std.testing.expect(l.flags() >= l.cmdOut() + 8 + 4 * command_words and BEAT + 8 <= PAGE and l.window() % PAGE == 0);
-    try std.testing.expect(reached(1, 0xFFFFFFFF) and !reached(5, 6));
-}
-
-/// A Pair over a plain window: its wait paths only, with no link, device or sending thread.
-fn bare(win: []u8, silent_ms: u64) Pair {
-    return .{ .rank = 1, .peer = 0, .l = .{ .slot = PAGE }, .ep = undefined, .rd = undefined, .win = win, .wbuf = undefined, .add_rms = undefined, .argmax_pipe = undefined, .pick_pipe = undefined, .bytes = undefined, .silent_ms = silent_ms };
-}
-
-test "pair failure: a solo pair is a one-Mac world: rank 0, no give-ups, ready without a peer, no link calls reach the window" {
-    var win: [64]u8 = @splat(0);
-    var p = bare(&win, 200);
-    p.solo = true;
-    p.rank = 0;
-    try std.testing.expectEqual(@as(u32, 1), p.ranks());
-    try std.testing.expectEqual(@as(u32, 0), p.gaveUp());
-    if (@import("builtin").os.tag == .macos) {
-        try p.ready();
-        try std.testing.expectError(error.FollowsPeer, p.send(1, &.{}));
-        var out: std.ArrayList(u32) = .empty;
-        defer out.deinit(std.testing.allocator);
-        try std.testing.expectError(error.FollowsPeer, p.next(std.testing.allocator, &out));
-    }
-}
-
-const Beater = struct {
-    p: *Pair,
-    beating: bool,
-    /// For `ms`, beats every 5 ms (or stays silent), then stops the wait as a close would.
-    fn run(b: Beater, ms: u64) void {
-        var n: u64 = 1;
-        while (n * 5 < ms) : (n += 1) {
-            if (b.beating) @atomicStore(u64, b.p.word64(b.p.l.flags() + BEAT), n, .release);
-            std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
-        }
-        b.p.stopFollowing();
-    }
-};
-
-test "a peer whose beat stops ends the command and ready waits by name; a beating or older peer is waited for" {
-    const a = std.testing.allocator;
-    const l: Layout = .{ .slot = PAGE };
-    const words = try a.alloc(u64, l.window() / 8);
-    defer a.free(words);
-    const win = std.mem.sliceAsBytes(words);
-    var out: std.ArrayList(u32) = .empty;
-    defer out.deinit(a);
-    // the peer beat once and went quiet: rank 1's command wait and the ready wait end, and the pair is failed
-    @memset(words, 0);
-    @atomicStore(u64, @as(*u64, @ptrCast(@alignCast(win.ptr + l.flags() + BEAT))), 7, .release);
-    var silent = bare(win, 200);
-    try std.testing.expectError(error.PairPeerSilent, silent.next(a, &out)); // main: waits forever
-    try std.testing.expect(silent.failed.load(.acquire));
-    var loading = bare(win, 200);
-    try std.testing.expectError(error.PairPeerSilent, loading.reach(l.flags() + READY, 1, .peer_alive));
-    // a peer that beats through an idle stretch five times the bound is never failed; the close ends the wait
-    @memset(words, 0);
-    var idle = bare(win, 200);
-    const t = try std.Thread.spawn(.{}, Beater.run, .{ Beater{ .p = &idle, .beating = true }, 1000 });
-    try std.testing.expectEqual(@as(?u32, null), try idle.next(a, &out));
-    t.join();
-    try std.testing.expect(!idle.failed.load(.acquire));
-    // a peer that never beat (a build without beats) keeps the old unbounded wait: silent five times the bound
-    @memset(words, 0);
-    var older = bare(win, 200);
-    const s = try std.Thread.spawn(.{}, Beater.run, .{ Beater{ .p = &older, .beating = false }, 1000 });
-    try std.testing.expectEqual(@as(?u32, null), try older.next(a, &out));
-    s.join();
-}
-
-const FrozenClock = struct {
-    var polls: usize = 0;
-    var first: usize = 0;
-    var p: *Pair = undefined;
-    pub fn now() error{ClockUnavailable}!u64 {
-        polls += 1;
-        return 0;
-    }
-    pub fn pause(_: u64) void {
-        if (first == 0) first = polls;
-        p.stop.store(true, .release);
-    }
-};
-
-test "pair failure: the GLM pair's waits spin the short handoffs' poll count, then sleep" {
-    const a = std.testing.allocator;
-    const l: Layout = .{ .slot = PAGE };
-    const words = try a.alloc(u64, l.window() / 8);
-    defer a.free(words);
-    @memset(words, 0);
-    var p = bare(std.mem.sliceAsBytes(words), 200);
-    FrozenClock.polls = 0;
-    FrozenClock.first = 0;
-    FrozenClock.p = &p;
-    try std.testing.expectError(error.PairStopped, p.reachWith(FrozenClock, l.flags() + READY, 1, .peer_alive));
-    const spin = @import("../families/flashnext/tp_poll.zig").spin_polls;
-    try std.testing.expect(FrozenClock.first > spin and FrozenClock.first <= spin + 2);
+test {
+    _ = @import("pair_test.zig");
 }

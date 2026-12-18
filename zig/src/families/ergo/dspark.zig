@@ -9,7 +9,7 @@ const kn = @import("kernels.zig");
 const mdl = @import("model.zig");
 const q4 = @import("q4.zig");
 
-const markov_parts: u32 = 512;
+pub const markov_parts: u32 = 512;
 const ds_attn_splits: u32 = 32;
 pub const max_batch: usize = 4;
 
@@ -27,12 +27,12 @@ pub const ProposeReq = struct {
 };
 
 const TapArgs = extern struct { rows: u32, hidden: u32, num_taps: u32, tap_idx: u32 };
-const NormArgs = extern struct { rows: u32, hidden: u32, eps: f32 };
+pub const NormArgs = extern struct { rows: u32, hidden: u32, eps: f32 };
 const QkArgs = extern struct { rows: u32, num_heads: u32, num_kv_heads: u32, ring_size: u32, kv_only: u32, blk_size: u32, n_streams: u32, pad: u32 = 0, eps: f32, theta: f32, slots: [max_batch]u32, pos0: [max_batch]u32 };
 const AttnArgs = extern struct { rows: u32, num_heads: u32, num_kv_heads: u32, ring_size: u32, blk_size: u32, n_streams: u32, scale: f32, pad: f32 = 0, slots: [max_batch]u32, lo_pos: [max_batch]u32, hi_pos: [max_batch]u32 };
 const ConfHidArgs = extern struct { rows: u32, hidden: u32, bias: f32 };
-const MarkovArgs = extern struct { vlen: u32, rank: u32, step: u32, parts: u32 };
-const ReduceArgs = extern struct { parts: u32, step: u32, hidden: u32, rank: u32, has_conf: u32 };
+pub const MarkovArgs = extern struct { vlen: u32, rank: u32, step: u32, parts: u32 };
+pub const ReduceArgs = extern struct { parts: u32, step: u32, hidden: u32, rank: u32, has_conf: u32 };
 
 pub const Drafter = struct {
     gpa: std.mem.Allocator,
@@ -574,40 +574,8 @@ pub const Drafter = struct {
         }
     }
 
-    fn encodeMarkovPart(d: *const Drafter, enc: mtl.ComputeEncoder, l_off: usize, seq_buf: mtl.Buffer, seq_off: usize, part_slot: usize, step: u32) void {
-        enc.setPipeline(d.markov_part);
-        enc.setBuffer(d.logits_f32, l_off, 0);
-        enc.setBuffer(d.w.markov_w1, 0, 1);
-        enc.setBuffer(d.w.markov_w2.buf, 0, 2);
-        enc.setBuffer(d.w.markov_w2.buf, d.w.markov_w2.scales_off, 3);
-        enc.setBuffer(d.w.markov_w2.buf, d.w.markov_w2.biases_off, 4);
-        enc.setBuffer(seq_buf, seq_off, 5);
-        enc.setBuffer(d.part_val, part_slot * markov_parts * 4, 6);
-        enc.setBuffer(d.part_id, part_slot * markov_parts * 4, 7);
-        enc.setValue(MarkovArgs{ .vlen = d.c.vocab_size, .rank = d.c.markov_rank, .step = step, .parts = markov_parts }, 8);
-        enc.dispatchGroups(.{ .width = markov_parts }, .{ .width = 256 });
-    }
-
-    fn encodeMarkovReduce(d: *const Drafter, enc: mtl.ComputeEncoder, part_slot: usize, cw_buf: mtl.Buffer, ch_buf: mtl.Buffer, ch_off: usize, seq_buf: mtl.Buffer, seq_off: usize, co_buf: mtl.Buffer, co_off: usize, step: u32, H: u32, has_conf: u32) void {
-        enc.setPipeline(d.markov_reduce);
-        enc.setBuffer(d.part_val, part_slot * markov_parts * 4, 0);
-        enc.setBuffer(d.part_id, part_slot * markov_parts * 4, 1);
-        enc.setBuffer(d.w.markov_w1, 0, 2);
-        enc.setBuffer(cw_buf, 0, 3);
-        enc.setBuffer(ch_buf, ch_off, 4);
-        enc.setBuffer(seq_buf, seq_off, 5);
-        enc.setBuffer(co_buf, co_off, 6);
-        enc.setValue(ReduceArgs{ .parts = markov_parts, .step = step, .hidden = H, .rank = d.c.markov_rank, .has_conf = has_conf }, 7);
-        enc.dispatchGroups(.{ .width = 1 }, .{ .width = 32 });
-    }
-
-    fn encodeAddNorm(d: *const Drafter, enc: mtl.ComputeEncoder, norm_buf: mtl.Buffer, norm_off: usize, rows: u32, H: u32) void {
-        enc.setPipeline(d.add_rmsnorm);
-        enc.setBuffer(d.delta_f32, 0, 0);
-        enc.setBuffer(norm_buf, norm_off, 1);
-        enc.setBuffer(d.res_f32, 0, 2);
-        enc.setBuffer(d.x_bf16, 0, 3);
-        enc.setValue(NormArgs{ .rows = rows, .hidden = H, .eps = d.c.rms_norm_eps }, 4);
-        enc.dispatchGroups(.{ .width = 1, .height = rows }, .{ .width = 256 });
-    }
+    const ops = @import("dspark_ops.zig");
+    const encodeMarkovPart = ops.encodeMarkovPart;
+    const encodeMarkovReduce = ops.encodeMarkovReduce;
+    const encodeAddNorm = ops.encodeAddNorm;
 };

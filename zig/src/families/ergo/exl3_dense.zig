@@ -106,7 +106,7 @@ pub const DenseFastTable = struct {
     pub fn selectForN(t: *const DenseFastTable, kind: Exl3FastKind, rows: u32, out_n: u32) ?Selection {
         if (kind == .none) return null;
         const set = t.sets[@backingInt(kind) - 1];
-        // SK=4 (128 th/TG) saturates DRAM on wide dense projections (N >= 8192) uniformly across m1..m16 for 0-ULP parity.
+        // SK=4 (128 th/TG) saturates DRAM on wide dense projections (N >= 8192) across m1..m16 for 0-ULP parity.
         if (out_n >= 8192) {
             if (rows == 1) if (set.s4_m1) |p| return .{ .pipe = p, .tg = 128, .prefill = false };
             if (rows <= 4) if (set.s4_m4) |p| return .{ .pipe = p, .tg = 128, .prefill = false };

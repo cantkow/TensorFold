@@ -278,11 +278,9 @@ pub const Tokenizer = struct {
         var zero: usize = if (pre) |p| p.zero else if (first) unicode.decodeAt(text, 0).len else 0;
         var mapped_spans = spans;
         const can_map = if (t.normalizer) |*n| mask_spans.mapsSpans(n) else true;
-        const exact_offsets = if (t.normalizer) |*n| n.preservesBytes() else true;
-        const normalized = if (added and spans.len > 0 and !exact_offsets and can_map) blk: {
-            zero = if (first) unicode.decodeAt(text, 0).len else 0;
-            break :blk try mask_spans.apply(&t.normalizer.?, ctx, text, &zero, &mapped_spans);
-        } else if (pre) |p| p.text else if (t.normalizer) |*n| try n.apply(ctx, text, &zero) else text;
+        const norm_ptr: ?*const steps.Normalizer = if (t.normalizer) |*n| n else null;
+        const normalized = try mask_spans.normalize(norm_ptr, ctx, text, first, added, &zero, &mapped_spans) orelse
+            if (pre) |p| p.text else if (norm_ptr) |n| try n.apply(ctx, text, &zero) else text;
         const whole = [_]Segment{.{ .start = 0, .end = normalized.len, .id = null }};
         // A normalized match in a mixed gap requires exact byte offsets; otherwise refuse it.
         if (added and spans.len > 0 and !can_map and t.normalized.next(normalized, 0) != null)

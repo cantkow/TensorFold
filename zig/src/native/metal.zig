@@ -89,12 +89,6 @@ const Host = struct {
         h.gpa.destroy(h);
     }
 };
-fn earlyHcCascadeRefusal(o: api.Open) ?[]const u8 {
-    if (std.mem.eql(u8, o.model_type, "fish_omni") or std.mem.eql(u8, o.model_type, "zonos3") or
-        std.mem.eql(u8, o.model_type, "kimi_k3") or std.mem.eql(u8, o.model_type, "kimi_k31"))
-        return o.hcCascadeRefusal();
-    return null;
-}
 /// The engine for `o.dir`, or null with `problem` set when no Metal engine reads the checkpoint.
 pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
     const report = @import("sys").optional_libraries.atBoundary();
@@ -108,7 +102,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = if (o.prompt_int8) prompt_int8_refusal else "--rope-yarn: the Metal engine has no YaRN rope; serve without --rope-yarn";
         return null;
     }
-    if (earlyHcCascadeRefusal(o)) |why| {
+    if (metal_families.earlyHcCascadeRefusal(o)) |why| {
         problem.* = why;
         return null;
     }
@@ -597,5 +591,5 @@ test "--hc-cascade and --hc-cascade-mode are refused by non-Qwen4 Metal families
 }
 
 test "HC-Cascade Metal refusal: early and post-qwen4 families" {
-    try @import("loops_open_test.zig").checkHcCascadeRefusals(earlyHcCascadeRefusal, refusal);
+    try @import("loops_open_test.zig").checkHcCascadeRefusals(metal_families.earlyHcCascadeRefusal, refusal);
 }
