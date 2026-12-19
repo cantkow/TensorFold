@@ -28,7 +28,7 @@ struct Q8QuantArgs {
   if (lane == 0u) S[uint64_t(row) * groups + g] = half(sc);
 }
 
-// Single-row Q8 GEMV (K % 512 == 0): 4 SGs x COLS rows/SG, 32 lanes/row, 16 int8 (uint4)/lane, 1 half scale/4 lanes.
+// Single-row Q8 GEMV (K % 64 == 0): 4 SGs x COLS rows/SG, 32 lanes/row, 16 int8 (uint4)/lane, 1 half scale/4 lanes.
 template <typename OutT, int COLS>
 [[kernel, max_total_threads_per_threadgroup(128)]] void m5_q8_mv1_impl(
     device const uint4* X [[buffer(0)]],
@@ -55,7 +55,29 @@ template <typename OutT, int COLS>
     sp[c] = S + uint64_t(ni) * kg + (lane >> 2u);
     acc[c] = 0.0f;
   }
-  for (uint b = 0u; b < k16; b += 32u) {
+  uint b = 0u;
+  for (; b + 32u <= k16; b += 32u) {
+    const uint xb = (b + lane) << 1u;
+    const uint4 xa = X[xb], xbb = X[xb + 1u];
+    const float4 x0 = float4(as_type<bfloat4>(xa.xy));
+    const float4 x1 = float4(as_type<bfloat4>(xa.zw));
+    const float4 x2 = float4(as_type<bfloat4>(xbb.xy));
+    const float4 x3 = float4(as_type<bfloat4>(xbb.zw));
+    const uint si = b >> 2u;
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < COLS; ++c) {
+      if (ok[c]) {
+        const uint4 wq = wp[c][b];
+        const float sc = float(sp[c][si]);
+        const float d = dot(float4(as_type<char4>(wq.x)), x0) +
+                        dot(float4(as_type<char4>(wq.y)), x1) +
+                        dot(float4(as_type<char4>(wq.z)), x2) +
+                        dot(float4(as_type<char4>(wq.w)), x3);
+        acc[c] = fma(d, sc, acc[c]);
+      }
+    }
+  }
+  if (b + lane < k16) {
     const uint xb = (b + lane) << 1u;
     const uint4 xa = X[xb], xbb = X[xb + 1u];
     const float4 x0 = float4(as_type<bfloat4>(xa.xy));
@@ -230,7 +252,7 @@ template [[host_name("m5_q4_mv_f32_c2")]] kernel void m5_q4_mv1_impl<float, 2>(
 template [[host_name("m5_q4_mv_f32_c4")]] kernel void m5_q4_mv1_impl<float, 4>(
     device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint, uint, uint);
 
-// Multi-row Q4 GEMV (M = 1..RB, 1 row/SG, low-register streaming X): bit-for-bit identical to m5_q4_mv1_impl<*, 1>.
+// Multi-row Q4 GEMV (M = 1..max_verify_rows, 1 row/SG, low-register streaming X): bit-identical to m5_q4_mv1_impl.
 template <typename OutT, int RB>
 [[kernel, max_total_threads_per_threadgroup(128)]] void m5_q4_mv_mr_impl(
     device const uint4* X [[buffer(0)]],
@@ -238,11 +260,12 @@ template <typename OutT, int RB>
     device const half* S [[buffer(2)]],
     device OutT* Y [[buffer(3)]],
     constant LinearArgs& a [[buffer(4)]],
-    uint tg [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const uint ni = tg * 4u + sg;
-  if (ni >= a.N) return;
+  const uint ni = tg.x * 4u + sg;
+  const uint r0 = tg.y * uint(RB);
+  if (ni >= a.N || r0 >= a.M) return;
   const uint k32 = a.K >> 5u;
   const uint k8 = a.K >> 3u;
   device const uint4* wp = Wq + uint64_t(ni) * k32;
@@ -260,8 +283,8 @@ template <typename OutT, int RB>
     const uint xb = b << 2u;
     #pragma clang loop unroll(full)
     for (int r = 0; r < RB; ++r) {
-      if (uint(r) < a.M) {
-        acc[r] = fma(m5_q4_dot32_w(w0, w1, w2, w3, w4, w5, w6, w7, X + uint64_t(r) * k8 + xb), sc, acc[r]);
+      if ((r0 + uint(r)) < a.M) {
+        acc[r] = fma(m5_q4_dot32_w(w0, w1, w2, w3, w4, w5, w6, w7, X + uint64_t(r0 + uint(r)) * k8 + xb), sc, acc[r]);
       }
     }
   }
@@ -270,28 +293,32 @@ template <typename OutT, int RB>
   #pragma clang loop unroll(full)
   for (int r = 0; r < RB; ++r) {
     float v = simd_sum(acc[r]);
-    if (lane == 0u && uint(r) < a.M) {
+    if (lane == 0u && (r0 + uint(r)) < a.M) {
       if (do_act) v = m5_clamped_relu2(v, a.clamp_scale);
-      const uint64_t yi = uint64_t(r) * a.y_stride + ni;
+      const uint64_t yi = uint64_t(r0 + uint(r)) * a.y_stride + ni;
       Y[yi] = do_add ? OutT(float(Y[yi]) + v) : OutT(v);
     }
   }
 }
 
 template [[host_name("m5_q4_mv_bf16_r2")]] kernel void m5_q4_mv_mr_impl<bfloat, 2>(
-    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint2, uint, uint);
 template [[host_name("m5_q4_mv_f32_r2")]] kernel void m5_q4_mv_mr_impl<float, 2>(
-    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint2, uint, uint);
 template [[host_name("m5_q4_mv_bf16_r3")]] kernel void m5_q4_mv_mr_impl<bfloat, 3>(
-    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint2, uint, uint);
 template [[host_name("m5_q4_mv_f32_r3")]] kernel void m5_q4_mv_mr_impl<float, 3>(
-    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint2, uint, uint);
 template [[host_name("m5_q4_mv_bf16_r4")]] kernel void m5_q4_mv_mr_impl<bfloat, 4>(
-    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint2, uint, uint);
 template [[host_name("m5_q4_mv_f32_r4")]] kernel void m5_q4_mv_mr_impl<float, 4>(
-    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint2, uint, uint);
+template [[host_name("m5_q4_mv_bf16_r8")]] kernel void m5_q4_mv_mr_impl<bfloat, 8>(
+    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint2, uint, uint);
+template [[host_name("m5_q4_mv_f32_r8")]] kernel void m5_q4_mv_mr_impl<float, 8>(
+    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint2, uint, uint);
 
-// Multi-row Q8 GEMV (M = 1..RB, 1 row/SG, low-register streaming X): bit-for-bit identical to m5_q8_mv1_impl.
+// Multi-row Q8 GEMV (K % 64 == 0, M = 1..max_verify_rows, 1 row/SG): bit-for-bit identical to m5_q8_mv1_impl.
 template <typename OutT, int RB>
 [[kernel, max_total_threads_per_threadgroup(128)]] void m5_q8_mv_mr_impl(
     device const uint4* X [[buffer(0)]],
@@ -299,11 +326,12 @@ template <typename OutT, int RB>
     device const half* S [[buffer(2)]],
     device OutT* Y [[buffer(3)]],
     constant LinearArgs& a [[buffer(4)]],
-    uint tg [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const uint ni = tg * 4u + sg;
-  if (ni >= a.N) return;
+  const uint ni = tg.x * 4u + sg;
+  const uint r0 = tg.y * uint(RB);
+  if (ni >= a.N || r0 >= a.M) return;
   const uint k16 = a.K >> 4u;
   const uint k8 = a.K >> 3u;
   const uint kg = a.K >> 6u;
@@ -312,7 +340,8 @@ template <typename OutT, int RB>
   float acc[RB];
   #pragma clang loop unroll(full)
   for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
-  for (uint b = 0u; b < k16; b += 32u) {
+  uint b = 0u;
+  for (; b + 32u <= k16; b += 32u) {
     const uint4 wq = wp[b];
     const float sc = float(sp[b >> 2u]);
     const float4 w0 = float4(as_type<char4>(wq.x));
@@ -322,8 +351,29 @@ template <typename OutT, int RB>
     const uint xb = (b + lane) << 1u;
     #pragma clang loop unroll(full)
     for (int r = 0; r < RB; ++r) {
-      if (uint(r) < a.M) {
-        device const uint4* xr = X + uint64_t(r) * k8;
+      if ((r0 + uint(r)) < a.M) {
+        device const uint4* xr = X + uint64_t(r0 + uint(r)) * k8;
+        const uint4 xa = xr[xb], xbb = xr[xb + 1u];
+        const float d = dot(w0, float4(as_type<bfloat4>(xa.xy))) +
+                        dot(w1, float4(as_type<bfloat4>(xa.zw))) +
+                        dot(w2, float4(as_type<bfloat4>(xbb.xy))) +
+                        dot(w3, float4(as_type<bfloat4>(xbb.zw)));
+        acc[r] = fma(d, sc, acc[r]);
+      }
+    }
+  }
+  if (b + lane < k16) {
+    const uint4 wq = wp[b];
+    const float sc = float(sp[b >> 2u]);
+    const float4 w0 = float4(as_type<char4>(wq.x));
+    const float4 w1 = float4(as_type<char4>(wq.y));
+    const float4 w2 = float4(as_type<char4>(wq.z));
+    const float4 w3 = float4(as_type<char4>(wq.w));
+    const uint xb = (b + lane) << 1u;
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < RB; ++r) {
+      if ((r0 + uint(r)) < a.M) {
+        device const uint4* xr = X + uint64_t(r0 + uint(r)) * k8;
         const uint4 xa = xr[xb], xbb = xr[xb + 1u];
         const float d = dot(w0, float4(as_type<bfloat4>(xa.xy))) +
                         dot(w1, float4(as_type<bfloat4>(xa.zw))) +
@@ -338,24 +388,28 @@ template <typename OutT, int RB>
   #pragma clang loop unroll(full)
   for (int r = 0; r < RB; ++r) {
     float v = simd_sum(acc[r]);
-    if (lane == 0u && uint(r) < a.M) {
+    if (lane == 0u && (r0 + uint(r)) < a.M) {
       if (do_act) v = m5_clamped_relu2(v, a.clamp_scale);
-      const uint64_t yi = uint64_t(r) * a.y_stride + ni;
+      const uint64_t yi = uint64_t(r0 + uint(r)) * a.y_stride + ni;
       Y[yi] = do_add ? OutT(float(Y[yi]) + v) : OutT(v);
     }
   }
 }
 
 template [[host_name("m5_q8_mv_bf16_r2")]] kernel void m5_q8_mv_mr_impl<bfloat, 2>(
-    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint2, uint, uint);
 template [[host_name("m5_q8_mv_f32_r2")]] kernel void m5_q8_mv_mr_impl<float, 2>(
-    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint2, uint, uint);
 template [[host_name("m5_q8_mv_bf16_r3")]] kernel void m5_q8_mv_mr_impl<bfloat, 3>(
-    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint2, uint, uint);
 template [[host_name("m5_q8_mv_f32_r3")]] kernel void m5_q8_mv_mr_impl<float, 3>(
-    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint2, uint, uint);
 template [[host_name("m5_q8_mv_bf16_r4")]] kernel void m5_q8_mv_mr_impl<bfloat, 4>(
-    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint2, uint, uint);
 template [[host_name("m5_q8_mv_f32_r4")]] kernel void m5_q8_mv_mr_impl<float, 4>(
-    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint, uint, uint);
+    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint2, uint, uint);
+template [[host_name("m5_q8_mv_bf16_r8")]] kernel void m5_q8_mv_mr_impl<bfloat, 8>(
+    device const uint4*, device const uint4*, device const half*, device bfloat*, constant LinearArgs&, uint2, uint, uint);
+template [[host_name("m5_q8_mv_f32_r8")]] kernel void m5_q8_mv_mr_impl<float, 8>(
+    device const uint4*, device const uint4*, device const half*, device float*, constant LinearArgs&, uint2, uint, uint);
 

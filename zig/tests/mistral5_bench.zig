@@ -26,6 +26,10 @@ pub fn main(init: std.process.Init) !void {
         try @import("mistral5_verify.zig").runVerify(gpa, io, dir, &tok);
         return;
     }
+    if (args.len >= 3 and std.mem.eql(u8, args[2], "--long")) {
+        try runLongDsaBench(gpa, io, dir);
+        return;
+    }
     const pf_reps: usize = if (args.len >= 3) try std.fmt.parseInt(usize, args[2], 10) else 1;
 
     const m = try m5.backend.Metal.init(gpa, io, dir, 1, 16384);
@@ -420,6 +424,123 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
             break;
+        }
+    }
+}
+
+fn runLongDsaBench(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
+    const max_ctx: u32 = 1048576;
+    const m = try m5.backend.Metal.initWith(gpa, io, dir, 1, max_ctx, .{ .load_mtp = false, .load_vision = false });
+    defer m.deinit();
+    const c = &m.model.c;
+    const sc = &m.scratch;
+    const sl = &m.slots[0];
+    const dsa_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.dsa_head_dim * c.dsa_n_heads)));
+
+    const iq = sc.idx_q.slice(u16, 16 * c.dsa_n_heads * 128);
+    for (0..iq.len) |i| {
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i *% 2654435761) & 1023)) - 512)) / 256.0;
+        iq[i] = @truncate(@as(u32, @bitCast(v)) >> 16);
+    }
+    const iw = sc.idx_w.slice(f32, 16 * c.dsa_n_heads);
+    for (0..iw.len) |i| iw[i] = 0.25 + @as(f32, @floatFromInt(i & 7)) * 0.1;
+
+    if (m.ik_q8) {
+        const ik8 = sl.ik_cache.slice(i8, @as(usize, max_ctx) * 128);
+        const iks = sl.ik_scale.?.slice(f32, max_ctx);
+        for (0..max_ctx) |j| {
+            iks[j] = 0.015;
+            const base = j * 128;
+            for (0..128) |d| ik8[base + d] = @intCast(@as(i32, @intCast(((j *% 131 +% d *% 17) & 255))) - 128);
+        }
+    } else {
+        const ik = sl.ik_cache.slice(u16, @as(usize, max_ctx) * 128);
+        for (0..ik.len) |i| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i *% 1103515245) & 511)) - 256)) / 128.0;
+            ik[i] = @truncate(@as(u32, @bitCast(v)) >> 16);
+        }
+    }
+
+    const ref_idx = try gpa.alloc(u32, 8 * c.dsa_topk);
+    defer gpa.free(ref_idx);
+    const got_idx = try gpa.alloc(u32, 8 * c.dsa_topk);
+    defer gpa.free(got_idx);
+
+    std.debug.print("=== 1M-Context DSA Scores & Parallel Top-K Parity/Timing (ik_q8={}) ===\n", .{m.ik_q8});
+    for ([_]u32{ 16384, 262144, 1048560 }) |kv_len| {
+        for ([_]u32{ 1, 4, 8 }) |br| {
+            const pos = kv_len - br;
+            const max_kv = pos + br;
+            const sargs: m5.kernels.DsaScoreArgs = .{ .rows = br, .pos = pos, .row_off = 0, .stride = m.score_stride, .n_heads = c.dsa_n_heads, .scale = dsa_scale };
+            const targs: m5.kernels.DsaTopkArgs = .{ .rows = br, .pos = pos, .row_off = 0, .stride = m.score_stride, .topk = c.dsa_topk };
+
+            const cb0 = m.queue.commandBuffer();
+            const e0 = cb0.compute(.serial);
+            if (m.ik_q8) {
+                e0.setPipeline(m.k.dsa_scores_ik8);
+                e0.setBuffer(sc.idx_q, 0, 0);
+                e0.setBuffer(sc.idx_w, 0, 1);
+                e0.setBuffer(sl.ik_cache, 0, 2);
+                e0.setBuffer(sl.ik_scale.?, 0, 3);
+                e0.setBuffer(sc.dsa_scores, 0, 4);
+                e0.setValue(sargs, 5);
+            } else {
+                e0.setPipeline(m.k.dsa_scores);
+                e0.setBuffer(sc.idx_q, 0, 0);
+                e0.setBuffer(sc.idx_w, 0, 1);
+                e0.setBuffer(sl.ik_cache, 0, 2);
+                e0.setBuffer(sc.dsa_scores, 0, 3);
+                e0.setValue(sargs, 4);
+            }
+            e0.dispatchGroups(mtl.Size.of((max_kv + 3) / 4, br, 1), mtl.Size.of(128, 1, 1));
+            e0.setPipeline(m.k.dsa_topk);
+            e0.setBuffer(sc.dsa_scores, 0, 0);
+            e0.setBuffer(sc.topk_idx, 0, 1);
+            e0.setValue(targs, 2);
+            e0.dispatchGroups(mtl.Size.of(br, 1, 1), mtl.Size.of(256, 1, 1));
+            e0.end();
+            cb0.commit();
+            cb0.wait();
+            @memcpy(ref_idx[0 .. br * c.dsa_topk], sc.topk_idx.slice(u32, br * c.dsa_topk));
+
+            @memset(sc.topk_idx.slice(u32, br * c.dsa_topk), 0);
+            const cb1 = m.queue.commandBuffer();
+            const e1 = cb1.compute(.concurrent);
+            m5.encode.encodeDsaScores(&m.k, e1, sc, sl.ik_cache, 0, sl.ik_scale, 0, br, pos, 0, max_kv, m.score_stride, c.dsa_n_heads, dsa_scale);
+            e1.barrier();
+            m5.encode.encodeDsaTopk(&m.k, e1, sc, br, pos, 0, max_kv, m.score_stride, c.dsa_topk);
+            e1.end();
+            cb1.commit();
+            cb1.wait();
+            @memcpy(got_idx[0 .. br * c.dsa_topk], sc.topk_idx.slice(u32, br * c.dsa_topk));
+
+            var mm: usize = 0;
+            for (0..br * c.dsa_topk) |i| if (ref_idx[i] != got_idx[i]) {
+                mm += 1;
+            };
+            const reps: usize = if (kv_len >= 1000000) 5 else 10;
+            const ts0 = nowNs(io);
+            for (0..reps) |_| {
+                const cb = m.queue.commandBuffer();
+                const e = cb.compute(.concurrent);
+                m5.encode.encodeDsaScores(&m.k, e, sc, sl.ik_cache, 0, sl.ik_scale, 0, br, pos, 0, max_kv, m.score_stride, c.dsa_n_heads, dsa_scale);
+                e.end();
+                cb.commit();
+                cb.wait();
+            }
+            const sc_ms = @as(f64, @floatFromInt(nowNs(io) - ts0)) / 1e6 / @as(f64, @floatFromInt(reps));
+            const tt0 = nowNs(io);
+            for (0..reps) |_| {
+                const cb = m.queue.commandBuffer();
+                const e = cb.compute(.concurrent);
+                m5.encode.encodeDsaTopk(&m.k, e, sc, br, pos, 0, max_kv, m.score_stride, c.dsa_topk);
+                e.end();
+                cb.commit();
+                cb.wait();
+            }
+            const tk_ms = @as(f64, @floatFromInt(nowNs(io) - tt0)) / 1e6 / @as(f64, @floatFromInt(reps));
+            std.debug.print("long kv={d:7} M={d}: exact={} mm={d} | scores={d:.3} ms topk={d:.3} ms\n", .{ kv_len, br, mm == 0, mm, sc_ms, tk_ms });
+            if (mm != 0) return error.LongDsaMismatch;
         }
     }
 }

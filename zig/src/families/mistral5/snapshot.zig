@@ -6,9 +6,19 @@ const be = @import("backend.zig");
 const Metal = be.Metal;
 
 const kv_row_bytes: usize = 256 * 2; // [1, 256] bf16
-const ik_row_bytes: usize = 128 * 2; // [128] bf16
-const layer_row_bytes: usize = kv_row_bytes * 2 + ik_row_bytes; // 1280 bytes/layer/tok
 const shared_opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+
+fn ikRowBytes(ik_q8: bool) usize {
+    return if (ik_q8) 128 else 256;
+}
+
+fn iksRowBytes(ik_q8: bool) usize {
+    return if (ik_q8) 4 else 0;
+}
+
+fn layerRowBytes(ik_q8: bool) usize {
+    return kv_row_bytes * 2 + ikRowBytes(ik_q8) + iksRowBytes(ik_q8);
+}
 
 /// One immutable saved prefix state owned by the prompt-cache store.
 pub const Snap = struct {
@@ -23,7 +33,7 @@ pub const Snap = struct {
 fn rawBytes(m: *const Metal, at: u32, has_mtp: bool) usize {
     const fixed: usize = m.ssm_bytes + m.conv_bytes;
     const layers: usize = @as(usize, m.model.c.n_full_attn) + @as(usize, @intFromBool(has_mtp));
-    return fixed + @as(usize, at) * layers * layer_row_bytes;
+    return fixed + @as(usize, at) * layers * layerRowBytes(m.ik_q8);
 }
 
 /// Worst-case snapshot byte size at `at` tokens (includes MTP caches whenever MTP is loaded).
@@ -35,10 +45,14 @@ fn copy(m: *Metal, slot: u32, snap: *const Snap, into_snap: bool, copy_mtp: bool
     const sl = &m.slots[slot];
     const c = &m.model.c;
     const at: usize = snap.at;
+    const ik_rb = ikRowBytes(m.ik_q8);
+    const iks_rb = iksRowBytes(m.ik_q8);
     const kv_len = at * kv_row_bytes;
-    const ik_len = at * ik_row_bytes;
+    const ik_len = at * ik_rb;
+    const iks_len = at * iks_rb;
     const kv_stride = @as(usize, m.max_ctx) * kv_row_bytes;
-    const ik_stride = @as(usize, m.max_ctx) * ik_row_bytes;
+    const ik_stride = @as(usize, m.max_ctx) * ik_rb;
+    const iks_stride = @as(usize, m.max_ctx) * iks_rb;
 
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
@@ -57,6 +71,7 @@ fn copy(m: *Metal, slot: u32, snap: *const Snap, into_snap: bool, copy_mtp: bool
     for (0..c.n_full_attn) |l| {
         const kv_off = l * kv_stride;
         const ik_off = l * ik_stride;
+        const iks_off = l * iks_stride;
         if (kv_len > 0) {
             if (into_snap) e.copy(sl.k_cache, kv_off, snap.buf, off, kv_len) else e.copy(snap.buf, off, sl.k_cache, kv_off, kv_len);
             off += kv_len;
@@ -66,6 +81,11 @@ fn copy(m: *Metal, slot: u32, snap: *const Snap, into_snap: bool, copy_mtp: bool
         if (ik_len > 0) {
             if (into_snap) e.copy(sl.ik_cache, ik_off, snap.buf, off, ik_len) else e.copy(snap.buf, off, sl.ik_cache, ik_off, ik_len);
             off += ik_len;
+        }
+        if (iks_len > 0) {
+            const sc = sl.ik_scale orelse return error.Mistral5SnapshotSize;
+            if (into_snap) e.copy(sc, iks_off, snap.buf, off, iks_len) else e.copy(snap.buf, off, sc, iks_off, iks_len);
+            off += iks_len;
         }
     }
     if (snap.has_mtp) {
@@ -83,8 +103,13 @@ fn copy(m: *Metal, slot: u32, snap: *const Snap, into_snap: bool, copy_mtp: bool
                 if (into_snap) e.copy(mik, 0, snap.buf, off, ik_len) else e.copy(snap.buf, off, mik, 0, ik_len);
                 off += ik_len;
             }
+            if (iks_len > 0) {
+                const msc = sl.mtp_ik_scale orelse return error.Mistral5SnapshotNoMtp;
+                if (into_snap) e.copy(msc, 0, snap.buf, off, iks_len) else e.copy(snap.buf, off, msc, 0, iks_len);
+                off += iks_len;
+            }
         } else {
-            off += at * layer_row_bytes;
+            off += at * layerRowBytes(m.ik_q8);
         }
     }
     e.end();

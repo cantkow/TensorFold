@@ -43,7 +43,8 @@ pub fn encodeFullAttn(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncod
     const L = c.expert_latent_dim;
     const I = c.expert_hidden_dim;
     const kv_layer_bytes = @as(usize, m.max_ctx) * 256 * 2;
-    const ik_layer_bytes = @as(usize, m.max_ctx) * 128 * 2;
+    const ik_layer_bytes = @as(usize, m.max_ctx) * @as(usize, if (m.ik_q8) 128 else 256);
+    const iks_layer_bytes = @as(usize, m.max_ctx) * 4;
     const spec = bx.spec;
     const bw = bx.bw;
     const q8b = bx.q8b;
@@ -66,6 +67,7 @@ pub fn encodeFullAttn(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncod
     const need_dsa = pos + rows > c.dsa_topk;
     const ko = @as(usize, spec.attn_idx) * kv_layer_bytes;
     const iko = @as(usize, spec.attn_idx) * ik_layer_bytes;
+    const ikso = @as(usize, spec.attn_idx) * iks_layer_bytes;
 
     // Wave 2: wqkv, indexer wk, optional sparse q_in LN/weights_proj, and MoE gate/down_proj.
     enc.lin(k, e, sc.normed, fw.wqkv, if (q8b) |q| q.wqkv_gate else null, sc.qkv_gate, false, rows, qkv_dim, D, 0, 0);
@@ -90,14 +92,7 @@ pub fn encodeFullAttn(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncod
     e.barrier();
 
     // Wave 4: kv_store (+ MoE route_plan if late_plan, else mxfp4_w1)
-    e.setPipeline(k.kv_store);
-    e.setBuffer(sc.qkv_gate, 0, 0);
-    e.setBuffer(sc.idx_k, 0, 1);
-    e.setBuffer(sl.k_cache, ko, 2);
-    e.setBuffer(sl.v_cache, ko, 3);
-    e.setBuffer(sl.ik_cache, iko, 4);
-    e.setValue(krn.KvStoreArgs{ .rows = rows, .pos = pos, .qkv_stride = qkv_dim, .q_dim = qd }, 5);
-    e.dispatchGroups(mtl.Size.of(1, rows, 1), mtl.Size.of(256, 1, 1));
+    enc.encodeKvStore(k, e, sc, sl.k_cache, sl.v_cache, ko, sl.ik_cache, iko, sl.ik_scale, ikso, rows, pos, qkv_dim, qd);
     if (is_moe) {
         const mw = &bw.ffn.moe;
         if (late_plan) enc.encodeRoutePlan(k, e, sc, rows * topk, E, tile_m) else enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
@@ -113,36 +108,14 @@ pub fn encodeFullAttn(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncod
             const br = @min(dsa_batch_rows, rows - roff);
             const max_kv = pos + roff + br;
             if (max_kv <= c.dsa_topk) continue;
-            if (k.use_nax and br >= 8) {
-                e.setPipeline(k.dsa_scores_nax.?);
-                e.setBuffer(sc.idx_q, 0, 0);
-                e.setBuffer(sc.idx_w, 0, 1);
-                e.setBuffer(sl.ik_cache, iko, 2);
-                e.setBuffer(sc.dsa_scores, 0, 3);
-                e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = m.score_stride, .n_heads = c.dsa_n_heads, .scale = dsa_scale }, 4);
-                e.dispatchGroups(mtl.Size.of((max_kv + 127) / 128, (br + 15) / 16, 1), mtl.Size.of(128, 1, 1));
-            } else {
-                e.setPipeline(k.dsa_scores);
-                e.setBuffer(sc.idx_q, 0, 0);
-                e.setBuffer(sc.idx_w, 0, 1);
-                e.setBuffer(sl.ik_cache, iko, 2);
-                e.setBuffer(sc.dsa_scores, 0, 3);
-                e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = m.score_stride, .n_heads = c.dsa_n_heads, .scale = dsa_scale }, 4);
-                e.dispatchGroups(mtl.Size.of((max_kv + 3) / 4, br, 1), mtl.Size.of(128, 1, 1));
-            }
+            enc.encodeDsaScores(k, e, sc, sl.ik_cache, iko, sl.ik_scale, ikso, br, pos, roff, max_kv, m.score_stride, c.dsa_n_heads, dsa_scale);
             if (is_moe and !launched_moe) {
                 const mw = &bw.ffn.moe;
                 if (late_plan) enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
                 launched_moe = true;
             }
             e.barrier();
-
-            e.setPipeline(k.dsa_topk);
-            e.setBuffer(sc.dsa_scores, 0, 0);
-            e.setBuffer(sc.topk_idx, 0, 1);
-            e.setValue(krn.DsaTopkArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = m.score_stride, .topk = c.dsa_topk }, 2);
-            e.dispatchGroups(mtl.Size.of(br, 1, 1), mtl.Size.of(256, 1, 1));
-            e.barrier();
+            enc.encodeDsaTopk(k, e, sc, br, pos, roff, max_kv, m.score_stride, c.dsa_topk);
         }
         if (is_moe and !launched_moe) {
             const mw = &bw.ffn.moe;

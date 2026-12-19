@@ -48,6 +48,7 @@ pub fn draftSlot(m: *Metal, slot: u32, follow: []const u32, depth: u32) ![]const
     const q8_mblk: ?*const Q8Block = if (m.q8) |*qs| &qs.mtp_block else null;
     const q8_lm: ?Q8Mat = if (m.q8) |*qs| qs.lm_head else null;
     const q4_lm: ?Q8Mat = if (m.q8) |*qs| qs.lm_head_q4 else null;
+    const draft_vocab: u32 = if (m.q8) |*qs| (if (qs.lm_head_q4_vocab > 0) qs.lm_head_q4_vocab else c.vocab_size) else c.vocab_size;
 
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
@@ -60,7 +61,7 @@ pub fn draftSlot(m: *Metal, slot: u32, follow: []const u32, depth: u32) ![]const
     e.barrier();
     enc.lin(k, e, sc.mtp_cat, mt.linear, q8_mlin, sc.mtp_h, false, k_rows, D, D * 2, 0, 0);
     e.barrier();
-    encodeMtpLayer(k, e, sc, mt, q8_mblk, sl.mtp_k_cache.?, sl.mtp_v_cache.?, sl.mtp_ik_cache.?, c, m.score_stride, sc.mtp_h, sl.mtp_pos, k_rows);
+    encodeMtpLayer(k, e, sc, mt, q8_mblk, sl.mtp_k_cache.?, sl.mtp_v_cache.?, sl.mtp_ik_cache.?, sl.mtp_ik_scale, c, m.score_stride, sc.mtp_h, sl.mtp_pos, k_rows);
 
     // Chain up to want_depth speculative drafts (d = 0..want_depth-1) without advancing committed mtp_pos.
     for (0..want_depth) |di| {
@@ -74,19 +75,17 @@ pub fn draftSlot(m: *Metal, slot: u32, follow: []const u32, depth: u32) ![]const
             e.barrier();
             enc.lin(k, e, sc.mtp_cat, mt.linear, q8_mlin, sc.mtp_cur_h, false, 1, D, D * 2, 0, 0);
             e.barrier();
-            encodeMtpLayer(k, e, sc, mt, q8_mblk, sl.mtp_k_cache.?, sl.mtp_v_cache.?, sl.mtp_ik_cache.?, c, m.score_stride, sc.mtp_cur_h, commit_pos + (d - 1), 1);
+            encodeMtpLayer(k, e, sc, mt, q8_mblk, sl.mtp_k_cache.?, sl.mtp_v_cache.?, sl.mtp_ik_cache.?, sl.mtp_ik_scale, c, m.score_stride, sc.mtp_cur_h, commit_pos + (d - 1), 1);
             enc.encodeRmsNorm(k, e, sc.mtp_cur_h, 0, mt.norm, sc.normed, 0, 1, D, c.norm_eps);
             e.barrier();
         }
+        const lm_n: u32 = if (q4_lm != null) draft_vocab else c.vocab_size;
         if (q4_lm) |qm4| {
-            const la: krn.LinearArgs = .{ .M = 1, .N = c.vocab_size, .K = D, .x_stride = D, .y_stride = c.vocab_size, .flags = 0, .clamp_scale = 0 };
-            e.setPipeline(k.q4_mv_f32_c1);
-            e.setBuffer(sc.normed, 0, 0);
-            e.setBuffer(qm4.q, 0, 1);
-            e.setBuffer(qm4.s, 0, 2);
-            e.setBuffer(sl.logits, 0, 3);
-            e.setValue(la, 4);
-            e.dispatchGroups(mtl.Size.of((c.vocab_size + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+            if (qm4.is_q4a) {
+                k.linearQ4a(e, .{ .buf = sc.normed }, qm4.q, qm4.s, .{ .buf = sl.logits }, true, 1, lm_n, D, 0, 0);
+            } else {
+                k.linearQ4(e, .{ .buf = sc.normed }, qm4.q, qm4.s, .{ .buf = sl.logits }, true, 1, lm_n, D, 0, 0);
+            }
         } else {
             enc.lin(k, e, sc.normed, m.model.lm_head, q8_lm, sl.logits, true, 1, c.vocab_size, D, 0, 0);
         }
@@ -94,7 +93,7 @@ pub fn draftSlot(m: *Metal, slot: u32, follow: []const u32, depth: u32) ![]const
         e.setPipeline(k.argmax_f32);
         e.setBuffer(sl.logits, 0, 0);
         e.setBuffer(sl.argmax, @as(usize, d) * 4, 1);
-        e.setValue(c.vocab_size, 2);
+        e.setValue(lm_n, 2);
         e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(1024, 1, 1));
         if (d + 1 < want_depth) e.barrier();
     }
@@ -123,6 +122,7 @@ pub fn encodeMtpLayer(
     k_cache: mtl.Buffer,
     v_cache: mtl.Buffer,
     ik_cache: mtl.Buffer,
+    ik_scale: ?mtl.Buffer,
     c: *const Config,
     score_stride: u32,
     x_buf: mtl.Buffer,
@@ -142,7 +142,7 @@ pub fn encodeMtpLayer(
     const use_ver = use_grp and rows <= max_verify_rows;
     const use_nax_moe = use_grp and k.use_nax and rows > max_verify_rows;
     const use_m64 = use_nax_moe and rows > 1024;
-    const tile_m: u32 = if (!use_nax_moe) 0 else if (use_m64) 64 else 32;
+    const tile_m: u32 = if (use_ver) 4 else if (!use_nax_moe) 0 else if (use_m64) 64 else 32;
     const max_tiles: u32 = @min(E, rows * topk) + if (tile_m > 0) (rows * topk) / tile_m else 0;
     const fw = &mt.attn;
     const iw = &fw.indexer;
@@ -184,14 +184,7 @@ pub fn encodeMtpLayer(
     if (has_sc) enc.encodeRouteTopk(k, e, sc, mw, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
     e.barrier();
 
-    e.setPipeline(k.kv_store);
-    e.setBuffer(sc.qkv_gate, 0, 0);
-    e.setBuffer(sc.idx_k, 0, 1);
-    e.setBuffer(k_cache, 0, 2);
-    e.setBuffer(v_cache, 0, 3);
-    e.setBuffer(ik_cache, 0, 4);
-    e.setValue(krn.KvStoreArgs{ .rows = rows, .pos = pos, .qkv_stride = qkv_dim, .q_dim = qd }, 5);
-    e.dispatchGroups(mtl.Size.of(1, rows, 1), mtl.Size.of(256, 1, 1));
+    enc.encodeKvStore(k, e, sc, k_cache, v_cache, 0, ik_cache, 0, ik_scale, 0, rows, pos, qkv_dim, qd);
     if (has_sc) {
         if (use_grp) enc.encodeRoutePlan(k, e, sc, rows * topk, E, tile_m) else enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, false, false, false, false, 0);
     }
@@ -204,34 +197,13 @@ pub fn encodeMtpLayer(
             const br = @min(dsa_batch_rows, rows - roff);
             const max_kv = pos + roff + br;
             if (max_kv <= dsa_topk) continue;
-            if (k.use_nax and br >= 8) {
-                e.setPipeline(k.dsa_scores_nax.?);
-                e.setBuffer(sc.idx_q, 0, 0);
-                e.setBuffer(sc.idx_w, 0, 1);
-                e.setBuffer(ik_cache, 0, 2);
-                e.setBuffer(sc.dsa_scores, 0, 3);
-                e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = score_stride, .n_heads = c.dsa_n_heads, .scale = dsa_scale }, 4);
-                e.dispatchGroups(mtl.Size.of((max_kv + 127) / 128, (br + 15) / 16, 1), mtl.Size.of(128, 1, 1));
-            } else {
-                e.setPipeline(k.dsa_scores);
-                e.setBuffer(sc.idx_q, 0, 0);
-                e.setBuffer(sc.idx_w, 0, 1);
-                e.setBuffer(ik_cache, 0, 2);
-                e.setBuffer(sc.dsa_scores, 0, 3);
-                e.setValue(krn.DsaScoreArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = score_stride, .n_heads = c.dsa_n_heads, .scale = dsa_scale }, 4);
-                e.dispatchGroups(mtl.Size.of((max_kv + 3) / 4, br, 1), mtl.Size.of(128, 1, 1));
-            }
+            enc.encodeDsaScores(k, e, sc, ik_cache, 0, ik_scale, 0, br, pos, roff, max_kv, score_stride, c.dsa_n_heads, dsa_scale);
             if (has_sc and !launched_moe) {
                 if (use_grp) enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, false, 0);
                 launched_moe = true;
             }
             e.barrier();
-            e.setPipeline(k.dsa_topk);
-            e.setBuffer(sc.dsa_scores, 0, 0);
-            e.setBuffer(sc.topk_idx, 0, 1);
-            e.setValue(krn.DsaTopkArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = score_stride, .topk = dsa_topk }, 2);
-            e.dispatchGroups(mtl.Size.of(br, 1, 1), mtl.Size.of(256, 1, 1));
-            e.barrier();
+            enc.encodeDsaTopk(k, e, sc, br, pos, roff, max_kv, score_stride, dsa_topk);
         }
         if (has_sc and !launched_moe) {
             if (use_grp) enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, false, 0);

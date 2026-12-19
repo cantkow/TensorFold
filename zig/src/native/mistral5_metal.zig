@@ -152,7 +152,7 @@ pub fn refusal(a: A, o: api.Open) !?[]const u8 {
     if (o.device) |id| if (id != 0) return "Mistral 5: serves the default Metal device only";
     if (o.kv8 or o.prompt_int8) return "Mistral 5: retains BF16 caches and activations; serve without --kv-cache fp8";
     if (o.drafter != null or o.mtp_confidence != null) return "Mistral 5: external drafters and --mtp-confidence are unsupported; use built-in MTP (--mtp-drafts 0..3)";
-    if (o.mtp_drafts) |n| if (n > family.backend.max_verify_rows - 1) return "Mistral 5: --mtp-drafts must be 0 through 3";
+    if (o.mtp_drafts) |n| if (n > 3) return "Mistral 5: --mtp-drafts must be 0 through 3";
     if (o.learn != null or o.learn_conversations or o.recall or o.record != null or o.spill != .off) return "Mistral 5: learned states and disk spill are not implemented";
     if (o.loops != null) return "Mistral 5: --loops is not applicable";
     if (o.speed_up != null or o.policy.len != 0) return "Mistral 5: --speed-up and --policy are unsupported";
@@ -237,7 +237,12 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     errdefer gpa.destroy(h);
     const q8_bytes: u64 = if (m.q8) |qs| qs.bytes else 0;
     const vis_sc_bytes: u64 = if (m.vis_scratch) |vs| vs.bytes else 0;
-    const mode_label: []const u8 = if (m.q8 != null) "MXFP4/BF16+Q8" else "MXFP4/BF16";
+    const mode_label: []const u8 = switch (m.q8_mode) {
+        .q4a => "MXFP4/BF16+Q4a",
+        .q4_ffn, .q4_gdp_ffn, .q4_aggr => "MXFP4/BF16+Q4",
+        .q8 => "MXFP4/BF16+Q8",
+        .none => "MXFP4/BF16",
+    };
     const startup = try std.fmt.allocPrint(
         gpa,
         "Metal: Mistral 5 (NemoChonk) {s}; {d} stream(s), context {d}, mtp={d}, vision={s}, cache={d:.1} GiB, {d:.2} GiB weights (+{d:.2} GiB Q8), {d:.2} GiB state, {d:.2} GiB scratch",

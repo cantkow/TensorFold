@@ -6,9 +6,11 @@ pub const metal_source: []const u8 =
     @embedFile("metal_common.metal") ++
     @embedFile("metal_linear_bf16.metal") ++
     @embedFile("metal_linear_quant.metal") ++
+    @embedFile("metal_linear_q4a.metal") ++
     @embedFile("metal_gdp.metal") ++
     @embedFile("metal_gdp_chunk.metal") ++
     @embedFile("metal_dsa.metal") ++
+    @embedFile("metal_dsa_long.metal") ++
     @embedFile("metal_mqa.metal") ++
     @embedFile("metal_moe_decode.metal") ++
     @embedFile("metal_moe_nax.metal") ++
@@ -67,6 +69,7 @@ pub const GatedNormArgs = extern struct { rows: u32, n_heads: u32, qkv_stride: u
 pub const KvStoreArgs = extern struct { rows: u32, pos: u32, qkv_stride: u32, q_dim: u32 };
 pub const DsaScoreArgs = extern struct { rows: u32, pos: u32, row_off: u32, stride: u32, n_heads: u32, scale: f32 };
 pub const DsaTopkArgs = extern struct { rows: u32, pos: u32, row_off: u32, stride: u32, topk: u32 };
+pub const DsaTopkPartArgs = extern struct { rows: u32, pos: u32, row_off: u32, stride: u32, topk: u32, parts: u32, pass: u32, _pad: u32 = 0 };
 pub const MqaArgs = extern struct { rows: u32, pos: u32, n_heads: u32, qkv_stride: u32, topk: u32, splits: u32, scale: f32 };
 pub const RouteArgs = extern struct { rows: u32, E: u32, topk: u32, bias_in_logit: u32, routed_scale: f32 };
 pub const PlanArgs = extern struct { pairs: u32, E: u32, tile_m: u32 };
@@ -122,6 +125,8 @@ pub const Kernels = struct {
     q8_mv_f32_r3: mtl.Pipeline,
     q8_mv_bf16_r4: mtl.Pipeline,
     q8_mv_f32_r4: mtl.Pipeline,
+    q8_mv_bf16_r8: mtl.Pipeline,
+    q8_mv_f32_r8: mtl.Pipeline,
     q4_quant: mtl.Pipeline,
     q4_mv_bf16_c1: mtl.Pipeline,
     q4_mv_bf16_c2: mtl.Pipeline,
@@ -135,6 +140,21 @@ pub const Kernels = struct {
     q4_mv_f32_r3: mtl.Pipeline,
     q4_mv_bf16_r4: mtl.Pipeline,
     q4_mv_f32_r4: mtl.Pipeline,
+    q4_mv_bf16_r8: mtl.Pipeline,
+    q4_mv_f32_r8: mtl.Pipeline,
+    q4a_quant: mtl.Pipeline,
+    q4a_mv_bf16_c1: mtl.Pipeline,
+    q4a_mv_bf16_c2: mtl.Pipeline,
+    q4a_mv_f32_c1: mtl.Pipeline,
+    q4a_mv_f32_c2: mtl.Pipeline,
+    q4a_mv_bf16_r2: mtl.Pipeline,
+    q4a_mv_f32_r2: mtl.Pipeline,
+    q4a_mv_bf16_r3: mtl.Pipeline,
+    q4a_mv_f32_r3: mtl.Pipeline,
+    q4a_mv_bf16_r4: mtl.Pipeline,
+    q4a_mv_f32_r4: mtl.Pipeline,
+    q4a_mv_bf16_r8: mtl.Pipeline,
+    q4a_mv_f32_r8: mtl.Pipeline,
     bf16_mv_bf16_r4: mtl.Pipeline,
     bf16_mv_f32_r4: mtl.Pipeline,
     bf16_mv_f32_r8: mtl.Pipeline,
@@ -151,8 +171,19 @@ pub const Kernels = struct {
     gdp_recur_gated_save: mtl.Pipeline,
     rmsnorm_gated: mtl.Pipeline,
     kv_store: mtl.Pipeline,
+    kv_store_ik8: mtl.Pipeline,
     dsa_scores: mtl.Pipeline,
+    dsa_scores_r4: mtl.Pipeline,
+    dsa_scores_r8: mtl.Pipeline,
+    dsa_scores_ik8: mtl.Pipeline,
+    dsa_scores_ik8_r4: mtl.Pipeline,
+    dsa_scores_ik8_r8: mtl.Pipeline,
     dsa_topk: mtl.Pipeline,
+    dsa_topk_init: mtl.Pipeline,
+    dsa_topk_hist: mtl.Pipeline,
+    dsa_topk_pick: mtl.Pipeline,
+    dsa_topk_count: mtl.Pipeline,
+    dsa_topk_emit: mtl.Pipeline,
     mqa_attn: mtl.Pipeline,
     mqa_split: mtl.Pipeline,
     mqa_merge: mtl.Pipeline,
@@ -182,6 +213,7 @@ pub const Kernels = struct {
     gdp_chunk_wy: ?mtl.Pipeline = null,
     gdp_chunk_recur: ?mtl.Pipeline = null,
     dsa_scores_nax: ?mtl.Pipeline = null,
+    dsa_scores_nax_ik8: ?mtl.Pipeline = null,
     mqa_nax: ?mtl.Pipeline = null,
     vis_attn_nax: ?mtl.Pipeline = null,
     mxfp4_nax_w1: ?mtl.Pipeline = null,
@@ -267,12 +299,12 @@ pub const Kernels = struct {
             }
             return;
         }
-        if (M <= 4 and N <= 1024) {
+        if (M <= 16 and N <= 1024) {
             e.setPipeline(if (f32_out) k.bf16_mv_f32_sk_r4 else k.bf16_mv_bf16_sk_r4);
-            e.dispatchGroups(mtl.Size.of(N, 1, 1), mtl.Size.of(256, 1, 1));
+            e.dispatchGroups(mtl.Size.of(N, (M + 3) / 4, 1), mtl.Size.of(256, 1, 1));
             return;
         }
-        if (k.use_nax and xs == K and M >= 16 and N >= 16) {
+        if (k.use_nax and xs == K and M > 16 and N >= 16) {
             if (f32_out) {
                 e.setPipeline(k.bf16_nax_f32.?);
                 e.dispatchGroups(mtl.Size.of((N + 63) / 64, (M + 63) / 64, 1), mtl.Size.of(128, 1, 1));
@@ -285,7 +317,7 @@ pub const Kernels = struct {
             }
             return;
         }
-        if (M >= 16 and N >= 64 and N % 64 == 0 and K % 32 == 0) {
+        if (M > 16 and N >= 64 and N % 64 == 0 and K % 32 == 0) {
             e.setPipeline(if (f32_out) k.bf16_mm_f32 else k.bf16_mm_bf16);
             e.dispatchGroups(mtl.Size.of((N + 63) / 64, (M + 31) / 32, 1), mtl.Size.of(128, 1, 1));
         } else if (f32_out and M >= 8) {
@@ -318,17 +350,25 @@ pub const Kernels = struct {
         e.setBuffer(y.buf, y.off, 3);
         e.setValue(args, 4);
         if (M == 1) {
-            e.setPipeline(if (f32_out) k.q8_mv_f32_c1 else k.q8_mv_bf16_c1);
-            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+            if (!f32_out and N >= 1024) {
+                e.setPipeline(k.q8_mv_bf16_c2);
+                e.dispatchGroups(mtl.Size.of((N + 7) / 8, 1, 1), mtl.Size.of(128, 1, 1));
+            } else {
+                e.setPipeline(if (f32_out) k.q8_mv_f32_c1 else k.q8_mv_bf16_c1);
+                e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+            }
         } else if (M == 2) {
             e.setPipeline(if (f32_out) k.q8_mv_f32_r2 else k.q8_mv_bf16_r2);
             e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
         } else if (M == 3) {
             e.setPipeline(if (f32_out) k.q8_mv_f32_r3 else k.q8_mv_bf16_r3);
             e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
-        } else {
+        } else if (M == 4) {
             e.setPipeline(if (f32_out) k.q8_mv_f32_r4 else k.q8_mv_bf16_r4);
             e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        } else {
+            e.setPipeline(if (f32_out) k.q8_mv_f32_r8 else k.q8_mv_bf16_r8);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, (M + 7) / 8, 1), mtl.Size.of(128, 1, 1));
         }
     }
 
@@ -353,17 +393,68 @@ pub const Kernels = struct {
         e.setBuffer(y.buf, y.off, 3);
         e.setValue(args, 4);
         if (M == 1) {
-            e.setPipeline(if (f32_out) k.q4_mv_f32_c1 else k.q4_mv_bf16_c1);
-            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+            if (!f32_out and N >= 1024) {
+                e.setPipeline(k.q4_mv_bf16_c2);
+                e.dispatchGroups(mtl.Size.of((N + 7) / 8, 1, 1), mtl.Size.of(128, 1, 1));
+            } else {
+                e.setPipeline(if (f32_out) k.q4_mv_f32_c1 else k.q4_mv_bf16_c1);
+                e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+            }
         } else if (M == 2) {
             e.setPipeline(if (f32_out) k.q4_mv_f32_r2 else k.q4_mv_bf16_r2);
             e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
         } else if (M == 3) {
             e.setPipeline(if (f32_out) k.q4_mv_f32_r3 else k.q4_mv_bf16_r3);
             e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
-        } else {
+        } else if (M == 4) {
             e.setPipeline(if (f32_out) k.q4_mv_f32_r4 else k.q4_mv_bf16_r4);
             e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        } else {
+            e.setPipeline(if (f32_out) k.q4_mv_f32_r8 else k.q4_mv_bf16_r8);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, (M + 7) / 8, 1), mtl.Size.of(128, 1, 1));
+        }
+    }
+
+    pub fn linearQ4a(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        x: Ref,
+        wq: mtl.Buffer,
+        ws: mtl.Buffer,
+        y: Ref,
+        f32_out: bool,
+        M: u32,
+        N: u32,
+        K: u32,
+        flags: u32,
+        clamp_scale: f32,
+    ) void {
+        const args: LinearArgs = .{ .M = M, .N = N, .K = K, .x_stride = K, .y_stride = N, .flags = flags, .clamp_scale = clamp_scale };
+        e.setBuffer(x.buf, x.off, 0);
+        e.setBuffer(wq, 0, 1);
+        e.setBuffer(ws, 0, 2);
+        e.setBuffer(y.buf, y.off, 3);
+        e.setValue(args, 4);
+        if (M == 1) {
+            if (!f32_out and N >= 1024) {
+                e.setPipeline(k.q4a_mv_bf16_c2);
+                e.dispatchGroups(mtl.Size.of((N + 7) / 8, 1, 1), mtl.Size.of(128, 1, 1));
+            } else {
+                e.setPipeline(if (f32_out) k.q4a_mv_f32_c1 else k.q4a_mv_bf16_c1);
+                e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+            }
+        } else if (M == 2) {
+            e.setPipeline(if (f32_out) k.q4a_mv_f32_r2 else k.q4a_mv_bf16_r2);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        } else if (M == 3) {
+            e.setPipeline(if (f32_out) k.q4a_mv_f32_r3 else k.q4a_mv_bf16_r3);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        } else if (M == 4) {
+            e.setPipeline(if (f32_out) k.q4a_mv_f32_r4 else k.q4a_mv_bf16_r4);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+        } else {
+            e.setPipeline(if (f32_out) k.q4a_mv_f32_r8 else k.q4a_mv_bf16_r8);
+            e.dispatchGroups(mtl.Size.of((N + 3) / 4, (M + 7) / 8, 1), mtl.Size.of(128, 1, 1));
         }
     }
 

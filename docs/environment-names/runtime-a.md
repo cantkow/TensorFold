@@ -310,7 +310,11 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_LORA_CACHE_MIB` | release, tool, test | other |
 | `TF_LORA_DIR` | release, tool, test | loads |
 | `TF_LORA_ZERO_SKIP` | release, tool, test | other |
+| `TF_M5_COPY_DRAFTS` | release, tool, test | other |
+| `TF_M5_DRAFT_VOCAB` | release, tool, test | other |
+| `TF_M5_IK_Q8` | release, tool, test | other |
 | `TF_M5_NO_NAX` | release, tool, test | other |
+| `TF_M5_Q4` | release, tool, test | other |
 | `TF_M5_Q8` | release, tool, test | other |
 | `TF_METAL4` | release, tool, test | other |
 | `TF_METAL4_SPIN_US` | release, tool, test | other |

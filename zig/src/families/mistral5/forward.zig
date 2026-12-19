@@ -97,7 +97,7 @@ pub fn forwardSlotEx(m: *Metal, slot: u32, ids: []const u32, opts: ForwardOpts) 
         const use_ver = use_grp and rows <= max_verify_rows;
         const use_nax_moe = use_grp and k.use_nax and rows > max_verify_rows;
         const use_m64 = use_nax_moe and rows > 1024;
-        const tile_m: u32 = if (!use_nax_moe) 0 else if (use_m64) 64 else 32;
+        const tile_m: u32 = if (use_ver) 4 else if (!use_nax_moe) 0 else if (use_m64) 64 else 32;
         const E = c.num_experts;
         const topk = c.num_experts_per_tok;
         const L = c.expert_latent_dim;
@@ -223,7 +223,7 @@ pub fn forwardSlotEx(m: *Metal, slot: u32, ids: []const u32, opts: ForwardOpts) 
             e.barrier();
             enc.lin(k, e, sc.mtp_cat, mt.linear, q8_mlin, sc.mtp_h, false, mlen, D, D * 2, 0, 0);
             e.barrier();
-            mtp_mod.encodeMtpLayer(k, e, sc, mt, q8_mblk, sl.mtp_k_cache.?, sl.mtp_v_cache.?, sl.mtp_ik_cache.?, c, m.score_stride, sc.mtp_h, sl.mtp_pos, mlen);
+            mtp_mod.encodeMtpLayer(k, e, sc, mt, q8_mblk, sl.mtp_k_cache.?, sl.mtp_v_cache.?, sl.mtp_ik_cache.?, sl.mtp_ik_scale, c, m.score_stride, sc.mtp_h, sl.mtp_pos, mlen);
         };
     }
 

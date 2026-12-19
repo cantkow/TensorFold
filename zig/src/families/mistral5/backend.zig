@@ -38,6 +38,9 @@ pub const Metal = struct {
     k: Kernels,
     model: Model,
     q8: ?Q8Store = null,
+    q8_mode: q8s.Q8Mode = .none,
+    ik_q8: bool = false,
+    copy_drafts: bool = true,
     scratch: Scratch,
     vis_scratch: ?VisScratch = null,
     slots: []SlotState,
@@ -49,12 +52,7 @@ pub const Metal = struct {
     conv_bytes: usize = 0,
     ssm_slot_bytes: usize = 0,
     conv_slot_bytes: usize = 0,
-    win_costs: [max_verify_rows]lanes.config.Cost = .{
-        .{ .width = 1, .ms = 0 },
-        .{ .width = 2, .ms = 0 },
-        .{ .width = 3, .ms = 0 },
-        .{ .width = 4, .ms = 0 },
-    },
+    win_costs: [max_verify_rows]lanes.config.Cost = undefined,
     has_win_costs: bool = false,
     mtp_step_ms: f64 = 0,
     resident: mtl.ResidencySet,
@@ -107,6 +105,9 @@ pub const Metal = struct {
         const has_mtp = mtp_depth > 0;
         const has_vis = model.vision != null and opts.load_vision;
         const vis_tokens: u32 = if (has_vis) @max(opts.vis_image_tokens, 1) else 0;
+        const ik_q8 = q8s.readIkQ8();
+        const copy_drafts = q8s.readCopyDrafts();
+        if (ik_q8) std.log.info("mistral5: INT8 indexer key cache enabled (TF_M5_IK_Q8=1)", .{});
 
         var scratch = try Scratch.init(device, &c, max_ctx);
         errdefer scratch.deinit();
@@ -126,9 +127,11 @@ pub const Metal = struct {
         const ssm_slot_bytes: usize = @intCast(scr.align256(@max(ssm_bytes, 64)));
         const conv_slot_bytes: usize = @intCast(scr.align256(@max(conv_bytes, 64)));
         const kv_layer_bytes = @as(usize, max_ctx) * 256 * 2;
-        const ik_layer_bytes = @as(usize, max_ctx) * 128 * 2;
+        const ik_layer_bytes = @as(usize, max_ctx) * @as(usize, if (ik_q8) 128 else 256);
+        const iks_layer_bytes = @as(usize, max_ctx) * 4;
         const kv_bytes = @as(usize, c.n_full_attn) * kv_layer_bytes;
         const ik_bytes = @as(usize, c.n_full_attn) * ik_layer_bytes;
+        const iks_bytes = @as(usize, c.n_full_attn) * iks_layer_bytes;
         const logit_bytes = @as(usize, max_verify_rows) * c.vocab_size * 4;
         const hist_count = max_verify_rows - 1;
         for (slots) |*sl| {
@@ -137,6 +140,8 @@ pub const Metal = struct {
             const mtp_k = if (has_mtp) try device.buffer(kv_layer_bytes, shared_opts) else null;
             const mtp_v = if (has_mtp) try device.buffer(kv_layer_bytes, shared_opts) else null;
             const mtp_ik = if (has_mtp) try device.buffer(ik_layer_bytes, shared_opts) else null;
+            const ik_scale = if (ik_q8) try device.buffer(@max(iks_bytes, 64), shared_opts) else null;
+            const mtp_ik_scale = if (has_mtp and ik_q8) try device.buffer(@max(iks_layer_bytes, 64), shared_opts) else null;
             const last_h = if (has_mtp) try device.buffer(@as(usize, max_verify_rows) * c.dim * 2, shared_opts) else null;
             const vis_emb = if (has_vis) try device.buffer(@as(usize, vis_tokens) * c.dim * 2, shared_opts) else null;
             sl.* = .{
@@ -147,16 +152,22 @@ pub const Metal = struct {
                 .k_cache = try device.buffer(@max(kv_bytes, 64), shared_opts),
                 .v_cache = try device.buffer(@max(kv_bytes, 64), shared_opts),
                 .ik_cache = try device.buffer(@max(ik_bytes, 64), shared_opts),
+                .ik_scale = ik_scale,
                 .mtp_k_cache = mtp_k,
                 .mtp_v_cache = mtp_v,
                 .mtp_ik_cache = mtp_ik,
+                .mtp_ik_scale = mtp_ik_scale,
                 .last_h = last_h,
                 .logits = try device.buffer(logit_bytes, shared_opts),
                 .argmax = try device.buffer(64, shared_opts),
                 .vis_emb = vis_emb,
             };
             state_bytes += ssm_bytes + conv_bytes + kv_bytes * 2 + ik_bytes + logit_bytes + 64;
-            if (has_mtp) state_bytes += hist_count * (ssm_slot_bytes + conv_slot_bytes) + kv_layer_bytes * 2 + ik_layer_bytes + @as(usize, max_verify_rows) * c.dim * 2;
+            if (ik_q8) state_bytes += iks_bytes;
+            if (has_mtp) {
+                state_bytes += hist_count * (ssm_slot_bytes + conv_slot_bytes) + kv_layer_bytes * 2 + ik_layer_bytes + @as(usize, max_verify_rows) * c.dim * 2;
+                if (ik_q8) state_bytes += iks_layer_bytes;
+            }
             if (has_vis) state_bytes += @as(usize, vis_tokens) * c.dim * 2;
         }
         const keep_buf = try device.buffer(64, shared_opts);
@@ -172,7 +183,7 @@ pub const Metal = struct {
         if (vis_scratch) |*vs| try vs.collect(&bufs, a);
         for (slots) |sl| {
             try bufs.appendSlice(a, &.{ sl.ssm, sl.conv, sl.k_cache, sl.v_cache, sl.ik_cache, sl.logits, sl.argmax });
-            inline for (.{ sl.ssm_hist, sl.conv_hist, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_ik_cache, sl.last_h, sl.vis_emb }) |ob| {
+            inline for (.{ sl.ik_scale, sl.ssm_hist, sl.conv_hist, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_ik_cache, sl.mtp_ik_scale, sl.last_h, sl.vis_emb }) |ob| {
                 if (ob) |b| try bufs.append(a, b);
             }
         }
@@ -195,6 +206,9 @@ pub const Metal = struct {
             .k = k,
             .model = model,
             .q8 = q8,
+            .q8_mode = q8_mode,
+            .ik_q8 = ik_q8,
+            .copy_drafts = copy_drafts,
             .scratch = scratch,
             .vis_scratch = vis_scratch,
             .slots = slots,
@@ -202,44 +216,9 @@ pub const Metal = struct {
             .score_stride = if (max_ctx > c.dsa_topk) max_ctx else 16,
             .mtp_depth = mtp_depth,
             .vis_image_tokens = vis_tokens,
-            .win_costs = if (c.dim > 4096) switch (q8_mode) {
-                .q4_aggr, .q4_gdp_ffn => .{
-                    .{ .width = 1, .ms = 19.00 },
-                    .{ .width = 2, .ms = 22.00 },
-                    .{ .width = 3, .ms = 25.60 },
-                    .{ .width = 4, .ms = 30.80 },
-                },
-                .q4_ffn => .{
-                    .{ .width = 1, .ms = 24.40 },
-                    .{ .width = 2, .ms = 26.60 },
-                    .{ .width = 3, .ms = 28.90 },
-                    .{ .width = 4, .ms = 33.00 },
-                },
-                .q8 => .{
-                    .{ .width = 1, .ms = 26.41 },
-                    .{ .width = 2, .ms = 28.58 },
-                    .{ .width = 3, .ms = 30.97 },
-                    .{ .width = 4, .ms = 34.34 },
-                },
-                .none => .{
-                    .{ .width = 1, .ms = 49.00 },
-                    .{ .width = 2, .ms = 51.00 },
-                    .{ .width = 3, .ms = 55.00 },
-                    .{ .width = 4, .ms = 60.00 },
-                },
-            } else (if (q8 != null) .{
-                .{ .width = 1, .ms = 8.62 },
-                .{ .width = 2, .ms = 9.63 },
-                .{ .width = 3, .ms = 10.71 },
-                .{ .width = 4, .ms = 11.96 },
-            } else .{
-                .{ .width = 1, .ms = 13.80 },
-                .{ .width = 2, .ms = 14.90 },
-                .{ .width = 3, .ms = 16.20 },
-                .{ .width = 4, .ms = 17.70 },
-            }),
+            .win_costs = buildWinCosts(c.dim > 4096, q8_mode),
             .has_win_costs = true,
-            .mtp_step_ms = if (c.dim > 4096) (if (q8 != null) 1.38 else 3.50) else (if (q8 != null) 0.60 else 1.80),
+            .mtp_step_ms = if (c.dim > 4096) (if (q8 != null) 1.05 else 3.50) else (if (q8_mode == .q4a or q8_mode == .q4_aggr) 0.29 else if (q8 != null) 0.31 else 1.80),
             .ssm_bytes = ssm_bytes,
             .conv_bytes = conv_bytes,
             .ssm_slot_bytes = ssm_slot_bytes,
@@ -263,7 +242,7 @@ pub const Metal = struct {
         m.a.free(m.sample_buf);
         for (m.slots) |*sl| {
             sl.vis_spans.deinit(m.a);
-            inline for (.{ sl.ssm_hist, sl.conv_hist, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_ik_cache, sl.last_h, sl.vis_emb }) |ob| {
+            inline for (.{ sl.ik_scale, sl.ssm_hist, sl.conv_hist, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_ik_cache, sl.mtp_ik_scale, sl.last_h, sl.vis_emb }) |ob| {
                 if (ob) |b| b.deinit();
             }
             sl.ssm.deinit();
@@ -335,20 +314,21 @@ pub const Metal = struct {
 
     pub fn facts(m: *const Metal) lanes.Model {
         if (m.mtp_depth > 0) {
+            const max_w: u32 = if (m.copy_drafts) max_verify_rows else 1 + m.mtp_depth;
             return .{
-                .exact_width = 1 + m.mtp_depth,
+                .exact_width = max_w,
                 .hidden_rows = false,
                 .batch_rows = gpu_rows,
                 .max_streams = @intCast(m.slots.len),
                 .streams_exact = false,
-                .copy_drafts = false,
+                .copy_drafts = m.copy_drafts,
                 .mtp = true,
                 .speculate = true,
                 .speculate_early = false,
                 .drafts = m.mtp_depth,
                 .draft_prior = &.{ 0.72, 0.58, 0.52 },
                 .plain_guard = true,
-                .window_costs = if (m.has_win_costs) m.win_costs[0 .. 1 + m.mtp_depth] else &.{},
+                .window_costs = if (m.has_win_costs) m.win_costs[0..max_w] else &.{},
                 .mtp_step_ms = m.mtp_step_ms,
             };
         }
@@ -376,6 +356,32 @@ pub const Metal = struct {
         return vis.encodeVisionImage(m, vw, vs, dst, dst_tok_off, pixels, gh, gw);
     }
 };
+
+fn buildWinCosts(is_large: bool, mode: q8s.Q8Mode) [max_verify_rows]lanes.config.Cost {
+    const base: [4]f64 = if (is_large) switch (mode) {
+        .q4a, .q4_aggr, .q4_gdp_ffn => .{ 19.00, 22.00, 25.60, 30.80 },
+        .q4_ffn => .{ 24.40, 26.60, 28.90, 33.00 },
+        .q8 => .{ 26.41, 28.58, 30.97, 34.34 },
+        .none => .{ 49.00, 51.00, 55.00, 60.00 },
+    } else switch (mode) {
+        .q4a, .q4_aggr => .{ 6.40, 7.50, 8.40, 9.60 },
+        .q4_gdp_ffn, .q4_ffn => .{ 7.30, 8.25, 9.10, 10.20 },
+        .q8 => .{ 8.28, 9.02, 9.65, 10.78 },
+        .none => .{ 13.80, 14.90, 16.20, 17.70 },
+    };
+    const slope: f64 = if (is_large) 3.80 else switch (mode) {
+        .q4a, .q4_aggr => 1.30,
+        .q4_gdp_ffn, .q4_ffn, .q8 => 1.25,
+        .none => 1.55,
+    };
+    var out: [max_verify_rows]lanes.config.Cost = undefined;
+    for (0..max_verify_rows) |i| {
+        const w: u32 = @intCast(i + 1);
+        const ms = if (i < 4) base[i] else base[3] + @as(f64, @floatFromInt(i - 3)) * slope;
+        out[i] = .{ .width = w, .ms = ms };
+    }
+    return out;
+}
 
 pub fn greedy(values: []const f32) u32 {
     var best: f32 = -std.math.inf(f32);

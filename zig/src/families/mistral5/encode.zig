@@ -53,7 +53,9 @@ pub fn encodeMtpFuse(k: *const Kernels, e: mtl.ComputeEncoder, ids: mtl.Buffer, 
 pub fn lin(k: *const Kernels, e: mtl.ComputeEncoder, x: mtl.Buffer, w: mtl.Buffer, q8: ?Q8Mat, y: mtl.Buffer, f32_out: bool, M: u32, N: u32, K: u32, flags: u32, clamp_scale: f32) void {
     if (M <= max_verify_rows) {
         if (q8) |qm| {
-            if (qm.is_q4) {
+            if (qm.is_q4a) {
+                k.linearQ4a(e, .{ .buf = x }, qm.q, qm.s, .{ .buf = y }, f32_out, M, N, K, flags, clamp_scale);
+            } else if (qm.is_q4) {
                 k.linearQ4(e, .{ .buf = x }, qm.q, qm.s, .{ .buf = y }, f32_out, M, N, K, flags, clamp_scale);
             } else {
                 k.linearQ8(e, .{ .buf = x }, qm.q, qm.s, .{ .buf = y }, f32_out, M, N, K, flags, clamp_scale);
@@ -293,6 +295,169 @@ pub fn encodeWideRead(k: *const Kernels, e: mtl.ComputeEncoder, streams: mtl.Buf
     e.setBuffer(out, 0, 2);
     e.setValue(krn.WideReadArgs{ .rows = rows, .D = D, .r0 = r[0], .r1 = r[1], .r2 = r[2], .eps = eps }, 3);
     e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+pub fn encodeKvStore(
+    k: *const Kernels,
+    e: mtl.ComputeEncoder,
+    sc: *const Scratch,
+    k_cache: mtl.Buffer,
+    v_cache: mtl.Buffer,
+    kv_off: usize,
+    ik_cache: mtl.Buffer,
+    ik_off: usize,
+    ik_scale: ?mtl.Buffer,
+    iks_off: usize,
+    rows: u32,
+    pos: u32,
+    qkv_dim: u32,
+    qd: u32,
+) void {
+    if (ik_scale) |sc_buf| {
+        e.setPipeline(k.kv_store_ik8);
+        e.setBuffer(sc.qkv_gate, 0, 0);
+        e.setBuffer(sc.idx_k, 0, 1);
+        e.setBuffer(k_cache, kv_off, 2);
+        e.setBuffer(v_cache, kv_off, 3);
+        e.setBuffer(ik_cache, ik_off, 4);
+        e.setBuffer(sc_buf, iks_off, 5);
+        e.setValue(krn.KvStoreArgs{ .rows = rows, .pos = pos, .qkv_stride = qkv_dim, .q_dim = qd }, 6);
+    } else {
+        e.setPipeline(k.kv_store);
+        e.setBuffer(sc.qkv_gate, 0, 0);
+        e.setBuffer(sc.idx_k, 0, 1);
+        e.setBuffer(k_cache, kv_off, 2);
+        e.setBuffer(v_cache, kv_off, 3);
+        e.setBuffer(ik_cache, ik_off, 4);
+        e.setValue(krn.KvStoreArgs{ .rows = rows, .pos = pos, .qkv_stride = qkv_dim, .q_dim = qd }, 5);
+    }
+    e.dispatchGroups(mtl.Size.of(1, rows, 1), mtl.Size.of(256, 1, 1));
+}
+
+pub fn encodeDsaScores(
+    k: *const Kernels,
+    e: mtl.ComputeEncoder,
+    sc: *const Scratch,
+    ik_cache: mtl.Buffer,
+    ik_off: usize,
+    ik_scale: ?mtl.Buffer,
+    iks_off: usize,
+    br: u32,
+    pos: u32,
+    roff: u32,
+    max_kv: u32,
+    score_stride: u32,
+    n_heads: u32,
+    dsa_scale: f32,
+) void {
+    const args: krn.DsaScoreArgs = .{
+        .rows = br,
+        .pos = pos,
+        .row_off = roff,
+        .stride = score_stride,
+        .n_heads = n_heads,
+        .scale = dsa_scale,
+    };
+    if (ik_scale) |sc_buf| {
+        if (k.use_nax and br > max_verify_rows) {
+            e.setPipeline(k.dsa_scores_nax_ik8.?);
+            e.setBuffer(sc.idx_q, 0, 0);
+            e.setBuffer(sc.idx_w, 0, 1);
+            e.setBuffer(ik_cache, ik_off, 2);
+            e.setBuffer(sc_buf, iks_off, 3);
+            e.setBuffer(sc.dsa_scores, 0, 4);
+            e.setValue(args, 5);
+            e.dispatchGroups(mtl.Size.of((max_kv + 127) / 128, (br + 15) / 16, 1), mtl.Size.of(128, 1, 1));
+        } else {
+            const rb: u32 = if (br >= 5) 8 else if (br >= 2) 4 else 1;
+            e.setPipeline(if (rb == 8) k.dsa_scores_ik8_r8 else if (rb == 4) k.dsa_scores_ik8_r4 else k.dsa_scores_ik8);
+            e.setBuffer(sc.idx_q, 0, 0);
+            e.setBuffer(sc.idx_w, 0, 1);
+            e.setBuffer(ik_cache, ik_off, 2);
+            e.setBuffer(sc_buf, iks_off, 3);
+            e.setBuffer(sc.dsa_scores, 0, 4);
+            e.setValue(args, 5);
+            e.dispatchGroups(mtl.Size.of((max_kv + 3) / 4, (br + rb - 1) / rb, 1), mtl.Size.of(128, 1, 1));
+        }
+    } else if (k.use_nax and br > max_verify_rows) {
+        e.setPipeline(k.dsa_scores_nax.?);
+        e.setBuffer(sc.idx_q, 0, 0);
+        e.setBuffer(sc.idx_w, 0, 1);
+        e.setBuffer(ik_cache, ik_off, 2);
+        e.setBuffer(sc.dsa_scores, 0, 3);
+        e.setValue(args, 4);
+        e.dispatchGroups(mtl.Size.of((max_kv + 127) / 128, (br + 15) / 16, 1), mtl.Size.of(128, 1, 1));
+    } else {
+        const rb: u32 = if (br >= 5) 8 else if (br >= 2) 4 else 1;
+        e.setPipeline(if (rb == 8) k.dsa_scores_r8 else if (rb == 4) k.dsa_scores_r4 else k.dsa_scores);
+        e.setBuffer(sc.idx_q, 0, 0);
+        e.setBuffer(sc.idx_w, 0, 1);
+        e.setBuffer(ik_cache, ik_off, 2);
+        e.setBuffer(sc.dsa_scores, 0, 3);
+        e.setValue(args, 4);
+        e.dispatchGroups(mtl.Size.of((max_kv + 3) / 4, (br + rb - 1) / rb, 1), mtl.Size.of(128, 1, 1));
+    }
+}
+
+pub fn encodeDsaTopk(
+    k: *const Kernels,
+    e: mtl.ComputeEncoder,
+    sc: *const Scratch,
+    br: u32,
+    pos: u32,
+    roff: u32,
+    max_kv: u32,
+    score_stride: u32,
+    topk: u32,
+) void {
+    const parts: u32 = if (max_kv <= 8192) 1 else @min(scr.max_topk_parts, @max(@as(u32, 2), (max_kv + 8191) / 8192));
+    if (parts == 1) {
+        e.setPipeline(k.dsa_topk);
+        e.setBuffer(sc.dsa_scores, 0, 0);
+        e.setBuffer(sc.topk_idx, 0, 1);
+        e.setValue(krn.DsaTopkArgs{ .rows = br, .pos = pos, .row_off = roff, .stride = score_stride, .topk = topk }, 2);
+        e.dispatchGroups(mtl.Size.of(br, 1, 1), mtl.Size.of(256, 1, 1));
+        e.barrier();
+        return;
+    }
+    var pa: krn.DsaTopkPartArgs = .{ .rows = br, .pos = pos, .row_off = roff, .stride = score_stride, .topk = topk, .parts = parts, .pass = 0 };
+    e.setPipeline(k.dsa_topk_init);
+    e.setBuffer(sc.dsa_hist, 0, 0);
+    e.setBuffer(sc.dsa_state, 0, 1);
+    e.setValue(pa, 2);
+    e.dispatchGroups(mtl.Size.of(br, 1, 1), mtl.Size.of(256, 1, 1));
+    e.barrier();
+    for (0..4) |pi| {
+        pa.pass = @intCast(pi);
+        e.setPipeline(k.dsa_topk_hist);
+        e.setBuffer(sc.dsa_scores, 0, 0);
+        e.setBuffer(sc.dsa_state, 0, 1);
+        e.setBuffer(sc.dsa_hist, 0, 2);
+        e.setValue(pa, 3);
+        e.dispatchGroups(mtl.Size.of(parts, br, 1), mtl.Size.of(256, 1, 1));
+        e.barrier();
+        e.setPipeline(k.dsa_topk_pick);
+        e.setBuffer(sc.dsa_hist, 0, 0);
+        e.setBuffer(sc.dsa_state, 0, 1);
+        e.setValue(pa, 2);
+        e.dispatchGroups(mtl.Size.of(br, 1, 1), mtl.Size.of(256, 1, 1));
+        e.barrier();
+    }
+    e.setPipeline(k.dsa_topk_count);
+    e.setBuffer(sc.dsa_scores, 0, 0);
+    e.setBuffer(sc.dsa_state, 0, 1);
+    e.setBuffer(sc.dsa_blk_cnt, 0, 2);
+    e.setValue(pa, 3);
+    e.dispatchGroups(mtl.Size.of(parts, br, 1), mtl.Size.of(256, 1, 1));
+    e.barrier();
+    e.setPipeline(k.dsa_topk_emit);
+    e.setBuffer(sc.dsa_scores, 0, 0);
+    e.setBuffer(sc.dsa_state, 0, 1);
+    e.setBuffer(sc.dsa_blk_cnt, 0, 2);
+    e.setBuffer(sc.topk_idx, 0, 3);
+    e.setValue(pa, 4);
+    e.dispatchGroups(mtl.Size.of(parts, br, 1), mtl.Size.of(256, 1, 1));
+    e.barrier();
 }
 
 pub fn encodeWideWrite(k: *const Kernels, e: mtl.ComputeEncoder, streams: mtl.Buffer, upd: mtl.Buffer, extra: mtl.Buffer, has_extra: bool, rows: u32, D: u32, conn: mdl.WideConn) void {

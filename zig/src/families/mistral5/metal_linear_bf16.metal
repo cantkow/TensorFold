@@ -7,18 +7,20 @@ struct LinearArgs {
 
 // flags: bit 0 = relu2_clamp, bit 1 = add_to_y
 
-// Small-N decode GEMV (M = 1..RB, N <= 1024): 8 SGs (256 threads) collaborate across K on 1 output row per TG. Bit.
+// Small-N decode GEMV (M = 1..max_verify_rows, N <= 1024): 8 SGs (256 threads) collaborate across K on 1 output row.
 template <typename OutT, int RB>
 [[kernel, max_total_threads_per_threadgroup(256)]] void m5_bf16_mv_sk_impl(
     device const uint4* X [[buffer(0)]],
     device const uint4* W [[buffer(1)]],
     device OutT* Y [[buffer(2)]],
     constant LinearArgs& a [[buffer(3)]],
-    uint n [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  if (n >= a.N) return;
+  const uint n = tg.x;
+  const uint r0 = tg.y * uint(RB);
+  if (n >= a.N || r0 >= a.M) return;
   const uint k8 = a.K >> 3u;
   const uint xs8 = a.x_stride >> 3u;
   device const uint4* wr = W + uint64_t(n) * k8;
@@ -31,8 +33,8 @@ template <typename OutT, int RB>
     const float4 w1 = float4(as_type<bfloat4>(wq.zw));
     #pragma clang loop unroll(full)
     for (int r = 0; r < RB; ++r) {
-      if (RB == 1 || uint(r) < a.M) {
-        const uint4 xq = X[uint64_t(r) * xs8 + b];
+      if (RB == 1 || (r0 + uint(r)) < a.M) {
+        const uint4 xq = X[uint64_t(r0 + uint(r)) * xs8 + b];
         acc[r] += dot(w0, float4(as_type<bfloat4>(xq.xy))) +
                   dot(w1, float4(as_type<bfloat4>(xq.zw)));
       }
@@ -48,10 +50,10 @@ template <typename OutT, int RB>
   if (tid == 0u) {
     #pragma clang loop unroll(full)
     for (int r = 0; r < RB; ++r) {
-      if (RB == 1 || uint(r) < a.M) {
+      if (RB == 1 || (r0 + uint(r)) < a.M) {
         float v = red[r][0] + red[r][1] + red[r][2] + red[r][3] + red[r][4] + red[r][5] + red[r][6] + red[r][7];
         if ((a.flags & 1u) != 0u) v = m5_clamped_relu2(v, a.clamp_scale);
-        const uint64_t yi = uint64_t(r) * a.y_stride + n;
+        const uint64_t yi = uint64_t(r0 + uint(r)) * a.y_stride + n;
         Y[yi] = (a.flags & 2u) != 0u ? OutT(float(Y[yi]) + v) : OutT(v);
       }
     }
@@ -59,13 +61,13 @@ template <typename OutT, int RB>
 }
 
 template [[host_name("m5_bf16_mv_bf16_sk")]] kernel void m5_bf16_mv_sk_impl<bfloat, 1>(
-    device const uint4*, device const uint4*, device bfloat*, constant LinearArgs&, uint, uint, uint, uint);
+    device const uint4*, device const uint4*, device bfloat*, constant LinearArgs&, uint2, uint, uint, uint);
 template [[host_name("m5_bf16_mv_f32_sk")]] kernel void m5_bf16_mv_sk_impl<float, 1>(
-    device const uint4*, device const uint4*, device float*, constant LinearArgs&, uint, uint, uint, uint);
+    device const uint4*, device const uint4*, device float*, constant LinearArgs&, uint2, uint, uint, uint);
 template [[host_name("m5_bf16_mv_bf16_sk_r4")]] kernel void m5_bf16_mv_sk_impl<bfloat, 4>(
-    device const uint4*, device const uint4*, device bfloat*, constant LinearArgs&, uint, uint, uint, uint);
+    device const uint4*, device const uint4*, device bfloat*, constant LinearArgs&, uint2, uint, uint, uint);
 template [[host_name("m5_bf16_mv_f32_sk_r4")]] kernel void m5_bf16_mv_sk_impl<float, 4>(
-    device const uint4*, device const uint4*, device float*, constant LinearArgs&, uint, uint, uint, uint);
+    device const uint4*, device const uint4*, device float*, constant LinearArgs&, uint2, uint, uint, uint);
 
 // Coalesced decode GEMV (M==1): 4 SGs x COLS rows/SG, 32 lanes/row, 2x K-unrolled uint4 loads.
 template <typename OutT, int COLS>

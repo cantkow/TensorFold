@@ -37,21 +37,21 @@ fn prefillBoth(m: *m5.backend.Metal, ids: []const u32, want_mtp_slot1: bool) !vo
     }
 }
 
-fn checkVerifyParity(gpa: std.mem.Allocator, m: *m5.backend.Metal, label: []const u8, prompt: []const u32, probe: [4]u32, check_rollback: bool) !void {
+fn checkVerifyParity(gpa: std.mem.Allocator, m: *m5.backend.Metal, label: []const u8, prompt: []const u32, probe: [16]u32, check_rollback: bool) !void {
     const vocab = m.model.c.vocab_size;
-    var ref_logits: [4][]f32 = undefined;
-    for (0..4) |r| ref_logits[r] = try gpa.alloc(f32, vocab);
-    defer for (0..4) |r| gpa.free(ref_logits[r]);
+    var ref_logits: [16][]f32 = undefined;
+    for (0..16) |r| ref_logits[r] = try gpa.alloc(f32, vocab);
+    defer for (0..16) |r| gpa.free(ref_logits[r]);
 
     try prefillBoth(m, prompt, false);
-    for (0..4) |r| {
+    for (0..16) |r| {
         try m.forwardSlot(0, &.{probe[r]}, true);
         @memcpy(ref_logits[r], m.slotLogits(0));
     }
 
     var all_zero = true;
     var max_overall: f32 = 0;
-    for ([_]u32{ 1, 2, 3, 4 }) |width| {
+    for ([_]u32{ 1, 2, 3, 4, 5, 8, 12, 16 }) |width| {
         if (width > 1) {
             m.resetSlot(1);
             var pos: usize = 0;
@@ -89,11 +89,11 @@ fn checkVerifyParity(gpa: std.mem.Allocator, m: *m5.backend.Metal, label: []cons
             });
         }
     }
-    std.debug.print("parity {s} (pos={d}): exact={} max_abs={e:.3}\n", .{ label, prompt.len, all_zero, max_overall });
+    std.debug.print("parity {s} (pos={d}, M=1..16): exact={} max_abs={e:.3}\n", .{ label, prompt.len, all_zero, max_overall });
     if (!all_zero) return error.VerifyParityMismatch;
 
     if (check_rollback) {
-        for ([_]u32{ 1, 2, 3 }) |keep_n| {
+        for ([_]u32{ 1, 3, 7, 15 }) |keep_n| {
             m.resetSlot(1);
             var pos: usize = 0;
             while (pos < prompt.len) {
@@ -102,7 +102,7 @@ fn checkVerifyParity(gpa: std.mem.Allocator, m: *m5.backend.Metal, label: []cons
                 pos += ch;
             }
             m.slots[1].last_verify_start = m.slots[1].pos;
-            m.slots[1].last_verify_rows = 4;
+            m.slots[1].last_verify_rows = 16;
             try m.forwardSlotEx(1, &probe, .{ .need_logits = true, .all_logits = true, .save_hist = true });
             try m.keepSlot(1, keep_n);
             try m.forwardSlot(1, &.{probe[keep_n]}, true);
@@ -223,17 +223,19 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, tok: *tk_m
     const base_ids = try tok.encodeAlloc(gpa, base_str, true);
     defer gpa.free(base_ids);
 
-    // Build probe tokens that look like real continuation tokens (diverse IDs).
+    // Build 16 probe tokens that look like real continuation tokens (diverse IDs).
     m.resetSlot(0);
     try m.forwardSlot(0, base_ids, true);
-    const t0 = m.slotArgmax(0);
-    try m.forwardSlot(0, &.{t0}, true);
-    const t1 = m.slotArgmax(0);
-    try m.forwardSlot(0, &.{t1}, true);
-    const t2 = m.slotArgmax(0);
-    const probe: [4]u32 = .{ t0, t1, t2, 12345 };
+    var probe: [16]u32 = undefined;
+    var cur_p = m.slotArgmax(0);
+    for (0..15) |pi| {
+        probe[pi] = cur_p;
+        try m.forwardSlot(0, &.{cur_p}, true);
+        cur_p = m.slotArgmax(0);
+    }
+    probe[15] = 12345;
 
-    // 1. M=1..4 exact parity + rollback
+    // 1. M=1..16 exact parity + rollback
     try checkVerifyParity(gpa, m, "short", base_ids, probe, true);
 
     const p126 = try gpa.alloc(u32, 126);
@@ -287,7 +289,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, tok: *tk_m
 
     // 3. Detailed cost measurements (for win_costs & mtp_step_ms)
     var samples: [11]f64 = undefined;
-    for ([_]u32{ 1, 2, 3, 4 }) |w| {
+    for ([_]u32{ 1, 2, 3, 4, 8, 12, 16 }) |w| {
         m.resetSlot(0);
         try m.forwardSlot(0, base_ids, true);
         for (0..3) |_| {
@@ -307,7 +309,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, tok: *tk_m
         std.debug.print("cost verify_short M={d}: {d:.3} ms (median)\n", .{ w, medianMs(&samples) });
     }
     // Sparse verify cost (pos ~ 2100)
-    for ([_]u32{ 1, 2, 3, 4 }) |w| {
+    for ([_]u32{ 1, 2, 3, 4, 8, 16 }) |w| {
         m.resetSlot(0);
         var pos: usize = 0;
         while (pos < p2046.len) {
@@ -331,7 +333,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, tok: *tk_m
     for (0..samples.len) |si| {
         m.slots[0].last_verify_start = m.slots[0].pos;
         m.slots[0].last_verify_rows = 4;
-        try m.forwardSlotEx(0, &probe, .{ .need_logits = true, .all_logits = true, .save_hist = true });
+        try m.forwardSlotEx(0, probe[0..4], .{ .need_logits = true, .all_logits = true, .save_hist = true });
         try m.keepSlot(0, 1);
         const ta = nowNs(io);
         try m.forwardSlotEx(0, probe[0..4], .{ .need_logits = true, .all_logits = true, .save_hist = true });
@@ -344,11 +346,12 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, tok: *tk_m
         @as(f64, @floatFromInt(m.conv_bytes)) / (1024.0 * 1024.0),
     });
 
-    // Q4 draft lm_head kernel microbench (c1/c2/c4) + Q8 lm_head r4 microbench
+    // Q4a draft lm_head kernel microbench + Q8 lm_head r4/r8 microbench
     if (m.q8) |*qs| {
-        const la1: m5.kernels.LinearArgs = .{ .M = 1, .N = m.model.c.vocab_size, .K = m.model.c.dim, .x_stride = m.model.c.dim, .y_stride = m.model.c.vocab_size, .flags = 0, .clamp_scale = 0 };
         if (qs.lm_head_q4) |qm4| {
-            inline for (.{ .{ "q4_lm_c1", m.k.q4_mv_f32_c1, 4 }, .{ "q4_lm_c2", m.k.q4_mv_f32_c2, 8 }, .{ "q4_lm_c4", m.k.q4_mv_f32_c4, 16 } }) |cfg_| {
+            const dv = if (qs.lm_head_q4_vocab > 0) qs.lm_head_q4_vocab else m.model.c.vocab_size;
+            const la1: m5.kernels.LinearArgs = .{ .M = 1, .N = dv, .K = m.model.c.dim, .x_stride = m.model.c.dim, .y_stride = dv, .flags = 0, .clamp_scale = 0 };
+            inline for (.{ .{ "q4a_lm_c1", m.k.q4a_mv_f32_c1, 4 }, .{ "q4a_lm_c2", m.k.q4a_mv_f32_c2, 8 } }) |cfg_| {
                 for (0..3) |_| {
                     const cb = m.queue.commandBuffer();
                     const e = cb.compute(.serial);
@@ -358,7 +361,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, tok: *tk_m
                     e.setBuffer(qm4.s, 0, 2);
                     e.setBuffer(m.slots[0].logits, 0, 3);
                     e.setValue(la1, 4);
-                    e.dispatchGroups(mtl.Size.of((m.model.c.vocab_size + cfg_[2] - 1) / cfg_[2], 1, 1), mtl.Size.of(128, 1, 1));
+                    e.dispatchGroups(mtl.Size.of((dv + cfg_[2] - 1) / cfg_[2], 1, 1), mtl.Size.of(128, 1, 1));
                     e.end();
                     cb.commit();
                     cb.wait();
@@ -372,29 +375,21 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, tok: *tk_m
                 e.setBuffer(qm4.s, 0, 2);
                 e.setBuffer(m.slots[0].logits, 0, 3);
                 e.setValue(la1, 4);
-                for (0..30) |_| e.dispatchGroups(mtl.Size.of((m.model.c.vocab_size + cfg_[2] - 1) / cfg_[2], 1, 1), mtl.Size.of(128, 1, 1));
+                for (0..30) |_| e.dispatchGroups(mtl.Size.of((dv + cfg_[2] - 1) / cfg_[2], 1, 1), mtl.Size.of(128, 1, 1));
                 e.end();
                 cb.commit();
                 cb.wait();
                 const ms = @as(f64, @floatFromInt(nowNs(io) - ta)) / 1e6 / 30.0;
-                const bytes = @as(f64, @floatFromInt(m.model.c.vocab_size)) * @as(f64, @floatFromInt(m.model.c.dim)) * (18.0 / 32.0);
-                std.debug.print("micro {s}: {d:.3} ms | {d:.1} GB/s\n", .{ cfg_[0], ms, bytes / (ms * 1e6) });
+                const bytes = @as(f64, @floatFromInt(dv)) * @as(f64, @floatFromInt(m.model.c.dim)) * (20.0 / 32.0);
+                std.debug.print("micro {s} (N={d}): {d:.3} ms | {d:.1} GB/s\n", .{ cfg_[0], dv, ms, bytes / (ms * 1e6) });
             }
         }
         if (qs.lm_head) |qm8| {
-            for ([_]u32{ 1, 2, 3, 4 }) |M_| {
-                const lam: m5.kernels.LinearArgs = .{ .M = M_, .N = m.model.c.vocab_size, .K = m.model.c.dim, .x_stride = m.model.c.dim, .y_stride = m.model.c.vocab_size, .flags = 0, .clamp_scale = 0 };
-                const p = if (M_ == 1) m.k.q8_mv_f32_c1 else m.k.q8_mv_f32_r4;
+            for ([_]u32{ 1, 2, 3, 4, 8, 16 }) |M_| {
                 const ta = nowNs(io);
                 const cb = m.queue.commandBuffer();
                 const e = cb.compute(.serial);
-                e.setPipeline(p);
-                e.setBuffer(m.scratch.normed, 0, 0);
-                e.setBuffer(qm8.q, 0, 1);
-                e.setBuffer(qm8.s, 0, 2);
-                e.setBuffer(m.slots[0].logits, 0, 3);
-                e.setValue(lam, 4);
-                for (0..20) |_| e.dispatchGroups(mtl.Size.of((m.model.c.vocab_size + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+                for (0..20) |_| m.k.linearQ8(e, .{ .buf = m.scratch.normed }, qm8.q, qm8.s, .{ .buf = m.slots[0].logits }, true, M_, m.model.c.vocab_size, m.model.c.dim, 0, 0);
                 e.end();
                 cb.commit();
                 cb.wait();
@@ -409,7 +404,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, tok: *tk_m
             try prefillBoth(m, base_ids, true);
             m.slots[1].last_verify_start = m.slots[1].pos;
             m.slots[1].last_verify_rows = 4;
-            try m.forwardSlotEx(1, &probe, .{ .need_logits = true, .all_logits = true, .save_hist = true, .save_last_h = true });
+            try m.forwardSlotEx(1, probe[0..4], .{ .need_logits = true, .all_logits = true, .save_hist = true, .save_last_h = true });
             const saved_mtp_pos = m.slots[1].mtp_pos;
             for (0..3) |_| {
                 m.slots[1].mtp_pos = saved_mtp_pos;

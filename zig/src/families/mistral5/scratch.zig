@@ -9,9 +9,10 @@ const Config = cfg.Config;
 const Allocator = std.mem.Allocator;
 
 pub const gpu_rows: u32 = 2048;
-pub const max_verify_rows: u32 = 4;
+pub const max_verify_rows: u32 = 16;
 pub const max_mqa_splits: u32 = 32;
 pub const dsa_batch_rows: u32 = 128;
+pub const max_topk_parts: u32 = 64;
 pub const max_vis_patches: u32 = 110 * 110;
 pub const shared_opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
 
@@ -91,10 +92,12 @@ pub const SlotState = struct {
     conv_hist: ?mtl.Buffer = null, // [max_verify_rows - 1, conv_slot_bytes]
     k_cache: mtl.Buffer, // [n_full_attn, max_ctx, 256] bf16
     v_cache: mtl.Buffer, // [n_full_attn, max_ctx, 256] bf16
-    ik_cache: mtl.Buffer, // [n_full_attn, max_ctx, 128] bf16
+    ik_cache: mtl.Buffer, // [n_full_attn, max_ctx, 128] bf16 (or int8 when ik_q8)
+    ik_scale: ?mtl.Buffer = null, // [n_full_attn, max_ctx] f32 when ik_q8
     mtp_k_cache: ?mtl.Buffer = null, // [max_ctx, 256] bf16
     mtp_v_cache: ?mtl.Buffer = null, // [max_ctx, 256] bf16
-    mtp_ik_cache: ?mtl.Buffer = null, // [max_ctx, 128] bf16
+    mtp_ik_cache: ?mtl.Buffer = null, // [max_ctx, 128] bf16 (or int8 when ik_q8)
+    mtp_ik_scale: ?mtl.Buffer = null, // [max_ctx] f32 when ik_q8
     last_h: ?mtl.Buffer = null, // [max_verify_rows, D] bf16
     logits: mtl.Buffer, // [max_verify_rows, vocab] f32
     argmax: mtl.Buffer, // [max_verify_rows] u32
@@ -176,6 +179,9 @@ pub const Scratch = struct {
     idx_k: mtl.Buffer, // [gpu_rows, 128] bf16
     idx_w: mtl.Buffer, // [gpu_rows, 4] f32
     dsa_scores: mtl.Buffer, // [dsa_batch_rows, max_ctx] u32
+    dsa_hist: mtl.Buffer, // [dsa_batch_rows, 256] u32
+    dsa_state: mtl.Buffer, // [dsa_batch_rows, 2] u32
+    dsa_blk_cnt: mtl.Buffer, // [dsa_batch_rows, max_topk_parts, 2] u32
     topk_idx: mtl.Buffer, // [gpu_rows, dsa_topk] u32
     mqa_part_o: mtl.Buffer, // [n_heads, mqa_splits, 256] f32
     mqa_part_ml: mtl.Buffer, // [n_heads, mqa_splits, 2] f32
@@ -237,6 +243,9 @@ pub const Scratch = struct {
             .idx_k = try mk(dev, &tot, R * c.dsa_head_dim * 2),
             .idx_w = try mk(dev, &tot, R * c.dsa_n_heads * 4),
             .dsa_scores = try mk(dev, &tot, @as(usize, dsa_batch_rows) * score_stride * 4),
+            .dsa_hist = try mk(dev, &tot, @as(usize, dsa_batch_rows) * 256 * 4),
+            .dsa_state = try mk(dev, &tot, @as(usize, dsa_batch_rows) * 2 * 4),
+            .dsa_blk_cnt = try mk(dev, &tot, @as(usize, dsa_batch_rows) * max_topk_parts * 8),
             .topk_idx = try mk(dev, &tot, R * c.dsa_topk * 4),
             .mqa_part_o = try mk(dev, &tot, @as(usize, max_verify_rows) * c.n_heads * max_mqa_splits * 256 * 4),
             .mqa_part_ml = try mk(dev, &tot, @as(usize, max_verify_rows) * c.n_heads * max_mqa_splits * 2 * 4),
