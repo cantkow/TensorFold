@@ -6,7 +6,7 @@ const kernels = @import("kernels.zig");
 const State = @import("state.zig").State;
 
 pub const max_splits: u32 = 16;
-pub const logits_rows_max: u32 = 16;
+pub const logits_rows_max: u32 = 128;
 
 pub const Segment = struct {
     slot: u32,
