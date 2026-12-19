@@ -47,21 +47,12 @@ pub fn denseRaw(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: DenseWeight
                 return;
             }
         } else if (a.rows >= 6) {
-            if (a.N <= 12288 or a.rows <= 8) {
-                const ti: usize = if (a.rows <= 8) 0 else if (a.rows <= 12) 1 else 2;
-                e.setPipeline(if (out_f32) k.bf16_u4_tree_f32[ti] else k.bf16_u4_tree_bf16[ti]);
-                bind(e, .{ x, w.w, y });
-                e.setValue(a, 3);
-                e.dispatchGroups(mtl.Size.of((a.N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
-                return;
-            }
-            if (if (out_f32) k.bf16_nax_tree_f32 else k.bf16_nax_tree_bf16) |p| {
-                e.setPipeline(p);
-                bind(e, .{ x, w.w, y });
-                e.setValue(a, 3);
-                e.dispatchGroups(mtl.Size.of((a.N + 63) / 64, (a.rows + 15) / 16, 1), mtl.Size.of(128, 1, 1));
-                return;
-            }
+            const ti: usize = if (a.rows <= 8) 0 else if (a.rows <= 12) 1 else 2;
+            e.setPipeline(if (out_f32) k.bf16_u4_tree_f32[ti] else k.bf16_u4_tree_bf16[ti]);
+            bind(e, .{ x, w.w, y });
+            e.setValue(a, 3);
+            e.dispatchGroups(mtl.Size.of((a.N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
+            return;
         }
     } else if (a.rows >= 17 and (a.K % 8 == 0)) {
         e.setPipeline(if (out_f32) k.bf16_thin_n_f32 else k.bf16_thin_n_bf16);

@@ -136,7 +136,8 @@ pub fn runDsaMoeTreeConcurrent(
     const stride = if (has_ix) c.dsaQkvIxDim() else c.dsaQkvDim();
     const q_dim = c.dsaOutDim();
     const sparse_active = use_sparse and prefix_len > c.dsa_topk;
-    const splits: u32 = if (prefix_len <= 64) 1 else if (prefix_len <= 256) 4 else 16;
+    const active_len = prefix_len + rows;
+    const splits: u32 = if (!sparse_active) @max(@as(u32, 1), @min(@as(u32, 16), (active_len + 127) / 128)) else if (prefix_len <= 128) 1 else if (prefix_len <= 512) 4 else 16;
     const ta = kernels.DsaTreeArgs{
         .rows = rows,
         .slot = slot,
@@ -283,7 +284,8 @@ pub fn runDsaTree(
     const stride = if (has_ix) c.dsaQkvIxDim() else c.dsaQkvDim();
     const q_dim = c.dsaOutDim();
     const sparse_active = use_sparse and prefix_len > c.dsa_topk;
-    const splits: u32 = if (prefix_len <= 64) 1 else if (prefix_len <= 256) 4 else 16;
+    const active_len = prefix_len + rows;
+    const splits: u32 = if (!sparse_active) @max(@as(u32, 1), @min(@as(u32, 16), (active_len + 127) / 128)) else if (prefix_len <= 128) 1 else if (prefix_len <= 512) 4 else 16;
     const ta = kernels.DsaTreeArgs{
         .rows = rows,
         .slot = slot,

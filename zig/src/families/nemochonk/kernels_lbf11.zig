@@ -253,14 +253,11 @@ pub const Pipelines = struct {
     }
 
     fn selectSk(K: u32, N: u32, rows: u32, out_f32: bool) u32 {
+        _ = rows;
         if (out_f32) return 1;
         const nw = ((K >> 3) + 31) >> 5;
-        if (nw == 3 and N >= 1024) return if (rows <= 5) 1 else 3;
-        if (nw >= 12 and N >= 1024 and N <= 20480 and (nw % 4 == 0)) {
-            if (rows <= 2 and N <= 12288) return 4;
-            if (rows <= 5 and N <= 4736) return 4;
-            return 2;
-        }
+        if (nw == 3 and N >= 1024) return 3;
+        if (nw >= 12 and N >= 1024 and N <= 12288 and (nw % 4 == 0)) return 4;
         if (nw >= 6 and N >= 1024 and N <= 20480 and (nw % 2 == 0)) return 2;
         return 1;
     }
@@ -377,17 +374,6 @@ pub const Pipelines = struct {
                 e.dispatchGroups(mtl.Size.of(N, 1, 1), mtl.Size.of(64, 1, 1));
                 return;
             }
-            if (x_mode == .bf16 and rows >= 8 and rows <= 16) {
-                if (xp_wv) |xp| {
-                    p.xpackWave(e, x, xp, a);
-                    if (e.dispatchType() == .concurrent) e.barrier();
-                    e.setPipeline(p.sk2_wv[wvIndex(rows)]);
-                    bind5(e, xp, lw.data, lw.esc, lw.row_esc, y);
-                    e.setValue(a, 5);
-                    e.dispatchGroups(mtl.Size.of(N, 1, 1), mtl.Size.of(64, 1, 1));
-                    return;
-                }
-            }
             e.setPipeline(p.sk2_bf[rbIndex(rows)]);
             bind5(e, x, lw.data, lw.esc, lw.row_esc, y);
             e.setValue(a, 5);
@@ -416,17 +402,6 @@ pub const Pipelines = struct {
                 e.dispatchGroups(mtl.Size.of(N, 1, 1), mtl.Size.of(128, 1, 1));
                 return;
             }
-            if (x_mode == .bf16 and rows >= 8 and rows <= 16) {
-                if (xp_wv) |xp| {
-                    p.xpackWave(e, x, xp, a);
-                    if (e.dispatchType() == .concurrent) e.barrier();
-                    e.setPipeline(p.sk4_wv[wvIndex(rows)]);
-                    bind5(e, xp, lw.data, lw.esc, lw.row_esc, y);
-                    e.setValue(a, 5);
-                    e.dispatchGroups(mtl.Size.of(N, 1, 1), mtl.Size.of(128, 1, 1));
-                    return;
-                }
-            }
             e.setPipeline(p.sk4_bf[rbIndex(rows)]);
             bind5(e, x, lw.data, lw.esc, lw.row_esc, y);
             e.setValue(a, 5);
@@ -434,19 +409,8 @@ pub const Pipelines = struct {
             return;
         }
 
-        // Fallback SK=1 (tiny N or FP32 output)
-        if (x_mode == .bf16 and rows >= 9 and rows <= 16 and N > 12288) {
-            if (xp_wv) |xp| {
-                const ti: usize = if (rows <= 12) 0 else 1;
-                p.xpackWave(e, x, xp, a);
-                if (e.dispatchType() == .concurrent) e.barrier();
-                e.setPipeline(if (out_f32) p.tree_wv_f32[ti] else p.tree_wv_bf16[ti]);
-                bind5(e, xp, lw.data, lw.esc, lw.row_esc, y);
-                e.setValue(a, 5);
-                e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
-                return;
-            }
-        }
+        // Fallback SK=1 (tiny N or FP32 output); skip shared xp_wv to avoid concurrent races.
+        _ = xp_wv;
         const idx = rbIndex(rows);
         e.setPipeline(if (out_f32) p.gemv_f32[idx] else p.gemv_bf16[idx]);
         bind5(e, x, lw.data, lw.esc, lw.row_esc, y);

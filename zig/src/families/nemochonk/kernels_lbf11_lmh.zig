@@ -71,8 +71,8 @@ pub fn lmheadSampleEx(
         e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
         return;
     }
-    // Greedy r=6..12: 2-row/SG wave-packed WV (1.33 ms GPU at r=8, 1.56 ms GPU at r=12!)
-    if (is_greedy and rows >= 6 and rows <= 8) {
+    // Greedy r=6..12: 2-row/SG wave-packed WV (0-ULP bit-exact with M=1).
+    if (is_greedy and rows >= 6 and rows <= 12) {
         const wi: usize = if (rows <= 8) 0 else 1;
         if (x_mode == .wv and x_aux != null) {
             e.setPipeline(p.lmh_g_wv[wi]);
@@ -103,27 +103,11 @@ pub fn lmheadSampleEx(
             return;
         }
     }
-    // Greedy r=13..16: Double-Buffered 16x32x64 NAX (8192 TGs, 8KB aliased TGSM -> 1.53 ms GPU at r=16!)
-    if (is_greedy and rows >= 9 and rows <= 16) {
-        if (p.lmh_nax16_db32) |pl| {
-            const ntg: u32 = (V + 31) / 32;
-            e.setPipeline(pl);
-            Pipelines.bind5(e, x, lw.data, lw.esc, lw.row_esc, parts);
-            e.setValue(a, 5);
-            e.dispatchGroups(mtl.Size.of(ntg, 1, 1), mtl.Size.of(128, 1, 1));
-            if (e.dispatchType() == .concurrent) e.barrier();
-            e.setPipeline(join_n);
-            e.setBuffer(parts.buf, parts.off, 0);
-            e.setBuffer(out.buf, out.off, 1);
-            e.setValue(ntg, 2);
-            e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
-            return;
-        }
-    }
-    // Non-greedy (sampling) paths:
-    if (rows >= 9 and rows <= 12) {
+    // Greedy r=13..16 and non-greedy r=9..16: 0-ULP wave-packed LMHead (bit-exact with M=1).
+    if (rows >= 9 and rows <= 16) {
+        const wi: usize = if (rows <= 12) 0 else 1;
         if (x_mode == .wv and x_aux != null) {
-            e.setPipeline(p.lmhead_wv[0]);
+            e.setPipeline(p.lmhead_wv[wi]);
             Pipelines.bind5(e, x_aux.?, lw.data, lw.esc, lw.row_esc, parts);
             e.setValue(a, 5);
             e.setValue(sa, 6);
@@ -139,24 +123,8 @@ pub fn lmheadSampleEx(
         if (xp_wv) |xp| {
             p.xpackWave(e, x, xp, a);
             if (e.dispatchType() == .concurrent) e.barrier();
-            e.setPipeline(p.lmhead_wv[0]);
+            e.setPipeline(p.lmhead_wv[wi]);
             Pipelines.bind5(e, xp, lw.data, lw.esc, lw.row_esc, parts);
-            e.setValue(a, 5);
-            e.setValue(sa, 6);
-            e.dispatchGroups(mtl.Size.of(nparts, 1, 1), mtl.Size.of(128, 1, 1));
-            if (e.dispatchType() == .concurrent) e.barrier();
-            e.setPipeline(join_n);
-            e.setBuffer(parts.buf, parts.off, 0);
-            e.setBuffer(out.buf, out.off, 1);
-            e.setValue(nparts, 2);
-            e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
-            return;
-        }
-    }
-    if (rows >= 13 and rows <= 16) {
-        if (p.lmh_nax16) |pl| {
-            e.setPipeline(pl);
-            Pipelines.bind5(e, x, lw.data, lw.esc, lw.row_esc, parts);
             e.setValue(a, 5);
             e.setValue(sa, 6);
             e.dispatchGroups(mtl.Size.of(nparts, 1, 1), mtl.Size.of(128, 1, 1));

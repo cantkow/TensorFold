@@ -167,8 +167,7 @@ pub const Kernels = struct {
         a: DenseArgs,
         xp_wv: ?Ref,
     ) void {
-        const is_dense_ffn = (a.N == 12288 or a.K == 12288);
-        const use_lbf = if (is_dense_ffn) (a.rows <= 8 or (a.rows <= 16 and w.raw_freed)) else ((a.rows <= 12) or (a.rows <= 16 and ((a.N <= 4736 and a.K <= 4096) or a.N >= 65536 or w.raw_freed)));
+        const use_lbf = (a.rows <= 16);
         if (use_lbf) if (w.lbf11) |lw| {
             const use_aux = (x_aux != null) and ((x_mode == .xf32 and a.rows <= 2) or (x_mode == .wv and a.rows >= 6 and a.rows <= 16));
             const xin = if (use_aux) x_aux.? else x;

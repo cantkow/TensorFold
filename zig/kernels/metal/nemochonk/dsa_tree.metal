@@ -86,10 +86,15 @@ struct DsaTreeArgs {
     threadgroup_barrier(mem_flags::mem_threadgroup);
   };
 
-  // 1. Committed prefix exact BF16 KV slice for this split.
+  // 1. Committed prefix + live tree ancestors in fixed 128-key blocks (aligned with nc_dsa_mqa_attend).
   const bool sparse = (a.use_sparse != 0u && a.prefix_len > a.topk);
+  const ulong mask = anc_mask[r];
+  const uint total_tree = a.q_off + a.rows;
+  const uint n_anc = uint(popcount(mask & ((total_tree < 64u) ? ((1ul << total_tree) - 1ul) : ~0ul)));
+  const uint n_total = a.prefix_len + n_anc;
+  const bool fixed128 = (!sparse && n_total <= a.splits * 128u);
   const uint n_pref = sparse ? a.topk : a.prefix_len;
-  const uint chunk = (n_pref + a.splits - 1u) / a.splits;
+  const uint chunk = fixed128 ? 128u : ((n_pref + a.splits - 1u) / a.splits);
   const uint k_beg = split * chunk;
   const uint k_end = min(n_pref, k_beg + chunk);
   const ulong slot_base = ulong(a.slot) * a.slot_keys;
@@ -103,10 +108,22 @@ struct DsaTreeArgs {
     attend_one();
   }
 
-  // 2. Live tree ancestors (handled cleanly on split == 0 using u64 ancestor bitmask!).
-  if (split == 0u) {
-    const ulong mask = anc_mask[r];
-    const uint total_tree = a.q_off + a.rows;
+  // 2. Live tree ancestors: placed in exact anc_pos/128 block when fixed128, else on split == 0.
+  if (fixed128) {
+    uint anc_idx = 0u;
+    for (uint j = 0u; j < total_tree; ++j) {
+      if (((mask >> j) & 1ul) != 0ul) {
+        const uint anc_pos = a.prefix_len + anc_idx;
+        if ((anc_pos >> 7u) == split) {
+          device const bfloat* kvp = qkv + ulong(j) * a.qkv_stride + a.n_heads * DSA_HEAD_DIM;
+          sk[t] = float(kvp[t]);
+          sv[t] = float(kvp[256u + t]);
+          attend_one();
+        }
+        ++anc_idx;
+      }
+    }
+  } else if (split == 0u) {
     for (uint j = 0u; j < total_tree; ++j) {
       if (((mask >> j) & 1ul) != 0ul) {
         device const bfloat* kvp = qkv + ulong(j) * a.qkv_stride + a.n_heads * DSA_HEAD_DIM;

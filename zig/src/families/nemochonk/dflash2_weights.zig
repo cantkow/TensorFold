@@ -161,7 +161,7 @@ fn lookup(files: []const ShardFile, name: []const u8) ?store.Tensor {
             return .{
                 .ref = .{ .buf = f.buffer, .off = e.offset },
                 .dtype = .bf16,
-                .shape = e.shape,
+                .shape = .{ e.shape[0], e.shape[1], e.shape[2], 0 },
                 .rank = e.rank,
             };
         }
