@@ -297,8 +297,8 @@ pub fn growDynamicTree(
         const enc = cb.compute(.concurrent);
         var d: u32 = cur_d;
         while (d < end_d and q_off + 2 <= 47) : (d += 1) {
-            const cur_bn: u32 = if (d == cur_d) @min(@min(bw, 2), st_hdr.flen) else @min(bw, 2);
-            const nxt_bn: u32 = @min(bw, 2);
+            const cur_bn: u32 = if (d == cur_d) @min(@min(bw, 2), st_hdr.flen) else if (is_large) 1 else @min(bw, 2);
+            const nxt_bn: u32 = if (is_large) 1 else @min(bw, 2);
             var ba = base_ba;
             ba.d = d;
             ba.bn_prev = cur_bn;
