@@ -7,7 +7,7 @@ const shards_mod = @import("shards.zig");
 const kernels = @import("kernels.zig");
 
 const Ref = store.Ref;
-pub const topk_chunks: u32 = 64;
+pub const topk_chunks: u32 = 256;
 pub const topk_k: u32 = 16;
 
 pub const DConfig = struct {
@@ -159,6 +159,152 @@ pub const DfTopkP1Args = extern struct { vocab: u32, rows: u32, chunks: u32, out
 pub const DfTopkP2Args = extern struct { rows: u32, n: u32, k: u32 };
 pub const DfWalkArgs = extern struct { slots: u32, rank: u32, top: u32, vocab: u32, anchor_tok: u32 };
 
+pub const DfQ6QuantArgs = extern struct { n: u32, k: u32 };
+pub const DfQ6MatArgs = extern struct { rows: u32, n: u32, k: u32, y_stride: u32 };
+pub const DfQ6QkvArgs = extern struct { rows: u32, k: u32, nq: u32, nk: u32, nv: u32 };
+pub const DfQ6GuArgs = extern struct { rows: u32, k: u32, ng: u32, nu: u32 };
+pub const DfQ6HeadArgs = extern struct {
+    rows: u32,
+    n: u32,
+    k: u32,
+    chunks: u32,
+    top: u32,
+    out_mult: f32,
+    softcap: f32,
+    pad: u32 = 0,
+};
+
+pub const DfQ6Pipes = struct {
+    bf16_to_f16: mtl.Pipeline,
+    conv_prep_f16: mtl.Pipeline,
+    swiglu_f16: mtl.Pipeline,
+    rms_norm_bf16_f16: mtl.Pipeline,
+    quant: mtl.Pipeline,
+    mat_m16: mtl.Pipeline,
+    qkv_m16: mtl.Pipeline,
+    gu_m16: mtl.Pipeline,
+    head_topk_m16: mtl.Pipeline,
+
+    pub fn init(dev: mtl.Device, lib: mtl.Library) !DfQ6Pipes {
+        const bf16_to_f16 = try mtl.Pipeline.init(dev, lib, "mg_df_bf16_to_f16", false);
+        errdefer bf16_to_f16.deinit();
+        const conv_prep_f16 = try mtl.Pipeline.init(dev, lib, "mg_df_conv_prep_f16", false);
+        errdefer conv_prep_f16.deinit();
+        const swiglu_f16 = try mtl.Pipeline.init(dev, lib, "mg_df_swiglu_f16", false);
+        errdefer swiglu_f16.deinit();
+        const rms_norm_bf16_f16 = try mtl.Pipeline.init(dev, lib, "mg_df_rms_norm_bf16_f16", false);
+        errdefer rms_norm_bf16_f16.deinit();
+        const quant = try mtl.Pipeline.init(dev, lib, "mg_df_quant_q6_nax", false);
+        errdefer quant.deinit();
+        const mat_m16 = try mtl.Pipeline.init(dev, lib, "mg_df_q6_nax_m16", false);
+        errdefer mat_m16.deinit();
+        const qkv_m16 = try mtl.Pipeline.init(dev, lib, "mg_df_q6_nax_qkv_m16", false);
+        errdefer qkv_m16.deinit();
+        const gu_m16 = try mtl.Pipeline.init(dev, lib, "mg_df_q6_nax_gu_m16", false);
+        errdefer gu_m16.deinit();
+        const head_topk_m16 = try mtl.Pipeline.init(dev, lib, "mg_df_q6_nax_head_topk_m16", false);
+        return .{
+            .bf16_to_f16 = bf16_to_f16,
+            .conv_prep_f16 = conv_prep_f16,
+            .swiglu_f16 = swiglu_f16,
+            .rms_norm_bf16_f16 = rms_norm_bf16_f16,
+            .quant = quant,
+            .mat_m16 = mat_m16,
+            .qkv_m16 = qkv_m16,
+            .gu_m16 = gu_m16,
+            .head_topk_m16 = head_topk_m16,
+        };
+    }
+
+    pub fn deinit(p: *DfQ6Pipes) void {
+        p.head_topk_m16.deinit();
+        p.gu_m16.deinit();
+        p.qkv_m16.deinit();
+        p.mat_m16.deinit();
+        p.quant.deinit();
+        p.rms_norm_bf16_f16.deinit();
+        p.swiglu_f16.deinit();
+        p.conv_prep_f16.deinit();
+        p.bf16_to_f16.deinit();
+    }
+};
+
+pub const Q6Mat = struct {
+    wlo: mtl.Buffer,
+    whi: mtl.Buffer,
+    sc: mtl.Buffer,
+    n: u32,
+    k: u32,
+
+    pub fn alloc(dev: mtl.Device, n: u32, k: u32) !Q6Mat {
+        const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+        const n_tiles: usize = (n + 31) / 32;
+        const k_groups: usize = k / 64;
+        const tiles: usize = n_tiles * k_groups;
+        const wlo = try dev.buffer(tiles * 64 * 16, opts);
+        errdefer wlo.deinit();
+        const whi = try dev.buffer(tiles * 32 * 16, opts);
+        errdefer whi.deinit();
+        const sc = try dev.buffer(tiles * 8 * 8, opts);
+        return .{ .wlo = wlo, .whi = whi, .sc = sc, .n = n, .k = k };
+    }
+
+    pub fn deinit(m: *Q6Mat) void {
+        m.sc.deinit();
+        m.whi.deinit();
+        m.wlo.deinit();
+    }
+
+    pub fn appendBuffers(m: *const Q6Mat, out: *std.ArrayList(mtl.Buffer), a: std.mem.Allocator) !void {
+        try out.appendSlice(a, &.{ m.wlo, m.whi, m.sc });
+    }
+};
+
+pub const Q6Layer = struct {
+    q: Q6Mat,
+    k: Q6Mat,
+    v: Q6Mat,
+    o: Q6Mat,
+    gate: Q6Mat,
+    up: Q6Mat,
+    down: Q6Mat,
+
+    pub fn deinit(l: *Q6Layer) void {
+        l.down.deinit();
+        l.up.deinit();
+        l.gate.deinit();
+        l.o.deinit();
+        l.v.deinit();
+        l.k.deinit();
+        l.q.deinit();
+    }
+
+    pub fn appendBuffers(l: *const Q6Layer, out: *std.ArrayList(mtl.Buffer), a: std.mem.Allocator) !void {
+        try l.q.appendBuffers(out, a);
+        try l.k.appendBuffers(out, a);
+        try l.v.appendBuffers(out, a);
+        try l.o.appendBuffers(out, a);
+        try l.gate.appendBuffers(out, a);
+        try l.up.appendBuffers(out, a);
+        try l.down.appendBuffers(out, a);
+    }
+};
+
+pub const Q6State = struct {
+    fc: Q6Mat,
+    lm_head: Q6Mat,
+    layers: []Q6Layer,
+    xh: mtl.Buffer,
+
+    pub fn deinit(s: *Q6State, a: std.mem.Allocator) void {
+        s.xh.deinit();
+        for (s.layers) |*l| l.deinit();
+        a.free(s.layers);
+        s.lm_head.deinit();
+        s.fc.deinit();
+    }
+};
+
 pub const DfPipelines = struct {
     tap: mtl.Pipeline,
     block_embed: mtl.Pipeline,
@@ -169,6 +315,7 @@ pub const DfPipelines = struct {
     softcap_topk_p1: mtl.Pipeline,
     topk_p2: mtl.Pipeline,
     walk: mtl.Pipeline,
+    q6: ?DfQ6Pipes = null,
 
     pub fn init(dev: mtl.Device, lib: mtl.Library) !DfPipelines {
         return .{
@@ -181,10 +328,12 @@ pub const DfPipelines = struct {
             .softcap_topk_p1 = try mtl.Pipeline.init(dev, lib, "mg_df_softcap_topk_p1", false),
             .topk_p2 = try mtl.Pipeline.init(dev, lib, "mg_df_topk_p2", false),
             .walk = try mtl.Pipeline.init(dev, lib, "mg_df_walk", false),
+            .q6 = DfQ6Pipes.init(dev, lib) catch null,
         };
     }
 
     pub fn deinit(p: *DfPipelines) void {
+        if (p.q6) |*q| q.deinit();
         p.tap.deinit();
         p.block_embed.deinit();
         p.qk_norm_rope_kv.deinit();
@@ -250,6 +399,7 @@ pub const Drafter = struct {
     ui: mtl.Buffer,
     sg_h: mtl.Buffer,
     out_drafts: mtl.Buffer,
+    q6: ?Q6State = null,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -468,9 +618,93 @@ pub const Drafter = struct {
             dr.logits,   dr.p1_v,    dr.p1_i,     dr.uv,    dr.ui,
             dr.sg_h,     dr.out_drafts,
         });
+        if (dr.q6) |*q6| {
+            try q6.fc.appendBuffers(out, a);
+            try q6.lm_head.appendBuffers(out, a);
+            for (q6.layers) |*l| try l.appendBuffers(out, a);
+            try out.append(a, q6.xh);
+        }
+    }
+
+    /// One-time GPU quantization of drafter layers + fc + drafter copy of lm_head into Metal 4 NAX Q6 (~15 ms).
+    pub fn buildQ6(dr: *Drafter, device: mtl.Device, queue: mtl.Queue, target_lm_head: Ref) !void {
+        const qp = dr.pipes.q6 orelse return;
+        if (dr.q6 != null) return;
+        const c = dr.c;
+        const H = c.hidden;
+        const I = c.intermediate;
+        const Q = c.qDim();
+        const KV = c.kvDim();
+        const tap_k = c.ntaps * H;
+        if (H % 64 != 0 or I % 64 != 0 or Q % 64 != 0 or KV % 32 != 0 or c.vocab % 32 != 0) return;
+
+        var fc_q = try Q6Mat.alloc(device, H, tap_k);
+        errdefer fc_q.deinit();
+        var lm_q = try Q6Mat.alloc(device, c.vocab, H);
+        errdefer lm_q.deinit();
+        const q_layers = try dr.a.alloc(Q6Layer, c.layers);
+        var built: usize = 0;
+        errdefer {
+            for (q_layers[0..built]) |*l| l.deinit();
+            dr.a.free(q_layers);
+        }
+        for (q_layers) |*ql| {
+            ql.q = try Q6Mat.alloc(device, Q, H);
+            errdefer ql.q.deinit();
+            ql.k = try Q6Mat.alloc(device, KV, H);
+            errdefer ql.k.deinit();
+            ql.v = try Q6Mat.alloc(device, KV, H);
+            errdefer ql.v.deinit();
+            ql.o = try Q6Mat.alloc(device, H, Q);
+            errdefer ql.o.deinit();
+            ql.gate = try Q6Mat.alloc(device, I, H);
+            errdefer ql.gate.deinit();
+            ql.up = try Q6Mat.alloc(device, I, H);
+            errdefer ql.up.deinit();
+            ql.down = try Q6Mat.alloc(device, H, I);
+            built += 1;
+        }
+        const max_k: usize = @max(I, tap_k);
+        const xh = try device.buffer(@as(usize, c.block_size) * max_k * 2, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+        errdefer xh.deinit();
+
+        const encodeQuant = struct {
+            fn go(e: mtl.ComputeEncoder, pipe: mtl.Pipeline, src: Ref, dst: Q6Mat) void {
+                e.setPipeline(pipe);
+                e.setBuffer(src.buf, src.off, 0);
+                e.setBuffer(dst.wlo, 0, 1);
+                e.setBuffer(dst.whi, 0, 2);
+                e.setBuffer(dst.sc, 0, 3);
+                e.setValue(DfQ6QuantArgs{ .n = dst.n, .k = dst.k }, 4);
+                e.dispatchGroups(mtl.Size.of(dst.k / 64, ceilDiv(dst.n, 32), 1), mtl.Size.of(32, 1, 1));
+            }
+        }.go;
+
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        encodeQuant(enc, qp.quant, dr.fc, fc_q);
+        encodeQuant(enc, qp.quant, target_lm_head, lm_q);
+        for (dr.layers, q_layers) |*lay, ql| {
+            encodeQuant(enc, qp.quant, lay.q_proj, ql.q);
+            encodeQuant(enc, qp.quant, lay.k_proj, ql.k);
+            encodeQuant(enc, qp.quant, lay.v_proj, ql.v);
+            encodeQuant(enc, qp.quant, lay.o_proj, ql.o);
+            encodeQuant(enc, qp.quant, lay.mlp_gate, ql.gate);
+            encodeQuant(enc, qp.quant, lay.mlp_up, ql.up);
+            encodeQuant(enc, qp.quant, lay.mlp_down, ql.down);
+        }
+        enc.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure() != null) return error.MuseGlimmerQ6QuantFailed;
+
+        dr.q6 = .{ .fc = fc_q, .lm_head = lm_q, .layers = q_layers, .xh = xh };
     }
 
     pub fn deinit(dr: *Drafter) void {
+        if (dr.q6) |*q6| q6.deinit(dr.a);
         dr.out_drafts.deinit();
         dr.sg_h.deinit();
         dr.ui.deinit();
@@ -522,35 +756,114 @@ pub const Drafter = struct {
         e.dispatchGroups(mtl.Size.of(ceilDiv(H4, 64), ceilDiv(rows, 4), 1), mtl.Size.of(64, 4, 1));
     }
 
+    fn bf16ToF16(qp: *const DfQ6Pipes, e: mtl.ComputeEncoder, src: Ref, dst: mtl.Buffer, elems: u32) void {
+        const count4 = elems >> 2;
+        e.setPipeline(qp.bf16_to_f16);
+        e.setBuffer(src.buf, src.off, 0);
+        e.setBuffer(dst, 0, 1);
+        e.setValue(count4, 2);
+        e.dispatchGroups(mtl.Size.of(ceilDiv(count4, 256), 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    fn q6Mat(qp: *const DfQ6Pipes, e: mtl.ComputeEncoder, xh: mtl.Buffer, w: Q6Mat, y: mtl.Buffer, rows: u32) void {
+        e.setPipeline(qp.mat_m16);
+        e.setBuffer(xh, 0, 0);
+        e.setBuffer(w.wlo, 0, 1);
+        e.setBuffer(w.whi, 0, 2);
+        e.setBuffer(w.sc, 0, 3);
+        e.setBuffer(y, 0, 4);
+        e.setValue(DfQ6MatArgs{ .rows = rows, .n = w.n, .k = w.k, .y_stride = w.n }, 5);
+        e.dispatchGroups(mtl.Size.of(ceilDiv(w.n, 32), 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    fn q6Qkv(qp: *const DfQ6Pipes, e: mtl.ComputeEncoder, xh: mtl.Buffer, q: Q6Mat, km: Q6Mat, v: Q6Mat, yq: mtl.Buffer, yk: mtl.Buffer, yv: mtl.Buffer, rows: u32) void {
+        e.setPipeline(qp.qkv_m16);
+        e.setBuffer(xh, 0, 0);
+        e.setBuffer(q.wlo, 0, 1);
+        e.setBuffer(q.whi, 0, 2);
+        e.setBuffer(q.sc, 0, 3);
+        e.setBuffer(km.wlo, 0, 4);
+        e.setBuffer(km.whi, 0, 5);
+        e.setBuffer(km.sc, 0, 6);
+        e.setBuffer(v.wlo, 0, 7);
+        e.setBuffer(v.whi, 0, 8);
+        e.setBuffer(v.sc, 0, 9);
+        e.setBuffer(yq, 0, 10);
+        e.setBuffer(yk, 0, 11);
+        e.setBuffer(yv, 0, 12);
+        e.setValue(DfQ6QkvArgs{ .rows = rows, .k = q.k, .nq = q.n, .nk = km.n, .nv = v.n }, 13);
+        e.dispatchGroups(mtl.Size.of((q.n + km.n + v.n) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    fn q6Gu(qp: *const DfQ6Pipes, e: mtl.ComputeEncoder, xh: mtl.Buffer, g: Q6Mat, u: Q6Mat, yg: mtl.Buffer, yu: mtl.Buffer, rows: u32) void {
+        e.setPipeline(qp.gu_m16);
+        e.setBuffer(xh, 0, 0);
+        e.setBuffer(g.wlo, 0, 1);
+        e.setBuffer(g.whi, 0, 2);
+        e.setBuffer(g.sc, 0, 3);
+        e.setBuffer(u.wlo, 0, 4);
+        e.setBuffer(u.whi, 0, 5);
+        e.setBuffer(u.sc, 0, 6);
+        e.setBuffer(yg, 0, 7);
+        e.setBuffer(yu, 0, 8);
+        e.setValue(DfQ6GuArgs{ .rows = rows, .k = g.k, .ng = g.n, .nu = u.n }, 9);
+        e.dispatchGroups(mtl.Size.of((g.n + u.n) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
     /// Project tapped target residuals -> hidden_norm -> 5 layers' context K/V into ring cache.
     pub fn encodeContextUpdate(dr: *const Drafter, k: *const kernels.Kernels, e: mtl.ComputeEncoder, mrows: Ref, rows: u32) void {
         const c = dr.c;
         const H = c.hidden;
         const KV = c.kvDim();
         const ring_mask = dr.ring_size - 1;
+        const use_q6 = (rows <= c.block_size and dr.q6 != null and dr.pipes.q6 != null);
 
-        k.dense(e, .{ .buf = dr.taps_buf }, dr.fc, .{ .buf = dr.ctx_raw }, false, .{
-            .K = c.ntaps * H,
-            .N = H,
-            .rows = rows,
-            .x_stride = c.ntaps * H,
-            .y_stride = H,
-        });
-        sync(e);
+        if (use_q6) {
+            const qp = &dr.pipes.q6.?;
+            const q6 = &dr.q6.?;
+            bf16ToF16(qp, e, .{ .buf = dr.taps_buf }, q6.xh, rows * c.ntaps * H);
+            sync(e);
+            q6Mat(qp, e, q6.xh, q6.fc, dr.ctx_raw, rows);
+            sync(e);
+            e.setPipeline(qp.rms_norm_bf16_f16);
+            e.setBuffer(dr.ctx_raw, 0, 0);
+            e.setBuffer(dr.hidden_norm.buf, dr.hidden_norm.off, 1);
+            e.setBuffer(dr.ctx, 0, 2);
+            e.setBuffer(q6.xh, 0, 3);
+            e.setValue([2]u32{ H, rows }, 4);
+            e.setValue(c.rms_norm_eps, 5);
+            e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+            sync(e);
+        } else {
+            k.denseFast(e, .{ .buf = dr.taps_buf }, dr.fc, .{ .buf = dr.ctx_raw }, false, .{
+                .K = c.ntaps * H,
+                .N = H,
+                .rows = rows,
+                .x_stride = c.ntaps * H,
+                .y_stride = H,
+            });
+            sync(e);
 
-        k.rmsNormPlain(e, .{ .buf = dr.ctx_raw }, dr.hidden_norm, .{ .buf = dr.ctx }, .{
-            .D = H,
-            .rows = rows,
-            .x_stride = H,
-            .y_stride = H,
-            .eps = c.rms_norm_eps,
-        });
-        sync(e);
+            k.rmsNormPlain(e, .{ .buf = dr.ctx_raw }, dr.hidden_norm, .{ .buf = dr.ctx }, .{
+                .D = H,
+                .rows = rows,
+                .x_stride = H,
+                .y_stride = H,
+                .eps = c.rms_norm_eps,
+            });
+            sync(e);
+        }
 
         for (dr.layers, 0..) |*lay, li| {
-            k.dense(e, .{ .buf = dr.ctx }, lay.k_proj, .{ .buf = dr.k_tmp }, false, .{ .K = H, .N = KV, .rows = rows, .x_stride = H, .y_stride = KV });
-            k.dense(e, .{ .buf = dr.ctx }, lay.v_proj, .{ .buf = dr.v_tmp }, false, .{ .K = H, .N = KV, .rows = rows, .x_stride = H, .y_stride = KV });
-            sync(e);
+            if (use_q6) {
+                const ql = &dr.q6.?.layers[li];
+                q6Gu(&dr.pipes.q6.?, e, dr.q6.?.xh, ql.k, ql.v, dr.k_tmp, dr.v_tmp, rows);
+                sync(e);
+            } else {
+                k.denseFast(e, .{ .buf = dr.ctx }, lay.k_proj, .{ .buf = dr.k_tmp }, false, .{ .K = H, .N = KV, .rows = rows, .x_stride = H, .y_stride = KV });
+                k.denseFast(e, .{ .buf = dr.ctx }, lay.v_proj, .{ .buf = dr.v_tmp }, false, .{ .K = H, .N = KV, .rows = rows, .x_stride = H, .y_stride = KV });
+                sync(e);
+            }
 
             e.setPipeline(dr.pipes.qk_norm_rope_kv);
             e.setBuffer(dr.q, 0, 0);
@@ -614,29 +927,45 @@ pub const Drafter = struct {
             sync(e);
         }
 
+        const use_q6 = (dr.q6 != null and dr.pipes.q6 != null);
+
         // 2. Five DFlash-2 layers
         for (dr.layers, 0..) |*lay, li| {
             // Attention pre-norm -> dr.h
             k.rmsNormPlain(e, .{ .buf = dr.x }, lay.in_norm, .{ .buf = dr.h }, .{ .D = H, .rows = B, .x_stride = H, .y_stride = H, .eps = c.rms_norm_eps });
             sync(e);
 
-            // Attention dynamic conv prep: dr.h -> dr.dyn, dr.c16
-            k.dense(e, .{ .buf = dr.h }, lay.aconv_proj, .{ .buf = dr.dyn }, false, .{ .K = H, .N = DYN, .rows = B, .x_stride = H, .y_stride = DYN });
+            // Attention dynamic conv prep + Q, K, V
+            k.denseFast(e, .{ .buf = dr.h }, lay.aconv_proj, .{ .buf = dr.dyn }, false, .{ .K = H, .N = DYN, .rows = B, .x_stride = H, .y_stride = DYN });
             sync(e);
-            e.setPipeline(dr.pipes.conv_prep);
-            e.setBuffer(dr.h, 0, 0);
-            e.setBuffer(dr.dyn, 0, 1);
-            e.setBuffer(lay.aconv_base.buf, lay.aconv_base.off, 2);
-            e.setBuffer(dr.c16, 0, 3);
-            e.setValue(DfConvArgs{ .rows = B, .width = H, .block = B, .groups = c.convGroups(), .taps = c.conv_k }, 4);
-            e.dispatchGroups(mtl.Size.of(ceilDiv(H, 64), ceilDiv(B, 4), 1), mtl.Size.of(64, 4, 1));
-            sync(e);
-
-            // Q, K, V concurrently from dr.c16
-            k.dense(e, .{ .buf = dr.c16 }, lay.q_proj, .{ .buf = dr.q }, false, .{ .K = H, .N = Q, .rows = B, .x_stride = H, .y_stride = Q });
-            k.dense(e, .{ .buf = dr.c16 }, lay.k_proj, .{ .buf = dr.k_tmp }, false, .{ .K = H, .N = KV, .rows = B, .x_stride = H, .y_stride = KV });
-            k.dense(e, .{ .buf = dr.c16 }, lay.v_proj, .{ .buf = dr.v_tmp }, false, .{ .K = H, .N = KV, .rows = B, .x_stride = H, .y_stride = KV });
-            sync(e);
+            if (use_q6) {
+                const qp = &dr.pipes.q6.?;
+                const q6 = &dr.q6.?;
+                const ql = &q6.layers[li];
+                e.setPipeline(qp.conv_prep_f16);
+                e.setBuffer(dr.h, 0, 0);
+                e.setBuffer(dr.dyn, 0, 1);
+                e.setBuffer(lay.aconv_base.buf, lay.aconv_base.off, 2);
+                e.setBuffer(q6.xh, 0, 3);
+                e.setValue([4]u32{ B, H, c.convGroups(), c.conv_k }, 4);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(H, 64), ceilDiv(B, 4), 1), mtl.Size.of(64, 4, 1));
+                sync(e);
+                q6Qkv(qp, e, q6.xh, ql.q, ql.k, ql.v, dr.q, dr.k_tmp, dr.v_tmp, B);
+                sync(e);
+            } else {
+                e.setPipeline(dr.pipes.conv_prep);
+                e.setBuffer(dr.h, 0, 0);
+                e.setBuffer(dr.dyn, 0, 1);
+                e.setBuffer(lay.aconv_base.buf, lay.aconv_base.off, 2);
+                e.setBuffer(dr.c16, 0, 3);
+                e.setValue(DfConvArgs{ .rows = B, .width = H, .block = B, .groups = c.convGroups(), .taps = c.conv_k }, 4);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(H, 64), ceilDiv(B, 4), 1), mtl.Size.of(64, 4, 1));
+                sync(e);
+                k.denseFast(e, .{ .buf = dr.c16 }, lay.q_proj, .{ .buf = dr.q }, false, .{ .K = H, .N = Q, .rows = B, .x_stride = H, .y_stride = Q });
+                k.denseFast(e, .{ .buf = dr.c16 }, lay.k_proj, .{ .buf = dr.k_tmp }, false, .{ .K = H, .N = KV, .rows = B, .x_stride = H, .y_stride = KV });
+                k.denseFast(e, .{ .buf = dr.c16 }, lay.v_proj, .{ .buf = dr.v_tmp }, false, .{ .K = H, .N = KV, .rows = B, .x_stride = H, .y_stride = KV });
+                sync(e);
+            }
 
             // QK-norm + RoPE + draft K/V store at pos0..pos0+B-1
             e.setPipeline(dr.pipes.qk_norm_rope_kv);
@@ -685,8 +1014,17 @@ pub const Drafter = struct {
             sync(e);
 
             // O projection -> dr.o, then conv finish + residual add into dr.x
-            k.dense(e, .{ .buf = dr.a_out }, lay.o_proj, .{ .buf = dr.o }, false, .{ .K = Q, .N = H, .rows = B, .x_stride = Q, .y_stride = H });
-            sync(e);
+            if (use_q6) {
+                const qp = &dr.pipes.q6.?;
+                const q6 = &dr.q6.?;
+                bf16ToF16(qp, e, .{ .buf = dr.a_out }, q6.xh, B * Q);
+                sync(e);
+                q6Mat(qp, e, q6.xh, q6.layers[li].o, dr.o, B);
+                sync(e);
+            } else {
+                k.denseFast(e, .{ .buf = dr.a_out }, lay.o_proj, .{ .buf = dr.o }, false, .{ .K = Q, .N = H, .rows = B, .x_stride = Q, .y_stride = H });
+                sync(e);
+            }
             e.setPipeline(dr.pipes.conv_finish_add);
             e.setBuffer(dr.x, 0, 0);
             e.setBuffer(dr.o, 0, 1);
@@ -700,30 +1038,50 @@ pub const Drafter = struct {
             k.rmsNormPlain(e, .{ .buf = dr.x }, lay.post_norm, .{ .buf = dr.h }, .{ .D = H, .rows = B, .x_stride = H, .y_stride = H, .eps = c.rms_norm_eps });
             sync(e);
 
-            // MLP dynamic conv prep: dr.h -> dr.dyn, dr.c16
-            k.dense(e, .{ .buf = dr.h }, lay.mconv_proj, .{ .buf = dr.dyn }, false, .{ .K = H, .N = DYN, .rows = B, .x_stride = H, .y_stride = DYN });
+            // MLP dynamic conv prep + Gate/Up + SwiGLU + Down
+            k.denseFast(e, .{ .buf = dr.h }, lay.mconv_proj, .{ .buf = dr.dyn }, false, .{ .K = H, .N = DYN, .rows = B, .x_stride = H, .y_stride = DYN });
             sync(e);
-            e.setPipeline(dr.pipes.conv_prep);
-            e.setBuffer(dr.h, 0, 0);
-            e.setBuffer(dr.dyn, 0, 1);
-            e.setBuffer(lay.mconv_base.buf, lay.mconv_base.off, 2);
-            e.setBuffer(dr.c16, 0, 3);
-            e.setValue(DfConvArgs{ .rows = B, .width = H, .block = B, .groups = c.convGroups(), .taps = c.conv_k }, 4);
-            e.dispatchGroups(mtl.Size.of(ceilDiv(H, 64), ceilDiv(B, 4), 1), mtl.Size.of(64, 4, 1));
-            sync(e);
-
-            // MLP gate + up concurrently from dr.c16
-            k.dense(e, .{ .buf = dr.c16 }, lay.mlp_gate, .{ .buf = dr.mlp_gate }, false, .{ .K = H, .N = I, .rows = B, .x_stride = H, .y_stride = I });
-            k.dense(e, .{ .buf = dr.c16 }, lay.mlp_up, .{ .buf = dr.mlp_up }, false, .{ .K = H, .N = I, .rows = B, .x_stride = H, .y_stride = I });
-            sync(e);
-
-            // SwiGLU -> dr.mlp_act
-            k.swiglu(e, .{ .buf = dr.mlp_gate }, .{ .buf = dr.mlp_up }, .{ .buf = dr.mlp_act }, B * I);
-            sync(e);
-
-            // MLP down -> dr.o, then conv finish + residual add into dr.x
-            k.dense(e, .{ .buf = dr.mlp_act }, lay.mlp_down, .{ .buf = dr.o }, false, .{ .K = I, .N = H, .rows = B, .x_stride = I, .y_stride = H });
-            sync(e);
+            if (use_q6) {
+                const qp = &dr.pipes.q6.?;
+                const q6 = &dr.q6.?;
+                const ql = &q6.layers[li];
+                e.setPipeline(qp.conv_prep_f16);
+                e.setBuffer(dr.h, 0, 0);
+                e.setBuffer(dr.dyn, 0, 1);
+                e.setBuffer(lay.mconv_base.buf, lay.mconv_base.off, 2);
+                e.setBuffer(q6.xh, 0, 3);
+                e.setValue([4]u32{ B, H, c.convGroups(), c.conv_k }, 4);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(H, 64), ceilDiv(B, 4), 1), mtl.Size.of(64, 4, 1));
+                sync(e);
+                q6Gu(qp, e, q6.xh, ql.gate, ql.up, dr.mlp_gate, dr.mlp_up, B);
+                sync(e);
+                const count4 = (B * I) >> 2;
+                e.setPipeline(qp.swiglu_f16);
+                e.setBuffer(dr.mlp_gate, 0, 0);
+                e.setBuffer(dr.mlp_up, 0, 1);
+                e.setBuffer(q6.xh, 0, 2);
+                e.setValue(count4, 3);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(count4, 256), 1, 1), mtl.Size.of(256, 1, 1));
+                sync(e);
+                q6Mat(qp, e, q6.xh, ql.down, dr.o, B);
+                sync(e);
+            } else {
+                e.setPipeline(dr.pipes.conv_prep);
+                e.setBuffer(dr.h, 0, 0);
+                e.setBuffer(dr.dyn, 0, 1);
+                e.setBuffer(lay.mconv_base.buf, lay.mconv_base.off, 2);
+                e.setBuffer(dr.c16, 0, 3);
+                e.setValue(DfConvArgs{ .rows = B, .width = H, .block = B, .groups = c.convGroups(), .taps = c.conv_k }, 4);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(H, 64), ceilDiv(B, 4), 1), mtl.Size.of(64, 4, 1));
+                sync(e);
+                k.denseFast(e, .{ .buf = dr.c16 }, lay.mlp_gate, .{ .buf = dr.mlp_gate }, false, .{ .K = H, .N = I, .rows = B, .x_stride = H, .y_stride = I });
+                k.denseFast(e, .{ .buf = dr.c16 }, lay.mlp_up, .{ .buf = dr.mlp_up }, false, .{ .K = H, .N = I, .rows = B, .x_stride = H, .y_stride = I });
+                sync(e);
+                k.swiglu(e, .{ .buf = dr.mlp_gate }, .{ .buf = dr.mlp_up }, .{ .buf = dr.mlp_act }, B * I);
+                sync(e);
+                k.denseFast(e, .{ .buf = dr.mlp_act }, lay.mlp_down, .{ .buf = dr.o }, false, .{ .K = I, .N = H, .rows = B, .x_stride = I, .y_stride = H });
+                sync(e);
+            }
             e.setPipeline(dr.pipes.conv_finish_add);
             e.setBuffer(dr.x, 0, 0);
             e.setBuffer(dr.o, 0, 1);
@@ -734,29 +1092,61 @@ pub const Drafter = struct {
             sync(e);
         }
 
-        // 3. Final norm on mask rows 1..B-1 -> dr.h[0..B1]
-        k.rmsNormPlain(e, .{ .buf = dr.x, .off = @as(usize, H) * 2 }, dr.norm, .{ .buf = dr.h }, .{
-            .D = H,
-            .rows = B1,
-            .x_stride = H,
-            .y_stride = H,
-            .eps = c.rms_norm_eps,
-        });
-        sync(e);
+        // 3-5. Final norm + shared LM head + softcap + chunk Top-16, concurrently with CandidateSelector hidden_projection
+        if (use_q6) {
+            const qp = &dr.pipes.q6.?;
+            const q6 = &dr.q6.?;
+            e.setPipeline(qp.rms_norm_bf16_f16);
+            e.setBuffer(dr.x, @as(usize, H) * 2, 0);
+            e.setBuffer(dr.norm.buf, dr.norm.off, 1);
+            e.setBuffer(dr.h, 0, 2);
+            e.setBuffer(q6.xh, 0, 3);
+            e.setValue([2]u32{ H, B1 }, 4);
+            e.setValue(c.rms_norm_eps, 5);
+            e.dispatchGroups(mtl.Size.of(B1, 1, 1), mtl.Size.of(256, 1, 1));
+            sync(e);
 
-        // 4. Shared target LM head + CandidateSelector hidden_projection concurrently
-        k.dense(e, .{ .buf = dr.h }, target_lm_head, .{ .buf = dr.logits }, true, .{ .K = H, .N = c.vocab, .rows = B1, .x_stride = H, .y_stride = c.vocab });
-        k.dense(e, .{ .buf = dr.h }, dr.sel_proj, .{ .buf = dr.sg_h }, false, .{ .K = H, .N = c.sel_rank, .rows = B1, .x_stride = H, .y_stride = c.sel_rank });
-        sync(e);
+            k.denseFast(e, .{ .buf = dr.h }, dr.sel_proj, .{ .buf = dr.sg_h }, false, .{ .K = H, .N = c.sel_rank, .rows = B1, .x_stride = H, .y_stride = c.sel_rank });
+            e.setPipeline(qp.head_topk_m16);
+            e.setBuffer(q6.xh, 0, 0);
+            e.setBuffer(q6.lm_head.wlo, 0, 1);
+            e.setBuffer(q6.lm_head.whi, 0, 2);
+            e.setBuffer(q6.lm_head.sc, 0, 3);
+            e.setBuffer(dr.p1_v, 0, 4);
+            e.setBuffer(dr.p1_i, 0, 5);
+            e.setValue(DfQ6HeadArgs{
+                .rows = B1,
+                .n = c.vocab,
+                .k = H,
+                .chunks = topk_chunks,
+                .top = topk_k,
+                .out_mult = out_mult,
+                .softcap = softcap,
+            }, 6);
+            e.dispatchGroups(mtl.Size.of(topk_chunks, 1, 1), mtl.Size.of(128, 1, 1));
+            sync(e);
+        } else {
+            k.rmsNormPlain(e, .{ .buf = dr.x, .off = @as(usize, H) * 2 }, dr.norm, .{ .buf = dr.h }, .{
+                .D = H,
+                .rows = B1,
+                .x_stride = H,
+                .y_stride = H,
+                .eps = c.rms_norm_eps,
+            });
+            sync(e);
 
-        // 5. Softcap + Top-16 pass 1 & pass 2
-        e.setPipeline(dr.pipes.softcap_topk_p1);
-        e.setBuffer(dr.logits, 0, 0);
-        e.setBuffer(dr.p1_v, 0, 1);
-        e.setBuffer(dr.p1_i, 0, 2);
-        e.setValue(DfTopkP1Args{ .vocab = c.vocab, .rows = B1, .chunks = topk_chunks, .out_mult = out_mult, .softcap = softcap }, 3);
-        e.dispatchGroups(mtl.Size.of(topk_chunks, B1, 1), mtl.Size.of(256, 1, 1));
-        sync(e);
+            k.denseFast(e, .{ .buf = dr.h }, target_lm_head, .{ .buf = dr.logits }, true, .{ .K = H, .N = c.vocab, .rows = B1, .x_stride = H, .y_stride = c.vocab });
+            k.denseFast(e, .{ .buf = dr.h }, dr.sel_proj, .{ .buf = dr.sg_h }, false, .{ .K = H, .N = c.sel_rank, .rows = B1, .x_stride = H, .y_stride = c.sel_rank });
+            sync(e);
+
+            e.setPipeline(dr.pipes.softcap_topk_p1);
+            e.setBuffer(dr.logits, 0, 0);
+            e.setBuffer(dr.p1_v, 0, 1);
+            e.setBuffer(dr.p1_i, 0, 2);
+            e.setValue(DfTopkP1Args{ .vocab = c.vocab, .rows = B1, .chunks = topk_chunks, .out_mult = out_mult, .softcap = softcap }, 3);
+            e.dispatchGroups(mtl.Size.of(topk_chunks, B1, 1), mtl.Size.of(256, 1, 1));
+            sync(e);
+        }
 
         e.setPipeline(dr.pipes.topk_p2);
         e.setBuffer(dr.p1_v, 0, 0);

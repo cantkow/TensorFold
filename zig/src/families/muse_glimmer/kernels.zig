@@ -77,6 +77,14 @@ pub const Exl3RotOutPostNormArgs = extern struct {
     eps: f32,
 };
 
+pub const Exl3RotOutPostNormPreNormArgs = extern struct {
+    D: u32,
+    rows: u32,
+    splits: u32,
+    post_eps: f32,
+    pre_eps: f32,
+};
+
 pub const Exl3Family = struct {
     single: [6]mtl.Pipeline, // m1, m2, m4, m8, m16, pf
     sk4: [5]mtl.Pipeline, // sk4_m1..sk4_m16
@@ -151,6 +159,7 @@ pub const Exl3Pipes = struct {
     sigmoid_rot_in: mtl.Pipeline,
     gu_swiglu_rot_in: mtl.Pipeline,
     rot_out_post_norm: mtl.Pipeline,
+    rot_out_post_pre_norm: mtl.Pipeline,
     fp16_gemm_f32: mtl.Pipeline,
     fam: [3]Exl3Family, // index 0=k3, 1=k4, 2=k5
 
@@ -173,6 +182,8 @@ pub const Exl3Pipes = struct {
         errdefer gu_swiglu_rot_in.deinit();
         const rot_out_post_norm = try mtl.Pipeline.init(dev, lib, "mg_exl3_rot_out_post_norm_add", false);
         errdefer rot_out_post_norm.deinit();
+        const rot_out_post_pre_norm = try mtl.Pipeline.init(dev, lib, "mg_exl3_rot_out_post_norm_add_pre_norm_rot_in", false);
+        errdefer rot_out_post_pre_norm.deinit();
         const fp16_gemm_f32 = try mtl.Pipeline.init(dev, lib, "mg_exl3_fp16_gemm_f32", false);
         errdefer fp16_gemm_f32.deinit();
         var k3 = try Exl3Family.init(dev, lib, "k3");
@@ -190,6 +201,7 @@ pub const Exl3Pipes = struct {
             .sigmoid_rot_in = sigmoid_rot_in,
             .gu_swiglu_rot_in = gu_swiglu_rot_in,
             .rot_out_post_norm = rot_out_post_norm,
+            .rot_out_post_pre_norm = rot_out_post_pre_norm,
             .fp16_gemm_f32 = fp16_gemm_f32,
             .fam = .{ k3, k4, k5 },
         };
@@ -198,6 +210,7 @@ pub const Exl3Pipes = struct {
     pub fn deinit(p: *Exl3Pipes) void {
         for (&p.fam) |*f| f.deinit();
         p.fp16_gemm_f32.deinit();
+        p.rot_out_post_pre_norm.deinit();
         p.rot_out_post_norm.deinit();
         p.gu_swiglu_rot_in.deinit();
         p.sigmoid_rot_in.deinit();
@@ -303,6 +316,8 @@ pub const Kernels = struct {
     attn_decode_split: mtl.Pipeline,
     attn_reduce: mtl.Pipeline,
     attn_prefill: mtl.Pipeline,
+    attn_prefill_nax_full: ?mtl.Pipeline = null,
+    attn_prefill_nax_slide: ?mtl.Pipeline = null,
     exl3: ?Exl3Pipes = null,
 
     fn pipe(dev: mtl.Device, lib: mtl.Library, name: []const u8) !mtl.Pipeline {
@@ -350,6 +365,8 @@ pub const Kernels = struct {
         k.attn_decode_split = try pipe(dev, lib, "mg_attn_decode_split");
         k.attn_reduce = try pipe(dev, lib, "mg_attn_reduce");
         k.attn_prefill = try pipe(dev, lib, "mg_attn_prefill");
+        k.attn_prefill_nax_full = optPipe(dev, lib, "mg_attn_prefill_nax_full");
+        k.attn_prefill_nax_slide = optPipe(dev, lib, "mg_attn_prefill_nax_slide");
         k.exl3 = Exl3Pipes.init(dev, lib) catch null;
         return k;
     }
@@ -379,6 +396,8 @@ pub const Kernels = struct {
         k.attn_decode_split.deinit();
         k.attn_reduce.deinit();
         k.attn_prefill.deinit();
+        if (k.attn_prefill_nax_full) |p| p.deinit();
+        if (k.attn_prefill_nax_slide) |p| p.deinit();
     }
 
     pub fn dense(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, f32_out: bool, a: DenseArgs) void {
@@ -420,6 +439,38 @@ pub const Kernels = struct {
         // Fallback when NAX is unavailable: loop gemv r5 in 5-row strides handled inside mg_bf16_gemv.
         e.setPipeline(if (f32_out) k.gemv_f32[4] else k.gemv_bf16[4]);
         e.dispatchGroups(mtl.Size.of(ceilDiv(a.N, 8), 1, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    /// BF16 matmul with Metal 4 NAX for rows >= 9 (for drafter projections where rows=1..16 parity is unneeded).
+    pub fn denseFast(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, f32_out: bool, a: DenseArgs) void {
+        if (a.rows >= 9 and a.rows <= 16) {
+            if (if (f32_out) k.nax_16_f32 else k.nax_16_bf16) |p| {
+                e.setBuffer(x.buf, x.off, 0);
+                e.setBuffer(w.buf, w.off, 1);
+                e.setBuffer(y.buf, y.off, 2);
+                e.setValue(a, 3);
+                e.setPipeline(p);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(a.N, 64), ceilDiv(a.rows, 16), 1), mtl.Size.of(128, 1, 1));
+                return;
+            }
+        }
+        k.dense(e, x, w, y, f32_out, a);
+    }
+
+    /// Target LM head: uses Metal 4 NAX 16x64 for ALL rows 1..16 so 1-row plain decode and 16-row verify are 0-ULP identical AND fast.
+    pub fn denseLmHead(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, a: DenseArgs) void {
+        if (a.rows <= 16) {
+            if (k.nax_16_f32) |p| {
+                e.setBuffer(x.buf, x.off, 0);
+                e.setBuffer(w.buf, w.off, 1);
+                e.setBuffer(y.buf, y.off, 2);
+                e.setValue(a, 3);
+                e.setPipeline(p);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(a.N, 64), ceilDiv(a.rows, 16), 1), mtl.Size.of(128, 1, 1));
+                return;
+            }
+        }
+        k.dense(e, x, w, y, true, a);
     }
 
     pub fn embedRmsNorm(k: *const Kernels, e: mtl.ComputeEncoder, ids: Ref, embed: Ref, out: Ref, a: NormArgs) void {
@@ -479,6 +530,32 @@ pub const Kernels = struct {
         e.setBuffer(out.buf, out.off, 4);
         e.setValue(a, 5);
         e.dispatchGroups(mtl.Size.of(a.n_heads, ceilDiv(a.rows, 4), 1), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn attnPrefillNaxFull(k: *const Kernels, e: mtl.ComputeEncoder, q: Ref, k_cache: Ref, v_cache: Ref, out: Ref, rows: u32, p0: u32) bool {
+        const p = k.attn_prefill_nax_full orelse return false;
+        const params = [2]i32{ @intCast(rows), @intCast(p0) };
+        e.setPipeline(p);
+        e.setBuffer(q.buf, q.off, 0);
+        e.setBuffer(k_cache.buf, k_cache.off, 1);
+        e.setBuffer(v_cache.buf, v_cache.off, 2);
+        e.setBuffer(out.buf, out.off, 3);
+        e.setValue(params, 4);
+        e.dispatchGroups(mtl.Size.of(ceilDiv(rows, 32), 32, 1), mtl.Size.of(64, 1, 1));
+        return true;
+    }
+
+    pub fn attnPrefillNaxSlide(k: *const Kernels, e: mtl.ComputeEncoder, q: Ref, k_cache: Ref, v_cache: Ref, out: Ref, rows: u32, p0: u32, window: u32, ring: u32) bool {
+        const p = k.attn_prefill_nax_slide orelse return false;
+        const params = [4]i32{ @intCast(rows), @intCast(p0), @intCast(window), @intCast(ring) };
+        e.setPipeline(p);
+        e.setBuffer(q.buf, q.off, 0);
+        e.setBuffer(k_cache.buf, k_cache.off, 1);
+        e.setBuffer(v_cache.buf, v_cache.off, 2);
+        e.setBuffer(out.buf, out.off, 3);
+        e.setValue(params, 4);
+        e.dispatchGroups(mtl.Size.of(ceilDiv(rows, 32), 32, 1), mtl.Size.of(64, 1, 1));
+        return true;
     }
 
     pub fn attnDecode(k: *const Kernels, e: mtl.ComputeEncoder, q: Ref, k_cache: Ref, v_cache: Ref, mrows: Ref, out: Ref, part_o: Ref, part_m: Ref, part_l: Ref, a: AttnArgs) void {
@@ -979,6 +1056,66 @@ pub const Kernels = struct {
         e.setBuffer(mat.svh.buf, mat.svh.off, 2);
         e.setBuffer(post_w.buf, post_w.off, 3);
         e.setValue(Exl3RotOutPostNormArgs{ .D = mat.n, .rows = rows, .splits = splits, .eps = eps }, 4);
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    /// Fused: EXL3 matmul -> rot_out + Gemma post-norm + residual add into `res` + NEXT Gemma pre-norm + rot_in(next_suh) -> `rot`.
+    pub fn exl3MatmulPostNormPreNormRotInFromRot(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        mat: Exl3Mat,
+        res: Ref,
+        post_w: Ref,
+        post_eps: f32,
+        pre_w: Ref,
+        pre_eps: f32,
+        next_suh: Ref,
+        rot: mtl.Buffer,
+        sums: mtl.Buffer,
+        deq: mtl.Buffer,
+        rows: u32,
+    ) void {
+        const xp = &k.exl3.?;
+        const fam = &xp.fam[Exl3Pipes.bitsIndex(mat.bits)];
+        var splits: u32 = 1;
+        if (rows >= 64 and mat.k % 256 == 0) {
+            k.exl3DeqGemm(e, rot, mat, deq, .{ .buf = sums }, rows);
+        } else {
+            const bnd = Exl3Pipes.band(rows);
+            if (bnd < 5 and mat.k % 512 == 0 and mat.n <= 8192) {
+                splits = 4;
+                e.setPipeline(fam.sk4[bnd]);
+                e.setBuffer(rot, 0, 0);
+                e.setBuffer(mat.trellis.buf, mat.trellis.off, 1);
+                e.setBuffer(sums, 0, 2);
+                e.setValue(Exl3Args{ .rows = rows, .n = mat.n, .k = mat.k, .ks = mat.ks, .ns = mat.ns }, 3);
+                e.dispatchGroups(mtl.Size.of(mat.n / 32, 1, 4), mtl.Size.of(256, 1, 1));
+            } else {
+                const gy: u32 = if (bnd == 5) ceilDiv(rows, 32) else 1;
+                e.setPipeline(fam.single[bnd]);
+                e.setBuffer(rot, 0, 0);
+                e.setBuffer(mat.trellis.buf, mat.trellis.off, 1);
+                e.setBuffer(sums, 0, 2);
+                e.setValue(Exl3Args{ .rows = rows, .n = mat.n, .k = mat.k, .ks = mat.ks, .ns = mat.ns }, 3);
+                e.dispatchGroups(mtl.Size.of(mat.n / 32, gy, 1), mtl.Size.of(256, 1, 1));
+            }
+        }
+        barrier(e);
+        e.setPipeline(xp.rot_out_post_pre_norm);
+        e.setBuffer(res.buf, res.off, 0);
+        e.setBuffer(sums, 0, 1);
+        e.setBuffer(mat.svh.buf, mat.svh.off, 2);
+        e.setBuffer(post_w.buf, post_w.off, 3);
+        e.setBuffer(pre_w.buf, pre_w.off, 4);
+        e.setBuffer(next_suh.buf, next_suh.off, 5);
+        e.setBuffer(rot, 0, 6);
+        e.setValue(Exl3RotOutPostNormPreNormArgs{
+            .D = mat.n,
+            .rows = rows,
+            .splits = splits,
+            .post_eps = post_eps,
+            .pre_eps = pre_eps,
+        }, 7);
         e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
     }
 };

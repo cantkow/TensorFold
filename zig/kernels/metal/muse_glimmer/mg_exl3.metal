@@ -49,6 +49,14 @@ struct MgExl3RotOutPostNormArgs {
   float eps;
 };
 
+struct MgExl3RotOutPostNormPreNormArgs {
+  uint D;
+  uint rows;
+  uint splits;
+  float post_eps;
+  float pre_eps;
+};
+
 inline float mg_exl3_sigmoid(float x) {
   return 1.0f / (1.0f + exp(-x));
 }
@@ -361,6 +369,87 @@ inline void mg_exl3_rot_out_chunk(const device float* sums,
   for (uint d = tid; d < a.D; d += 256u) {
     const float normed = float(bfloat(float(tg_o[d]) * rstd * (1.0f + float(w[d]))));
     rr[d] = bfloat(float(rr[d]) + normed);
+  }
+}
+
+// Fused 5: EXL3 rot_out (1-split or 4-split) + Gemma post-norm + residual add into res
+//        + NEXT Gemma pre-norm + EXL3 rot_in(next_suh) -> rotated.
+// Eliminates 103 full-GPU barriers and 103 single-core norm launches per 52-layer forward pass!
+[[kernel, max_total_threads_per_threadgroup(256)]] void mg_exl3_rot_out_post_norm_add_pre_norm_rot_in(
+    device bfloat* res [[buffer(0)]],
+    const device float* sums [[buffer(1)]],
+    const device half* svh [[buffer(2)]],
+    const device bfloat* post_w [[buffer(3)]],
+    const device bfloat* pre_w [[buffer(4)]],
+    const device half* next_suh [[buffer(5)]],
+    device half* rotated [[buffer(6)]],
+    constant MgExl3RotOutPostNormPreNormArgs& a [[buffer(7)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat tg_o[8192];
+  threadgroup float part[8];
+  if (r >= a.rows) return;
+
+  const ulong stride = ulong(a.rows) * a.D;
+  const uint n_chunks = a.D / 128u;
+  float ss = 0.0f;
+  for (uint c = sg; c < n_chunks; c += 8u) {
+    const uint base = c * 128u;
+    float v[4];
+    for (uint j = 0u; j < 4u; ++j) {
+      const ulong off = ulong(r) * a.D + base + lane + 32u * j;
+      float s = sums[off];
+      if (a.splits == 4u) {
+        s = s + sums[off + stride] + sums[off + 2u * stride] + sums[off + 3u * stride];
+      }
+      v[j] = s;
+    }
+    mg_exl3_fwht128(v, lane);
+    for (uint j = 0u; j < 4u; ++j) {
+      const uint col = base + lane + 32u * j;
+      const bfloat ob = bfloat((v[j] * 0.08838834764831845f) * float(svh[col]));
+      tg_o[col] = ob;
+      const float of = float(ob);
+      ss += of * of;
+    }
+  }
+  ss = simd_sum(ss);
+  if (lane == 0u) part[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float tot = (part[0] + part[1] + part[2] + part[3]) + (part[4] + part[5] + part[6] + part[7]);
+  const float rstd1 = rsqrt(tot / float(a.D) + a.post_eps);
+
+  device bfloat* rr = res + ulong(r) * a.D;
+  float ss2 = 0.0f;
+  for (uint d = tid; d < a.D; d += 256u) {
+    const float normed = float(bfloat(float(tg_o[d]) * rstd1 * (1.0f + float(post_w[d]))));
+    const bfloat hn = bfloat(float(rr[d]) + normed);
+    rr[d] = hn;
+    tg_o[d] = hn;
+    const float hf = float(hn);
+    ss2 += hf * hf;
+  }
+  ss2 = simd_sum(ss2);
+  if (lane == 0u) part[sg] = ss2;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float tot2 = (part[0] + part[1] + part[2] + part[3]) + (part[4] + part[5] + part[6] + part[7]);
+  const float rstd2 = rsqrt(tot2 / float(a.D) + a.pre_eps);
+
+  device half* dst = rotated + ulong(r) * a.D;
+  for (uint c = sg; c < n_chunks; c += 8u) {
+    const uint base = c * 128u;
+    float v[4];
+    for (uint j = 0u; j < 4u; ++j) {
+      const uint k = base + lane + 32u * j;
+      const float normed2 = float(bfloat(float(tg_o[k]) * rstd2 * (1.0f + float(pre_w[k]))));
+      v[j] = normed2 * float(next_suh[k]);
+    }
+    mg_exl3_fwht128(v, lane);
+    for (uint j = 0u; j < 4u; ++j) {
+      dst[base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
+    }
   }
 }
 

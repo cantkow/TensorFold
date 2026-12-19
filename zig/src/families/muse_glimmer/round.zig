@@ -17,6 +17,8 @@ pub const Scratch = struct {
     max_rows: u32,
     rows: u32 = 0,
     max_pos: u32 = 0,
+    first_slot: u32 = 0,
+    first_pos: u32 = 0,
     single_slot: bool = true,
     ids: mtl.Buffer,
     mrows: mtl.Buffer,
@@ -163,6 +165,8 @@ pub const Scratch = struct {
         }
         sc.rows = total;
         sc.max_pos = mp;
+        sc.first_slot = if (segments.len > 0) segments[0].slot else 0;
+        sc.first_pos = if (segments.len > 0) st.streams[segments[0].slot].pos else 0;
         sc.single_slot = (segments.len == 1);
     }
 

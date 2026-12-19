@@ -127,7 +127,10 @@ pub const Metal = struct {
         try state.buffers(&buffers, a);
         try scratch.buffers(&buffers, a);
         try buffers.append(a, last);
-        if (drafter) |dr| try dr.buffers(&buffers, a);
+        if (drafter) |dr| {
+            dr.buildQ6(device, queue, model.lm_head) catch {};
+            try dr.buffers(&buffers, a);
+        }
 
         const resident = device.residencySet(buffers.items.len) catch null;
         errdefer if (resident) |r| r.deinit();
@@ -199,7 +202,7 @@ pub const Metal = struct {
                 .plain_guard = false,
                 .draft_streams = true,
                 .drafts = B - 1,
-                .mtp_step_ms = if (m.model.has_exl3) 12.0 else 23.8,
+                .mtp_step_ms = if (m.model.has_exl3) 4.5 else 12.0,
                 .window_costs = if (m.model.has_exl3) df_window_costs_exl3[0..B] else df_window_costs[0..B],
                 .draft_prior = df_prior[0..@min(B - 1, df_prior.len)],
             };

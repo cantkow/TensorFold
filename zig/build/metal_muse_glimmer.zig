@@ -12,6 +12,7 @@ pub fn metallib(b: *std.Build, flags: []const []const u8) std.Build.LazyPath {
         cc.addPrefixedDirectoryArg("-I", b.path("zig/kernels/metal"));
         for (lists.muse_glimmer_headers) |hdr| cc.addFileInput(b.path(b.fmt("{s}/{s}", .{ lists.muse_glimmer_dir, hdr })));
         cc.addFileInput(b.path("zig/kernels/metal/nax.h"));
+        cc.addFileInput(b.path("zig/kernels/metal/core/prompt_attention_nax.metal"));
         cc.addArg("-c");
         cc.addFileArg(b.path(b.fmt("{s}/{s}", .{ lists.muse_glimmer_dir, name })));
         cc.addArg("-o");

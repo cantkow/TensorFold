@@ -99,6 +99,7 @@ pub fn encode(
     }
 
     // 2. Transformer layers (3:1 sliding RoPE / full NoPE + gated attention + sandwich Gemma norms + SwiGLU)
+    var qkvg_rot_ready = false;
     for (m.layers, 0..) |*lay, li| {
         const is_full = c.is_full[li];
         const kv_idx = c.layer_kv_idx[li];
@@ -110,8 +111,11 @@ pub fn encode(
 
         // Pre-attention Gemma RMSNorm + Q, K, V, Gate projections
         if (lay.shared_qkvg_suh and lay.q_proj == .exl3 and lay.k_proj == .exl3 and lay.v_proj == .exl3 and lay.gate_proj == .exl3) {
-            k.rmsNormGemmaExl3RotIn(e, sc.ref("h"), lay.input_norm, lay.q_proj.exl3.suh, sc.exl3_rot.?, H, rows, c.rms_norm_eps);
-            sync(e);
+            if (!qkvg_rot_ready) {
+                k.rmsNormGemmaExl3RotIn(e, sc.ref("h"), lay.input_norm, lay.q_proj.exl3.suh, sc.exl3_rot.?, H, rows, c.rms_norm_eps);
+                sync(e);
+            }
+            qkvg_rot_ready = false;
             k.exl3QkvgFromRot(
                 e,
                 lay.q_proj.exl3,
@@ -170,20 +174,27 @@ pub fn encode(
         });
         sync(e);
 
-        // Attention: tiled prefill for single-slot large batches, fixed-split FlashDecoding otherwise
+        // Attention: Metal 4 NAX FlashAttention for single-slot large batches, fixed-split FlashDecoding otherwise
         // so 16-row speculative verify is 0-ULP bit-exact with 1-row plain decode at every position.
         if (sc.single_slot and rows > 16) {
-            k.attnPrefill(e, sc.ref("q"), k_cache, v_cache, sc.ref("mrows"), sc.ref("attn_out"), .{
-                .rows = rows,
-                .n_heads = c.n_heads,
-                .n_kv = c.n_kv,
-                .head_dim = c.head_dim,
-                .kv_stride_slot = kv_stride,
-                .ring_mask = ring_mask,
-                .window = window,
-                .splits = 1,
-                .sm_scale = sm_scale,
-            });
+            const slot_off: usize = @as(usize, sc.first_slot) * kv_stride * KV * 2;
+            const nax_ok = (c.n_heads == 32 and c.n_kv == 2 and c.head_dim == 128) and (if (is_full)
+                k.attnPrefillNaxFull(e, sc.ref("q"), k_cache.at(slot_off), v_cache.at(slot_off), sc.ref("attn_out"), rows, sc.first_pos)
+            else
+                k.attnPrefillNaxSlide(e, sc.ref("q"), k_cache.at(slot_off), v_cache.at(slot_off), sc.ref("attn_out"), rows, sc.first_pos, window, st.limits.ring_size));
+            if (!nax_ok) {
+                k.attnPrefill(e, sc.ref("q"), k_cache, v_cache, sc.ref("mrows"), sc.ref("attn_out"), .{
+                    .rows = rows,
+                    .n_heads = c.n_heads,
+                    .n_kv = c.n_kv,
+                    .head_dim = c.head_dim,
+                    .kv_stride_slot = kv_stride,
+                    .ring_mask = ring_mask,
+                    .window = window,
+                    .splits = 1,
+                    .sm_scale = sm_scale,
+                });
+            }
         } else {
             const splits: u32 = if (is_full) round.max_splits else 4;
             k.attnDecode(
@@ -212,11 +223,32 @@ pub fn encode(
         sync(e);
 
         // Sigmoid output gate + O projection + post-attention Gemma RMSNorm + residual add into sc.h
+        const ffn_fused_exl3 = (lay.shared_gu_suh and lay.mlp_gate == .exl3 and lay.mlp_up == .exl3 and lay.mlp_down == .exl3 and H <= 8192);
+        var ffn_rot_ready = false;
         if (lay.o_proj == .exl3 and H <= 8192) {
             k.sigmoidMulExl3RotIn(e, sc.ref("g"), sc.ref("attn_out"), lay.o_proj.exl3.suh, sc.exl3_rot.?, Q, rows);
             sync(e);
-            k.exl3MatmulPostNormAddFromRot(e, lay.o_proj.exl3, sc.ref("h"), lay.post_attn_norm, c.post_norm_eps, sc.exl3_rot.?, sc.exl3_sums0.?, sc.exl3_deq.?, rows);
-            sync(e);
+            if (ffn_fused_exl3) {
+                k.exl3MatmulPostNormPreNormRotInFromRot(
+                    e,
+                    lay.o_proj.exl3,
+                    sc.ref("h"),
+                    lay.post_attn_norm,
+                    c.post_norm_eps,
+                    lay.pre_ffn_norm,
+                    c.rms_norm_eps,
+                    lay.mlp_gate.exl3.suh,
+                    sc.exl3_rot.?,
+                    sc.exl3_sums0.?,
+                    sc.exl3_deq.?,
+                    rows,
+                );
+                sync(e);
+                ffn_rot_ready = true;
+            } else {
+                k.exl3MatmulPostNormAddFromRot(e, lay.o_proj.exl3, sc.ref("h"), lay.post_attn_norm, c.post_norm_eps, sc.exl3_rot.?, sc.exl3_sums0.?, sc.exl3_deq.?, rows);
+                sync(e);
+            }
         } else {
             k.sigmoidMul(e, sc.ref("g"), sc.ref("attn_out"), rows * Q);
             sync(e);
@@ -233,9 +265,11 @@ pub fn encode(
         }
 
         // Pre-FFN Gemma RMSNorm + MLP gate/up + SwiGLU + MLP down + post-FFN Gemma RMSNorm + residual add
-        if (lay.shared_gu_suh and lay.mlp_gate == .exl3 and lay.mlp_up == .exl3 and lay.mlp_down == .exl3 and H <= 8192) {
-            k.rmsNormGemmaExl3RotIn(e, sc.ref("h"), lay.pre_ffn_norm, lay.mlp_gate.exl3.suh, sc.exl3_rot.?, H, rows, c.rms_norm_eps);
-            sync(e);
+        if (ffn_fused_exl3) {
+            if (!ffn_rot_ready) {
+                k.rmsNormGemmaExl3RotIn(e, sc.ref("h"), lay.pre_ffn_norm, lay.mlp_gate.exl3.suh, sc.exl3_rot.?, H, rows, c.rms_norm_eps);
+                sync(e);
+            }
             k.exl3GuSwigluRotInFromRot(
                 e,
                 lay.mlp_gate.exl3,
@@ -248,8 +282,33 @@ pub fn encode(
                 rows,
             );
             sync(e);
-            k.exl3MatmulPostNormAddFromRot(e, lay.mlp_down.exl3, sc.ref("h"), lay.post_ffn_norm, c.post_norm_eps, sc.exl3_rot.?, sc.exl3_sums0.?, sc.exl3_deq.?, rows);
-            sync(e);
+            const next_fused_qkvg = (li + 1 < m.layers.len) and
+                m.layers[li + 1].shared_qkvg_suh and
+                m.layers[li + 1].q_proj == .exl3 and
+                m.layers[li + 1].k_proj == .exl3 and
+                m.layers[li + 1].v_proj == .exl3 and
+                m.layers[li + 1].gate_proj == .exl3;
+            if (next_fused_qkvg) {
+                k.exl3MatmulPostNormPreNormRotInFromRot(
+                    e,
+                    lay.mlp_down.exl3,
+                    sc.ref("h"),
+                    lay.post_ffn_norm,
+                    c.post_norm_eps,
+                    m.layers[li + 1].input_norm,
+                    c.rms_norm_eps,
+                    m.layers[li + 1].q_proj.exl3.suh,
+                    sc.exl3_rot.?,
+                    sc.exl3_sums0.?,
+                    sc.exl3_deq.?,
+                    rows,
+                );
+                sync(e);
+                qkvg_rot_ready = true;
+            } else {
+                k.exl3MatmulPostNormAddFromRot(e, lay.mlp_down.exl3, sc.ref("h"), lay.post_ffn_norm, c.post_norm_eps, sc.exl3_rot.?, sc.exl3_sums0.?, sc.exl3_deq.?, rows);
+                sync(e);
+            }
         } else {
             k.rmsNormGemma(e, sc.ref("h"), lay.pre_ffn_norm, sc.ref("x"), .{
                 .D = H,
@@ -299,10 +358,12 @@ pub fn encode(
         }
 
         // Capture residual tap for DFlash-2 drafter if this layer is tapped.
+        // When qkvg_rot_ready is true, sc.h is untouched until the next layer's O-proj post-norm,
+        // so encodeTap runs concurrently with the next layer's QKVG projection with zero extra barrier!
         if (opt.drafter) |dr| {
             if (dr.c.tapIndexOf(li)) |tap_idx| {
                 dr.encodeTap(e, sc.ref("h"), rows, tap_idx);
-                sync(e);
+                if (!qkvg_rot_ready) sync(e);
             }
         }
     }
@@ -326,7 +387,7 @@ pub fn encode(
         });
         sync(e);
 
-        k.dense(e, sc.ref("x"), m.lm_head, sc.ref("logits"), true, .{
+        k.denseLmHead(e, sc.ref("x"), m.lm_head, sc.ref("logits"), .{
             .K = H,
             .N = c.vocab,
             .rows = lrows,
