@@ -170,9 +170,8 @@ pub const Kernels = struct {
         const use_lbf = (a.rows <= 16);
         if (use_lbf) if (w.lbf11) |lw| {
             const use_aux = (x_aux != null) and ((x_mode == .xf32 and a.rows <= 2) or (x_mode == .wv and a.rows >= 6 and a.rows <= 16));
-            const xin = if (use_aux) x_aux.? else x;
             const xm: XMode = if (use_aux) x_mode else .bf16;
-            k.lbf11.denseEx(e, xin, xm, lw, y, out_f32, out_wv, a.K, a.N, a.rows, a.x_stride, a.y_stride, a.clamp_scale, xp_wv);
+            k.lbf11.denseEx(e, x, if (use_aux) x_aux else null, xm, lw, y, out_f32, out_wv, a.K, a.N, a.rows, a.x_stride, a.y_stride, a.clamp_scale, xp_wv);
             return;
         };
         k.denseRaw(e, x, w, y, out_f32, a);
@@ -194,9 +193,8 @@ pub const Kernels = struct {
     pub fn gateDownEx(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, x_aux: ?Ref, x_mode: XMode, w: DenseWeight, y_gate: Ref, y_down: Ref, a: GateDownArgs) void {
         if (a.rows <= 16) if (w.lbf11) |lw| {
             const use_aux = (x_aux != null) and ((x_mode == .xf32 and a.rows <= 2) or (x_mode == .wv and a.rows >= 6 and a.rows <= 16));
-            const xin = if (use_aux) x_aux.? else x;
             const xm: XMode = if (use_aux) x_mode else .bf16;
-            k.lbf11.gateDownEx(e, xin, xm, lw, y_gate, y_down, a.K, a.N_gate, a.N_down, a.rows);
+            k.lbf11.gateDownEx(e, x, if (use_aux) x_aux else null, xm, lw, y_gate, y_down, a.K, a.N_gate, a.N_down, a.rows);
             return;
         };
         if (a.rows >= 17 and (a.K % 64 == 0)) if (k.bf16_nax_gate_down) |p| {

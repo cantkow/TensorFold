@@ -258,7 +258,7 @@ pub const Pipelines = struct {
         const nw = ((K >> 3) + 31) >> 5;
         if (nw == 3 and N >= 1024) return 3;
         if (nw >= 12 and N >= 1024 and N <= 12288 and (nw % 4 == 0)) return 4;
-        if (nw >= 6 and N >= 1024 and N <= 20480 and (nw % 2 == 0)) return 2;
+        if (nw >= 6 and N >= 1024 and N <= 32768 and (nw % 2 == 0)) return 2;
         return 1;
     }
 
@@ -334,6 +334,7 @@ pub const Pipelines = struct {
         p: *const Pipelines,
         e: mtl.ComputeEncoder,
         x: Ref,
+        x_aux: ?Ref,
         x_mode: XMode,
         lw: Lbf11Weight,
         y: Ref,
@@ -360,16 +361,16 @@ pub const Pipelines = struct {
         };
         const sk = selectSk(K, N, rows, out_f32);
         if (sk == 2) {
-            if (x_mode == .xf32 and rows <= 2) {
+            if (x_mode == .xf32 and x_aux != null and rows <= 2) {
                 e.setPipeline(p.sk2_xf[rows - 1]);
-                bind5(e, x, lw.data, lw.esc, lw.row_esc, y);
+                bind5(e, x_aux.?, lw.data, lw.esc, lw.row_esc, y);
                 e.setValue(a, 5);
                 e.dispatchGroups(mtl.Size.of(N, 1, 1), mtl.Size.of(64, 1, 1));
                 return;
             }
-            if (x_mode == .wv and rows >= 6 and rows <= 16) {
+            if (x_mode == .wv and x_aux != null and rows >= 6 and rows <= 16) {
                 e.setPipeline(p.sk2_wv[wvIndex(rows)]);
-                bind5(e, x, lw.data, lw.esc, lw.row_esc, y);
+                bind5(e, x_aux.?, lw.data, lw.esc, lw.row_esc, y);
                 e.setValue(a, 5);
                 e.dispatchGroups(mtl.Size.of(N, 1, 1), mtl.Size.of(64, 1, 1));
                 return;
@@ -388,16 +389,16 @@ pub const Pipelines = struct {
             return;
         }
         if (sk == 4) {
-            if (x_mode == .xf32 and rows <= 2) {
+            if (x_mode == .xf32 and x_aux != null and rows <= 2) {
                 e.setPipeline(p.sk4_xf[rows - 1]);
-                bind5(e, x, lw.data, lw.esc, lw.row_esc, y);
+                bind5(e, x_aux.?, lw.data, lw.esc, lw.row_esc, y);
                 e.setValue(a, 5);
                 e.dispatchGroups(mtl.Size.of(N, 1, 1), mtl.Size.of(128, 1, 1));
                 return;
             }
-            if (x_mode == .wv and rows >= 6 and rows <= 16) {
+            if (x_mode == .wv and x_aux != null and rows >= 6 and rows <= 16) {
                 e.setPipeline(p.sk4_wv[wvIndex(rows)]);
-                bind5(e, x, lw.data, lw.esc, lw.row_esc, y);
+                bind5(e, x_aux.?, lw.data, lw.esc, lw.row_esc, y);
                 e.setValue(a, 5);
                 e.dispatchGroups(mtl.Size.of(N, 1, 1), mtl.Size.of(128, 1, 1));
                 return;
@@ -433,13 +434,14 @@ pub const Pipelines = struct {
         clamp_scale: f32,
         xp_wv: ?Ref,
     ) void {
-        p.denseEx(e, x, .bf16, lw, y, out_f32, false, K, N, rows, x_stride, y_stride, clamp_scale, xp_wv);
+        p.denseEx(e, x, null, .bf16, lw, y, out_f32, false, K, N, rows, x_stride, y_stride, clamp_scale, xp_wv);
     }
 
     pub fn gateDownEx(
         p: *const Pipelines,
         e: mtl.ComputeEncoder,
         x: Ref,
+        x_aux: ?Ref,
         x_mode: XMode,
         lw: Lbf11Weight,
         y_gate: Ref,
@@ -459,14 +461,17 @@ pub const Pipelines = struct {
         };
         const nw = ((K >> 3) + 31) >> 5;
         if (nw >= 4 and (nw % 4 == 0)) {
-            if (x_mode == .xf32 and rows <= 2) {
+            const xin = if (x_mode == .xf32 and x_aux != null and rows <= 2) blk: {
                 e.setPipeline(p.sk4_gd_xf[rows - 1]);
-            } else if (x_mode == .wv and rows >= 6 and rows <= 16) {
+                break :blk x_aux.?;
+            } else if (x_mode == .wv and x_aux != null and rows >= 6 and rows <= 16) blk: {
                 e.setPipeline(p.sk4_gd_wv[wvIndex(rows)]);
-            } else {
+                break :blk x_aux.?;
+            } else blk: {
                 e.setPipeline(p.sk4_gd_bf[rbIndex(rows)]);
-            }
-            bind5(e, x, lw.data, lw.esc, lw.row_esc, y_gate);
+                break :blk x;
+            };
+            bind5(e, xin, lw.data, lw.esc, lw.row_esc, y_gate);
             e.setBuffer(y_down.buf, y_down.off, 5);
             e.setValue(a, 6);
             e.dispatchGroups(mtl.Size.of(N_gate + N_down, 1, 1), mtl.Size.of(128, 1, 1));
@@ -491,7 +496,7 @@ pub const Pipelines = struct {
         N_down: u32,
         rows: u32,
     ) void {
-        p.gateDownEx(e, x, .bf16, lw, y_gate, y_down, K, N_gate, N_down, rows);
+        p.gateDownEx(e, x, null, .bf16, lw, y_gate, y_down, K, N_gate, N_down, rows);
     }
 
     pub fn gwoOnormWv(
