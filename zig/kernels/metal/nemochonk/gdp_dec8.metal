@@ -14,7 +14,6 @@
     uint tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  (void)a;
   const uint h = tg >> 3;
   const uint tile = tg & 7u;
   const uint j_base = tile * 8u + sg * 2u;
@@ -80,7 +79,7 @@
       }
       if (sg == 1u && lane == 0u) {
         device const bfloat* qr = qkvg + ulong(row) * QKVG_STRIDE;
-        t_gb[r * 4u + 0u] = precise::exp(neg_A * nc_softplus(float(qr[D_OFF + h]) + dt_b));
+        t_gb[r * 4u + 0u] = precise::exp(nc_gdp_log_decay(neg_A, float(qr[D_OFF + h]), dt_b, a.decay_lower_bound));
         t_gb[r * 4u + 1u] = nc_sigmoid(float(qr[B_OFF + h * NH + 0u]));
         t_gb[r * 4u + 2u] = nc_sigmoid(float(qr[B_OFF + h * NH + 1u]));
         t_gb[r * 4u + 3u] = nc_sigmoid(float(qr[B_OFF + h * NH + 2u]));
@@ -178,8 +177,10 @@ template <int RB>
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[2][RB];
   if (n >= a.N) return;
-  const uint wv0 = sg * 3u, wv1 = wv0 + 3u;
-  const ulong row_stride = 6ul * LBF11_WAVE_BYTES;
+  const uint nw = (a.K + 255u) >> 8;
+  const uint half_w = nw >> 1;
+  const uint wv0 = sg * half_w, wv1 = wv0 + half_w;
+  const ulong row_stride = ulong(nw) * LBF11_WAVE_BYTES;
   device const uchar* dp = data + ulong(n) * row_stride;
   const uint4 re4 = row_esc[n];
   uint esc_cur = (sg == 0u) ? re4.x : re4.z;

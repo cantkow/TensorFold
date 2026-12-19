@@ -95,12 +95,14 @@ pub fn runGdpMoeConcurrent(
         layer.encodeMoeSharedW2(x, e, m, rows);
         layer.stepRoutedStage(x, e, m, rows, &stage);
     } else if (rows <= 16) {
-        const use_dec8 = (sc.gdp_commit_nokept and sc.nseg == 1 and g.wo.lbf11 != null and c.gdp_heads == 24 and c.gdp_decay_lower_bound == -12.0);
-        const wv_y = (sc.gdp_commit_nokept and rows >= 6 and rows <= 16 and g.wo.lbf11 != null and c.gdp_heads == 24 and c.gdp_decay_lower_bound == -12.0);
+        const use_dec8 = (sc.gdp_commit_nokept and sc.nseg == 1 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
+        const wv_y = (sc.gdp_commit_nokept and rows >= 6 and rows <= 16 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
         if (use_dec8) {
             k.gdpDec8Wv(e, sc.ref("qkvg"), sc.ref("gdp_u"), sc.ref("gdp_head_ss"), sc.ref("gseg"), x.st.gdpState(gdp_idx), layer.gdpWeightsOf(g), .{
                 .log_rows = 0,
                 .eps = c.norm_eps,
+                .h_num = c.gdp_heads,
+                .decay_lower_bound = c.gdp_decay_lower_bound,
             });
             layer.encodeMoeTopk(x, e, m, rows);
             layer.sync(e);
@@ -109,7 +111,7 @@ pub fn runGdpMoeConcurrent(
                 layer.stepRoutedStage(x, e, m, rows, &stage);
                 layer.sync(e);
             } else {
-                k.gdpOnorm2d(e, sc.ref("gdp_u"), sc.ref("gdp_head_ss"), g.o_norm, sc.ref("gdp_y"), rows, c.norm_eps, wv_y);
+                k.gdpOnorm2d(e, sc.ref("gdp_u"), sc.ref("gdp_head_ss"), g.o_norm, sc.ref("gdp_y"), c.gdp_heads, rows, c.norm_eps, wv_y);
                 layer.sync(e);
                 k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
                     .K = c.gdpOutDim(),

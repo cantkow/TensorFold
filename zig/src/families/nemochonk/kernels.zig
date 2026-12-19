@@ -449,12 +449,12 @@ pub const Kernels = struct {
         e.dispatchGroups(mtl.Size.of(a.h_num * 8, 1, 1), mtl.Size.of(128, 1, 1));
     }
 
-    pub fn gdpOnorm2d(k: *const Kernels, e: mtl.ComputeEncoder, gdp_u_wv: Ref, head_ss: Ref, o_norm: Ref, gdp_y: Ref, rows: u32, eps: f32, out_wv: bool) void {
-        const a = GdpArgs{ .log_rows = if (out_wv) 1 else 0, .eps = eps };
+    pub fn gdpOnorm2d(k: *const Kernels, e: mtl.ComputeEncoder, gdp_u_wv: Ref, head_ss: Ref, o_norm: Ref, gdp_y: Ref, h_num: u32, rows: u32, eps: f32, out_wv: bool) void {
+        const a = GdpArgs{ .log_rows = if (out_wv) 1 else 0, .eps = eps, .h_num = h_num };
         e.setPipeline(k.gdp_onorm_2d);
         bind(e, .{ gdp_u_wv, head_ss, o_norm, gdp_y });
         e.setValue(a, 4);
-        e.dispatchGroups(mtl.Size.of(24, rows, 1), mtl.Size.of(64, 1, 1));
+        e.dispatchGroups(mtl.Size.of(h_num, rows, 1), mtl.Size.of(64, 1, 1));
     }
 
     pub fn gwoOnormWv(k: *const Kernels, e: mtl.ComputeEncoder, gdp_u_wv: Ref, head_ss: Ref, o_norm: Ref, w: DenseWeight, y: Ref, rows: u32, K: u32, N: u32, eps: f32) void {

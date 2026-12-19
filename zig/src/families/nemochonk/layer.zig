@@ -183,19 +183,21 @@ pub fn runGdp(x: Ctx, e: mtl.ComputeEncoder, gdp_idx: u32, g: *const weights.Gdp
     encodeGdpProj(x, e, g);
     sync(e);
 
-    const use_dec8 = (!sc.is_tree and sc.gdp_commit_nokept and sc.nseg == 1 and sc.rows <= 16 and g.wo.lbf11 != null);
-    const wv_y = (!sc.is_tree and sc.gdp_commit_nokept and sc.rows >= 6 and sc.rows <= 16 and g.wo.lbf11 != null);
+    const use_dec8 = (!sc.is_tree and sc.gdp_commit_nokept and sc.nseg == 1 and sc.rows <= 16 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
+    const wv_y = (!sc.is_tree and sc.gdp_commit_nokept and sc.rows >= 6 and sc.rows <= 16 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
     if (use_dec8) {
         k.gdpDec8Wv(e, sc.ref("qkvg"), sc.ref("gdp_u"), sc.ref("gdp_head_ss"), sc.ref("gseg"), x.st.gdpState(gdp_idx), gdpWeightsOf(g), .{
             .log_rows = 0,
             .eps = c.norm_eps,
+            .h_num = c.gdp_heads,
+            .decay_lower_bound = c.gdp_decay_lower_bound,
         });
         sync(e);
         if (sc.rows <= 2) {
             k.gwoOnormWv(e, sc.ref("gdp_u"), sc.ref("gdp_head_ss"), g.o_norm, g.wo, sc.ref("m_out"), sc.rows, c.gdpOutDim(), H, c.norm_eps);
             return;
         }
-        k.gdpOnorm2d(e, sc.ref("gdp_u"), sc.ref("gdp_head_ss"), g.o_norm, sc.ref("gdp_y"), sc.rows, c.norm_eps, wv_y);
+        k.gdpOnorm2d(e, sc.ref("gdp_u"), sc.ref("gdp_head_ss"), g.o_norm, sc.ref("gdp_y"), c.gdp_heads, sc.rows, c.norm_eps, wv_y);
         sync(e);
         k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
             .K = c.gdpOutDim(),

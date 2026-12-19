@@ -66,6 +66,10 @@ const verify_ms_table = [17]f32{
     9.28,  9.28,  10.45, 11.13, 11.80, 12.25, 12.71, 13.16, 13.61,
     14.29, 14.98, 15.66, 16.34, 16.93, 17.52, 18.10, 18.69,
 };
+const flash_verify_ms_table = [17]f32{
+    29.70, 29.70, 33.55, 36.40, 39.00, 41.20, 43.30, 45.25, 47.20,
+    49.90, 52.60, 55.30, 58.00, 61.20, 64.40, 67.60, 70.80,
+};
 
 fn runCb(cb: mtl.CommandBuffer) !void {
     cb.commit();
@@ -74,7 +78,8 @@ fn runCb(cb: mtl.CommandBuffer) !void {
 }
 
 /// Throughput-optimal CPU tree selection (<2us); any prefix of (cum_p desc, depth asc) is parent-closed.
-fn selectOptimalTree(st: *const TreeStateFull, max_nodes: u32, cal: f32, t_draft_ms: f32) TreeOut {
+fn selectOptimalTree(st: *const TreeStateFull, max_nodes: u32, cal: f32, t_draft_ms: f32, is_flash: bool) TreeOut {
+    const vms = if (is_flash) &flash_verify_ms_table else &verify_ms_table;
     const nc: usize = @min(st.hdr.ncands, 160);
     if (nc == 0 or max_nodes == 0) return .{ .levels = st.hdr.levels_used };
     const max_m: usize = @min(@min(max_nodes, 15), nc);
@@ -99,7 +104,7 @@ fn selectOptimalTree(st: *const TreeStateFull, max_nodes: u32, cal: f32, t_draft
     for (0..max_m) |i| {
         ev += cal * st.cands[ord[i]].cum_p;
         const m = i + 1;
-        const tps = (1.0 + ev) / (t_draft_ms + verify_ms_table[m + 1]);
+        const tps = (1.0 + ev) / (t_draft_ms + vms[m + 1]);
         if (tps > best_tps) {
             best_tps = tps;
             best_m = m;
@@ -340,7 +345,7 @@ pub fn growDynamicTree(
     }
 
     if (cfg.use_cost_prune) {
-        return selectOptimalTree(st_full, max_nodes, cfg.cal, draft_ms);
+        return selectOptimalTree(st_full, max_nodes, cfg.cal, draft_ms, model.c.hidden >= 4096);
     }
     var res = TreeOut{ .count = @min(st_hdr.out_count, 15), .levels = st_hdr.levels_used };
     for (0..res.count) |i| {
