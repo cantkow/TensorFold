@@ -95,7 +95,8 @@ pub fn runGdpMoeConcurrent(
         layer.encodeMoeSharedW2(x, e, m, rows);
         layer.stepRoutedStage(x, e, m, rows, &stage);
     } else if (rows <= 16) {
-        const use_dec8 = (sc.gdp_commit_nokept and sc.nseg == 1 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
+        // Keep 0-ULP parity with nc_gdp_tree_onorm (use gdpDecFast instead of dec8 8-tile o_norm).
+        const use_dec8 = false;
         const wv_y = (sc.gdp_commit_nokept and rows >= 6 and rows <= 16 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
         if (use_dec8) {
             k.gdpDec8Wv(e, sc.ref("qkvg"), sc.ref("gdp_u"), sc.ref("gdp_head_ss"), sc.ref("gseg"), x.st.gdpState(gdp_idx), layer.gdpWeightsOf(g), .{

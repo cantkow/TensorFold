@@ -183,7 +183,8 @@ pub fn runGdp(x: Ctx, e: mtl.ComputeEncoder, gdp_idx: u32, g: *const weights.Gdp
     encodeGdpProj(x, e, g);
     sync(e);
 
-    const use_dec8 = (!sc.is_tree and sc.gdp_commit_nokept and sc.nseg == 1 and sc.rows <= 16 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
+    // Keep 0-ULP parity with nc_gdp_tree_onorm (use gdpDecFast instead of dec8 8-tile o_norm).
+    const use_dec8 = false;
     const wv_y = (!sc.is_tree and sc.gdp_commit_nokept and sc.rows >= 6 and sc.rows <= 16 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
     if (use_dec8) {
         k.gdpDec8Wv(e, sc.ref("qkvg"), sc.ref("gdp_u"), sc.ref("gdp_head_ss"), sc.ref("gseg"), x.st.gdpState(gdp_idx), gdpWeightsOf(g), .{
@@ -216,6 +217,8 @@ pub fn runGdp(x: Ctx, e: mtl.ComputeEncoder, gdp_idx: u32, g: *const weights.Gdp
         k.gdpDecFast(e, sc.ref("qkvg"), sc.ref("gdp_y"), sc.ref("gseg"), sc.nseg, x.st.gdpState(gdp_idx), gdpWeightsOf(g), .{
             .log_rows = x.st.limits.log_rows,
             .eps = c.norm_eps,
+            .h_num = c.gdp_heads,
+            .decay_lower_bound = c.gdp_decay_lower_bound,
         }, wv_y);
     } else if (sc.rows <= 16) {
         k.gdpDec(e, sc.ref("qkvg"), sc.ref("gdp_y"), sc.ref("gseg"), sc.nseg, x.st.gdpState(gdp_idx), gdpWeightsOf(g), .{

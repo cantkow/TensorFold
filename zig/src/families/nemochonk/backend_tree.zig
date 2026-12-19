@@ -397,6 +397,7 @@ pub fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
         else
             0;
         const want_nodes: u32 = if (r.depth == 0 or room == 0) 0 else if (requests.len > 1) @min(r.depth, 4) else @min(@as(u32, 15), room);
+        const is_large = (m.graph.c.hidden >= 4096);
         const cfg: TreeCfg = if (requests.len > 1)
             .{
                 .max_nodes = want_nodes,
@@ -405,6 +406,17 @@ pub fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
                 .stop_thresh = 0.0,
                 .node_prune = 0.0,
                 .cb1_levels = 4,
+                .use_cost_prune = false,
+            }
+        else if (is_large)
+            .{
+                .max_nodes = @min(want_nodes, 15),
+                .max_depth = @intCast(@min(@as(u32, 7), @max(room, 1))),
+                .d0_vocab = 131072,
+                .deep_vocab = 65536,
+                .cb1_levels = 2,
+                .cb2_thresh = 0.18,
+                .cb3_thresh = 0.30,
                 .use_cost_prune = false,
             }
         else
