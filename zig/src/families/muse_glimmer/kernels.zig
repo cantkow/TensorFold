@@ -161,8 +161,6 @@ pub const Exl3Pipes = struct {
     rot_out_post_norm: mtl.Pipeline,
     rot_out_post_pre_norm: mtl.Pipeline,
     fp16_gemm_f32: mtl.Pipeline,
-    fp16_gemm_nax128_f32: ?mtl.Pipeline = null,
-    fp16_gemm_nax64_f32: ?mtl.Pipeline = null,
     fam: [3]Exl3Family, // index 0=k3, 1=k4, 2=k5
 
     pub fn init(dev: mtl.Device, lib: mtl.Library) !Exl3Pipes {
@@ -188,10 +186,6 @@ pub const Exl3Pipes = struct {
         errdefer rot_out_post_pre_norm.deinit();
         const fp16_gemm_f32 = try mtl.Pipeline.init(dev, lib, "mg_exl3_fp16_gemm_f32", false);
         errdefer fp16_gemm_f32.deinit();
-        const fp16_gemm_nax128_f32 = mtl.Pipeline.init(dev, lib, "mg_exl3_fp16_gemm_nax128_f32", false) catch null;
-        errdefer if (fp16_gemm_nax128_f32) |p| p.deinit();
-        const fp16_gemm_nax64_f32 = mtl.Pipeline.init(dev, lib, "mg_exl3_fp16_gemm_nax64_f32", false) catch null;
-        errdefer if (fp16_gemm_nax64_f32) |p| p.deinit();
         var k3 = try Exl3Family.init(dev, lib, "k3");
         errdefer k3.deinit();
         var k4 = try Exl3Family.init(dev, lib, "k4");
@@ -209,16 +203,12 @@ pub const Exl3Pipes = struct {
             .rot_out_post_norm = rot_out_post_norm,
             .rot_out_post_pre_norm = rot_out_post_pre_norm,
             .fp16_gemm_f32 = fp16_gemm_f32,
-            .fp16_gemm_nax128_f32 = fp16_gemm_nax128_f32,
-            .fp16_gemm_nax64_f32 = fp16_gemm_nax64_f32,
             .fam = .{ k3, k4, k5 },
         };
     }
 
     pub fn deinit(p: *Exl3Pipes) void {
         for (&p.fam) |*f| f.deinit();
-        if (p.fp16_gemm_nax64_f32) |x| x.deinit();
-        if (p.fp16_gemm_nax128_f32) |x| x.deinit();
         p.fp16_gemm_f32.deinit();
         p.rot_out_post_pre_norm.deinit();
         p.rot_out_post_norm.deinit();
@@ -684,27 +674,6 @@ pub const Kernels = struct {
         e.setValue(Exl3Args{ .rows = rows, .n = mat.n, .k = mat.k, .ks = mat.ks, .ns = mat.ns }, 2);
         e.dispatchGroups(mtl.Size.of(mat.n / 32, mat.k / 64, 1), mtl.Size.of(128, 1, 1));
         barrier(e);
-
-        if (rows >= 128) {
-            if (xp.fp16_gemm_nax128_f32) |p| {
-                e.setPipeline(p);
-                e.setBuffer(rot, 0, 0);
-                e.setBuffer(deq, 0, 1);
-                e.setBuffer(sums.buf, sums.off, 2);
-                e.setValue(Exl3Fp16GemmArgs{ .rows = rows, .n = mat.n, .k = mat.k, .swz = 0, .tn = ceilDiv(mat.n, 128), .tm = ceilDiv(rows, 128) }, 3);
-                e.dispatchGroups(mtl.Size.of(ceilDiv(mat.n, 128), ceilDiv(rows, 128), 1), mtl.Size.of(256, 1, 1));
-                return;
-            }
-        }
-        if (xp.fp16_gemm_nax64_f32) |p| {
-            e.setPipeline(p);
-            e.setBuffer(rot, 0, 0);
-            e.setBuffer(deq, 0, 1);
-            e.setBuffer(sums.buf, sums.off, 2);
-            e.setValue(Exl3Fp16GemmArgs{ .rows = rows, .n = mat.n, .k = mat.k, .swz = 0, .tn = ceilDiv(mat.n, 128), .tm = ceilDiv(rows, 64) }, 3);
-            e.dispatchGroups(mtl.Size.of(ceilDiv(mat.n, 128), ceilDiv(rows, 64), 1), mtl.Size.of(256, 1, 1));
-            return;
-        }
 
         const tn = ceilDiv(mat.n, 128);
         const tm = ceilDiv(rows, 64);
