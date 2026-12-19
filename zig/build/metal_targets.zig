@@ -195,8 +195,18 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         if (no_compiler) |fail| mg_check_step.dependOn(fail);
         const mg_test_step = b.step("test-muse-glimmer", "Muse Glimmer 1.5 host unit tests");
         const mg_run = b.addRunArtifact(b.addTest(.{ .root_module = mg_mod }));
+        const mg_fix_mod = b.createModule(.{
+            .root_source_file = b.path("zig/tests/muse_glimmer/fixtures_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "muse_glimmer", .module = mg_mod }},
+        });
+        const mg_fix_run = b.addRunArtifact(b.addTest(.{ .root_module = mg_fix_mod }));
         mg_test_step.dependOn(&mg_run.step);
+        mg_test_step.dependOn(&mg_fix_run.step);
         test_step.dependOn(&mg_run.step);
+        test_step.dependOn(&mg_fix_run.step);
     }
     {
         const check_mod = b.createModule(.{
