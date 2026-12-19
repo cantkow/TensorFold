@@ -1,4 +1,4 @@
-// Muse Glimmer 1.5 dense EXL3-K3/K4/K5 (mcg) Metal 4 NAX kernels:
+// Muse Glimmer 1.5 dense EXL3-K2/K3/K4/K5 (mcg) Metal 4 NAX kernels:
 // 1..32 decode/verify rows, split-K4, fused QKVG & GU, and dequant+FP16 NAX GEMM prefill.
 #pragma METAL fp contract(off)
 #include <metal_stdlib>
@@ -457,6 +457,46 @@ inline void mg_exl3_rot_out_chunk(const device float* sums,
 
 template <uint BITS>
 struct MgExl3Dec;
+
+template <>
+struct MgExl3Dec<2u> {
+  uint s, s1, sl, sr;
+
+  inline void init(uint hy, uint lane) {
+    const uint L0 = 4u * hy + 2u * (lane & 1u);
+    const uint b = (lane >> 3u) & 1u;
+    const uint start0 = (16u * L0 + 4u * b + 498u) & 511u;
+    s = start0 >> 5u;
+    sl = start0 & 31u; // always 18 or 22, so sr = 32 - sl is always 14 or 10 (2 words cover all 42 bits!)
+    sr = 32u - sl;
+    s1 = (s + 1u) & 15u;
+  }
+
+  inline void decode(const device uint* t0, const device uint* t1, thread half (&w)[16]) const {
+    const uint a0 = t0[s], a1 = t0[s1];
+    const uint c0 = t1[s], c1 = t1[s1];
+    const uint phi = (a0 << sl) | (a1 >> sr);
+    const uint plo = a1 << sl;
+    const uint qhi = (c0 << sl) | (c1 >> sr);
+    const uint qlo = c1 << sl;
+    w[0]  = mg_exl3_mcg(uint(ushort(phi >> 16u)));
+    w[8]  = mg_exl3_mcg(uint(ushort(qhi >> 16u)));
+    w[1]  = mg_exl3_mcg(uint(ushort(phi >> 14u)));
+    w[9]  = mg_exl3_mcg(uint(ushort(qhi >> 14u)));
+    w[2]  = mg_exl3_mcg(uint(ushort(phi)));
+    w[10] = mg_exl3_mcg(uint(ushort(qhi)));
+    w[3]  = mg_exl3_mcg(uint(ushort((phi << 2u) | (plo >> 30u))));
+    w[11] = mg_exl3_mcg(uint(ushort((qhi << 2u) | (qlo >> 30u))));
+    w[4]  = mg_exl3_mcg(uint(ushort(phi >> 8u)));
+    w[12] = mg_exl3_mcg(uint(ushort(qhi >> 8u)));
+    w[5]  = mg_exl3_mcg(uint(ushort(phi >> 6u)));
+    w[13] = mg_exl3_mcg(uint(ushort(qhi >> 6u)));
+    w[6]  = mg_exl3_mcg(uint(ushort((phi << 8u) | (plo >> 24u))));
+    w[14] = mg_exl3_mcg(uint(ushort((qhi << 8u) | (qlo >> 24u))));
+    w[7]  = mg_exl3_mcg(uint(ushort((phi << 10u) | (plo >> 22u))));
+    w[15] = mg_exl3_mcg(uint(ushort((qhi << 10u) | (qlo >> 22u))));
+  }
+};
 
 template <>
 struct MgExl3Dec<3u> {
@@ -1430,6 +1470,7 @@ inline void mg_exl3_deq_f16_tile(
     mg_exl3_deq_f16_tile<BITS>(trellis, W, a.n, a.k, a.ks, a.ns, 32u * tg.x, 4u * tg.y + sg, lane); \
   }
 
+MG_EXL3_DEFINE_K(2u, k2)
 MG_EXL3_DEFINE_K(3u, k3)
 MG_EXL3_DEFINE_K(4u, k4)
 MG_EXL3_DEFINE_K(5u, k5)

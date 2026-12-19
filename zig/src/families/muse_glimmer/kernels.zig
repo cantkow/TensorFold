@@ -161,7 +161,7 @@ pub const Exl3Pipes = struct {
     rot_out_post_norm: mtl.Pipeline,
     rot_out_post_pre_norm: mtl.Pipeline,
     fp16_gemm_f32: mtl.Pipeline,
-    fam: [3]Exl3Family, // index 0=k3, 1=k4, 2=k5
+    fam: [4]Exl3Family, // index 0=k2, 1=k3, 2=k4, 3=k5
 
     pub fn init(dev: mtl.Device, lib: mtl.Library) !Exl3Pipes {
         const rot_in = try mtl.Pipeline.init(dev, lib, "mg_exl3_rot_in", false);
@@ -186,6 +186,8 @@ pub const Exl3Pipes = struct {
         errdefer rot_out_post_pre_norm.deinit();
         const fp16_gemm_f32 = try mtl.Pipeline.init(dev, lib, "mg_exl3_fp16_gemm_f32", false);
         errdefer fp16_gemm_f32.deinit();
+        var k2 = try Exl3Family.init(dev, lib, "k2");
+        errdefer k2.deinit();
         var k3 = try Exl3Family.init(dev, lib, "k3");
         errdefer k3.deinit();
         var k4 = try Exl3Family.init(dev, lib, "k4");
@@ -203,7 +205,7 @@ pub const Exl3Pipes = struct {
             .rot_out_post_norm = rot_out_post_norm,
             .rot_out_post_pre_norm = rot_out_post_pre_norm,
             .fp16_gemm_f32 = fp16_gemm_f32,
-            .fam = .{ k3, k4, k5 },
+            .fam = .{ k2, k3, k4, k5 },
         };
     }
 
@@ -232,7 +234,7 @@ pub const Exl3Pipes = struct {
     }
 
     pub fn bitsIndex(bits: u8) usize {
-        return @intCast(bits - 3);
+        return @intCast(bits - 2);
     }
 };
 

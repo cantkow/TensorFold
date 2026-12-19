@@ -1,4 +1,4 @@
-//! Zero-copy BF16 and EXL3 (3/4/5 bpw mcg) weight resolution for Muse Glimmer 1.5 text decoder.
+//! Zero-copy BF16 and EXL3 (2/3/4/5 bpw mcg) weight resolution for Muse Glimmer 1.5 text decoder.
 const std = @import("std");
 const config = @import("config.zig");
 const store = @import("store.zig");
@@ -11,7 +11,7 @@ pub const Exl3Mat = struct {
     svh: Ref,
     n: u32,
     k: u32,
-    bits: u8, // 3, 4, or 5
+    bits: u8, // 2, 3, 4, or 5
     ks: u64, // byte stride per K/16 row = (n/16) * ns
     ns: u64, // byte stride per N/16 col = 32 * bits
 };
@@ -50,7 +50,7 @@ fn loadLinear(src: store.Source, base: []const u8, n: u32, k: u32) !LoadedLinear
         if (k % 128 != 0 or n % 128 != 0) return error.UnsupportedExl3Geometry;
         if (tr.rank != 3 or tr.shape[0] != k / 16 or tr.shape[1] != n / 16) return error.TensorShape;
         const d2 = tr.shape[2];
-        if (d2 != 48 and d2 != 64 and d2 != 80) return error.UnsupportedExl3Bits;
+        if (d2 != 32 and d2 != 48 and d2 != 64 and d2 != 80) return error.UnsupportedExl3Bits;
         const bits: u8 = @intCast(d2 / 16);
 
         const mcg_name = try std.fmt.bufPrint(&name_buf, "{s}.mcg", .{base});
