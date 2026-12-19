@@ -150,11 +150,14 @@ template [[host_name("m5_q8_mv_f32_c4")]] kernel void m5_q8_mv1_impl<float, 4>(
   if (lane == 0u) S[uint64_t(row) * groups + g] = half(sc);
 }
 
-inline float4 m5_s4_lo(uint w) {
-  return float4(float(w & 15u), float((w >> 4u) & 15u), float((w >> 8u) & 15u), float((w >> 12u) & 15u)) - 8.0f;
-}
-inline float4 m5_s4_hi(uint w) {
-  return float4(float((w >> 16u) & 15u), float((w >> 20u) & 15u), float((w >> 24u) & 15u), float((w >> 28u) & 15u)) - 8.0f;
+inline void m5_s4_unpack8(uint w, thread float4& lo, thread float4& hi) {
+  const half2 bias = half2(1032.0h);
+  const half2 h0 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - bias;
+  const half2 h1 = as_type<half2>(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - bias;
+  const half2 h2 = as_type<half2>(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - bias;
+  const half2 h3 = as_type<half2>(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - bias;
+  lo = float4(h0.x, h1.x, h2.x, h3.x);
+  hi = float4(h0.y, h1.y, h2.y, h3.y);
 }
 
 inline float m5_q4_dot32_w(float4 w0, float4 w1, float4 w2, float4 w3,
@@ -172,8 +175,12 @@ inline float m5_q4_dot32_w(float4 w0, float4 w1, float4 w2, float4 w3,
 }
 
 inline float m5_q4_dot32_s4(uint4 wq, device const uint4* xp) {
-  return m5_q4_dot32_w(m5_s4_lo(wq.x), m5_s4_hi(wq.x), m5_s4_lo(wq.y), m5_s4_hi(wq.y),
-                       m5_s4_lo(wq.z), m5_s4_hi(wq.z), m5_s4_lo(wq.w), m5_s4_hi(wq.w), xp);
+  float4 w0, w1, w2, w3, w4, w5, w6, w7;
+  m5_s4_unpack8(wq.x, w0, w1);
+  m5_s4_unpack8(wq.y, w2, w3);
+  m5_s4_unpack8(wq.z, w4, w5);
+  m5_s4_unpack8(wq.w, w6, w7);
+  return m5_q4_dot32_w(w0, w1, w2, w3, w4, w5, w6, w7, xp);
 }
 
 // Single-row Q4 GEMV (K % 32 == 0): 4 SGs x COLS rows/SG, 32 lanes/row, 32 nibbles (uint4) + 1 half scale per lane.
@@ -217,10 +224,13 @@ template <typename OutT, int COLS>
         if (ok[c]) {
           const uint4 wq = wp[c][b];
           const float sc = float(sp[c][b]);
-          const float d = ((((((dot(m5_s4_lo(wq.x), x0) + dot(m5_s4_hi(wq.x), x1)) +
-                                dot(m5_s4_lo(wq.y), x2)) + dot(m5_s4_hi(wq.y), x3)) +
-                              dot(m5_s4_lo(wq.z), x4)) + dot(m5_s4_hi(wq.z), x5)) +
-                            dot(m5_s4_lo(wq.w), x6)) + dot(m5_s4_hi(wq.w), x7);
+          float4 w0, w1, w2, w3, w4, w5, w6, w7;
+          m5_s4_unpack8(wq.x, w0, w1);
+          m5_s4_unpack8(wq.y, w2, w3);
+          m5_s4_unpack8(wq.z, w4, w5);
+          m5_s4_unpack8(wq.w, w6, w7);
+          const float d = ((((((dot(w0, x0) + dot(w1, x1)) + dot(w2, x2)) + dot(w3, x3)) +
+                              dot(w4, x4)) + dot(w5, x5)) + dot(w6, x6)) + dot(w7, x7);
           acc[c] = fma(d, sc, acc[c]);
         }
       }
@@ -276,10 +286,11 @@ template <typename OutT, int RB>
   for (uint b = lane; b < k32; b += 32u) {
     const uint4 wq = wp[b];
     const float sc = float(sp[b]);
-    const float4 w0 = m5_s4_lo(wq.x), w1 = m5_s4_hi(wq.x);
-    const float4 w2 = m5_s4_lo(wq.y), w3 = m5_s4_hi(wq.y);
-    const float4 w4 = m5_s4_lo(wq.z), w5 = m5_s4_hi(wq.z);
-    const float4 w6 = m5_s4_lo(wq.w), w7 = m5_s4_hi(wq.w);
+    float4 w0, w1, w2, w3, w4, w5, w6, w7;
+    m5_s4_unpack8(wq.x, w0, w1);
+    m5_s4_unpack8(wq.y, w2, w3);
+    m5_s4_unpack8(wq.z, w4, w5);
+    m5_s4_unpack8(wq.w, w6, w7);
     const uint xb = b << 2u;
     #pragma clang loop unroll(full)
     for (int r = 0; r < RB; ++r) {

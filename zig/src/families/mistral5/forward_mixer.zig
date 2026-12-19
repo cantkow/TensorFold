@@ -70,7 +70,7 @@ pub fn encodeFullAttn(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncod
     const ikso = @as(usize, spec.attn_idx) * iks_layer_bytes;
 
     // Wave 2: wqkv, indexer wk, optional sparse q_in LN/weights_proj, and MoE gate/down_proj.
-    enc.lin(k, e, sc.normed, fw.wqkv, if (q8b) |q| q.wqkv_gate else null, sc.qkv_gate, false, rows, qkv_dim, D, 0, 0);
+    enc.linSum(k, e, sc.normed, sc.xsum_a, fw.wqkv, if (q8b) |q| q.wqkv_gate else null, sc.qkv_gate, sc.xsum_a, false, rows, qkv_dim, D, 0, 0);
     enc.lin(k, e, sc.normed, iw.wk, if (q8b) |q| q.wk else null, sc.idx_k_raw, false, rows, 128, D, 0, 0);
     if (need_dsa) {
         k.layerNorm(e, .{ .buf = sc.normed }, .{ .buf = iw.q_in_norm_w }, .{ .buf = iw.q_in_norm_b }, .{ .buf = sc.idx_q_in }, rows, D, D, D, c.dsa_norm_eps);
@@ -79,7 +79,7 @@ pub fn encodeFullAttn(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncod
     if (is_moe) {
         const mw = &bw.ffn.moe;
         enc.lin(k, e, sc.shortcut, mw.gate, if (q8b) |q| q.gate else null, sc.router_logits, true, rows, E, D, 0, 0);
-        enc.lin(k, e, sc.shortcut, mw.down_proj, if (q8b) |q| q.down_proj else null, sc.latent_in, false, rows, L, D, 0, 0);
+        enc.linSum(k, e, sc.shortcut, sc.xsum_b, mw.down_proj, if (q8b) |q| q.down_proj else null, sc.latent_in, sc.xsum_b, false, rows, L, D, 0, 0);
     }
     e.barrier();
 
@@ -88,7 +88,13 @@ pub fn encodeFullAttn(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncod
     if (need_dsa) {
         enc.lin(k, e, sc.idx_q_in, iw.wq_b, if (q8b) |q| q.wq_b else null, sc.idx_q, false, rows, c.dsa_n_heads * c.dsa_head_dim, D, 0, 0);
     }
-    if (is_moe) enc.encodeRouteTopk(k, e, sc, &bw.ffn.moe, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
+    if (is_moe) {
+        if (use_ver and !late_plan) {
+            enc.encodeRouteTopkPlan(k, e, sc, &bw.ffn.moe, rows, E, topk, tile_m, c.router_bias_in_logit, c.routed_scale);
+        } else {
+            enc.encodeRouteTopk(k, e, sc, &bw.ffn.moe, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
+        }
+    }
     e.barrier();
 
     // Wave 4: kv_store (+ MoE route_plan if late_plan, else mxfp4_w1)
@@ -152,9 +158,10 @@ pub fn encodeFullAttn(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncod
         e.setBuffer(sc.mqa_part_o, 0, 0);
         e.setBuffer(sc.mqa_part_ml, 0, 1);
         e.setBuffer(sc.attn_out, 0, 2);
-        e.setValue(mqa_args, 3);
+        e.setBuffer(sc.xsum_c, 0, 3);
+        e.setValue(mqa_args, 4);
         e.dispatchGroups(mtl.Size.of(c.n_heads, rows, 1), mtl.Size.of(256, 1, 1));
-        if (is_moe and !late_plan) enc.lin(k, e, sc.latent_out, bw.ffn.moe.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
+        if (is_moe and !late_plan) enc.linSum(k, e, sc.latent_out, sc.xsum_b, bw.ffn.moe.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, sc.xsum_b, false, rows, D, L, 0, 0);
         e.barrier();
     } else {
         if (k.use_nax and rows >= 16) {
@@ -181,13 +188,13 @@ pub fn encodeFullAttn(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncod
     }
 
     // Wave 7: attn wo (+ MoE combine if late_plan)
-    enc.lin(k, e, sc.attn_out, fw.wo, if (q8b) |q| q.wo else null, sc.upd, false, rows, D, qd, 0, 0);
+    enc.linSum(k, e, sc.attn_out, sc.xsum_c, fw.wo, if (q8b) |q| q.wo else null, sc.upd, sc.xsum_c, false, rows, D, qd, 0, 0);
     if (is_moe and late_plan) enc.encodeMoeCombine(k, e, sc, &bw.ffn.moe, rows, L, topk, true, c.norm_eps);
     e.barrier();
 
     // Wave 8: fused write mixer update + read next sub-block (+ MoE up_proj if late_plan)
     enc.encodePostMixerWriteRead(k, e, sc, bw, next_bw, next_moe, rows, D, c.norm_eps);
-    if (is_moe and late_plan) enc.lin(k, e, sc.latent_out, bw.ffn.moe.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
+    if (is_moe and late_plan) enc.linSum(k, e, sc.latent_out, sc.xsum_b, bw.ffn.moe.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, sc.xsum_b, false, rows, D, L, 0, 0);
     e.barrier();
 }
 
@@ -226,12 +233,12 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
     const use_gdp_chunk = k.use_nax and rows >= 32 and c.gdp_num_householder == 3;
 
     // Wave 2: wqkv_gate, w_decay_beta (+ MoE gate, down_proj)
-    enc.lin(k, e, sc.normed, gw.wqkv_gate, if (q8b) |q| q.wqkv_gate else null, sc.qkv_gate, false, rows, tot_qkv, D, 0, 0);
+    enc.linSum(k, e, sc.normed, sc.xsum_a, gw.wqkv_gate, if (q8b) |q| q.wqkv_gate else null, sc.qkv_gate, sc.xsum_a, false, rows, tot_qkv, D, 0, 0);
     enc.lin(k, e, sc.normed, gw.w_decay_beta, if (q8b) |q| q.w_db else null, sc.db, true, rows, db_dim, D, 0, 0);
     if (is_moe) {
         const mw = &bw.ffn.moe;
         enc.lin(k, e, sc.shortcut, mw.gate, if (q8b) |q| q.gate else null, sc.router_logits, true, rows, E, D, 0, 0);
-        enc.lin(k, e, sc.shortcut, mw.down_proj, if (q8b) |q| q.down_proj else null, sc.latent_in, false, rows, L, D, 0, 0);
+        enc.linSum(k, e, sc.shortcut, sc.xsum_b, mw.down_proj, if (q8b) |q| q.down_proj else null, sc.latent_in, sc.xsum_b, false, rows, L, D, 0, 0);
     }
     e.barrier();
 
@@ -282,7 +289,8 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
         e.setBuffer(sc.attn_out, 0, 0);
         e.setBuffer(sc.qkv_gate, 0, 1);
         e.setBuffer(gw.o_norm, 0, 2);
-        e.setValue(krn.GatedNormArgs{ .rows = rows, .n_heads = c.gdp_n_heads, .qkv_stride = tot_qkv, .gate_off = qkv_c, .eps = c.norm_eps }, 3);
+        e.setBuffer(sc.xsum_c, 0, 3);
+        e.setValue(krn.GatedNormArgs{ .rows = rows, .n_heads = c.gdp_n_heads, .qkv_stride = tot_qkv, .gate_off = qkv_c, .eps = c.norm_eps }, 4);
         e.dispatchGroups(mtl.Size.of(c.gdp_n_heads, rows, 1), mtl.Size.of(32, 1, 1));
         if (is_moe) enc.encodeMxfp4W2(k, e, sc, &bw.ffn.moe, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles);
         e.barrier();
@@ -294,7 +302,7 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
 
         // Wave 8: fused write mixer update + read next sub-block (+ MoE up_proj)
         enc.encodePostMixerWriteRead(k, e, sc, bw, next_bw, next_moe, rows, D, c.norm_eps);
-        if (is_moe) enc.lin(k, e, sc.latent_out, bw.ffn.moe.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
+        if (is_moe) enc.linSum(k, e, sc.latent_out, sc.xsum_b, bw.ffn.moe.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, sc.xsum_b, false, rows, D, L, 0, 0);
         e.barrier();
     } else {
         const do_save = bx.save_hist and rows > 1 and rows <= max_verify_rows and sl.conv_hist != null and sl.ssm_hist != null;
@@ -326,11 +334,17 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
             e.setValue(krn.ConvArgs{ .rows = rows, .C = qkv_c, .qkv_stride = tot_qkv }, 4);
             e.dispatchGroups(mtl.Size.of((qkv_c + 255) / 256, rows, 1), mtl.Size.of(256, 1, 1));
         }
-        if (is_moe) enc.encodeRouteTopk(k, e, sc, &bw.ffn.moe, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
+        if (is_moe) {
+            if (use_ver and !late_plan) {
+                enc.encodeRouteTopkPlan(k, e, sc, &bw.ffn.moe, rows, E, topk, tile_m, c.router_bias_in_logit, c.routed_scale);
+            } else {
+                enc.encodeRouteTopk(k, e, sc, &bw.ffn.moe, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
+            }
+        }
         e.barrier();
 
-        // Wave 4+5: fused gdp_recur_gated for non-MoE decode/verify (removes rmsnorm_gated barrier).
-        if (!is_moe and rows <= 16) {
+        // Wave 4+5: fused gdp_recur_gated for non-MoE M<=3 decode (M>=4 uses 96-TG r4 + rmsnorm_gated).
+        if (!is_moe and rows <= 3) {
             e.setPipeline(if (do_save) k.gdp_recur_gated_save else k.gdp_recur_gated);
             e.setBuffer(sc.qkv_conv, 0, 0);
             e.setBuffer(sc.db, 0, 1);
@@ -341,6 +355,7 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
             e.setBuffer(sc.qkv_gate, 0, 6);
             e.setBuffer(gw.o_norm, 0, 7);
             e.setBuffer(sc.attn_out, 0, 8);
+            e.setBuffer(sc.xsum_c, 0, 9);
             e.setValue(krn.GdpGatedArgs{
                 .rows = rows,
                 .n_heads = c.gdp_n_heads,
@@ -354,7 +369,7 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
                 .decay_lower_bound = c.gdp_decay_lower_bound,
                 .eps = c.norm_eps,
                 .hist_stride_f4 = if (do_save) m.ssm_slot_bytes / 16 else 0,
-            }, 9);
+            }, 10);
             e.dispatchGroups(mtl.Size.of(1, c.gdp_n_heads, 1), mtl.Size.of(256, 1, 1));
             e.barrier();
         } else {
@@ -367,7 +382,8 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
                 e.dispatchGroups(mtl.Size.of((qkv_c + 255) / 256, 1, 1), mtl.Size.of(256, 1, 1));
             }
             if (do_save) {
-                e.setPipeline(k.gdp_recur_r4_save);
+                const use_r2 = rows >= 4;
+                e.setPipeline(if (use_r2) k.gdp_recur_r2_save else k.gdp_recur_r4_save);
                 e.setBuffer(sc.qkv_conv, 0, 0);
                 e.setBuffer(sc.db, 0, 1);
                 e.setBuffer(gw.a_log, 0, 2);
@@ -386,7 +402,7 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
                     .decay_lower_bound = c.gdp_decay_lower_bound,
                     .hist_stride_f4 = m.ssm_slot_bytes / 16,
                 }, 7);
-                e.dispatchGroups(mtl.Size.of(4, c.gdp_n_heads, 1), mtl.Size.of(128, 1, 1));
+                e.dispatchGroups(mtl.Size.of(if (use_r2) @as(usize, 8) else @as(usize, 4), c.gdp_n_heads, 1), mtl.Size.of(128, 1, 1));
             } else {
                 const gdp_args = krn.GdpArgs{
                     .rows = rows,
@@ -398,7 +414,8 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
                     .db_stride = db_dim,
                     .decay_lower_bound = c.gdp_decay_lower_bound,
                 };
-                e.setPipeline(if (rows >= 32) k.gdp_recur_r1 else k.gdp_recur_r4);
+                const use_r2 = rows >= 4 and rows < 32;
+                e.setPipeline(if (rows >= 32) k.gdp_recur_r1 else if (use_r2) k.gdp_recur_r2 else k.gdp_recur_r4);
                 e.setBuffer(sc.qkv_conv, 0, 0);
                 e.setBuffer(sc.db, 0, 1);
                 e.setBuffer(gw.a_log, 0, 2);
@@ -406,7 +423,7 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
                 e.setBuffer(sl.ssm, so, 4);
                 e.setBuffer(sc.attn_out, 0, 5);
                 e.setValue(gdp_args, 6);
-                e.dispatchGroups(mtl.Size.of(if (rows >= 32) @as(usize, 16) else @as(usize, 4), c.gdp_n_heads, 1), mtl.Size.of(128, 1, 1));
+                e.dispatchGroups(mtl.Size.of(if (rows >= 32) @as(usize, 16) else if (use_r2) @as(usize, 8) else @as(usize, 4), c.gdp_n_heads, 1), mtl.Size.of(128, 1, 1));
             }
             if (is_moe) {
                 const mw = &bw.ffn.moe;
@@ -419,7 +436,8 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
             e.setBuffer(sc.attn_out, 0, 0);
             e.setBuffer(sc.qkv_gate, 0, 1);
             e.setBuffer(gw.o_norm, 0, 2);
-            e.setValue(krn.GatedNormArgs{ .rows = rows, .n_heads = c.gdp_n_heads, .qkv_stride = tot_qkv, .gate_off = qkv_c, .eps = c.norm_eps }, 3);
+            e.setBuffer(sc.xsum_c, 0, 3);
+            e.setValue(krn.GatedNormArgs{ .rows = rows, .n_heads = c.gdp_n_heads, .qkv_stride = tot_qkv, .gate_off = qkv_c, .eps = c.norm_eps }, 4);
             e.dispatchGroups(mtl.Size.of(c.gdp_n_heads, rows, 1), mtl.Size.of(32, 1, 1));
             if (is_moe) {
                 const mw = &bw.ffn.moe;
@@ -429,7 +447,7 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
         }
 
         // Wave 6: gdp wo (+ MoE w2 if late_plan, else combine)
-        enc.lin(k, e, sc.attn_out, gw.wo, if (q8b) |q| q.wo else null, sc.upd, false, rows, D, od, 0, 0);
+        enc.linSum(k, e, sc.attn_out, sc.xsum_c, gw.wo, if (q8b) |q| q.wo else null, sc.upd, sc.xsum_c, false, rows, D, od, 0, 0);
         if (is_moe) {
             const mw = &bw.ffn.moe;
             if (late_plan) enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMoeCombine(k, e, sc, mw, rows, L, topk, use_grp, c.norm_eps);
@@ -440,7 +458,7 @@ pub fn encodeGdp(m: *const Metal, sl: *const SlotState, e: mtl.ComputeEncoder, b
         enc.encodePostMixerWriteRead(k, e, sc, bw, next_bw, next_moe, rows, D, c.norm_eps);
         if (is_moe) {
             const mw = &bw.ffn.moe;
-            if (late_plan) enc.encodeMoeCombine(k, e, sc, mw, rows, L, topk, true, c.norm_eps) else enc.lin(k, e, sc.latent_out, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
+            if (late_plan) enc.encodeMoeCombine(k, e, sc, mw, rows, L, topk, true, c.norm_eps) else enc.linSum(k, e, sc.latent_out, sc.xsum_b, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, sc.xsum_b, false, rows, D, L, 0, 0);
         }
         e.barrier();
     }

@@ -238,6 +238,8 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const q8_bytes: u64 = if (m.q8) |qs| qs.bytes else 0;
     const vis_sc_bytes: u64 = if (m.vis_scratch) |vs| vs.bytes else 0;
     const mode_label: []const u8 = switch (m.q8_mode) {
+        .q4a_lm => "MXFP4/BF16+Q4a-lm",
+        .q4a_g64 => "MXFP4/BF16+Q4a-g64",
         .q4a => "MXFP4/BF16+Q4a",
         .q4_ffn, .q4_gdp_ffn, .q4_aggr => "MXFP4/BF16+Q4",
         .q8 => "MXFP4/BF16+Q8",

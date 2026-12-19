@@ -230,7 +230,7 @@ template <bool ACT, bool BY_PAIR_IN>
       const float4 x1 = float4(as_type<bfloat4>(xv.zw));
       const float4 f0 = float4(m5_fp4_pair(word & 0xFFu), m5_fp4_pair((word >> 8) & 0xFFu));
       const float4 f1 = float4(m5_fp4_pair((word >> 16) & 0xFFu), m5_fp4_pair((word >> 24) & 0xFFu));
-      p += dot(x0, f0) + dot(x1, f1);
+      p = (p + dot(x0, f0)) + dot(x1, f1);
     }
     acc = fma(p, sc, acc);
   }
@@ -330,7 +330,84 @@ template [[host_name("m5_mxfp4_mv1_w2_c4")]] kernel void m5_mxfp4_mv1_mr_impl<fa
     device const uint4*, device const uint4*, device const uchar*, device const uint*,
     device bfloat*, constant Mxfp4Args&, uint2, uint, uint);
 
-// Zero-barrier MXFP4 verify GEMM for M = 2..4 (1 <= count <= 4): 8 lanes/row x COLS rows (32 rows/TG for COLS=2)..
+template <bool ACT, bool BY_PAIR_IN, int COLS, int RN>
+inline void m5_mxfp4_ver_rn(
+    device const uint4* X,
+    device const uint4* Wq,
+    device const uchar* Ws,
+    device const uint* pairs,
+    device bfloat* Y,
+    constant Mxfp4Args& a,
+    uint e,
+    uint n_base,
+    uint first,
+    uint ng,
+    uint k8,
+    uint c) {
+  device const uint4* wqp[COLS];
+  device const uchar* wsp[COLS];
+  bool ok[COLS];
+  #pragma clang loop unroll(full)
+  for (int col = 0; col < COLS; ++col) {
+    ok[col] = (n_base + uint(col)) < a.N;
+    const uint ni = ok[col] ? (n_base + uint(col)) : 0u;
+    wqp[col] = Wq + (uint64_t(e) * a.N + ni) * ng;
+    wsp[col] = Ws + (uint64_t(e) * a.N + ni) * ng;
+  }
+  device const uint4* xp[RN];
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < RN; ++r) {
+    const uint src_row = BY_PAIR_IN ? (first + uint(r)) : (pairs[first + uint(r)] / a.topk);
+    xp[r] = X + uint64_t(src_row) * k8;
+  }
+  float acc[COLS][RN];
+  #pragma clang loop unroll(full)
+  for (int col = 0; col < COLS; ++col)
+    for (int r = 0; r < RN; ++r) acc[col][r] = 0.0f;
+
+  for (uint g = c; g < ng; g += 8u) {
+    #pragma clang loop unroll(full)
+    for (int col = 0; col < COLS; ++col) {
+      if (ok[col]) {
+        const uint4 q = wqp[col][g];
+        const float sc = m5_e8m0(wsp[col][g]);
+        const float4 f0a = float4(m5_fp4_pair(q.x & 0xFFu), m5_fp4_pair((q.x >> 8) & 0xFFu));
+        const float4 f0b = float4(m5_fp4_pair((q.x >> 16) & 0xFFu), m5_fp4_pair((q.x >> 24) & 0xFFu));
+        const float4 f1a = float4(m5_fp4_pair(q.y & 0xFFu), m5_fp4_pair((q.y >> 8) & 0xFFu));
+        const float4 f1b = float4(m5_fp4_pair((q.y >> 16) & 0xFFu), m5_fp4_pair((q.y >> 24) & 0xFFu));
+        const float4 f2a = float4(m5_fp4_pair(q.z & 0xFFu), m5_fp4_pair((q.z >> 8) & 0xFFu));
+        const float4 f2b = float4(m5_fp4_pair((q.z >> 16) & 0xFFu), m5_fp4_pair((q.z >> 24) & 0xFFu));
+        const float4 f3a = float4(m5_fp4_pair(q.w & 0xFFu), m5_fp4_pair((q.w >> 8) & 0xFFu));
+        const float4 f3b = float4(m5_fp4_pair((q.w >> 16) & 0xFFu), m5_fp4_pair((q.w >> 24) & 0xFFu));
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RN; ++r) {
+          const uint4 xv0 = xp[r][g * 4u + 0u], xv1 = xp[r][g * 4u + 1u], xv2 = xp[r][g * 4u + 2u], xv3 = xp[r][g * 4u + 3u];
+          float p = dot(float4(as_type<bfloat4>(xv0.xy)), f0a) + dot(float4(as_type<bfloat4>(xv0.zw)), f0b) +
+                    dot(float4(as_type<bfloat4>(xv1.xy)), f1a) + dot(float4(as_type<bfloat4>(xv1.zw)), f1b) +
+                    dot(float4(as_type<bfloat4>(xv2.xy)), f2a) + dot(float4(as_type<bfloat4>(xv2.zw)), f2b) +
+                    dot(float4(as_type<bfloat4>(xv3.xy)), f3a) + dot(float4(as_type<bfloat4>(xv3.zw)), f3b);
+          acc[col][r] = fma(p, sc, acc[col][r]);
+        }
+      }
+    }
+  }
+  #pragma clang loop unroll(full)
+  for (int col = 0; col < COLS; ++col) {
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < RN; ++r) {
+      float v = acc[col][r];
+      v += simd_shuffle_xor(v, 1);
+      v += simd_shuffle_xor(v, 2);
+      v += simd_shuffle_xor(v, 4);
+      if (c == 0u && ok[col]) {
+        if (ACT) v = m5_clamped_relu2(v, a.clamp_scale);
+        Y[uint64_t(first + uint(r)) * a.N + n_base + uint(col)] = bfloat(v);
+      }
+    }
+  }
+}
+
+// Zero-barrier MXFP4 verify GEMM for M = 2..16 (1 <= count <= 4): 8 lanes/row x COLS rows, unrolled per count.
 template <bool ACT, bool BY_PAIR_IN, int COLS>
 [[kernel, max_total_threads_per_threadgroup(128)]] void m5_mxfp4_ver_impl(
     device const uint4* X [[buffer(0)]],
@@ -355,114 +432,21 @@ template <bool ACT, bool BY_PAIR_IN, int COLS>
   const uint ng = a.K >> 5u;
   const uint k8 = a.K >> 3u;
 
-  device const uint4* wqp[COLS];
-  device const uchar* wsp[COLS];
-  bool ok[COLS];
-  #pragma clang loop unroll(full)
-  for (int col = 0; col < COLS; ++col) {
-    ok[col] = (n_base + uint(col)) < a.N;
-    const uint ni = ok[col] ? (n_base + uint(col)) : 0u;
-    wqp[col] = Wq + (uint64_t(e) * a.N + ni) * ng;
-    wsp[col] = Ws + (uint64_t(e) * a.N + ni) * ng;
-  }
-
   if (count == 1u) {
-    const uint src_row = BY_PAIR_IN ? first : (pairs[first] / a.topk);
-    device const uint4* xp = X + uint64_t(src_row) * k8;
-    float acc[COLS];
-    #pragma clang loop unroll(full)
-    for (int col = 0; col < COLS; ++col) acc[col] = 0.0f;
-    for (uint g = c; g < ng; g += 8u) {
-      const uint4 xv0 = xp[g * 4u + 0u], xv1 = xp[g * 4u + 1u], xv2 = xp[g * 4u + 2u], xv3 = xp[g * 4u + 3u];
-      const float4 x0a = float4(as_type<bfloat4>(xv0.xy)), x0b = float4(as_type<bfloat4>(xv0.zw));
-      const float4 x1a = float4(as_type<bfloat4>(xv1.xy)), x1b = float4(as_type<bfloat4>(xv1.zw));
-      const float4 x2a = float4(as_type<bfloat4>(xv2.xy)), x2b = float4(as_type<bfloat4>(xv2.zw));
-      const float4 x3a = float4(as_type<bfloat4>(xv3.xy)), x3b = float4(as_type<bfloat4>(xv3.zw));
-      #pragma clang loop unroll(full)
-      for (int col = 0; col < COLS; ++col) {
-        if (ok[col]) {
-          const uint4 q = wqp[col][g];
-          const float sc = m5_e8m0(wsp[col][g]);
-          float p = dot(x0a, float4(m5_fp4_pair(q.x & 0xFFu), m5_fp4_pair((q.x >> 8) & 0xFFu))) +
-                    dot(x0b, float4(m5_fp4_pair((q.x >> 16) & 0xFFu), m5_fp4_pair((q.x >> 24) & 0xFFu))) +
-                    dot(x1a, float4(m5_fp4_pair(q.y & 0xFFu), m5_fp4_pair((q.y >> 8) & 0xFFu))) +
-                    dot(x1b, float4(m5_fp4_pair((q.y >> 16) & 0xFFu), m5_fp4_pair((q.y >> 24) & 0xFFu))) +
-                    dot(x2a, float4(m5_fp4_pair(q.z & 0xFFu), m5_fp4_pair((q.z >> 8) & 0xFFu))) +
-                    dot(x2b, float4(m5_fp4_pair((q.z >> 16) & 0xFFu), m5_fp4_pair((q.z >> 24) & 0xFFu))) +
-                    dot(x3a, float4(m5_fp4_pair(q.w & 0xFFu), m5_fp4_pair((q.w >> 8) & 0xFFu))) +
-                    dot(x3b, float4(m5_fp4_pair((q.w >> 16) & 0xFFu), m5_fp4_pair((q.w >> 24) & 0xFFu)));
-          acc[col] = fma(p, sc, acc[col]);
-        }
-      }
-    }
-    #pragma clang loop unroll(full)
-    for (int col = 0; col < COLS; ++col) {
-      float v = acc[col];
-      v += simd_shuffle_xor(v, 1);
-      v += simd_shuffle_xor(v, 2);
-      v += simd_shuffle_xor(v, 4);
-      if (c == 0u && ok[col]) {
-        if (ACT) v = m5_clamped_relu2(v, a.clamp_scale);
-        Y[uint64_t(first) * a.N + n_base + uint(col)] = bfloat(v);
-      }
-    }
-    return;
-  }
-
-  device const uint4* xp[4];
-  for (uint r = 0u; r < count; ++r) {
-    const uint src_row = BY_PAIR_IN ? (first + r) : (pairs[first + r] / a.topk);
-    xp[r] = X + uint64_t(src_row) * k8;
-  }
-  float acc[COLS][4];
-  #pragma clang loop unroll(full)
-  for (int col = 0; col < COLS; ++col)
-    for (int r = 0; r < 4; ++r) acc[col][r] = 0.0f;
-
-  for (uint g = c; g < ng; g += 8u) {
-    #pragma clang loop unroll(full)
-    for (int col = 0; col < COLS; ++col) {
-      if (ok[col]) {
-        const uint4 q = wqp[col][g];
-        const float sc = m5_e8m0(wsp[col][g]);
-        const float4 f0a = float4(m5_fp4_pair(q.x & 0xFFu), m5_fp4_pair((q.x >> 8) & 0xFFu));
-        const float4 f0b = float4(m5_fp4_pair((q.x >> 16) & 0xFFu), m5_fp4_pair((q.x >> 24) & 0xFFu));
-        const float4 f1a = float4(m5_fp4_pair(q.y & 0xFFu), m5_fp4_pair((q.y >> 8) & 0xFFu));
-        const float4 f1b = float4(m5_fp4_pair((q.y >> 16) & 0xFFu), m5_fp4_pair((q.y >> 24) & 0xFFu));
-        const float4 f2a = float4(m5_fp4_pair(q.z & 0xFFu), m5_fp4_pair((q.z >> 8) & 0xFFu));
-        const float4 f2b = float4(m5_fp4_pair((q.z >> 16) & 0xFFu), m5_fp4_pair((q.z >> 24) & 0xFFu));
-        const float4 f3a = float4(m5_fp4_pair(q.w & 0xFFu), m5_fp4_pair((q.w >> 8) & 0xFFu));
-        const float4 f3b = float4(m5_fp4_pair((q.w >> 16) & 0xFFu), m5_fp4_pair((q.w >> 24) & 0xFFu));
-        for (uint r = 0u; r < count; ++r) {
-          const uint4 xv0 = xp[r][g * 4u + 0u], xv1 = xp[r][g * 4u + 1u], xv2 = xp[r][g * 4u + 2u], xv3 = xp[r][g * 4u + 3u];
-          float p = dot(float4(as_type<bfloat4>(xv0.xy)), f0a) + dot(float4(as_type<bfloat4>(xv0.zw)), f0b) +
-                    dot(float4(as_type<bfloat4>(xv1.xy)), f1a) + dot(float4(as_type<bfloat4>(xv1.zw)), f1b) +
-                    dot(float4(as_type<bfloat4>(xv2.xy)), f2a) + dot(float4(as_type<bfloat4>(xv2.zw)), f2b) +
-                    dot(float4(as_type<bfloat4>(xv3.xy)), f3a) + dot(float4(as_type<bfloat4>(xv3.zw)), f3b);
-          acc[col][r] = fma(p, sc, acc[col][r]);
-        }
-      }
-    }
-  }
-  #pragma clang loop unroll(full)
-  for (int col = 0; col < COLS; ++col) {
-    for (uint r = 0u; r < count; ++r) {
-      float v = acc[col][r];
-      v += simd_shuffle_xor(v, 1);
-      v += simd_shuffle_xor(v, 2);
-      v += simd_shuffle_xor(v, 4);
-      if (c == 0u && ok[col]) {
-        if (ACT) v = m5_clamped_relu2(v, a.clamp_scale);
-        Y[uint64_t(first + r) * a.N + n_base + uint(col)] = bfloat(v);
-      }
-    }
+    m5_mxfp4_ver_rn<ACT, BY_PAIR_IN, COLS, 1>(X, Wq, Ws, pairs, Y, a, e, n_base, first, ng, k8, c);
+  } else if (count == 2u) {
+    m5_mxfp4_ver_rn<ACT, BY_PAIR_IN, COLS, 2>(X, Wq, Ws, pairs, Y, a, e, n_base, first, ng, k8, c);
+  } else if (count == 3u) {
+    m5_mxfp4_ver_rn<ACT, BY_PAIR_IN, COLS, 3>(X, Wq, Ws, pairs, Y, a, e, n_base, first, ng, k8, c);
+  } else {
+    m5_mxfp4_ver_rn<ACT, BY_PAIR_IN, COLS, 4>(X, Wq, Ws, pairs, Y, a, e, n_base, first, ng, k8, c);
   }
 }
 
 template [[host_name("m5_mxfp4_ver_w1")]] kernel void m5_mxfp4_ver_impl<true, false, 2>(
     device const uint4*, device const uint4*, device const uchar*, device const uint*,
     device const uint*, device const uint*, device bfloat*, constant Mxfp4Args&, uint2, uint, uint);
-template [[host_name("m5_mxfp4_ver_w2")]] kernel void m5_mxfp4_ver_impl<false, true, 2>(
+template [[host_name("m5_mxfp4_ver_w2")]] kernel void m5_mxfp4_ver_impl<false, true, 1>(
     device const uint4*, device const uint4*, device const uchar*, device const uint*,
     device const uint*, device const uint*, device bfloat*, constant Mxfp4Args&, uint2, uint, uint);
 

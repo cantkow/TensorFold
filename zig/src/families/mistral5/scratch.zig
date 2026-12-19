@@ -12,7 +12,7 @@ pub const gpu_rows: u32 = 2048;
 pub const max_verify_rows: u32 = 16;
 pub const max_mqa_splits: u32 = 32;
 pub const dsa_batch_rows: u32 = 128;
-pub const max_topk_parts: u32 = 64;
+pub const max_topk_parts: u32 = 80;
 pub const max_vis_patches: u32 = 110 * 110;
 pub const shared_opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
 
@@ -101,12 +101,16 @@ pub const SlotState = struct {
     last_h: ?mtl.Buffer = null, // [max_verify_rows, D] bf16
     logits: mtl.Buffer, // [max_verify_rows, vocab] f32
     argmax: mtl.Buffer, // [max_verify_rows] u32
+    draft_probs_buf: ?mtl.Buffer = null, // [max_verify_rows] f32
     mtp_pos: u32 = 0,
     last_verify_start: u32 = 0,
     last_verify_rows: u32 = 0,
     pending_rollback: ?u32 = null,
     held_drafts: [max_verify_rows]u32 = @splat(0),
+    held_probs: [max_verify_rows]f32 = @splat(0),
     held_count: u32 = 0,
+    gpu_drawn_pos: ?u64 = null,
+    gpu_drawn_tok: u32 = 0,
     vis_emb: ?mtl.Buffer = null, // [vis_image_tokens, D] bf16
     vis_spans: std.ArrayList(VisSpan) = .empty,
 };
@@ -205,6 +209,11 @@ pub const Scratch = struct {
     mtp_h: mtl.Buffer, // [gpu_rows, D] bf16
     mtp_cur_h: mtl.Buffer, // [1, D] bf16
     mtp_ids: mtl.Buffer, // [gpu_rows] u32
+    grammar_bits: mtl.Buffer, // [max_verify_rows, (vocab + 31) / 32] u32
+    xsum_a: mtl.Buffer, // [max(hidden, 2*D)/32, max_verify_rows] f32
+    xsum_b: mtl.Buffer, // [D/32, max_verify_rows] f32
+    xsum_c: mtl.Buffer, // [max(gdp_out, n_heads*256)/32, max_verify_rows] f32
+    xsum_mid: mtl.Buffer, // [max(hidden, I)/32, max_verify_rows] f32
     total_bytes: u64 = 0,
 
     fn mk(dev: mtl.Device, total: *u64, bytes: usize) !mtl.Buffer {
@@ -267,6 +276,11 @@ pub const Scratch = struct {
             .mtp_h = try mk(dev, &tot, R * D * 2),
             .mtp_cur_h = try mk(dev, &tot, D * 2),
             .mtp_ids = try mk(dev, &tot, R * 4),
+            .grammar_bits = try mk(dev, &tot, @as(usize, max_verify_rows) * ((c.vocab_size + 31) / 32) * 4),
+            .xsum_a = try mk(dev, &tot, (@max(c.hidden_dim, c.dim * 2) / 32) * @as(usize, max_verify_rows) * 4),
+            .xsum_b = try mk(dev, &tot, (c.dim / 32) * @as(usize, max_verify_rows) * 4),
+            .xsum_c = try mk(dev, &tot, (ao_max / 32) * @as(usize, max_verify_rows) * 4),
+            .xsum_mid = try mk(dev, &tot, (@max(c.hidden_dim, c.expert_hidden_dim) / 32) * @as(usize, max_verify_rows) * 4),
             .total_bytes = tot,
         };
     }

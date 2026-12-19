@@ -1,6 +1,7 @@
 //! Mistral 5 MTP-3 speculative drafting, rollback scheduling, and MTP layer encoder.
 const std = @import("std");
 const mtl = @import("metal");
+const lanes = @import("lanes");
 const cfg = @import("config.zig");
 const mdl = @import("model.zig");
 const krn = @import("kernels.zig");
@@ -27,6 +28,10 @@ pub fn keepSlot(m: *Metal, slot: u32, keep_n: u32) !void {
 }
 
 pub fn draftSlot(m: *Metal, slot: u32, follow: []const u32, depth: u32) ![]const u32 {
+    return draftSlotEx(m, slot, follow, depth, null);
+}
+
+pub fn draftSlotEx(m: *Metal, slot: u32, follow: []const u32, depth: u32, sampling: ?lanes.Sampling) ![]const u32 {
     if (!m.healthy.load(.acquire)) return error.Mistral5EngineFailed;
     const mt = &(m.model.mtp orelse return error.Mistral5NoDraftHead);
     const sl = &m.slots[slot];
@@ -64,6 +69,10 @@ pub fn draftSlot(m: *Metal, slot: u32, follow: []const u32, depth: u32) ![]const
     encodeMtpLayer(k, e, sc, mt, q8_mblk, sl.mtp_k_cache.?, sl.mtp_v_cache.?, sl.mtp_ik_cache.?, sl.mtp_ik_scale, c, m.score_stride, sc.mtp_h, sl.mtp_pos, k_rows);
 
     // Chain up to want_depth speculative drafts (d = 0..want_depth-1) without advancing committed mtp_pos.
+    const coupled = if (sampling) |samp|
+        samp.temperature > 0 and @as(u64, commit_pos) + want_depth <= std.math.maxInt(u32)
+    else
+        false;
     for (0..want_depth) |di| {
         const d: u32 = @intCast(di);
         if (d == 0) {
@@ -80,21 +89,54 @@ pub fn draftSlot(m: *Metal, slot: u32, follow: []const u32, depth: u32) ![]const
             e.barrier();
         }
         const lm_n: u32 = if (q4_lm != null) draft_vocab else c.vocab_size;
-        if (q4_lm) |qm4| {
-            if (qm4.is_q4a) {
-                k.linearQ4a(e, .{ .buf = sc.normed }, qm4.q, qm4.s, .{ .buf = sl.logits }, true, 1, lm_n, D, 0, 0);
-            } else {
-                k.linearQ4(e, .{ .buf = sc.normed }, qm4.q, qm4.s, .{ .buf = sl.logits }, true, 1, lm_n, D, 0, 0);
-            }
+        if (!coupled and q4_lm != null and q4_lm.?.is_q4a) {
+            const qm4 = q4_lm.?;
+            const n_parts: u32 = (lm_n + 7) / 8;
+            e.setPipeline(k.q4a_lm_top1_part);
+            e.setBuffer(sc.normed, 0, 0);
+            e.setBuffer(qm4.q, 0, 1);
+            e.setBuffer(qm4.s, 0, 2);
+            e.setBuffer(sl.logits, 0, 3);
+            e.setValue(krn.LinearArgs{ .M = 1, .N = lm_n, .K = D, .x_stride = D, .y_stride = lm_n, .flags = 0, .clamp_scale = 0 }, 4);
+            e.dispatchGroups(mtl.Size.of(n_parts, 1, 1), mtl.Size.of(128, 1, 1));
+            e.barrier();
+            e.setPipeline(k.top1_prob_reduce);
+            e.setBuffer(sl.logits, 0, 0);
+            e.setBuffer(sl.argmax, @as(usize, d) * 4, 1);
+            e.setBuffer(sl.draft_probs_buf.?, @as(usize, d) * 4, 2);
+            e.setValue(n_parts, 3);
+            e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(1024, 1, 1));
         } else {
-            enc.lin(k, e, sc.normed, m.model.lm_head, q8_lm, sl.logits, true, 1, c.vocab_size, D, 0, 0);
+            if (q4_lm) |qm4| {
+                if (qm4.is_q4a) {
+                    k.linearQ4a(e, .{ .buf = sc.normed }, qm4.q, qm4.s, .{ .buf = sl.logits }, true, 1, lm_n, D, 0, 0);
+                } else {
+                    k.linearQ4(e, .{ .buf = sc.normed }, qm4.q, qm4.s, .{ .buf = sl.logits }, true, 1, lm_n, D, 0, 0);
+                }
+            } else {
+                const lm_fb = if (q8_lm) |q| (if (q.is_q4a and q.is_nax) null else q8_lm) else null;
+                enc.lin(k, e, sc.normed, m.model.lm_head, lm_fb, sl.logits, true, 1, c.vocab_size, D, 0, 0);
+            }
+            e.barrier();
+            if (coupled) {
+                const draft_pos = [1]u64{@as(u64, commit_pos) + 1 + d};
+                enc.encodeSampleFull(k, e, sl.logits, sl.argmax, @as(usize, d) * 4, sampling.?, &draft_pos, lm_n);
+                e.barrier();
+                e.setPipeline(k.picked_prob_f32);
+                e.setBuffer(sl.logits, 0, 0);
+                e.setBuffer(sl.argmax, @as(usize, d) * 4, 1);
+                e.setBuffer(sl.draft_probs_buf.?, @as(usize, d) * 4, 2);
+                e.setValue(krn.PickProbArgs{ .vocab = lm_n, .inv_t = lanes.gpu_rule.rule(sampling.?).inv_t }, 3);
+                e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(1024, 1, 1));
+            } else {
+                e.setPipeline(k.argmax_prob_f32);
+                e.setBuffer(sl.logits, 0, 0);
+                e.setBuffer(sl.argmax, @as(usize, d) * 4, 1);
+                e.setBuffer(sl.draft_probs_buf.?, @as(usize, d) * 4, 2);
+                e.setValue(lm_n, 3);
+                e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(1024, 1, 1));
+            }
         }
-        e.barrier();
-        e.setPipeline(k.argmax_f32);
-        e.setBuffer(sl.logits, 0, 0);
-        e.setBuffer(sl.argmax, @as(usize, d) * 4, 1);
-        e.setValue(lm_n, 2);
-        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(1024, 1, 1));
         if (d + 1 < want_depth) e.barrier();
     }
 
@@ -109,7 +151,10 @@ pub fn draftSlot(m: *Metal, slot: u32, follow: []const u32, depth: u32) ![]const
     }
     sl.mtp_pos = commit_pos;
     sl.held_count = want_depth;
-    if (want_depth > 0) @memcpy(sl.held_drafts[0..want_depth], sl.argmax.slice(u32, want_depth));
+    if (want_depth > 0) {
+        @memcpy(sl.held_drafts[0..want_depth], sl.argmax.slice(u32, want_depth));
+        @memcpy(sl.held_probs[0..want_depth], sl.draft_probs_buf.?.slice(f32, want_depth));
+    }
     return sl.held_drafts[0..want_depth];
 }
 
@@ -140,6 +185,7 @@ pub fn encodeMtpLayer(
     const need_dsa = pos + rows > dsa_topk;
     const use_grp = rows > 1;
     const use_ver = use_grp and rows <= max_verify_rows;
+    const late_plan = use_grp and !(use_ver and E <= 512 and topk <= 32);
     const use_nax_moe = use_grp and k.use_nax and rows > max_verify_rows;
     const use_m64 = use_nax_moe and rows > 1024;
     const tile_m: u32 = if (use_ver) 4 else if (!use_nax_moe) 0 else if (use_m64) 64 else 32;
@@ -166,7 +212,7 @@ pub fn encodeMtpLayer(
     e.barrier();
 
     enc.lin(k, e, sc.normed, fw.wqkv, if (q8b) |q| q.wqkv_gate else null, sc.qkv_gate, false, rows, qkv_dim, D, 0, 0);
-    k.linear(e, .{ .buf = sc.normed }, .{ .buf = iw.wk }, .{ .buf = sc.idx_k_raw }, false, rows, 128, D, 0, 0, 0, 0);
+    enc.lin(k, e, sc.normed, iw.wk, if (q8b) |q| q.wk else null, sc.idx_k_raw, false, rows, 128, D, 0, 0);
     if (need_dsa) {
         k.layerNorm(e, .{ .buf = sc.normed }, .{ .buf = iw.q_in_norm_w }, .{ .buf = iw.q_in_norm_b }, .{ .buf = sc.idx_q_in }, rows, D, D, D, c.dsa_norm_eps);
         k.linear(e, .{ .buf = sc.normed }, .{ .buf = iw.weights_proj }, .{ .buf = sc.idx_w }, true, rows, c.dsa_n_heads, D, 0, 0, 0, 0);
@@ -179,14 +225,20 @@ pub fn encodeMtpLayer(
 
     k.layerNorm(e, .{ .buf = sc.idx_k_raw }, .{ .buf = iw.k_norm_w }, .{ .buf = iw.k_norm_b }, .{ .buf = sc.idx_k }, rows, 128, 128, 128, c.dsa_norm_eps);
     if (need_dsa) {
-        k.linear(e, .{ .buf = sc.idx_q_in }, .{ .buf = iw.wq_b }, .{ .buf = sc.idx_q }, false, rows, c.dsa_n_heads * c.dsa_head_dim, D, 0, 0, 0, 0);
+        enc.lin(k, e, sc.idx_q_in, iw.wq_b, if (q8b) |q| q.wq_b else null, sc.idx_q, false, rows, c.dsa_n_heads * c.dsa_head_dim, D, 0, 0);
     }
-    if (has_sc) enc.encodeRouteTopk(k, e, sc, mw, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
+    if (has_sc) {
+        if (use_ver and !late_plan) {
+            enc.encodeRouteTopkPlan(k, e, sc, mw, rows, E, topk, tile_m, c.router_bias_in_logit, c.routed_scale);
+        } else {
+            enc.encodeRouteTopk(k, e, sc, mw, rows, E, topk, c.router_bias_in_logit, c.routed_scale);
+        }
+    }
     e.barrier();
 
     enc.encodeKvStore(k, e, sc, k_cache, v_cache, 0, ik_cache, 0, ik_scale, 0, rows, pos, qkv_dim, qd);
     if (has_sc) {
-        if (use_grp) enc.encodeRoutePlan(k, e, sc, rows * topk, E, tile_m) else enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, false, false, false, false, 0);
+        if (late_plan) enc.encodeRoutePlan(k, e, sc, rows * topk, E, tile_m) else enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
     }
     e.barrier();
 
@@ -199,18 +251,18 @@ pub fn encodeMtpLayer(
             if (max_kv <= dsa_topk) continue;
             enc.encodeDsaScores(k, e, sc, ik_cache, 0, ik_scale, 0, br, pos, roff, max_kv, score_stride, c.dsa_n_heads, dsa_scale);
             if (has_sc and !launched_moe) {
-                if (use_grp) enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, false, 0);
+                if (late_plan) enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
                 launched_moe = true;
             }
             e.barrier();
             enc.encodeDsaTopk(k, e, sc, br, pos, roff, max_kv, score_stride, dsa_topk);
         }
         if (has_sc and !launched_moe) {
-            if (use_grp) enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, false, 0);
+            if (late_plan) enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
             e.barrier();
         }
     } else if (has_sc) {
-        if (use_grp) enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, false, false, false, false, 0);
+        if (late_plan) enc.encodeMxfp4W1(k, e, sc, mw, L, I, topk, c.clamp_scale, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, use_grp, use_ver, use_nax_moe, use_m64, max_tiles);
         e.barrier();
     }
 
@@ -229,7 +281,7 @@ pub fn encodeMtpLayer(
         e.setValue(mqa_args, 6);
         e.dispatchGroups(mtl.Size.of((c.n_heads + 3) / 4, splits, rows), mtl.Size.of(128, 1, 1));
         if (has_sc) {
-            if (use_grp) enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMoeCombine(k, e, sc, mw, rows, L, topk, false, c.norm_eps);
+            if (late_plan) enc.encodeMxfp4W2(k, e, sc, mw, L, I, topk, true, use_ver, use_nax_moe, use_m64, max_tiles) else enc.encodeMoeCombine(k, e, sc, mw, rows, L, topk, use_grp, c.norm_eps);
         }
         e.barrier();
 
@@ -237,9 +289,10 @@ pub fn encodeMtpLayer(
         e.setBuffer(sc.mqa_part_o, 0, 0);
         e.setBuffer(sc.mqa_part_ml, 0, 1);
         e.setBuffer(sc.attn_out, 0, 2);
-        e.setValue(mqa_args, 3);
+        e.setBuffer(sc.xsum_c, 0, 3);
+        e.setValue(mqa_args, 4);
         e.dispatchGroups(mtl.Size.of(c.n_heads, rows, 1), mtl.Size.of(256, 1, 1));
-        if (has_sc and !use_grp) enc.lin(k, e, sc.latent_out, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
+        if (has_sc and !late_plan) enc.lin(k, e, sc.latent_out, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
         e.barrier();
     } else {
         if (k.use_nax and rows >= 16) {
@@ -266,11 +319,11 @@ pub fn encodeMtpLayer(
     }
 
     enc.lin(k, e, sc.attn_out, fw.wo, if (q8b) |q| q.wo else null, sc.upd, false, rows, D, qd, 0, 0);
-    if (has_sc and use_grp) enc.encodeMoeCombine(k, e, sc, mw, rows, L, topk, true, c.norm_eps);
+    if (has_sc and late_plan) enc.encodeMoeCombine(k, e, sc, mw, rows, L, topk, true, c.norm_eps);
     e.barrier();
 
     enc.encodeAddRmsNorm(k, e, x_buf, sc.upd, sc.upd, mw.norm, sc.normed, false, rows, D, c.norm_eps);
-    if (has_sc and use_grp) enc.lin(k, e, sc.latent_out, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
+    if (has_sc and late_plan) enc.lin(k, e, sc.latent_out, mw.up_proj, if (q8b) |q| q.up_proj else null, sc.extra, false, rows, D, L, 0, 0);
     e.barrier();
 
     if (!has_sc) {

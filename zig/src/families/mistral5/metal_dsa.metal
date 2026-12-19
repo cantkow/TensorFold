@@ -88,7 +88,7 @@ struct DsaScoreArgs {
   for (short e = 0; e < 16; ++e) tot[e] = 0.0f;
 
   using namespace mpp::tensor_ops;
-  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<shape, execution_simdgroup> op;
   auto lq = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto rk = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
@@ -98,17 +98,23 @@ struct DsaScoreArgs {
   device const bfloat* kp2 = ik_cache + uint64_t(jok2 ? j2 : 0u) * 128u + hx;
   device const bfloat* kp3 = ik_cache + uint64_t(jok3 ? j3 : 0u) * 128u + hx;
 
-  for (uint hd = 0u; hd < a.n_heads; ++hd) {
-    auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lq)>, metal::remove_addrspace_t<decltype(rk)>, float>();
+  if (a.n_heads == 4u) {
+    auto acc0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lq)>, metal::remove_addrspace_t<decltype(rk)>, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lq)>, metal::remove_addrspace_t<decltype(rk)>, float>();
+    auto acc2 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lq)>, metal::remove_addrspace_t<decltype(rk)>, float>();
+    auto acc3 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lq)>, metal::remove_addrspace_t<decltype(rk)>, float>();
     #pragma clang loop unroll(full)
-    for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
-    device const bfloat* qp0 = iq + (uint64_t(rok0 ? r0 : 0u) * a.n_heads + hd) * 128u + hx;
-    device const bfloat* qp1 = iq + (uint64_t(rok1 ? r1 : 0u) * a.n_heads + hd) * 128u + hx;
+    for (short e = 0; e < 16; ++e) { acc0[e] = 0.0f; acc1[e] = 0.0f; acc2[e] = 0.0f; acc3[e] = 0.0f; }
+    device const bfloat* qb0 = iq + uint64_t(rok0 ? r0 : 0u) * 512u + hx;
+    device const bfloat* qb1 = iq + uint64_t(rok1 ? r1 : 0u) * 512u + hx;
+    #define M5_DSA_RUN_HD(OFF, ACC) do { \
+      const bfloat4 qa = rok0 ? *(device const bfloat4*)(qb0 + (OFF) + k0) : zbf; \
+      const bfloat4 qb = rok1 ? *(device const bfloat4*)(qb1 + (OFF) + k0) : zbf; \
+      lq[0] = qa[0]; lq[1] = qa[1]; lq[2] = qa[2]; lq[3] = qa[3]; \
+      lq[4] = qb[0]; lq[5] = qb[1]; lq[6] = qb[2]; lq[7] = qb[3]; \
+      op.run(lq, rk, (ACC)); \
+    } while (0)
     for (uint k0 = 0u; k0 < 128u; k0 += 16u) {
-      const bfloat4 qa = rok0 ? *(device const bfloat4*)(qp0 + k0) : zbf;
-      const bfloat4 qb = rok1 ? *(device const bfloat4*)(qp1 + k0) : zbf;
-      lq[0] = qa[0]; lq[1] = qa[1]; lq[2] = qa[2]; lq[3] = qa[3];
-      lq[4] = qb[0]; lq[5] = qb[1]; lq[6] = qb[2]; lq[7] = qb[3];
       const bfloat4 k_0 = jok0 ? *(device const bfloat4*)(kp0 + k0) : zbf;
       const bfloat4 k_1 = jok1 ? *(device const bfloat4*)(kp1 + k0) : zbf;
       const bfloat4 k_2 = jok2 ? *(device const bfloat4*)(kp2 + k0) : zbf;
@@ -117,16 +123,58 @@ struct DsaScoreArgs {
       rk[4] = k_1[0]; rk[5] = k_1[1]; rk[6] = k_1[2]; rk[7] = k_1[3];
       rk[8] = k_2[0]; rk[9] = k_2[1]; rk[10] = k_2[2]; rk[11] = k_2[3];
       rk[12] = k_3[0]; rk[13] = k_3[1]; rk[14] = k_3[2]; rk[15] = k_3[3];
-      op.run(lq, rk, acc);
+      M5_DSA_RUN_HD(0u, acc0);
+      M5_DSA_RUN_HD(128u, acc1);
+      M5_DSA_RUN_HD(256u, acc2);
+      M5_DSA_RUN_HD(384u, acc3);
     }
-    const float f0 = rok0 ? (w0p[hd] * a.scale) : 0.0f;
-    const float f1 = rok1 ? (w1p[hd] * a.scale) : 0.0f;
+    #undef M5_DSA_RUN_HD
+    const float4 w0 = rok0 ? (*(device const float4*)w0p * a.scale) : float4(0.0f);
+    const float4 w1 = rok1 ? (*(device const float4*)w1p * a.scale) : float4(0.0f);
+    auto comb = [](float4 w, float a0, float a1, float a2, float a3) -> float {
+      float t = fma(w.x, max(0.0f, a0), 0.0f);
+      t = fma(w.y, max(0.0f, a1), t);
+      t = fma(w.z, max(0.0f, a2), t);
+      return fma(w.w, max(0.0f, a3), t);
+    };
     #pragma clang loop unroll(full)
     for (short e = 0; e < 4; ++e) {
-      tot[e] = fma(f0, max(0.0f, acc[e]), tot[e]);
-      tot[8 + e] = fma(f0, max(0.0f, acc[8 + e]), tot[8 + e]);
-      tot[4 + e] = fma(f1, max(0.0f, acc[4 + e]), tot[4 + e]);
-      tot[12 + e] = fma(f1, max(0.0f, acc[12 + e]), tot[12 + e]);
+      tot[e] = comb(w0, acc0[e], acc1[e], acc2[e], acc3[e]);
+      tot[8 + e] = comb(w0, acc0[8 + e], acc1[8 + e], acc2[8 + e], acc3[8 + e]);
+      tot[4 + e] = comb(w1, acc0[4 + e], acc1[4 + e], acc2[4 + e], acc3[4 + e]);
+      tot[12 + e] = comb(w1, acc0[12 + e], acc1[12 + e], acc2[12 + e], acc3[12 + e]);
+    }
+  } else {
+    for (uint hd = 0u; hd < a.n_heads; ++hd) {
+      auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lq)>, metal::remove_addrspace_t<decltype(rk)>, float>();
+      #pragma clang loop unroll(full)
+      for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
+      device const bfloat* qp0 = iq + (uint64_t(rok0 ? r0 : 0u) * a.n_heads + hd) * 128u + hx;
+      device const bfloat* qp1 = iq + (uint64_t(rok1 ? r1 : 0u) * a.n_heads + hd) * 128u + hx;
+      for (uint k0 = 0u; k0 < 128u; k0 += 16u) {
+        const bfloat4 qa = rok0 ? *(device const bfloat4*)(qp0 + k0) : zbf;
+        const bfloat4 qb = rok1 ? *(device const bfloat4*)(qp1 + k0) : zbf;
+        lq[0] = qa[0]; lq[1] = qa[1]; lq[2] = qa[2]; lq[3] = qa[3];
+        lq[4] = qb[0]; lq[5] = qb[1]; lq[6] = qb[2]; lq[7] = qb[3];
+        const bfloat4 k_0 = jok0 ? *(device const bfloat4*)(kp0 + k0) : zbf;
+        const bfloat4 k_1 = jok1 ? *(device const bfloat4*)(kp1 + k0) : zbf;
+        const bfloat4 k_2 = jok2 ? *(device const bfloat4*)(kp2 + k0) : zbf;
+        const bfloat4 k_3 = jok3 ? *(device const bfloat4*)(kp3 + k0) : zbf;
+        rk[0] = k_0[0]; rk[1] = k_0[1]; rk[2] = k_0[2]; rk[3] = k_0[3];
+        rk[4] = k_1[0]; rk[5] = k_1[1]; rk[6] = k_1[2]; rk[7] = k_1[3];
+        rk[8] = k_2[0]; rk[9] = k_2[1]; rk[10] = k_2[2]; rk[11] = k_2[3];
+        rk[12] = k_3[0]; rk[13] = k_3[1]; rk[14] = k_3[2]; rk[15] = k_3[3];
+        op.run(lq, rk, acc);
+      }
+      const float f0 = rok0 ? (w0p[hd] * a.scale) : 0.0f;
+      const float f1 = rok1 ? (w1p[hd] * a.scale) : 0.0f;
+      #pragma clang loop unroll(full)
+      for (short e = 0; e < 4; ++e) {
+        tot[e] = fma(f0, max(0.0f, acc[e]), tot[e]);
+        tot[8 + e] = fma(f0, max(0.0f, acc[8 + e]), tot[8 + e]);
+        tot[4 + e] = fma(f1, max(0.0f, acc[4 + e]), tot[4 + e]);
+        tot[12 + e] = fma(f1, max(0.0f, acc[12 + e]), tot[12 + e]);
+      }
     }
   }
 

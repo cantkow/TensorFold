@@ -23,6 +23,7 @@ pub fn backend(m: *Metal) be.Backend {
         .keep = keep,
         .draft = draft,
         .held = held,
+        .probabilities = probabilities,
         .release = release,
     } };
 }
@@ -98,11 +99,14 @@ fn step(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) !bool {
     const want_mtp = m.mtp_depth > 0 and s.drafts and m.model.mtp != null;
     const mtp_end = if (want_mtp) @min(end, s.prompt_len - 1) else pos;
     const mtp_follow: []const u32 = if (want_mtp and mtp_end > pos) s.prompt()[pos + 1 .. mtp_end + 1] else &.{};
+    const first_pos = [1]u64{@intCast(end)};
     try m.forwardSlotEx(slot, s.prompt()[pos..end], .{
         .need_logits = is_last and s.max_new > 0,
         .save_last_h = want_mtp and is_last and s.max_new > 0,
         .allow_q8 = false,
         .mtp_follow = mtp_follow,
+        .sampling = if (is_last and s.max_new > 0) s.sampling else null,
+        .positions = if (is_last and s.max_new > 0) &first_pos else &.{},
     });
     lanes.prefill_widths.completed(m.a, s, rows);
     s.fill_at.store(@intCast(end), .release);
@@ -145,19 +149,24 @@ fn first(ptr: *anyopaque, s: *lanes.Stream, pos: u64) !u64 {
 fn firstMasked(ptr: *anyopaque, s: *lanes.Stream, pos: u64, mask: []const u32) !u64 {
     const m = self(ptr);
     const slot = try m.find(s);
-    if (pos != m.slots[slot].pos) return error.Mistral5Position;
+    const sl = &m.slots[slot];
+    if (pos != sl.pos) return error.Mistral5Position;
+    if (mask.len == 0 and sl.gpu_drawn_pos == pos) return answer(m, sl.gpu_drawn_tok);
     return answer(m, try drawRow(m, s, slot, 0, pos, mask));
 }
 
 fn queueOne(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, pos: u64) !u64 {
     const m = self(ptr);
     const slot = try m.find(s);
-    if (pos != @as(u64, m.slots[slot].pos) + 1) return error.Mistral5Position;
+    const sl = &m.slots[slot];
+    if (pos != @as(u64, sl.pos) + 1) return error.Mistral5Position;
     const tok = switch (feed) {
         .value => |id| id,
         .handle => |h| try read(ptr, h),
     };
-    try m.forwardSlot(slot, &.{tok}, true);
+    const pos_arr = [1]u64{pos};
+    try m.forwardSlotEx(slot, &.{tok}, .{ .need_logits = true, .sampling = s.sampling, .positions = &pos_arr });
+    if (sl.gpu_drawn_pos == pos) return answer(m, sl.gpu_drawn_tok);
     return answer(m, try drawRow(m, s, slot, 0, pos, &.{}));
 }
 
@@ -196,16 +205,26 @@ fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void
         sl.last_verify_start = sl.pos;
         sl.last_verify_rows = rows;
         const want_h = m.mtp_depth > 0 and w.stream.drafts and m.model.mtp != null;
+        const need_sample = if (w.stream.sampling) |samp| samp.temperature > 0 else false;
+        const gpu_ok = !need_sample or w.positions[rows - 1] <= std.math.maxInt(u32);
         try m.forwardSlotEx(slot, toks[0..rows], .{
             .need_logits = true,
             .all_logits = true,
             .save_hist = rows > 1,
             .save_last_h = want_h,
+            .sampling = if (gpu_ok) w.stream.sampling else null,
+            .positions = if (gpu_ok) w.positions[0..rows] else &.{},
+            .masks = if (gpu_ok and w.masks.len >= words) w.masks else &.{},
         });
-        for (0..rows) |r| {
-            const ru: u32 = @intCast(r);
-            const mask = if (w.masks.len >= (r + 1) * words) w.masks[r * words .. (r + 1) * words] else &.{};
-            o.sampled[r] = try drawRow(m, w.stream, slot, ru, w.positions[r], mask);
+        if (gpu_ok) {
+            @memcpy(o.sampled[0..rows], sl.argmax.slice(u32, rows));
+        } else {
+            for (0..rows) |r| {
+                const ru: u32 = @intCast(r);
+                const mask = if (w.masks.len >= (r + 1) * words) w.masks[r * words .. (r + 1) * words] else &.{};
+                o.sampled[r] = try drawRow(m, w.stream, slot, ru, w.positions[r], mask);
+                if (r + 1 < rows and o.sampled[r] != toks[r + 1]) break;
+            }
         }
     }
 }
@@ -245,8 +264,17 @@ fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
             buf[0] = tok;
             k_rows = 1;
         }
-        _ = try m.draftSlot(slot, buf[0..k_rows], r.depth);
+        _ = try m.draftSlotEx(slot, buf[0..k_rows], r.depth, r.stream.sampling);
     }
+}
+
+fn probabilities(ptr: *anyopaque, s: *lanes.Stream, out: []f64) !bool {
+    const m = self(ptr);
+    const slot = try m.find(s);
+    const sl = &m.slots[slot];
+    if (out.len == 0 or out.len > sl.held_count) return false;
+    try lanes.mtp_policy.cumulative(sl.held_probs[0..out.len], out);
+    return true;
 }
 
 fn held(ptr: *anyopaque, s: *lanes.Stream, out: []u32) !void {

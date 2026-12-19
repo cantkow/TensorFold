@@ -1,11 +1,13 @@
 // --- On-the-fly group-32 affine 4-bit (Q4a) quantization & coalesced uint4 decode GEMV ---
 
-inline float4 m5_u4_lo(uint w) {
-  return float4(float(w & 15u), float((w >> 4u) & 15u), float((w >> 8u) & 15u), float((w >> 12u) & 15u));
-}
-
-inline float4 m5_u4_hi(uint w) {
-  return float4(float((w >> 16u) & 15u), float((w >> 20u) & 15u), float((w >> 24u) & 15u), float((w >> 28u) & 15u));
+inline void m5_u4_unpack8(uint w, thread float4& lo, thread float4& hi) {
+  const half2 bias = half2(1024.0h);
+  const half2 h0 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - bias;
+  const half2 h1 = as_type<half2>(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - bias;
+  const half2 h2 = as_type<half2>(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - bias;
+  const half2 h3 = as_type<half2>(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - bias;
+  lo = float4(h0.x, h1.x, h2.x, h3.x);
+  hi = float4(h0.y, h1.y, h2.y, h3.y);
 }
 
 // Quantize BF16 W[N, K] (K % 32 == 0) into affine u4 Wq[N, K/8] uint + half2 S[N, K/32] (scale, min).
@@ -77,10 +79,13 @@ template <typename OutT, int COLS>
       if (ok[c]) {
         const uint4 wq = wp[c][b];
         const float2 sb = float2(sp[c][b]);
-        const float d = ((dot(m5_u4_lo(wq.x), x0) + dot(m5_u4_hi(wq.x), x1)) +
-                         (dot(m5_u4_lo(wq.y), x2) + dot(m5_u4_hi(wq.y), x3))) +
-                        ((dot(m5_u4_lo(wq.z), x4) + dot(m5_u4_hi(wq.z), x5)) +
-                         (dot(m5_u4_lo(wq.w), x6) + dot(m5_u4_hi(wq.w), x7)));
+        float4 w0, w1, w2, w3, w4, w5, w6, w7;
+        m5_u4_unpack8(wq.x, w0, w1);
+        m5_u4_unpack8(wq.y, w2, w3);
+        m5_u4_unpack8(wq.z, w4, w5);
+        m5_u4_unpack8(wq.w, w6, w7);
+        const float d = ((dot(w0, x0) + dot(w1, x1)) + (dot(w2, x2) + dot(w3, x3))) +
+                        ((dot(w4, x4) + dot(w5, x5)) + (dot(w6, x6) + dot(w7, x7)));
         acc[c] = fma(d, sb.x, fma(xsum, sb.y, acc[c]));
       }
     }
@@ -99,10 +104,13 @@ template <typename OutT, int COLS>
       if (ok[c]) {
         const uint4 wq = wp[c][b];
         const float2 sb = float2(sp[c][b]);
-        const float d = ((dot(m5_u4_lo(wq.x), x0) + dot(m5_u4_hi(wq.x), x1)) +
-                         (dot(m5_u4_lo(wq.y), x2) + dot(m5_u4_hi(wq.y), x3))) +
-                        ((dot(m5_u4_lo(wq.z), x4) + dot(m5_u4_hi(wq.z), x5)) +
-                         (dot(m5_u4_lo(wq.w), x6) + dot(m5_u4_hi(wq.w), x7)));
+        float4 w0, w1, w2, w3, w4, w5, w6, w7;
+        m5_u4_unpack8(wq.x, w0, w1);
+        m5_u4_unpack8(wq.y, w2, w3);
+        m5_u4_unpack8(wq.z, w4, w5);
+        m5_u4_unpack8(wq.w, w6, w7);
+        const float d = ((dot(w0, x0) + dot(w1, x1)) + (dot(w2, x2) + dot(w3, x3))) +
+                        ((dot(w4, x4) + dot(w5, x5)) + (dot(w6, x6) + dot(w7, x7)));
         acc[c] = fma(d, sb.x, fma(xsum, sb.y, acc[c]));
       }
     }
@@ -154,10 +162,11 @@ template <typename OutT, int RB>
   for (; b + 32u <= k32; b += 32u) {
     const uint4 wq = wp[b];
     const float2 sb = float2(sp[b]);
-    const float4 w0 = m5_u4_lo(wq.x), w1 = m5_u4_hi(wq.x);
-    const float4 w2 = m5_u4_lo(wq.y), w3 = m5_u4_hi(wq.y);
-    const float4 w4 = m5_u4_lo(wq.z), w5 = m5_u4_hi(wq.z);
-    const float4 w6 = m5_u4_lo(wq.w), w7 = m5_u4_hi(wq.w);
+    float4 w0, w1, w2, w3, w4, w5, w6, w7;
+    m5_u4_unpack8(wq.x, w0, w1);
+    m5_u4_unpack8(wq.y, w2, w3);
+    m5_u4_unpack8(wq.z, w4, w5);
+    m5_u4_unpack8(wq.w, w6, w7);
     const uint xb = (b + lane) << 2u;
     #pragma clang loop unroll(full)
     for (int r = 0; r < RB; ++r) {
@@ -189,10 +198,11 @@ template <typename OutT, int RB>
   if (b + lane < k32) {
     const uint4 wq = wp[b];
     const float2 sb = float2(sp[b]);
-    const float4 w0 = m5_u4_lo(wq.x), w1 = m5_u4_hi(wq.x);
-    const float4 w2 = m5_u4_lo(wq.y), w3 = m5_u4_hi(wq.y);
-    const float4 w4 = m5_u4_lo(wq.z), w5 = m5_u4_hi(wq.z);
-    const float4 w6 = m5_u4_lo(wq.w), w7 = m5_u4_hi(wq.w);
+    float4 w0, w1, w2, w3, w4, w5, w6, w7;
+    m5_u4_unpack8(wq.x, w0, w1);
+    m5_u4_unpack8(wq.y, w2, w3);
+    m5_u4_unpack8(wq.z, w4, w5);
+    m5_u4_unpack8(wq.w, w6, w7);
     const uint xb = (b + lane) << 2u;
     #pragma clang loop unroll(full)
     for (int r = 0; r < RB; ++r) {

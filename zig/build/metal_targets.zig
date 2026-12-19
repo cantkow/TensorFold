@@ -193,7 +193,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     b.installArtifact(tok_exe);
     b.step("tf-k3-tokenizer", "Kimi K3's tiktoken tokenizer over parity cases").dependOn(&b.addInstallArtifact(tok_exe, .{}).step);
 
-    @import("mistral5_targets.zig").add(b, target, optimize, metal, mods.lanes);
+    @import("mistral5_targets.zig").add(b, target, optimize, metal, mods.lanes, mods.sources);
 
     // The cluster layer: inventory, membership, planner, loading and converged rounds over the lane core.
     const lanes = mods.lanes;

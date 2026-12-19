@@ -3,6 +3,7 @@ const std = @import("std");
 const tk_mod = @import("tekken");
 const m5 = @import("mistral5");
 const mtl = @import("metal");
+const lanes = @import("lanes");
 
 fn nowNs(io: std.Io) i96 {
     return std.Io.Clock.awake.now(io).toNanoseconds();
@@ -119,27 +120,36 @@ fn checkVerifyParity(gpa: std.mem.Allocator, m: *m5.backend.Metal, label: []cons
     }
 }
 
-fn checkMtpPrompt(gpa: std.mem.Allocator, io: std.Io, m: *m5.backend.Metal, label: []const u8, prompt: []const u32, n_gen: usize) !void {
+fn checkMtpPrompt(gpa: std.mem.Allocator, io: std.Io, m: *m5.backend.Metal, label: []const u8, prompt: []const u32, n_gen: usize, samp: ?lanes.Sampling) !void {
     const ref_toks = try gpa.alloc(u32, n_gen);
     defer gpa.free(ref_toks);
     const spec_toks = try gpa.alloc(u32, n_gen);
     defer gpa.free(spec_toks);
+    const p0 = [1]u64{@intCast(prompt.len)};
 
     // Reference plain M=1
     m.resetSlot(0);
-    try m.forwardSlot(0, prompt, true);
+    try m.forwardSlotEx(0, prompt, .{ .need_logits = true, .sampling = samp, .positions = if (samp != null) &p0 else &.{} });
     var cur = m.slotArgmax(0);
     ref_toks[0] = cur;
     const tp0 = nowNs(io);
     for (1..n_gen) |i| {
-        try m.forwardSlot(0, &.{cur}, true);
+        const pi = [1]u64{@intCast(prompt.len + i)};
+        try m.forwardSlotEx(0, &.{cur}, .{ .need_logits = true, .sampling = samp, .positions = if (samp != null) &pi else &.{} });
         cur = m.slotArgmax(0);
         ref_toks[i] = cur;
     }
     const plain_s = @as(f64, @floatFromInt(nowNs(io) - tp0)) / 1e9;
 
     // Speculative MTP-3
-    try prefillBoth(m, prompt, true);
+    m.resetSlot(1);
+    try m.forwardSlotEx(1, prompt, .{
+        .need_logits = true,
+        .save_last_h = true,
+        .mtp_follow = if (prompt.len > 1) prompt[1..] else &.{},
+        .sampling = samp,
+        .positions = if (samp != null) &p0 else &.{},
+    });
     var pending = m.slotArgmax(1);
     spec_toks[0] = pending;
     var emitted: usize = 1;
@@ -152,17 +162,27 @@ fn checkMtpPrompt(gpa: std.mem.Allocator, io: std.Io, m: *m5.backend.Metal, labe
     const ts0 = nowNs(io);
     while (emitted < n_gen) {
         const want_d: u32 = @intCast(@min(@as(usize, m.mtp_depth), n_gen - emitted - 1));
-        const drafted = try m.draftSlot(1, follow_buf[0..follow_len], want_d);
+        const drafted = try m.draftSlotEx(1, follow_buf[0..follow_len], want_d, samp);
         var win: [4]u32 = undefined;
+        var pos_win: [4]u64 = undefined;
         win[0] = pending;
+        pos_win[0] = @as(u64, m.slots[1].pos) + 1;
         for (drafted, 0..) |dt, di| {
             win[1 + di] = dt;
+            pos_win[1 + di] = @as(u64, m.slots[1].pos) + 2 + di;
             prop[di] += 1;
         }
         const width: u32 = @intCast(1 + drafted.len);
         m.slots[1].last_verify_start = m.slots[1].pos;
         m.slots[1].last_verify_rows = width;
-        try m.forwardSlotEx(1, win[0..width], .{ .need_logits = true, .all_logits = true, .save_hist = width > 1, .save_last_h = true });
+        try m.forwardSlotEx(1, win[0..width], .{
+            .need_logits = true,
+            .all_logits = true,
+            .save_hist = width > 1,
+            .save_last_h = true,
+            .sampling = samp,
+            .positions = if (samp != null) pos_win[0..width] else &.{},
+        });
         var kept: u32 = 1;
         var next_tok = m.slotArgmaxRow(1, 0);
         follow_buf[0] = next_tok;
@@ -266,24 +286,27 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, tok: *tk_m
         std.debug.print("parity cross2048_repeat (15x): exact=true ref={d:.6}\n", .{ref_v});
     }
 
-    // 2. MTP-3 acceptance + parity (Q4 draft lm_head vs Q8 draft lm_head, plus depth=2)
-    try checkMtpPrompt(gpa, io, m, "code_q4_d3", base_ids, 64);
+    // 2. MTP-3 acceptance + parity (Q4 draft lm_head vs Q8 draft lm_head, plus depth=2 and coupled sampled)
+    try checkMtpPrompt(gpa, io, m, "code_q4_d3", base_ids, 64, null);
 
     const reason_str = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. Explain step by step how much the ball costs.[/INST]";
     const reason_ids = try tok.encodeAlloc(gpa, reason_str, true);
     defer gpa.free(reason_ids);
-    try checkMtpPrompt(gpa, io, m, "reason_q4_d3", reason_ids, 64);
+    try checkMtpPrompt(gpa, io, m, "reason_q4_d3", reason_ids, 64, null);
+    const samp_cfg = lanes.Sampling{ .seed = 3, .temperature = 1.0, .top_p = 1.0, .min_p = 0.005, .top_k = 0 };
+    try checkMtpPrompt(gpa, io, m, "code_q4_d3_samp", base_ids, 64, samp_cfg);
+    try checkMtpPrompt(gpa, io, m, "reason_q4_d3_samp", reason_ids, 64, samp_cfg);
 
     m.mtp_depth = 2;
-    try checkMtpPrompt(gpa, io, m, "code_q4_d2", base_ids, 64);
-    try checkMtpPrompt(gpa, io, m, "reason_q4_d2", reason_ids, 64);
+    try checkMtpPrompt(gpa, io, m, "code_q4_d2", base_ids, 64, null);
+    try checkMtpPrompt(gpa, io, m, "reason_q4_d2", reason_ids, 64, null);
     m.mtp_depth = 3;
 
     if (m.q8) |*qs| {
         const saved_q4 = qs.lm_head_q4;
         qs.lm_head_q4 = null;
-        try checkMtpPrompt(gpa, io, m, "code_q8_d3", base_ids, 64);
-        try checkMtpPrompt(gpa, io, m, "reason_q8_d3", reason_ids, 64);
+        try checkMtpPrompt(gpa, io, m, "code_q8_d3", base_ids, 64, null);
+        try checkMtpPrompt(gpa, io, m, "reason_q8_d3", reason_ids, 64, null);
         qs.lm_head_q4 = saved_q4;
     }
 
@@ -389,13 +412,49 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, tok: *tk_m
                 const ta = nowNs(io);
                 const cb = m.queue.commandBuffer();
                 const e = cb.compute(.serial);
-                for (0..20) |_| m.k.linearQ8(e, .{ .buf = m.scratch.normed }, qm8.q, qm8.s, .{ .buf = m.slots[0].logits }, true, M_, m.model.c.vocab_size, m.model.c.dim, 0, 0);
+                for (0..20) |_| {
+                    if (qm8.is_nax and qm8.is_q4a) {
+                        m.k.linearQ4aNax(e, .{ .buf = m.scratch.normed }, qm8.q, qm8.s, m.scratch.xsum_a, .{ .buf = m.slots[0].logits }, m.scratch.xsum_a, true, qm8.is_g64, qm8.is_n16, M_, m.model.c.vocab_size, m.model.c.dim, 0, 0);
+                    } else if (qm8.is_nax) {
+                        m.k.linearQ8Nax(e, .{ .buf = m.scratch.normed }, qm8.q, qm8.s, .{ .buf = m.slots[0].logits }, true, M_, m.model.c.vocab_size, m.model.c.dim, 0, 0);
+                    } else {
+                        m.k.linearQ8(e, .{ .buf = m.scratch.normed }, qm8.q, qm8.s, .{ .buf = m.slots[0].logits }, true, M_, m.model.c.vocab_size, m.model.c.dim, 0, 0);
+                    }
+                }
                 e.end();
                 cb.commit();
                 cb.wait();
                 std.debug.print("micro q8_lm M={d}: {d:.3} ms\n", .{ M_, @as(f64, @floatFromInt(nowNs(io) - ta)) / 1e6 / 20.0 });
             }
         }
+    }
+
+    // GPU vs CPU sampler + grammar-mask parity check on real logits (M=4)
+    {
+        try prefillBoth(m, base_ids, false);
+        const samp = lanes.Sampling{ .seed = 3, .temperature = 1.0, .top_p = 1.0, .min_p = 0.005, .top_k = 0 };
+        const pos4 = [4]u64{ base_ids.len + 1, base_ids.len + 2, base_ids.len + 3, base_ids.len + 4 };
+        try m.forwardSlotEx(0, probe[0..4], .{ .need_logits = true, .all_logits = true, .sampling = samp, .positions = &pos4 });
+        var samp_mm: u32 = 0;
+        for (0..4) |r| {
+            const gpu_tok = m.slotArgmaxRow(0, @intCast(r));
+            const cpu_tok = try lanes.gpu_full.sample(gpa, m.slotLogitsRow(0, @intCast(r)), samp, @intCast(pos4[r]), null);
+            if (gpu_tok != cpu_tok) samp_mm += 1;
+        }
+        const words = (m.model.c.vocab_size + 31) / 32;
+        const masks = try gpa.alloc(u32, 4 * words);
+        defer gpa.free(masks);
+        @memset(masks, 0x55555555);
+        try prefillBoth(m, base_ids, false);
+        try m.forwardSlotEx(1, probe[0..4], .{ .need_logits = true, .all_logits = true, .sampling = samp, .positions = &pos4, .masks = masks });
+        var mask_mm: u32 = 0;
+        for (0..4) |r| {
+            const gpu_tok = m.slotArgmaxRow(1, @intCast(r));
+            const cpu_tok = try lanes.gpu_full.sample(gpa, m.slotLogitsRow(1, @intCast(r)), samp, @intCast(pos4[r]), null);
+            if (gpu_tok != cpu_tok or (gpu_tok & 1) != 0) mask_mm += 1;
+        }
+        std.debug.print("gpu sampler parity (M=4, T=1.0 min_p=0.005): unmasked_mm={d} masked_mm={d}\n", .{ samp_mm, mask_mm });
+        if (samp_mm != 0 or mask_mm != 0) return error.VerifyParityMismatch;
     }
 
     // Draft cost vs depth (k_rows = 1 and k_rows = 4)

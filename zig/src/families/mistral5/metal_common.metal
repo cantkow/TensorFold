@@ -127,7 +127,8 @@ struct WideReadArgs {
     device const bfloat4* streams [[buffer(0)]],
     device const bfloat4* weight [[buffer(1)]],
     device bfloat4* out [[buffer(2)]],
-    constant WideReadArgs& a [[buffer(3)]],
+    device float* out_xsum [[buffer(3)]],
+    constant WideReadArgs& a [[buffer(4)]],
     uint r [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -160,7 +161,16 @@ struct WideReadArgs {
   const float inv = metal::rsqrt(total / float(a.D) + a.eps);
   uint it = 0u;
   for (uint d = tid; d < d4; d += 256u) {
-    dst[d] = bfloat4(buf[it++] * inv * float4(weight[d]));
+    const bfloat4 ov = bfloat4(buf[it++] * inv * float4(weight[d]));
+    dst[d] = ov;
+    if (r < 16u) {
+      const float4 fv = float4(ov);
+      float s32 = (fv.x + fv.y) + (fv.z + fv.w);
+      s32 += simd_shuffle_xor(s32, 1);
+      s32 += simd_shuffle_xor(s32, 2);
+      s32 += simd_shuffle_xor(s32, 4);
+      if ((lane & 7u) == 0u) out_xsum[(d >> 3u) * 16u + r] = s32;
+    }
   }
 }
 
@@ -178,7 +188,9 @@ struct WideReadPairArgs {
     device const bfloat4* w_s [[buffer(2)]],
     device bfloat4* out_a [[buffer(3)]],
     device bfloat4* out_s [[buffer(4)]],
-    constant WideReadPairArgs& p [[buffer(5)]],
+    device float* xsum_a [[buffer(5)]],
+    device float* xsum_s [[buffer(6)]],
+    constant WideReadPairArgs& p [[buffer(7)]],
     uint r [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -220,9 +232,22 @@ struct WideReadPairArgs {
   const float inv_s = metal::rsqrt(ts / float(p.D) + p.eps);
   uint it = 0u;
   for (uint d = tid; d < d4; d += 256u) {
-    da[d] = bfloat4(ba[it] * inv_a * float4(w_a[d]));
-    ds[d] = bfloat4(bs[it] * inv_s * float4(w_s[d]));
+    const bfloat4 oa = bfloat4(ba[it] * inv_a * float4(w_a[d]));
+    const bfloat4 os = bfloat4(bs[it] * inv_s * float4(w_s[d]));
+    da[d] = oa;
+    ds[d] = os;
     it++;
+    if (r < 16u) {
+      const float4 fa = float4(oa), fs = float4(os);
+      float sa = (fa.x + fa.y) + (fa.z + fa.w);
+      float ss = (fs.x + fs.y) + (fs.z + fs.w);
+      sa += simd_shuffle_xor(sa, 1); sa += simd_shuffle_xor(sa, 2); sa += simd_shuffle_xor(sa, 4);
+      ss += simd_shuffle_xor(ss, 1); ss += simd_shuffle_xor(ss, 2); ss += simd_shuffle_xor(ss, 4);
+      if ((lane & 7u) == 0u) {
+        xsum_a[(d >> 3u) * 16u + r] = sa;
+        xsum_s[(d >> 3u) * 16u + r] = ss;
+      }
+    }
   }
 }
 
@@ -264,7 +289,8 @@ struct WideWriteReadArgs {
     device const bfloat4* extra [[buffer(2)]],
     device const bfloat4* norm_w [[buffer(3)]],
     device bfloat4* out [[buffer(4)]],
-    constant WideWriteReadArgs& a [[buffer(5)]],
+    device float* out_xsum [[buffer(5)]],
+    constant WideWriteReadArgs& a [[buffer(6)]],
     uint r [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -303,7 +329,16 @@ struct WideWriteReadArgs {
   const float inv = metal::rsqrt(total / float(a.D) + a.eps);
   uint it = 0u;
   for (uint d = tid; d < d4; d += 256u) {
-    dst[d] = bfloat4(buf[it++] * inv * float4(norm_w[d]));
+    const bfloat4 ov = bfloat4(buf[it++] * inv * float4(norm_w[d]));
+    dst[d] = ov;
+    if (r < 16u) {
+      const float4 fv = float4(ov);
+      float s32 = (fv.x + fv.y) + (fv.z + fv.w);
+      s32 += simd_shuffle_xor(s32, 1);
+      s32 += simd_shuffle_xor(s32, 2);
+      s32 += simd_shuffle_xor(s32, 4);
+      if ((lane & 7u) == 0u) out_xsum[(d >> 3u) * 16u + r] = s32;
+    }
   }
 }
 
@@ -324,7 +359,9 @@ struct WideWriteReadPairArgs {
     device const bfloat4* w_s [[buffer(4)]],
     device bfloat4* out_a [[buffer(5)]],
     device bfloat4* out_s [[buffer(6)]],
-    constant WideWriteReadPairArgs& p [[buffer(7)]],
+    device float* xsum_a [[buffer(7)]],
+    device float* xsum_s [[buffer(8)]],
+    constant WideWriteReadPairArgs& p [[buffer(9)]],
     uint r [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -372,9 +409,22 @@ struct WideWriteReadPairArgs {
   const float inv_s = metal::rsqrt(ts / float(p.D) + p.eps);
   uint it = 0u;
   for (uint d = tid; d < d4; d += 256u) {
-    da[d] = bfloat4(ba[it] * inv_a * float4(w_a[d]));
-    ds[d] = bfloat4(bs[it] * inv_s * float4(w_s[d]));
+    const bfloat4 oa = bfloat4(ba[it] * inv_a * float4(w_a[d]));
+    const bfloat4 os = bfloat4(bs[it] * inv_s * float4(w_s[d]));
+    da[d] = oa;
+    ds[d] = os;
     it++;
+    if (r < 16u) {
+      const float4 fa = float4(oa), fs = float4(os);
+      float sa = (fa.x + fa.y) + (fa.z + fa.w);
+      float ss = (fs.x + fs.y) + (fs.z + fs.w);
+      sa += simd_shuffle_xor(sa, 1); sa += simd_shuffle_xor(sa, 2); sa += simd_shuffle_xor(sa, 4);
+      ss += simd_shuffle_xor(ss, 1); ss += simd_shuffle_xor(ss, 2); ss += simd_shuffle_xor(ss, 4);
+      if ((lane & 7u) == 0u) {
+        xsum_a[(d >> 3u) * 16u + r] = sa;
+        xsum_s[(d >> 3u) * 16u + r] = ss;
+      }
+    }
   }
 }
 

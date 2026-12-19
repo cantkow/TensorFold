@@ -14,7 +14,10 @@ pub const metal_source: []const u8 =
     @embedFile("metal_mqa.metal") ++
     @embedFile("metal_moe_decode.metal") ++
     @embedFile("metal_moe_nax.metal") ++
-    @embedFile("metal_mtp_vis.metal");
+    @embedFile("metal_mtp_vis.metal") ++
+    @embedFile("metal_verify_opt.metal");
+
+pub const nax_quant_source: []const u8 = @embedFile("metal_linear_nax_quant.metal");
 
 pub const Ref = struct {
     buf: mtl.Buffer,
@@ -72,6 +75,8 @@ pub const DsaTopkArgs = extern struct { rows: u32, pos: u32, row_off: u32, strid
 pub const DsaTopkPartArgs = extern struct { rows: u32, pos: u32, row_off: u32, stride: u32, topk: u32, parts: u32, pass: u32, _pad: u32 = 0 };
 pub const MqaArgs = extern struct { rows: u32, pos: u32, n_heads: u32, qkv_stride: u32, topk: u32, splits: u32, scale: f32 };
 pub const RouteArgs = extern struct { rows: u32, E: u32, topk: u32, bias_in_logit: u32, routed_scale: f32 };
+pub const RoutePlanArgs = extern struct { rows: u32, E: u32, topk: u32, bias_in_logit: u32, tile_m: u32, routed_scale: f32 };
+pub const PickProbArgs = extern struct { vocab: u32, inv_t: f32 };
 pub const PlanArgs = extern struct { pairs: u32, E: u32, tile_m: u32 };
 pub const Mxfp4Args = extern struct { K: u32, N: u32, topk: u32, clamp_scale: f32 };
 pub const CombineArgs = extern struct { rows: u32, D: u32, topk: u32, use_where: u32, eps: f32 };
@@ -83,6 +88,7 @@ pub const GeluArgs = extern struct { total4: u32 };
 
 pub const lin_act: u32 = 1;
 pub const lin_add: u32 = 2;
+pub const lin_xsum: u32 = 4;
 
 pub const Kernels = struct {
     embed_wide: mtl.Pipeline,
@@ -165,7 +171,9 @@ pub const Kernels = struct {
     conv1d_silu_pf: mtl.Pipeline,
     conv1d_tail: mtl.Pipeline,
     gdp_recur_r4: mtl.Pipeline,
+    gdp_recur_r2: mtl.Pipeline,
     gdp_recur_r4_save: mtl.Pipeline,
+    gdp_recur_r2_save: mtl.Pipeline,
     gdp_recur_r1: mtl.Pipeline,
     gdp_recur_gated: mtl.Pipeline,
     gdp_recur_gated_save: mtl.Pipeline,
@@ -189,6 +197,13 @@ pub const Kernels = struct {
     mqa_merge: mtl.Pipeline,
     route_topk: mtl.Pipeline,
     route_plan: mtl.Pipeline,
+    route_topk_plan: mtl.Pipeline,
+    grammar_mask_f32: mtl.Pipeline,
+    argmax_prob_f32: mtl.Pipeline,
+    picked_prob_f32: mtl.Pipeline,
+    q4a_lm_top1_part: mtl.Pipeline,
+    top1_prob_reduce: mtl.Pipeline,
+    sample_full_f32: mtl.Pipeline,
     mxfp4_mv1_w1: mtl.Pipeline,
     mxfp4_mv1_w2: mtl.Pipeline,
     mxfp4_mv1_w1_c2: mtl.Pipeline,
@@ -221,13 +236,53 @@ pub const Kernels = struct {
     mxfp4_nax64_w1: ?mtl.Pipeline = null,
     mxfp4_nax64_w2: ?mtl.Pipeline = null,
     use_nax: bool = false,
+    // Optional Metal 4 NAX quantized linear pipelines (compiled from nax_quant_source).
+    q8_quant_nax: ?mtl.Pipeline = null,
+    q4a_quant_nax32: ?mtl.Pipeline = null,
+    q4a_quant_nax64: ?mtl.Pipeline = null,
+    q4a_quant_nax32_n16: ?mtl.Pipeline = null,
+    q4a_quant_nax64_n16: ?mtl.Pipeline = null,
+    q8_nax_bf16_sk4: ?mtl.Pipeline = null,
+    q8_nax_f32_sk4: ?mtl.Pipeline = null,
+    q8_nax8_f32_t4: ?mtl.Pipeline = null,
+    q8_nax_f32_t4: ?mtl.Pipeline = null,
+    q4a32_nax8_f32_t4: ?mtl.Pipeline = null,
+    q4a32_nax_f32_t4: ?mtl.Pipeline = null,
+    q4a32_nax8_bf16_sk4: ?mtl.Pipeline = null,
+    q4a32_nax_bf16_sk4: ?mtl.Pipeline = null,
+    q4a32_nax8_bf16_sk8: ?mtl.Pipeline = null,
+    q4a32_nax_bf16_sk8: ?mtl.Pipeline = null,
+    q4a64_nax8_bf16_sk4: ?mtl.Pipeline = null,
+    q4a64_nax_bf16_sk4: ?mtl.Pipeline = null,
+    q4a32_nax8_16_bf16_sk4: ?mtl.Pipeline = null,
+    q4a32_nax16_bf16_sk4: ?mtl.Pipeline = null,
+    q4a32_nax8_16_bf16_sk8: ?mtl.Pipeline = null,
+    q4a32_nax16_bf16_sk8: ?mtl.Pipeline = null,
+    q4a64_nax8_16_bf16_sk4: ?mtl.Pipeline = null,
+    q4a64_nax16_bf16_sk4: ?mtl.Pipeline = null,
+    q4a64_nax8_16_bf16_sk8: ?mtl.Pipeline = null,
+    q4a64_nax16_bf16_sk8: ?mtl.Pipeline = null,
+    dsa_scores_nax_ik8_i8: ?mtl.Pipeline = null,
+    use_nax_quant: bool = false,
 
-    pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
+    fn isNaxQuantField(comptime name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "q8_quant_nax") or std.mem.startsWith(u8, name, "q4a_quant_nax") or
+            std.mem.startsWith(u8, name, "q8_nax") or std.mem.startsWith(u8, name, "q4a32_nax") or
+            std.mem.startsWith(u8, name, "q4a64_nax") or std.mem.eql(u8, name, "dsa_scores_nax_ik8_i8");
+    }
+
+    pub fn init(device: mtl.Device, lib: mtl.Library, sample_lib: mtl.Library, nax_q_lib: ?mtl.Library) !Kernels {
+        @setEvalBranchQuota(10000);
         var k: Kernels = undefined;
         k.use_nax = false;
+        k.use_nax_quant = false;
         inline for (@typeInfo(Kernels).@"struct".field_names, @typeInfo(Kernels).@"struct".field_types) |name, T| {
             if (T == mtl.Pipeline) {
-                @field(k, name) = try mtl.Pipeline.init(device, lib, "m5_" ++ name, false);
+                if (comptime std.mem.eql(u8, name, "sample_full_f32")) {
+                    k.sample_full_f32 = try mtl.Pipeline.init(device, sample_lib, "tf_sample_full_f32", false);
+                } else {
+                    @field(k, name) = try mtl.Pipeline.init(device, lib, "m5_" ++ name, false);
+                }
             } else if (T == ?mtl.Pipeline) {
                 @field(k, name) = null;
             }
@@ -236,13 +291,24 @@ pub const Kernels = struct {
         if (device.tensorUnits() and !no_nax) {
             var all_ok = true;
             inline for (@typeInfo(Kernels).@"struct".field_names, @typeInfo(Kernels).@"struct".field_types) |name, T| {
-                if (T == ?mtl.Pipeline) {
+                if (T == ?mtl.Pipeline and !comptime isNaxQuantField(name)) {
                     const p = mtl.Pipeline.initOptional(device, lib, "m5_" ++ name, false) catch null;
                     @field(k, name) = p;
                     if (p == null) all_ok = false;
                 }
             }
             k.use_nax = all_ok;
+            if (nax_q_lib) |nq| {
+                var nq_ok = true;
+                inline for (@typeInfo(Kernels).@"struct".field_names, @typeInfo(Kernels).@"struct".field_types) |name, T| {
+                    if (T == ?mtl.Pipeline and comptime isNaxQuantField(name)) {
+                        const p = mtl.Pipeline.initOptional(device, nq, "m5_" ++ name, false) catch null;
+                        @field(k, name) = p;
+                        if (p == null) nq_ok = false;
+                    }
+                }
+                k.use_nax_quant = nq_ok;
+            }
         }
         return k;
     }
@@ -350,7 +416,10 @@ pub const Kernels = struct {
         e.setBuffer(y.buf, y.off, 3);
         e.setValue(args, 4);
         if (M == 1) {
-            if (!f32_out and N >= 1024) {
+            if (f32_out and N >= 16384) {
+                e.setPipeline(k.q8_mv_f32_c4);
+                e.dispatchGroups(mtl.Size.of((N + 15) / 16, 1, 1), mtl.Size.of(128, 1, 1));
+            } else if (!f32_out and N >= 1024) {
                 e.setPipeline(k.q8_mv_bf16_c2);
                 e.dispatchGroups(mtl.Size.of((N + 7) / 8, 1, 1), mtl.Size.of(128, 1, 1));
             } else {
@@ -369,6 +438,22 @@ pub const Kernels = struct {
         } else {
             e.setPipeline(if (f32_out) k.q8_mv_f32_r8 else k.q8_mv_bf16_r8);
             e.dispatchGroups(mtl.Size.of((N + 3) / 4, (M + 7) / 8, 1), mtl.Size.of(128, 1, 1));
+        }
+    }
+
+    pub fn linearQ8Nax(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, wq: mtl.Buffer, ws: mtl.Buffer, y: Ref, f32_out: bool, M: u32, N: u32, K: u32, flags: u32, clamp_scale: f32) void {
+        const args: LinearArgs = .{ .M = M, .N = N, .K = K, .x_stride = K, .y_stride = N, .flags = flags, .clamp_scale = clamp_scale };
+        e.setBuffer(x.buf, x.off, 0);
+        e.setBuffer(wq, 0, 1);
+        e.setBuffer(ws, 0, 2);
+        e.setBuffer(y.buf, y.off, 3);
+        e.setValue(args, 4);
+        if (f32_out and N >= 16384) {
+            e.setPipeline(if (M <= 8) k.q8_nax8_f32_t4.? else k.q8_nax_f32_t4.?);
+            e.dispatchGroups(mtl.Size.of((N + 127) / 128, 1, 1), mtl.Size.of(128, 1, 1));
+        } else {
+            e.setPipeline(if (f32_out) k.q8_nax_f32_sk4.? else k.q8_nax_bf16_sk4.?);
+            e.dispatchGroups(mtl.Size.of((N + 31) / 32, 1, 1), mtl.Size.of(128, 1, 1));
         }
     }
 
@@ -455,6 +540,34 @@ pub const Kernels = struct {
         } else {
             e.setPipeline(if (f32_out) k.q4a_mv_f32_r8 else k.q4a_mv_bf16_r8);
             e.dispatchGroups(mtl.Size.of((N + 3) / 4, (M + 7) / 8, 1), mtl.Size.of(128, 1, 1));
+        }
+    }
+
+    pub fn linearQ4aNax(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, wq: mtl.Buffer, ws: mtl.Buffer, sums: mtl.Buffer, y: Ref, sums_out: mtl.Buffer, f32_out: bool, is_g64: bool, is_n16: bool, M: u32, N: u32, K: u32, flags: u32, clamp_scale: f32) void {
+        const args: LinearArgs = .{ .M = M, .N = N, .K = K, .x_stride = K, .y_stride = N, .flags = flags, .clamp_scale = clamp_scale };
+        e.setBuffer(x.buf, x.off, 0);
+        e.setBuffer(wq, 0, 1);
+        e.setBuffer(ws, 0, 2);
+        e.setBuffer(sums, 0, 3);
+        e.setBuffer(y.buf, y.off, 4);
+        e.setBuffer(sums_out, 0, 5);
+        e.setValue(args, 6);
+        const m8 = M <= 8;
+        if (f32_out) {
+            e.setPipeline(if (m8) k.q4a32_nax8_f32_t4.? else k.q4a32_nax_f32_t4.?);
+            e.dispatchGroups(mtl.Size.of((N + 127) / 128, 1, 1), mtl.Size.of(128, 1, 1));
+        } else if (is_n16) {
+            const use_sk8 = K >= 1536;
+            const pipe = if (is_g64) (if (use_sk8) (if (m8) k.q4a64_nax8_16_bf16_sk8.? else k.q4a64_nax16_bf16_sk8.?) else (if (m8) k.q4a64_nax8_16_bf16_sk4.? else k.q4a64_nax16_bf16_sk4.?)) else (if (use_sk8) (if (m8) k.q4a32_nax8_16_bf16_sk8.? else k.q4a32_nax16_bf16_sk8.?) else (if (m8) k.q4a32_nax8_16_bf16_sk4.? else k.q4a32_nax16_bf16_sk4.?));
+            e.setPipeline(pipe);
+            e.dispatchGroups(mtl.Size.of((N + 15) / 16, 1, 1), mtl.Size.of(if (use_sk8) 256 else 128, 1, 1));
+        } else if (!is_g64 and K >= 3072) {
+            e.setPipeline(if (m8) k.q4a32_nax8_bf16_sk8.? else k.q4a32_nax_bf16_sk8.?);
+            e.dispatchGroups(mtl.Size.of((N + 31) / 32, 1, 1), mtl.Size.of(256, 1, 1));
+        } else {
+            const pipe = if (is_g64) (if (m8) k.q4a64_nax8_bf16_sk4.? else k.q4a64_nax_bf16_sk4.?) else (if (m8) k.q4a32_nax8_bf16_sk4.? else k.q4a32_nax_bf16_sk4.?);
+            e.setPipeline(pipe);
+            e.dispatchGroups(mtl.Size.of((N + 31) / 32, 1, 1), mtl.Size.of(128, 1, 1));
         }
     }
 

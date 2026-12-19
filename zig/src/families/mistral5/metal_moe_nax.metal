@@ -1,5 +1,14 @@
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
-// Metal 4 NAX tiled grouped MXFP4 GEMM: BM=32, BN=64, BK=32 (1 MXFP4 scale group), 128 threads (2x2 SGs). Each til.
+// Unpack 16 MXFP4 nibbles (uint2) scaled by E8M0 float into 4 bfloat4 vectors in threadgroup memory.
+inline void m5_store_fp4_16(threadgroup bfloat4* dst, uint2 q, float sc) {
+  const uint w0 = q.x, w1 = q.y;
+  dst[0] = bfloat4(float4(m5_fp4_pair(w0), m5_fp4_pair(w0 >> 8u)) * sc);
+  dst[1] = bfloat4(float4(m5_fp4_pair(w0 >> 16u), m5_fp4_pair(w0 >> 24u)) * sc);
+  dst[2] = bfloat4(float4(m5_fp4_pair(w1), m5_fp4_pair(w1 >> 8u)) * sc);
+  dst[3] = bfloat4(float4(m5_fp4_pair(w1 >> 16u), m5_fp4_pair(w1 >> 24u)) * sc);
+}
+
+// Metal 4 NAX double-buffered grouped MXFP4 GEMM: BM=32, BN=64, BK=32, 128 threads, 15,360 B TG SRAM, ng barriers.
 template <bool ACT, bool BY_PAIR_IN>
 [[kernel, max_total_threads_per_threadgroup(128)]] void m5_mxfp4_nax_impl(
     device const uint4* X [[buffer(0)]],
@@ -26,8 +35,8 @@ template <bool ACT, bool BY_PAIR_IN>
   const uint ng = a.K >> 5u; // K / 32
   const uint k8 = a.K >> 3u; // K / 8
 
-  threadgroup bfloat Xs[32u * LD];
-  threadgroup bfloat Ws_tg[64u * LD];
+  alignas(16) threadgroup bfloat Xs[2][32u * LD];
+  alignas(16) threadgroup bfloat Ws_tg[2][64u * LD];
 
   // Cooperative X row index for this thread (xr in 0..31, xc in 0..3 -> 1 uint4 = 8 bf16).
   const uint xr = tid >> 2u;
@@ -35,7 +44,7 @@ template <bool ACT, bool BY_PAIR_IN>
   const bool x_ok = xr < rn;
   const uint x_src_row = x_ok ? (BY_PAIR_IN ? (first + xr) : (pairs[first + xr] / a.topk)) : 0u;
   device const uint4* x_row_ptr = X + uint64_t(x_src_row) * k8 + xc;
-  threadgroup uint4* xs_dst = (threadgroup uint4*)(Xs + xr * LD + xc * 8u);
+  const uint xs_off = xr * LD + xc * 8u;
 
   // Cooperative W row for this thread (wr in 0..63, wh in 0..1 -> 1 uint2 = 16 FP4 nibbles).
   const uint wr = tid >> 1u;
@@ -44,7 +53,7 @@ template <bool ACT, bool BY_PAIR_IN>
   const bool w_ok = gn < a.N;
   device const uint2* wq_row = Wq + (uint64_t(e) * a.N + (w_ok ? gn : 0u)) * (ng * 2u) + wh;
   device const uchar* ws_row = Ws + (uint64_t(e) * a.N + (w_ok ? gn : 0u)) * ng;
-  threadgroup bfloat4* ws_dst = (threadgroup bfloat4*)(Ws_tg + wr * LD + wh * 16u);
+  const uint ws_off = wr * LD + wh * 16u;
 
   const uint sg_m = (sg >> 1u) * 16u;
   const uint sg_n = (sg & 1u) * 32u;
@@ -61,28 +70,41 @@ template <bool ACT, bool BY_PAIR_IN>
   for (short i = 0; i < 16; ++i) acc[i] = 0.0f;
 
   const bfloat4 zbf = bfloat4(bfloat(0.0f));
-  const threadgroup bfloat* xp_a = Xs + (sg_m + hy) * LD + hx;
-  const threadgroup bfloat* xp_b = xp_a + 8u * LD;
-  const threadgroup bfloat* wp_0 = Ws_tg + (sg_n + hy) * LD + hx;
-  const threadgroup bfloat* wp_1 = wp_0 + 8u * LD;
-  const threadgroup bfloat* wp_2 = wp_0 + 16u * LD;
-  const threadgroup bfloat* wp_3 = wp_0 + 24u * LD;
+  const uint x_sg_off = (sg_m + hy) * LD + hx;
+  const uint w_sg_off = (sg_n + hy) * LD + hx;
+
+  if (ng > 0u) {
+    *(threadgroup uint4*)(Xs[0] + xs_off) = x_ok ? x_row_ptr[0] : uint4(0u);
+    threadgroup bfloat4* ws0 = (threadgroup bfloat4*)(Ws_tg[0] + ws_off);
+    if (w_ok) {
+      m5_store_fp4_16(ws0, wq_row[0], m5_e8m0(ws_row[0]));
+    } else {
+      ws0[0] = zbf; ws0[1] = zbf; ws0[2] = zbf; ws0[3] = zbf;
+    }
+  }
 
   for (uint g = 0u; g < ng; ++g) {
-    *xs_dst = x_ok ? x_row_ptr[g * 4u] : uint4(0u);
-    if (w_ok) {
-      const uint2 q = wq_row[g * 2u];
-      const float sc = m5_e8m0(ws_row[g]);
-      const uint w0 = q.x, w1 = q.y;
-      ws_dst[0] = bfloat4(float4(m5_fp4_pair(w0 & 0xFFu), m5_fp4_pair((w0 >> 8) & 0xFFu)) * sc);
-      ws_dst[1] = bfloat4(float4(m5_fp4_pair((w0 >> 16) & 0xFFu), m5_fp4_pair((w0 >> 24) & 0xFFu)) * sc);
-      ws_dst[2] = bfloat4(float4(m5_fp4_pair(w1 & 0xFFu), m5_fp4_pair((w1 >> 8) & 0xFFu)) * sc);
-      ws_dst[3] = bfloat4(float4(m5_fp4_pair((w1 >> 16) & 0xFFu), m5_fp4_pair((w1 >> 24) & 0xFFu)) * sc);
-    } else {
-      ws_dst[0] = zbf; ws_dst[1] = zbf; ws_dst[2] = zbf; ws_dst[3] = zbf;
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint cur = g & 1u;
+    const uint g1 = g + 1u;
+    const bool has_next = g1 < ng;
+    uint4 nx = uint4(0u);
+    uint2 nq = uint2(0u);
+    uchar ns = 0u;
+    if (has_next) {
+      if (x_ok) nx = x_row_ptr[g1 * 4u];
+      if (w_ok) {
+        nq = wq_row[g1 * 2u];
+        ns = ws_row[g1];
+      }
+    }
 
+    const threadgroup bfloat* xp_a = Xs[cur] + x_sg_off;
+    const threadgroup bfloat* xp_b = xp_a + 8u * LD;
+    const threadgroup bfloat* wp_0 = Ws_tg[cur] + w_sg_off;
+    const threadgroup bfloat* wp_1 = wp_0 + 8u * LD;
+    const threadgroup bfloat* wp_2 = wp_0 + 16u * LD;
+    const threadgroup bfloat* wp_3 = wp_0 + 24u * LD;
     #pragma clang loop unroll(full)
     for (uint kk = 0u; kk < 32u; kk += 16u) {
       const bfloat4 a0 = *(const threadgroup bfloat4*)(xp_a + kk);
@@ -99,7 +121,17 @@ template <bool ACT, bool BY_PAIR_IN>
       rb[12] = b3[0]; rb[13] = b3[1]; rb[14] = b3[2]; rb[15] = b3[3];
       op.run(la, rb, acc);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (has_next) {
+      const uint next = cur ^ 1u;
+      *(threadgroup uint4*)(Xs[next] + xs_off) = nx;
+      threadgroup bfloat4* ws_dst = (threadgroup bfloat4*)(Ws_tg[next] + ws_off);
+      if (w_ok) {
+        m5_store_fp4_16(ws_dst, nq, m5_e8m0(ns));
+      } else {
+        ws_dst[0] = zbf; ws_dst[1] = zbf; ws_dst[2] = zbf; ws_dst[3] = zbf;
+      }
+    }
   }
 
   const uint r_lo = sg_m + hy, r_hi = r_lo + 8u;
@@ -131,7 +163,7 @@ template [[host_name("m5_mxfp4_nax_w2")]] kernel void m5_mxfp4_nax_impl<false, t
     device const uint4*, device const uint2*, device const uchar*, device const uint*,
     device const uint*, device const uint*, device bfloat*, constant Mxfp4Args&, uint2, uint, uint, uint);
 
-// BM=64, BN=64, BK=32 variant for large prefill chunks (gpu_rows >= 2048): reads each expert tile once for up to 6.
+// BM=64, BN=64, BK=32 double-buffered NAX GEMM: 20,480 B TG SRAM (Xs[2]+Ws_tg[2]), 1x cooperative FP4 dequant.
 template <bool ACT, bool BY_PAIR_IN>
 [[kernel, max_total_threads_per_threadgroup(128)]] void m5_mxfp4_nax64_impl(
     device const uint4* X [[buffer(0)]],
@@ -158,8 +190,8 @@ template <bool ACT, bool BY_PAIR_IN>
   const uint ng = a.K >> 5u;
   const uint k8 = a.K >> 3u;
 
-  threadgroup bfloat Xs[64u * LD];
-  threadgroup bfloat Ws_tg[64u * LD];
+  alignas(16) threadgroup bfloat Xs[2][64u * LD];
+  alignas(16) threadgroup bfloat Ws_tg[2][64u * LD];
 
   const uint xr0 = tid >> 2u, xr1 = xr0 + 32u, xc = tid & 3u;
   const bool x_ok0 = xr0 < rn, x_ok1 = xr1 < rn;
@@ -167,14 +199,14 @@ template <bool ACT, bool BY_PAIR_IN>
   const uint x_src1 = x_ok1 ? (BY_PAIR_IN ? (first + xr1) : (pairs[first + xr1] / a.topk)) : 0u;
   device const uint4* x_ptr0 = X + uint64_t(x_src0) * k8 + xc;
   device const uint4* x_ptr1 = X + uint64_t(x_src1) * k8 + xc;
-  threadgroup uint4* xs_dst0 = (threadgroup uint4*)(Xs + xr0 * LD + xc * 8u);
-  threadgroup uint4* xs_dst1 = (threadgroup uint4*)(Xs + xr1 * LD + xc * 8u);
+  const uint xs_off0 = xr0 * LD + xc * 8u;
+  const uint xs_off1 = xr1 * LD + xc * 8u;
 
   const uint wr = tid >> 1u, wh = tid & 1u, gn = n0 + wr;
   const bool w_ok = gn < a.N;
   device const uint2* wq_row = Wq + (uint64_t(e) * a.N + (w_ok ? gn : 0u)) * (ng * 2u) + wh;
   device const uchar* ws_row = Ws + (uint64_t(e) * a.N + (w_ok ? gn : 0u)) * ng;
-  threadgroup bfloat4* ws_dst = (threadgroup bfloat4*)(Ws_tg + wr * LD + wh * 16u);
+  const uint ws_off = wr * LD + wh * 16u;
 
   const uint sg_m = (sg >> 1u) * 32u, sg_n = (sg & 1u) * 32u;
   const short2 hm = m5_nax_home(ushort(lane));
@@ -191,26 +223,40 @@ template <bool ACT, bool BY_PAIR_IN>
   for (short i = 0; i < 16; ++i) { acc0[i] = 0.0f; acc1[i] = 0.0f; }
 
   const bfloat4 zbf = bfloat4(bfloat(0.0f));
-  const threadgroup bfloat* xp_0 = Xs + (sg_m + hy) * LD + hx;
-  const threadgroup bfloat* wp_0 = Ws_tg + (sg_n + hy) * LD + hx;
+  const uint x_sg_off = (sg_m + hy) * LD + hx;
+  const uint w_sg_off = (sg_n + hy) * LD + hx;
+
+  if (ng > 0u) {
+    *(threadgroup uint4*)(Xs[0] + xs_off0) = x_ok0 ? x_ptr0[0] : uint4(0u);
+    *(threadgroup uint4*)(Xs[0] + xs_off1) = x_ok1 ? x_ptr1[0] : uint4(0u);
+    threadgroup bfloat4* ws0 = (threadgroup bfloat4*)(Ws_tg[0] + ws_off);
+    if (w_ok) {
+      m5_store_fp4_16(ws0, wq_row[0], m5_e8m0(ws_row[0]));
+    } else {
+      ws0[0] = zbf; ws0[1] = zbf; ws0[2] = zbf; ws0[3] = zbf;
+    }
+  }
 
   for (uint g = 0u; g < ng; ++g) {
-    *xs_dst0 = x_ok0 ? x_ptr0[g * 4u] : uint4(0u);
-    *xs_dst1 = x_ok1 ? x_ptr1[g * 4u] : uint4(0u);
-    if (w_ok) {
-      const uint2 q = wq_row[g * 2u];
-      const float sc = m5_e8m0(ws_row[g]);
-      const uint w0 = q.x, w1 = q.y;
-      ws_dst[0] = bfloat4(float4(m5_fp4_pair(w0 & 0xFFu), m5_fp4_pair((w0 >> 8) & 0xFFu)) * sc);
-      ws_dst[1] = bfloat4(float4(m5_fp4_pair((w0 >> 16) & 0xFFu), m5_fp4_pair((w0 >> 24) & 0xFFu)) * sc);
-      ws_dst[2] = bfloat4(float4(m5_fp4_pair(w1 & 0xFFu), m5_fp4_pair((w1 >> 8) & 0xFFu)) * sc);
-      ws_dst[3] = bfloat4(float4(m5_fp4_pair((w1 >> 16) & 0xFFu), m5_fp4_pair((w1 >> 24) & 0xFFu)) * sc);
-    } else {
-      ws_dst[0] = zbf; ws_dst[1] = zbf; ws_dst[2] = zbf; ws_dst[3] = zbf;
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint cur = g & 1u;
+    const uint g1 = g + 1u;
+    const bool has_next = g1 < ng;
+    uint4 nx0 = uint4(0u), nx1 = uint4(0u);
+    uint2 nq = uint2(0u);
+    uchar ns = 0u;
+    if (has_next) {
+      if (x_ok0) nx0 = x_ptr0[g1 * 4u];
+      if (x_ok1) nx1 = x_ptr1[g1 * 4u];
+      if (w_ok) {
+        nq = wq_row[g1 * 2u];
+        ns = ws_row[g1];
+      }
+    }
 
     if (sg_m < rn) {
+      const threadgroup bfloat* wp_0 = Ws_tg[cur] + w_sg_off;
+      const threadgroup bfloat* xp_c = Xs[cur] + x_sg_off;
       #pragma clang loop unroll(full)
       for (uint kk = 0u; kk < 32u; kk += 16u) {
         const bfloat4 b0 = *(const threadgroup bfloat4*)(wp_0 + kk);
@@ -221,21 +267,32 @@ template <bool ACT, bool BY_PAIR_IN>
         rb[4] = b1[0]; rb[5] = b1[1]; rb[6] = b1[2]; rb[7] = b1[3];
         rb[8] = b2[0]; rb[9] = b2[1]; rb[10] = b2[2]; rb[11] = b2[3];
         rb[12] = b3[0]; rb[13] = b3[1]; rb[14] = b3[2]; rb[15] = b3[3];
-        const bfloat4 a0 = *(const threadgroup bfloat4*)(xp_0 + kk);
-        const bfloat4 a1 = *(const threadgroup bfloat4*)(xp_0 + 8u * LD + kk);
+        const bfloat4 a0 = *(const threadgroup bfloat4*)(xp_c + kk);
+        const bfloat4 a1 = *(const threadgroup bfloat4*)(xp_c + 8u * LD + kk);
         la[0] = a0[0]; la[1] = a0[1]; la[2] = a0[2]; la[3] = a0[3];
         la[4] = a1[0]; la[5] = a1[1]; la[6] = a1[2]; la[7] = a1[3];
         op.run(la, rb, acc0);
         if (sg_m + 16u < rn) {
-          const bfloat4 a2 = *(const threadgroup bfloat4*)(xp_0 + 16u * LD + kk);
-          const bfloat4 a3 = *(const threadgroup bfloat4*)(xp_0 + 24u * LD + kk);
+          const bfloat4 a2 = *(const threadgroup bfloat4*)(xp_c + 16u * LD + kk);
+          const bfloat4 a3 = *(const threadgroup bfloat4*)(xp_c + 24u * LD + kk);
           la[0] = a2[0]; la[1] = a2[1]; la[2] = a2[2]; la[3] = a2[3];
           la[4] = a3[0]; la[5] = a3[1]; la[6] = a3[2]; la[7] = a3[3];
           op.run(la, rb, acc1);
         }
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (has_next) {
+      const uint next = cur ^ 1u;
+      *(threadgroup uint4*)(Xs[next] + xs_off0) = nx0;
+      *(threadgroup uint4*)(Xs[next] + xs_off1) = nx1;
+      threadgroup bfloat4* ws_dst = (threadgroup bfloat4*)(Ws_tg[next] + ws_off);
+      if (w_ok) {
+        m5_store_fp4_16(ws_dst, nq, m5_e8m0(ns));
+      } else {
+        ws_dst[0] = zbf; ws_dst[1] = zbf; ws_dst[2] = zbf; ws_dst[3] = zbf;
+      }
+    }
   }
 
   const uint c_lo = n0 + sg_n + hx, c_hi = c_lo + 16u;
@@ -277,7 +334,8 @@ struct CombineArgs {
     device const uint* where [[buffer(2)]],
     device const bfloat* norm_w [[buffer(3)]],
     device bfloat* out [[buffer(4)]],
-    constant CombineArgs& a [[buffer(5)]],
+    device float* out_xsum [[buffer(5)]],
+    constant CombineArgs& a [[buffer(6)]],
     uint r [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -312,7 +370,10 @@ struct CombineArgs {
   const float inv = metal::rsqrt(total / float(a.D) + a.eps);
   uint it = 0u;
   for (uint d = tid; d < a.D; d += 256u) {
-    dst[d] = bfloat(buf[it++] * inv * float(norm_w[d]));
+    const bfloat ov = bfloat(buf[it++] * inv * float(norm_w[d]));
+    dst[d] = ov;
+    const float s32 = simd_sum(float(ov));
+    if (r < 16u && lane == 0u) out_xsum[(d >> 5u) * 16u + r] = s32;
   }
 }
 

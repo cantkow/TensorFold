@@ -29,7 +29,8 @@ struct WideReadSaveArgs {
     device const bfloat4* weight [[buffer(1)]],
     device bfloat4* raw_h [[buffer(2)]],
     device bfloat4* out [[buffer(3)]],
-    constant WideReadSaveArgs& a [[buffer(4)]],
+    device float* out_xsum [[buffer(4)]],
+    constant WideReadSaveArgs& a [[buffer(5)]],
     uint r [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -69,7 +70,15 @@ struct WideReadSaveArgs {
   uint it = 0u;
   for (uint d = tid; d < d4; d += 256u) {
     bfloat4 nv = bfloat4(buf[it++] * inv * float4(weight[d]));
-    if ((a.write_norm & 1u) != 0u) dst[d] = nv;
+    if ((a.write_norm & 1u) != 0u) {
+      dst[d] = nv;
+      if (r < 16u) {
+        const float4 fv = float4(nv);
+        float s32 = (fv.x + fv.y) + (fv.z + fv.w);
+        s32 += simd_shuffle_xor(s32, 1); s32 += simd_shuffle_xor(s32, 2); s32 += simd_shuffle_xor(s32, 4);
+        if ((lane & 7u) == 0u) out_xsum[(d >> 3u) * 16u + r] = s32;
+      }
+    }
     if ((a.write_norm & 2u) != 0u) rdst[d] = nv;
   }
 }
@@ -342,7 +351,7 @@ struct VisAttnArgs {
 }
 
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
-// Metal 4 NAX FlashAttention for Pixtral vision (D=128, bidirectional, zero cross-SG barrier). 4 SGs/TG (64 Q rows.
+// Metal 4 NAX FlashAttention for Pixtral vision (D=128, bidirectional, shared TG K/V staging). 4 SGs/TG (64 Q rows).
 [[kernel, max_total_threads_per_threadgroup(128)]] void m5_vis_attn_nax(
     device const bfloat* qh [[buffer(0)]],
     device const bfloat* kh [[buffer(1)]],
@@ -352,24 +361,29 @@ struct VisAttnArgs {
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint D = 128u, BK = 32u;
-  const uint q0 = tg.x * 64u + sg * 16u;
+  constexpr uint D = 128u, BK = 32u, KVS = 136u, KVS4 = 17u;
   const uint h = tg.y;
-  if (q0 >= a.N || h >= a.H) return;
+  if (tg.x * 64u >= a.N || h >= a.H) return;
+  const uint q0 = tg.x * 64u + sg * 16u;
+  const bool q_active = q0 < a.N;
+  const uint tid = sg * 32u + lane, c_u4 = tid & 15u, r_base = tid >> 4u;
   const short2 hm = m5_nax_home(ushort(lane));
   const uint hy = uint(hm.y), hx = uint(hm.x);
   const uint qr0 = q0 + hy, qr1 = q0 + hy + 8u;
   const bool qok0 = qr0 < a.N, qok1 = qr1 < a.N;
   const uint64_t hbase = uint64_t(h) * a.N * D;
   const bfloat4 zbf = bfloat4(bfloat(0.0f));
-
+  device const uint4* kh_u4 = (device const uint4*)(kh + hbase);
+  device const uint4* vh_u4 = (device const uint4*)(vh + hbase);
   device const bfloat* qp0 = qh + hbase + uint64_t(qok0 ? qr0 : 0u) * D + hx;
   device const bfloat* qp1 = qh + hbase + uint64_t(qok1 ? qr1 : 0u) * D + hx;
   bfloat4 q_lo[8], q_hi[8];
-  #pragma clang loop unroll(full)
-  for (uint qi = 0u; qi < 8u; ++qi) {
-    q_lo[qi] = qok0 ? *(device const bfloat4*)(qp0 + qi * 16u) : zbf;
-    q_hi[qi] = qok1 ? *(device const bfloat4*)(qp1 + qi * 16u) : zbf;
+  if (q_active) {
+    #pragma clang loop unroll(full)
+    for (uint qi = 0u; qi < 8u; ++qi) {
+      q_lo[qi] = qok0 ? *(device const bfloat4*)(qp0 + qi * 16u) : zbf;
+      q_hi[qi] = qok1 ? *(device const bfloat4*)(qp1 + qi * 16u) : zbf;
+    }
   }
 
   using namespace mpp::tensor_ops;
@@ -391,112 +405,107 @@ struct VisAttnArgs {
   threadgroup float Sf_all[4u * 16u * 32u];
   threadgroup bfloat Ps_all[4u * 16u * 32u];
   threadgroup float Al_all[4u * 16u];
+  threadgroup uint4 kv_u4[BK * KVS4];
   threadgroup float* sf = Sf_all + sg * 512u;
   threadgroup bfloat* ps = Ps_all + sg * 512u;
   threadgroup float* al_tg = Al_all + sg * 16u;
-
+  threadgroup bfloat* kv_tg = (threadgroup bfloat*)kv_u4;
+  threadgroup const bfloat* kp0 = kv_tg + hy * KVS + hx;
+  threadgroup const bfloat* kp1 = kp0 + 8u * KVS;
+  threadgroup const bfloat* kp2 = kp0 + 16u * KVS;
+  threadgroup const bfloat* kp3 = kp0 + 24u * KVS;
   float m_r[16], l_r[16];
   #pragma clang loop unroll(full)
   for (uint ri = 0u; ri < 16u; ++ri) { m_r[ri] = -INFINITY; l_r[ri] = 0.0f; }
 
+  #define M5_VIS_LD1(SRC, S) { const uint r = r_base + (S), j = k0 + r; \
+    kv_u4[r * KVS4 + c_u4] = (j < a.N) ? (SRC)[uint64_t(j) * 16u + c_u4] : uint4(0u); }
+  #define M5_VIS_LOAD_KV(SRC) do { M5_VIS_LD1(SRC, 0u); M5_VIS_LD1(SRC, 8u); M5_VIS_LD1(SRC, 16u); M5_VIS_LD1(SRC, 24u); } while (0)
   for (uint k0 = 0u; k0 < a.N; k0 += BK) {
-    const uint j0 = k0 + hy, j1 = j0 + 8u, j2 = j0 + 16u, j3 = j0 + 24u;
-    const bool ok0 = j0 < a.N, ok1 = j1 < a.N, ok2 = j2 < a.N, ok3 = j3 < a.N;
-    const uint64_t off0 = hbase + uint64_t(ok0 ? j0 : 0u) * D + hx;
-    const uint64_t off1 = hbase + uint64_t(ok1 ? j1 : 0u) * D + hx;
-    const uint64_t off2 = hbase + uint64_t(ok2 ? j2 : 0u) * D + hx;
-    const uint64_t off3 = hbase + uint64_t(ok3 ? j3 : 0u) * D + hx;
-
-    auto s_acc = op_qk.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lq)>, metal::remove_addrspace_t<decltype(rk)>, float>();
-    #pragma clang loop unroll(full)
-    for (short e = 0; e < 16; ++e) s_acc[e] = 0.0f;
-
-    device const bfloat* kp0 = kh + off0;
-    device const bfloat* kp1 = kh + off1;
-    device const bfloat* kp2 = kh + off2;
-    device const bfloat* kp3 = kh + off3;
-    #pragma clang loop unroll(full)
-    for (uint qi = 0u; qi < 8u; ++qi) {
-      const uint dk = qi * 16u;
-      const bfloat4 qa = q_lo[qi], qb = q_hi[qi];
-      lq[0] = qa[0]; lq[1] = qa[1]; lq[2] = qa[2]; lq[3] = qa[3];
-      lq[4] = qb[0]; lq[5] = qb[1]; lq[6] = qb[2]; lq[7] = qb[3];
-      const bfloat4 r0 = ok0 ? *(device const bfloat4*)(kp0 + dk) : zbf;
-      const bfloat4 r1 = ok1 ? *(device const bfloat4*)(kp1 + dk) : zbf;
-      const bfloat4 r2 = ok2 ? *(device const bfloat4*)(kp2 + dk) : zbf;
-      const bfloat4 r3 = ok3 ? *(device const bfloat4*)(kp3 + dk) : zbf;
-      rk[0] = r0[0]; rk[1] = r0[1]; rk[2] = r0[2]; rk[3] = r0[3];
-      rk[4] = r1[0]; rk[5] = r1[1]; rk[6] = r1[2]; rk[7] = r1[3];
-      rk[8] = r2[0]; rk[9] = r2[1]; rk[10] = r2[2]; rk[11] = r2[3];
-      rk[12] = r3[0]; rk[13] = r3[1]; rk[14] = r3[2]; rk[15] = r3[3];
-      op_qk.run(lq, rk, s_acc);
+    M5_VIS_LOAD_KV(kh_u4);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (q_active) {
+      auto s_acc = op_qk.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(lq)>, metal::remove_addrspace_t<decltype(rk)>, float>();
+      #pragma clang loop unroll(full)
+      for (short e = 0; e < 16; ++e) s_acc[e] = 0.0f;
+      #pragma clang loop unroll(full)
+      for (uint qi = 0u; qi < 8u; ++qi) {
+        const uint dk = qi * 16u;
+        const bfloat4 qa = q_lo[qi], qb = q_hi[qi];
+        lq[0] = qa[0]; lq[1] = qa[1]; lq[2] = qa[2]; lq[3] = qa[3];
+        lq[4] = qb[0]; lq[5] = qb[1]; lq[6] = qb[2]; lq[7] = qb[3];
+        const bfloat4 r0 = *(threadgroup const bfloat4*)(kp0 + dk), r1 = *(threadgroup const bfloat4*)(kp1 + dk);
+        const bfloat4 r2 = *(threadgroup const bfloat4*)(kp2 + dk), r3 = *(threadgroup const bfloat4*)(kp3 + dk);
+        rk[0] = r0[0]; rk[1] = r0[1]; rk[2] = r0[2]; rk[3] = r0[3];
+        rk[4] = r1[0]; rk[5] = r1[1]; rk[6] = r1[2]; rk[7] = r1[3];
+        rk[8] = r2[0]; rk[9] = r2[1]; rk[10] = r2[2]; rk[11] = r2[3];
+        rk[12] = r3[0]; rk[13] = r3[1]; rk[14] = r3[2]; rk[15] = r3[3];
+        op_qk.run(lq, rk, s_acc);
+      }
+      #pragma clang loop unroll(full)
+      for (short e = 0; e < 4; ++e) {
+        sf[hy * 32u + hx + uint(e)] = s_acc[e];
+        sf[(hy + 8u) * 32u + hx + uint(e)] = s_acc[4 + e];
+        sf[hy * 32u + 16u + hx + uint(e)] = s_acc[8 + e];
+        sf[(hy + 8u) * 32u + 16u + hx + uint(e)] = s_acc[12 + e];
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const bool col_ok = (k0 + lane) < a.N;
+      #pragma clang loop unroll(full)
+      for (uint ri = 0u; ri < 16u; ++ri) {
+        const float sc = col_ok ? (sf[ri * 32u + lane] * a.scale) : -INFINITY;
+        const float mx = simd_max(sc);
+        const float mn = max(m_r[ri], mx);
+        const float al = (m_r[ri] == -INFINITY) ? 0.0f : metal::exp(m_r[ri] - mn);
+        const float pv = col_ok ? metal::exp(sc - mn) : 0.0f;
+        l_r[ri] = fma(l_r[ri], al, simd_sum(pv));
+        m_r[ri] = mn;
+        ps[ri * 32u + lane] = bfloat(pv);
+        if (lane == 0u) al_tg[ri] = al;
+      }
     }
-
-    #pragma clang loop unroll(full)
-    for (short e = 0; e < 4; ++e) {
-      sf[hy * 32u + hx + uint(e)] = s_acc[e];
-      sf[(hy + 8u) * 32u + hx + uint(e)] = s_acc[4 + e];
-      sf[hy * 32u + 16u + hx + uint(e)] = s_acc[8 + e];
-      sf[(hy + 8u) * 32u + 16u + hx + uint(e)] = s_acc[12 + e];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    M5_VIS_LOAD_KV(vh_u4);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (q_active) {
+      const float sc0 = al_tg[hy], sc1 = al_tg[hy + 8u];
+      #pragma clang loop unroll(full)
+      for (short e = 0; e < 4; ++e) {
+        o0[e] *= sc0; o0[8 + e] *= sc0; o0[4 + e] *= sc1; o0[12 + e] *= sc1;
+        o1[e] *= sc0; o1[8 + e] *= sc0; o1[4 + e] *= sc1; o1[12 + e] *= sc1;
+        o2[e] *= sc0; o2[8 + e] *= sc0; o2[4 + e] *= sc1; o2[12 + e] *= sc1;
+        o3[e] *= sc0; o3[8 + e] *= sc0; o3[4 + e] *= sc1; o3[12 + e] *= sc1;
+      }
+      #define M5_VIS_PV_ONE(DOFF, OD, VA, VB) do { \
+        const bfloat4 a0 = *(threadgroup const bfloat4*)((VA) + (DOFF)), a1 = *(threadgroup const bfloat4*)((VB) + (DOFF)); \
+        const bfloat4 b0 = *(threadgroup const bfloat4*)((VA) + (DOFF) + 16u), b1 = *(threadgroup const bfloat4*)((VB) + (DOFF) + 16u); \
+        rv[0] = a0[0]; rv[1] = a0[1]; rv[2] = a0[2]; rv[3] = a0[3]; \
+        rv[4] = a1[0]; rv[5] = a1[1]; rv[6] = a1[2]; rv[7] = a1[3]; \
+        rv[8] = b0[0]; rv[9] = b0[1]; rv[10] = b0[2]; rv[11] = b0[3]; \
+        rv[12] = b1[0]; rv[13] = b1[1]; rv[14] = b1[2]; rv[15] = b1[3]; \
+        op_pv.run(lp, rv, (OD)); \
+      } while (0)
+      #define M5_VIS_PV(PK, VA, VB) do { \
+        const bfloat4 pa = *(threadgroup const bfloat4*)(ps + hy * 32u + (PK) + hx); \
+        const bfloat4 pb = *(threadgroup const bfloat4*)(ps + (hy + 8u) * 32u + (PK) + hx); \
+        lp[0] = pa[0]; lp[1] = pa[1]; lp[2] = pa[2]; lp[3] = pa[3]; \
+        lp[4] = pb[0]; lp[5] = pb[1]; lp[6] = pb[2]; lp[7] = pb[3]; \
+        M5_VIS_PV_ONE(0u, o0, VA, VB); \
+        M5_VIS_PV_ONE(32u, o1, VA, VB); \
+        M5_VIS_PV_ONE(64u, o2, VA, VB); \
+        M5_VIS_PV_ONE(96u, o3, VA, VB); \
+      } while (0)
+      M5_VIS_PV(0u, kp0, kp1);
+      M5_VIS_PV(16u, kp2, kp3);
+      #undef M5_VIS_PV
+      #undef M5_VIS_PV_ONE
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    const bool col_ok = (k0 + lane) < a.N;
-    #pragma clang loop unroll(full)
-    for (uint ri = 0u; ri < 16u; ++ri) {
-      const float sc = col_ok ? (sf[ri * 32u + lane] * a.scale) : -INFINITY;
-      const float mx = simd_max(sc);
-      const float mn = max(m_r[ri], mx);
-      const float al = (m_r[ri] == -INFINITY) ? 0.0f : metal::exp(m_r[ri] - mn);
-      const float pv = col_ok ? metal::exp(sc - mn) : 0.0f;
-      l_r[ri] = fma(l_r[ri], al, simd_sum(pv));
-      m_r[ri] = mn;
-      ps[ri * 32u + lane] = bfloat(pv);
-      if (lane == 0u) al_tg[ri] = al;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    const float sc0 = al_tg[hy], sc1 = al_tg[hy + 8u];
-    #pragma clang loop unroll(full)
-    for (short e = 0; e < 4; ++e) {
-      o0[e] *= sc0; o0[8 + e] *= sc0; o0[4 + e] *= sc1; o0[12 + e] *= sc1;
-      o1[e] *= sc0; o1[8 + e] *= sc0; o1[4 + e] *= sc1; o1[12 + e] *= sc1;
-      o2[e] *= sc0; o2[8 + e] *= sc0; o2[4 + e] *= sc1; o2[12 + e] *= sc1;
-      o3[e] *= sc0; o3[8 + e] *= sc0; o3[4 + e] *= sc1; o3[12 + e] *= sc1;
-    }
-
-    device const bfloat* vp0 = vh + off0;
-    device const bfloat* vp1 = vh + off1;
-    device const bfloat* vp2 = vh + off2;
-    device const bfloat* vp3 = vh + off3;
-    #define M5_VIS_PV_ONE(DOFF, OD, VA, VB, OKA, OKB) do { \
-      const bfloat4 a0 = (OKA) ? *(device const bfloat4*)((VA) + (DOFF)) : zbf; \
-      const bfloat4 a1 = (OKB) ? *(device const bfloat4*)((VB) + (DOFF)) : zbf; \
-      const bfloat4 b0 = (OKA) ? *(device const bfloat4*)((VA) + (DOFF) + 16u) : zbf; \
-      const bfloat4 b1 = (OKB) ? *(device const bfloat4*)((VB) + (DOFF) + 16u) : zbf; \
-      rv[0] = a0[0]; rv[1] = a0[1]; rv[2] = a0[2]; rv[3] = a0[3]; \
-      rv[4] = a1[0]; rv[5] = a1[1]; rv[6] = a1[2]; rv[7] = a1[3]; \
-      rv[8] = b0[0]; rv[9] = b0[1]; rv[10] = b0[2]; rv[11] = b0[3]; \
-      rv[12] = b1[0]; rv[13] = b1[1]; rv[14] = b1[2]; rv[15] = b1[3]; \
-      op_pv.run(lp, rv, (OD)); \
-    } while (0)
-    #define M5_VIS_PV(PK, VA, VB, OKA, OKB) do { \
-      const bfloat4 pa = *(threadgroup const bfloat4*)(ps + hy * 32u + (PK) + hx); \
-      const bfloat4 pb = *(threadgroup const bfloat4*)(ps + (hy + 8u) * 32u + (PK) + hx); \
-      lp[0] = pa[0]; lp[1] = pa[1]; lp[2] = pa[2]; lp[3] = pa[3]; \
-      lp[4] = pb[0]; lp[5] = pb[1]; lp[6] = pb[2]; lp[7] = pb[3]; \
-      M5_VIS_PV_ONE(0u, o0, VA, VB, OKA, OKB); \
-      M5_VIS_PV_ONE(32u, o1, VA, VB, OKA, OKB); \
-      M5_VIS_PV_ONE(64u, o2, VA, VB, OKA, OKB); \
-      M5_VIS_PV_ONE(96u, o3, VA, VB, OKA, OKB); \
-    } while (0)
-    M5_VIS_PV(0u, vp0, vp1, ok0, ok1);
-    M5_VIS_PV(16u, vp2, vp3, ok2, ok3);
-    #undef M5_VIS_PV
-    #undef M5_VIS_PV_ONE
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  #undef M5_VIS_LOAD_KV
+  #undef M5_VIS_LD1
 
+  if (!q_active) return;
   if (lane == 0u) {
     #pragma clang loop unroll(full)
     for (uint ri = 0u; ri < 16u; ++ri) al_tg[ri] = l_r[ri] > 0.0f ? (1.0f / l_r[ri]) : 0.0f;

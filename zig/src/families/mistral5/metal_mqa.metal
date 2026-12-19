@@ -70,9 +70,12 @@ inline uint m5_mqa_row_splits(uint kv_len, uint topk, uint max_splits) {
 kernel void m5_mqa_merge(device const float* part_o [[buffer(0)]],
                          device const float* part_ml [[buffer(1)]],
                          device bfloat* out [[buffer(2)]],
-                         constant MqaArgs& a [[buffer(3)]],
+                         device float* out_xsum [[buffer(3)]],
+                         constant MqaArgs& a [[buffer(4)]],
                          uint2 tg [[threadgroup_position_in_grid]],
-                         uint tid [[thread_index_in_threadgroup]]) {
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
   const uint h = tg.x;
   const uint r = tg.y;
   if (h >= a.n_heads || r >= a.rows) return;
@@ -97,7 +100,10 @@ kernel void m5_mqa_merge(device const float* part_o [[buffer(0)]],
       }
     }
   }
-  out[(uint64_t(r) * a.n_heads + h) * 256u + tid] = bfloat(gl > 0.0f ? go / gl : 0.0f);
+  const bfloat ov = bfloat(gl > 0.0f ? go / gl : 0.0f);
+  out[(uint64_t(r) * a.n_heads + h) * 256u + tid] = ov;
+  const float s32 = simd_sum(float(ov));
+  if (r < 16u && lane == 0u) out_xsum[(h * 8u + sg) * 16u + r] = s32;
 }
 
 // Barrier-free general MQA fallback (M1-M4): 1 SG per (head, row), 8 dims/lane. Grid: (ceil(n_heads/4), rows, 1).

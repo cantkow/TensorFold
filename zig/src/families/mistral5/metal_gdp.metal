@@ -137,6 +137,9 @@ template <int RPS>
 template [[host_name("m5_gdp_recur_r4")]] kernel void m5_gdp_recur_impl<4>(
     device const bfloat*, device const float*, device const float*, device const float*,
     device float4*, device bfloat*, constant GdpArgs&, uint2, uint, uint);
+template [[host_name("m5_gdp_recur_r2")]] kernel void m5_gdp_recur_impl<2>(
+    device const bfloat*, device const float*, device const float*, device const float*,
+    device float4*, device bfloat*, constant GdpArgs&, uint2, uint, uint);
 template [[host_name("m5_gdp_recur_r1")]] kernel void m5_gdp_recur_impl<1>(
     device const bfloat*, device const float*, device const float*, device const float*,
     device float4*, device bfloat*, constant GdpArgs&, uint2, uint, uint);
@@ -153,7 +156,8 @@ struct GatedNormArgs {
     device bfloat2* x [[buffer(0)]],
     device const bfloat2* qkv_in [[buffer(1)]],
     device const bfloat2* w [[buffer(2)]],
-    constant GatedNormArgs& a [[buffer(3)]],
+    device float* out_xsum [[buffer(3)]],
+    constant GatedNormArgs& a [[buffer(4)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint h = tg.x, r = tg.y;
@@ -164,7 +168,16 @@ struct GatedNormArgs {
   const float2 gv = float2(qkv_in[uint64_t(r) * (a.qkv_stride >> 1u) + (a.gate_off >> 1u) + idx]);
   const float2 u = float2(xv.x * gv.x * m5_sigmoid(gv.x), xv.y * gv.y * m5_sigmoid(gv.y));
   const float inv = metal::rsqrt(simd_sum(dot(u, u)) / 64.0f + a.eps);
-  x[uint64_t(r) * out_d2 + idx] = bfloat2(u * inv * float2(w[idx]));
+  const bfloat2 ov = bfloat2(u * inv * float2(w[idx]));
+  x[uint64_t(r) * out_d2 + idx] = ov;
+  if (r < 16u) {
+    float s32 = float(ov.x) + float(ov.y);
+    s32 += simd_shuffle_xor(s32, 1);
+    s32 += simd_shuffle_xor(s32, 2);
+    s32 += simd_shuffle_xor(s32, 4);
+    s32 += simd_shuffle_xor(s32, 8);
+    if ((lane & 15u) == 0u) out_xsum[(h * 2u + (lane >> 4u)) * 16u + r] = s32;
+  }
 }
 
 
@@ -208,8 +221,9 @@ struct GdpSaveArgs {
   uint64_t hist_stride_f4;
 };
 
-// Sequential GDP recurrence (RPS=4) saving post-step SSM snapshots for t = 0..rows-2 (bit-identical to m5_gdp_recu.
-[[kernel, max_total_threads_per_threadgroup(128)]] void m5_gdp_recur_r4_save(
+// Sequential GDP recurrence saving post-step SSM snapshots for t = 0..rows-2 (bit-identical to m5_gdp_recur).
+template <int RPS>
+[[kernel, max_total_threads_per_threadgroup(128)]] void m5_gdp_recur_save_impl(
     device const bfloat* qkv [[buffer(0)]],
     device const float* db [[buffer(1)]],
     device const float* a_log [[buffer(2)]],
@@ -221,11 +235,10 @@ struct GdpSaveArgs {
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  constexpr int RPS = 4;
   const uint vb = tg.x;
   const uint h = tg.y;
   if (h >= a.n_heads) return;
-  const uint v_base = vb * 16u + sg * 4u;
+  const uint v_base = vb * uint(4 * RPS) + sg * uint(RPS);
   device float4* sh = ssm + uint64_t(h) * 64u * 32u;
 
   float4 S[RPS];
@@ -283,6 +296,13 @@ struct GdpSaveArgs {
   for (int r = 0; r < RPS; ++r) sh[(v_base + uint(r)) * 32u + lane] = S[r];
 }
 
+template [[host_name("m5_gdp_recur_r4_save")]] kernel void m5_gdp_recur_save_impl<4>(
+    device const bfloat*, device const float*, device const float*, device const float*,
+    device float4*, device float4*, device bfloat*, constant GdpSaveArgs&, uint2, uint, uint);
+template [[host_name("m5_gdp_recur_r2_save")]] kernel void m5_gdp_recur_save_impl<2>(
+    device const bfloat*, device const float*, device const float*, device const float*,
+    device float4*, device float4*, device bfloat*, constant GdpSaveArgs&, uint2, uint, uint);
+
 struct GdpGatedArgs {
   uint rows, n_heads, num_hh, q_dim, k_dim, qkv_c, qkv_stride, gate_off, db_stride;
   float decay_lower_bound, eps;
@@ -302,7 +322,8 @@ template <bool SAVE_HIST>
     device const bfloat2* qkv_in [[buffer(6)]],
     device const bfloat2* o_norm [[buffer(7)]],
     device bfloat2* out [[buffer(8)]],
-    constant GdpGatedArgs& a [[buffer(9)]],
+    device float* out_xsum [[buffer(9)]],
+    constant GdpGatedArgs& a [[buffer(10)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -369,7 +390,16 @@ template <bool SAVE_HIST>
       const float2 gv = float2(qkv_in[uint64_t(t) * (a.qkv_stride >> 1u) + (a.gate_off >> 1u) + idx]);
       const float2 u = float2(xv.x * gv.x * m5_sigmoid(gv.x), xv.y * gv.y * m5_sigmoid(gv.y));
       const float inv = metal::rsqrt(simd_sum(dot(u, u)) / 64.0f + a.eps);
-      out[uint64_t(t) * out_d2 + idx] = bfloat2(u * inv * float2(o_norm[idx]));
+      const bfloat2 outv = bfloat2(u * inv * float2(o_norm[idx]));
+      out[uint64_t(t) * out_d2 + idx] = outv;
+      if (t < 16u) {
+        float s32 = float(outv.x) + float(outv.y);
+        s32 += simd_shuffle_xor(s32, 1);
+        s32 += simd_shuffle_xor(s32, 2);
+        s32 += simd_shuffle_xor(s32, 4);
+        s32 += simd_shuffle_xor(s32, 8);
+        if ((lane & 15u) == 0u) out_xsum[(h * 2u + (lane >> 4u)) * 16u + t] = s32;
+      }
     }
     if (t + 1u < a.rows) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -381,9 +411,9 @@ template <bool SAVE_HIST>
 template [[host_name("m5_gdp_recur_gated")]] kernel void m5_gdp_recur_gated_impl<false>(
     device const bfloat*, device const float*, device const float*, device const float*,
     device float4*, device float4*, device const bfloat2*, device const bfloat2*, device bfloat2*,
-    constant GdpGatedArgs&, uint2, uint, uint);
+    device float*, constant GdpGatedArgs&, uint2, uint, uint);
 template [[host_name("m5_gdp_recur_gated_save")]] kernel void m5_gdp_recur_gated_impl<true>(
     device const bfloat*, device const float*, device const float*, device const float*,
     device float4*, device float4*, device const bfloat2*, device const bfloat2*, device bfloat2*,
-    constant GdpGatedArgs&, uint2, uint, uint);
+    device float*, constant GdpGatedArgs&, uint2, uint, uint);
 
