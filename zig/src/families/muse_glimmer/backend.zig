@@ -35,22 +35,22 @@ const df_window_costs = [_]lanes.config.Cost{
 };
 
 const df_window_costs_exl3 = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 24.0 },
-    .{ .width = 2, .ms = 25.0 },
-    .{ .width = 3, .ms = 26.0 },
-    .{ .width = 4, .ms = 27.0 },
-    .{ .width = 5, .ms = 28.0 },
-    .{ .width = 6, .ms = 29.0 },
-    .{ .width = 7, .ms = 30.0 },
-    .{ .width = 8, .ms = 31.0 },
-    .{ .width = 9, .ms = 32.0 },
-    .{ .width = 10, .ms = 33.0 },
-    .{ .width = 11, .ms = 34.0 },
-    .{ .width = 12, .ms = 35.0 },
-    .{ .width = 13, .ms = 36.0 },
-    .{ .width = 14, .ms = 37.0 },
-    .{ .width = 15, .ms = 38.0 },
-    .{ .width = 16, .ms = 39.0 },
+    .{ .width = 1, .ms = 25.8 },
+    .{ .width = 2, .ms = 26.0 },
+    .{ .width = 3, .ms = 26.2 },
+    .{ .width = 4, .ms = 26.4 },
+    .{ .width = 5, .ms = 26.6 },
+    .{ .width = 6, .ms = 26.8 },
+    .{ .width = 7, .ms = 27.0 },
+    .{ .width = 8, .ms = 27.2 },
+    .{ .width = 9, .ms = 27.4 },
+    .{ .width = 10, .ms = 27.6 },
+    .{ .width = 11, .ms = 27.8 },
+    .{ .width = 12, .ms = 28.0 },
+    .{ .width = 13, .ms = 28.1 },
+    .{ .width = 14, .ms = 28.2 },
+    .{ .width = 15, .ms = 28.4 },
+    .{ .width = 16, .ms = 28.5 },
 };
 
 const df_prior = [_]f64{ 0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68, 0.65, 0.62, 0.60, 0.58, 0.55, 0.52, 0.50, 0.48 };
@@ -199,7 +199,7 @@ pub const Metal = struct {
                 .plain_guard = false,
                 .draft_streams = true,
                 .drafts = B - 1,
-                .mtp_step_ms = 23.8,
+                .mtp_step_ms = if (m.model.has_exl3) 12.0 else 23.8,
                 .window_costs = if (m.model.has_exl3) df_window_costs_exl3[0..B] else df_window_costs[0..B],
                 .draft_prior = df_prior[0..@min(B - 1, df_prior.len)],
             };
