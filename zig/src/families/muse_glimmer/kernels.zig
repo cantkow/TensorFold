@@ -161,6 +161,8 @@ pub const Exl3Pipes = struct {
     rot_out_post_norm: mtl.Pipeline,
     rot_out_post_pre_norm: mtl.Pipeline,
     fp16_gemm_f32: mtl.Pipeline,
+    fp16_gemm_nax128_f32: ?mtl.Pipeline = null,
+    fp16_gemm_nax64_f32: ?mtl.Pipeline = null,
     fam: [3]Exl3Family, // index 0=k3, 1=k4, 2=k5
 
     pub fn init(dev: mtl.Device, lib: mtl.Library) !Exl3Pipes {
@@ -186,6 +188,10 @@ pub const Exl3Pipes = struct {
         errdefer rot_out_post_pre_norm.deinit();
         const fp16_gemm_f32 = try mtl.Pipeline.init(dev, lib, "mg_exl3_fp16_gemm_f32", false);
         errdefer fp16_gemm_f32.deinit();
+        const fp16_gemm_nax128_f32 = mtl.Pipeline.init(dev, lib, "mg_exl3_fp16_gemm_nax128_f32", false) catch null;
+        errdefer if (fp16_gemm_nax128_f32) |p| p.deinit();
+        const fp16_gemm_nax64_f32 = mtl.Pipeline.init(dev, lib, "mg_exl3_fp16_gemm_nax64_f32", false) catch null;
+        errdefer if (fp16_gemm_nax64_f32) |p| p.deinit();
         var k3 = try Exl3Family.init(dev, lib, "k3");
         errdefer k3.deinit();
         var k4 = try Exl3Family.init(dev, lib, "k4");
@@ -203,12 +209,16 @@ pub const Exl3Pipes = struct {
             .rot_out_post_norm = rot_out_post_norm,
             .rot_out_post_pre_norm = rot_out_post_pre_norm,
             .fp16_gemm_f32 = fp16_gemm_f32,
+            .fp16_gemm_nax128_f32 = fp16_gemm_nax128_f32,
+            .fp16_gemm_nax64_f32 = fp16_gemm_nax64_f32,
             .fam = .{ k3, k4, k5 },
         };
     }
 
     pub fn deinit(p: *Exl3Pipes) void {
         for (&p.fam) |*f| f.deinit();
+        if (p.fp16_gemm_nax64_f32) |x| x.deinit();
+        if (p.fp16_gemm_nax128_f32) |x| x.deinit();
         p.fp16_gemm_f32.deinit();
         p.rot_out_post_pre_norm.deinit();
         p.rot_out_post_norm.deinit();
@@ -318,6 +328,9 @@ pub const Kernels = struct {
     attn_prefill: mtl.Pipeline,
     attn_prefill_nax_full: ?mtl.Pipeline = null,
     attn_prefill_nax_slide: ?mtl.Pipeline = null,
+    rms_norm_plain_f16: ?mtl.Pipeline = null,
+    quant_q6_nax: ?mtl.Pipeline = null,
+    q6_lm_head_f32: ?mtl.Pipeline = null,
     exl3: ?Exl3Pipes = null,
 
     fn pipe(dev: mtl.Device, lib: mtl.Library, name: []const u8) !mtl.Pipeline {
@@ -367,6 +380,9 @@ pub const Kernels = struct {
         k.attn_prefill = try pipe(dev, lib, "mg_attn_prefill");
         k.attn_prefill_nax_full = optPipe(dev, lib, "mg_attn_prefill_nax_full");
         k.attn_prefill_nax_slide = optPipe(dev, lib, "mg_attn_prefill_nax_slide");
+        k.rms_norm_plain_f16 = optPipe(dev, lib, "mg_rms_norm_plain_f16");
+        k.quant_q6_nax = optPipe(dev, lib, "mg_df_quant_q6_nax");
+        k.q6_lm_head_f32 = optPipe(dev, lib, "mg_q6_nax_lm_head_f32");
         k.exl3 = Exl3Pipes.init(dev, lib) catch null;
         return k;
     }
@@ -398,6 +414,9 @@ pub const Kernels = struct {
         k.attn_prefill.deinit();
         if (k.attn_prefill_nax_full) |p| p.deinit();
         if (k.attn_prefill_nax_slide) |p| p.deinit();
+        if (k.rms_norm_plain_f16) |p| p.deinit();
+        if (k.quant_q6_nax) |p| p.deinit();
+        if (k.q6_lm_head_f32) |p| p.deinit();
     }
 
     pub fn dense(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, y: Ref, f32_out: bool, a: DenseArgs) void {
@@ -471,6 +490,39 @@ pub const Kernels = struct {
             }
         }
         k.dense(e, x, w, y, true, a);
+    }
+
+    pub fn rmsNormPlainF16(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: Ref, y_f16: mtl.Buffer, d: u32, rows: u32, eps: f32) void {
+        e.setPipeline(k.rms_norm_plain_f16.?);
+        e.setBuffer(x.buf, x.off, 0);
+        e.setBuffer(w.buf, w.off, 1);
+        e.setBuffer(y_f16, 0, 2);
+        e.setValue([2]u32{ d, rows }, 3);
+        e.setValue(eps, 4);
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn q6LmHeadF32(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        xh: mtl.Buffer,
+        wlo: mtl.Buffer,
+        whi: mtl.Buffer,
+        sc: mtl.Buffer,
+        y: Ref,
+        rows: u32,
+        vocab: u32,
+        hidden: u32,
+    ) void {
+        const Args = extern struct { rows: u32, n: u32, k: u32, y_stride: u32 };
+        e.setPipeline(k.q6_lm_head_f32.?);
+        e.setBuffer(xh, 0, 0);
+        e.setBuffer(wlo, 0, 1);
+        e.setBuffer(whi, 0, 2);
+        e.setBuffer(sc, 0, 3);
+        e.setBuffer(y.buf, y.off, 4);
+        e.setValue(Args{ .rows = rows, .n = vocab, .k = hidden, .y_stride = vocab }, 5);
+        e.dispatchGroups(mtl.Size.of(ceilDiv(vocab, 32), ceilDiv(rows, 16), 1), mtl.Size.of(256, 1, 1));
     }
 
     pub fn embedRmsNorm(k: *const Kernels, e: mtl.ComputeEncoder, ids: Ref, embed: Ref, out: Ref, a: NormArgs) void {
@@ -632,6 +684,27 @@ pub const Kernels = struct {
         e.setValue(Exl3Args{ .rows = rows, .n = mat.n, .k = mat.k, .ks = mat.ks, .ns = mat.ns }, 2);
         e.dispatchGroups(mtl.Size.of(mat.n / 32, mat.k / 64, 1), mtl.Size.of(128, 1, 1));
         barrier(e);
+
+        if (rows >= 128) {
+            if (xp.fp16_gemm_nax128_f32) |p| {
+                e.setPipeline(p);
+                e.setBuffer(rot, 0, 0);
+                e.setBuffer(deq, 0, 1);
+                e.setBuffer(sums.buf, sums.off, 2);
+                e.setValue(Exl3Fp16GemmArgs{ .rows = rows, .n = mat.n, .k = mat.k, .swz = 0, .tn = ceilDiv(mat.n, 128), .tm = ceilDiv(rows, 128) }, 3);
+                e.dispatchGroups(mtl.Size.of(ceilDiv(mat.n, 128), ceilDiv(rows, 128), 1), mtl.Size.of(256, 1, 1));
+                return;
+            }
+        }
+        if (xp.fp16_gemm_nax64_f32) |p| {
+            e.setPipeline(p);
+            e.setBuffer(rot, 0, 0);
+            e.setBuffer(deq, 0, 1);
+            e.setBuffer(sums.buf, sums.off, 2);
+            e.setValue(Exl3Fp16GemmArgs{ .rows = rows, .n = mat.n, .k = mat.k, .swz = 0, .tn = ceilDiv(mat.n, 128), .tm = ceilDiv(rows, 64) }, 3);
+            e.dispatchGroups(mtl.Size.of(ceilDiv(mat.n, 128), ceilDiv(rows, 64), 1), mtl.Size.of(256, 1, 1));
+            return;
+        }
 
         const tn = ceilDiv(mat.n, 128);
         const tm = ceilDiv(rows, 64);
@@ -1031,7 +1104,7 @@ pub const Kernels = struct {
             k.exl3DeqGemm(e, rot, mat, deq, .{ .buf = sums }, rows);
         } else {
             const bnd = Exl3Pipes.band(rows);
-            if (bnd < 5 and mat.k % 512 == 0 and mat.n <= 8192) {
+            if (bnd < 5 and mat.k >= 8192 and mat.k % 512 == 0 and mat.n <= 8192) {
                 splits = 4;
                 e.setPipeline(fam.sk4[bnd]);
                 e.setBuffer(rot, 0, 0);
@@ -1082,7 +1155,7 @@ pub const Kernels = struct {
             k.exl3DeqGemm(e, rot, mat, deq, .{ .buf = sums }, rows);
         } else {
             const bnd = Exl3Pipes.band(rows);
-            if (bnd < 5 and mat.k % 512 == 0 and mat.n <= 8192) {
+            if (bnd < 5 and mat.k >= 8192 and mat.k % 512 == 0 and mat.n <= 8192) {
                 splits = 4;
                 e.setPipeline(fam.sk4[bnd]);
                 e.setBuffer(rot, 0, 0);

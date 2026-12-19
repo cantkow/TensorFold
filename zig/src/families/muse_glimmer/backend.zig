@@ -35,22 +35,22 @@ const df_window_costs = [_]lanes.config.Cost{
 };
 
 const df_window_costs_exl3 = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 25.8 },
-    .{ .width = 2, .ms = 26.0 },
-    .{ .width = 3, .ms = 26.2 },
-    .{ .width = 4, .ms = 26.4 },
-    .{ .width = 5, .ms = 26.6 },
-    .{ .width = 6, .ms = 26.8 },
-    .{ .width = 7, .ms = 27.0 },
-    .{ .width = 8, .ms = 27.2 },
-    .{ .width = 9, .ms = 27.4 },
-    .{ .width = 10, .ms = 27.6 },
-    .{ .width = 11, .ms = 27.8 },
-    .{ .width = 12, .ms = 28.0 },
-    .{ .width = 13, .ms = 28.1 },
-    .{ .width = 14, .ms = 28.2 },
-    .{ .width = 15, .ms = 28.4 },
-    .{ .width = 16, .ms = 28.5 },
+    .{ .width = 1, .ms = 21.5 },
+    .{ .width = 2, .ms = 21.7 },
+    .{ .width = 3, .ms = 21.9 },
+    .{ .width = 4, .ms = 22.0 },
+    .{ .width = 5, .ms = 22.1 },
+    .{ .width = 6, .ms = 22.2 },
+    .{ .width = 7, .ms = 22.3 },
+    .{ .width = 8, .ms = 22.4 },
+    .{ .width = 9, .ms = 22.5 },
+    .{ .width = 10, .ms = 22.6 },
+    .{ .width = 11, .ms = 22.7 },
+    .{ .width = 12, .ms = 22.8 },
+    .{ .width = 13, .ms = 22.9 },
+    .{ .width = 14, .ms = 23.0 },
+    .{ .width = 15, .ms = 23.1 },
+    .{ .width = 16, .ms = 23.2 },
 };
 
 const df_prior = [_]f64{ 0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68, 0.65, 0.62, 0.60, 0.58, 0.55, 0.52, 0.50, 0.48 };
@@ -80,6 +80,9 @@ pub const Metal = struct {
     scratch: round.Scratch,
     slots: []Slot,
     last: mtl.Buffer,
+    lm_head_q6: ?forward.LmHeadQ6 = null,
+    owned_lm_q6: ?dflash2.Q6Mat = null,
+    lm_head_xh: ?mtl.Buffer = null,
     resident: ?mtl.ResidencySet,
     values: []f32,
     answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
@@ -132,6 +135,50 @@ pub const Metal = struct {
             try dr.buffers(&buffers, a);
         }
 
+        // Load-time Metal 4 NAX Q6 target LM head for EXL3 models (reuses drafter's Q6 lm_head when present -> 0 extra RAM).
+        var lm_head_q6: ?forward.LmHeadQ6 = null;
+        var owned_lm_q6: ?dflash2.Q6Mat = null;
+        var lm_head_xh: ?mtl.Buffer = null;
+        errdefer {
+            if (lm_head_xh) |b| b.deinit();
+            if (owned_lm_q6) |*q| q.deinit();
+        }
+        if (model.has_exl3 and k.rms_norm_plain_f16 != null and k.q6_lm_head_f32 != null and k.quant_q6_nax != null and c.hidden % 64 == 0 and c.vocab % 32 == 0) {
+            const xh = try device.buffer(@as(usize, round.logits_rows_max) * c.hidden * 2, opts);
+            lm_head_xh = xh;
+            try buffers.append(a, xh);
+            if (drafter) |dr| {
+                if (dr.q6LmHead()) |shared| {
+                    lm_head_q6 = .{ .wlo = shared.wlo, .whi = shared.whi, .sc = shared.sc, .xh = xh };
+                }
+            }
+            if (lm_head_q6 == null) {
+                var qmat = try dflash2.Q6Mat.alloc(device, c.vocab, c.hidden);
+                errdefer qmat.deinit();
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                enc.setPipeline(k.quant_q6_nax.?);
+                enc.setBuffer(model.lm_head.buf, model.lm_head.off, 0);
+                enc.setBuffer(qmat.wlo, 0, 1);
+                enc.setBuffer(qmat.whi, 0, 2);
+                enc.setBuffer(qmat.sc, 0, 3);
+                enc.setValue(dflash2.DfQ6QuantArgs{ .n = qmat.n, .k = qmat.k }, 4);
+                enc.dispatchGroups(mtl.Size.of(qmat.k / 64, (qmat.n + 31) / 32, 1), mtl.Size.of(32, 1, 1));
+                enc.end();
+                cb.commit();
+                cb.wait();
+                if (cb.failure() == null) {
+                    try qmat.appendBuffers(&buffers, a);
+                    owned_lm_q6 = qmat;
+                    lm_head_q6 = .{ .wlo = qmat.wlo, .whi = qmat.whi, .sc = qmat.sc, .xh = xh };
+                } else {
+                    qmat.deinit();
+                }
+            }
+        }
+
         const resident = device.residencySet(buffers.items.len) catch null;
         errdefer if (resident) |r| r.deinit();
         if (resident) |r| {
@@ -153,6 +200,9 @@ pub const Metal = struct {
             .scratch = scratch,
             .slots = slots,
             .last = last,
+            .lm_head_q6 = lm_head_q6,
+            .owned_lm_q6 = owned_lm_q6,
+            .lm_head_xh = lm_head_xh,
             .resident = resident,
             .values = values,
         };
@@ -178,6 +228,8 @@ pub const Metal = struct {
             m.queue.removeResidencySet(r);
             r.deinit();
         }
+        if (m.lm_head_xh) |b| b.deinit();
+        if (m.owned_lm_q6) |*q| q.deinit();
         m.last.deinit();
         m.state.deinit();
         m.scratch.deinit();
@@ -202,7 +254,7 @@ pub const Metal = struct {
                 .plain_guard = false,
                 .draft_streams = true,
                 .drafts = B - 1,
-                .mtp_step_ms = if (m.model.has_exl3) 4.5 else 12.0,
+                .mtp_step_ms = if (m.model.has_exl3) 4.0 else 12.0,
                 .window_costs = if (m.model.has_exl3) df_window_costs_exl3[0..B] else df_window_costs[0..B],
                 .draft_prior = df_prior[0..@min(B - 1, df_prior.len)],
             };
@@ -290,6 +342,7 @@ pub const Metal = struct {
             .logits_rows = logits_rows,
             .drafter = m.drafter,
             .vis = vis,
+            .lm_head_q6 = m.lm_head_q6,
         });
         enc.end();
         cb.commit();

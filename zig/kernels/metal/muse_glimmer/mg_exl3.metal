@@ -3,6 +3,7 @@
 #pragma METAL fp contract(off)
 #include <metal_stdlib>
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
+#include <metal_tensor>
 #include "nax.h"
 #endif
 
@@ -460,14 +461,15 @@ struct MgExl3Dec;
 
 template <>
 struct MgExl3Dec<3u> {
-  uint s, s1, s2, sl;
+  uint s, s1, s2, sl, sr;
 
   inline void init(uint hy, uint lane) {
     const uint L0 = 4u * hy + 2u * (lane & 1u);
     const uint b = (lane >> 3u) & 1u;
     const uint start0 = (24u * L0 + 6u * b + 755u) % 768u;
     s = start0 >> 5u;
-    sl = start0 & 31u;
+    sl = start0 & 31u; // always odd (1..31), so sr = 32 - sl is always 1..31
+    sr = 32u - sl;
     s1 = (s + 1u) % 24u;
     s2 = (s + 2u) % 24u;
   }
@@ -475,24 +477,30 @@ struct MgExl3Dec<3u> {
   inline void decode(const device uint* t0, const device uint* t1, thread half (&w)[16]) const {
     const uint a0 = t0[s], a1 = t0[s1], a2 = t0[s2];
     const uint c0 = t1[s], c1 = t1[s1], c2 = t1[s2];
-    const ulong p6 = (((ulong(a0) << 32) | ulong(a1)) << sl) | ((ulong(a2) << sl) >> 32);
-    const ulong q6 = (((ulong(c0) << 32) | ulong(c1)) << sl) | ((ulong(c2) << sl) >> 32);
-    w[0]  = mg_exl3_mcg(uint(ushort(p6 >> 48u)));
-    w[8]  = mg_exl3_mcg(uint(ushort(q6 >> 48u)));
-    w[1]  = mg_exl3_mcg(uint(ushort(p6 >> 45u)));
-    w[9]  = mg_exl3_mcg(uint(ushort(q6 >> 45u)));
-    w[2]  = mg_exl3_mcg(uint(ushort(p6 >> 24u)));
-    w[10] = mg_exl3_mcg(uint(ushort(q6 >> 24u)));
-    w[3]  = mg_exl3_mcg(uint(ushort(p6 >> 21u)));
-    w[11] = mg_exl3_mcg(uint(ushort(q6 >> 21u)));
-    w[4]  = mg_exl3_mcg(uint(ushort(p6 >> 36u)));
-    w[12] = mg_exl3_mcg(uint(ushort(q6 >> 36u)));
-    w[5]  = mg_exl3_mcg(uint(ushort(p6 >> 33u)));
-    w[13] = mg_exl3_mcg(uint(ushort(q6 >> 33u)));
-    w[6]  = mg_exl3_mcg(uint(ushort(p6 >> 12u)));
-    w[14] = mg_exl3_mcg(uint(ushort(q6 >> 12u)));
-    w[7]  = mg_exl3_mcg(uint(ushort(p6 >> 9u)));
-    w[15] = mg_exl3_mcg(uint(ushort(q6 >> 9u)));
+    const uint phi = (a0 << sl) | (a1 >> sr);
+    const uint plo = (a1 << sl) | (a2 >> sr);
+    const uint qhi = (c0 << sl) | (c1 >> sr);
+    const uint qlo = (c1 << sl) | (c2 >> sr);
+    const uint pm0 = (phi << 8u) | (plo >> 24u);
+    const uint pm1 = (phi << 20u) | (plo >> 12u);
+    const uint qm0 = (qhi << 8u) | (qlo >> 24u);
+    const uint qm1 = (qhi << 20u) | (qlo >> 12u);
+    w[0]  = mg_exl3_mcg(uint(ushort(phi >> 16u)));
+    w[8]  = mg_exl3_mcg(uint(ushort(qhi >> 16u)));
+    w[1]  = mg_exl3_mcg(uint(ushort(phi >> 13u)));
+    w[9]  = mg_exl3_mcg(uint(ushort(qhi >> 13u)));
+    w[2]  = mg_exl3_mcg(uint(ushort(pm0)));
+    w[10] = mg_exl3_mcg(uint(ushort(qm0)));
+    w[3]  = mg_exl3_mcg(uint(ushort((phi << 11u) | (plo >> 21u))));
+    w[11] = mg_exl3_mcg(uint(ushort((qhi << 11u) | (qlo >> 21u))));
+    w[4]  = mg_exl3_mcg(uint(ushort(phi >> 4u)));
+    w[12] = mg_exl3_mcg(uint(ushort(qhi >> 4u)));
+    w[5]  = mg_exl3_mcg(uint(ushort(phi >> 1u)));
+    w[13] = mg_exl3_mcg(uint(ushort(qhi >> 1u)));
+    w[6]  = mg_exl3_mcg(uint(ushort(pm1)));
+    w[14] = mg_exl3_mcg(uint(ushort(qm1)));
+    w[7]  = mg_exl3_mcg(uint(ushort((phi << 23u) | (plo >> 9u))));
+    w[15] = mg_exl3_mcg(uint(ushort((qhi << 23u) | (qlo >> 9u))));
   }
 };
 
@@ -1087,6 +1095,68 @@ inline void mg_exl3_deq_f16_tile(
   *reinterpret_cast<device half4*>(W + ulong(w0 + 16u + hy) * K + k0) = half4(w[8], w[9], w[10], w[11]);
   *reinterpret_cast<device half4*>(W + ulong(w0 + 24u + hy) * K + k0) = half4(w[12], w[13], w[14], w[15]);
 }
+
+// Native Metal 4 direct device-memory FP16 NAX GEMM -> FP32 sums (128x128x64 and 64x128x64, 8 SGs).
+// Cuts dequantized weight reads in half compared to 64x128 manual tiling during 1024-row prefill!
+template <int TM, int TN, int TK, int NSG>
+[[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void mg_exl3_fp16_nax_direct(
+    const device half* X [[buffer(0)]],
+    const device half* W [[buffer(1)]],
+    device float* sums [[buffer(2)]],
+    constant MgExl3Fp16GemmArgs& a [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+  using namespace mpp::tensor_ops;
+  const uint n0 = tg.x * uint(TN);
+  const uint row0 = tg.y * uint(TM);
+  if (n0 >= a.n || row0 >= a.rows) return;
+  const uint rows_rem = min(uint(TM), a.rows - row0);
+  const uint cols_rem = min(uint(TN), a.n - n0);
+
+  constexpr auto desc = matmul2d_descriptor(
+      TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> tx(
+      const_cast<device half*>(X + ulong(row0) * a.k),
+      dextents<int32_t, 2>(int(a.k), int(rows_rem)));
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> tw(
+      const_cast<device half*>(W + ulong(n0) * a.k),
+      dextents<int32_t, 2>(int(a.k), int(cols_rem)));
+
+  auto a0 = tx.slice(0, 0);
+  auto b0 = tw.slice(0, 0);
+  auto tot = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(a0)>, metal::remove_addrspace_t<decltype(b0)>, float>();
+  #pragma clang loop unroll(full)
+  for (ushort i = 0; i < tot.get_capacity(); ++i) tot[i] = 0.0f;
+
+  for (uint k0 = 0u; k0 < a.k; k0 += uint(TK)) {
+    auto ak = tx.slice(int(k0), 0);
+    auto bk = tw.slice(int(k0), 0);
+    op.run(ak, bk, tot);
+  }
+
+  if (rows_rem == uint(TM) && cols_rem == uint(TN)) {
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> ty(
+        sums + ulong(row0) * a.n + n0, dextents<int32_t, 2>(int(a.n), TM));
+    tot.store(ty);
+  } else {
+    device float* Yo = sums + ulong(row0) * a.n + n0;
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < tot.get_capacity(); ++i) {
+      if (tot.is_valid_element(i)) {
+        auto idx = tot.get_multidimensional_index(i);
+        const uint r = uint(idx[1]), c = uint(idx[0]);
+        if (r < rows_rem && c < cols_rem) {
+          Yo[ulong(r) * a.n + c] = tot[i];
+        }
+      }
+    }
+  }
+}
+
+template [[host_name("mg_exl3_fp16_gemm_nax128_f32")]] kernel void mg_exl3_fp16_nax_direct<128, 128, 64, 8>(const device half*, const device half*, device float*, constant MgExl3Fp16GemmArgs&, uint2);
+template [[host_name("mg_exl3_fp16_gemm_nax64_f32")]]  kernel void mg_exl3_fp16_nax_direct<64, 128, 64, 8>(const device half*, const device half*, device float*, constant MgExl3Fp16GemmArgs&, uint2);
 
 // Pure FP16xFP16->FP32 64x128x256 swizzled NAX GEMM, 8 SGs (2x4), 0 B TG mem.
 [[kernel, max_total_threads_per_threadgroup(256)]] void mg_exl3_fp16_gemm_f32(

@@ -51,6 +51,7 @@ pub const muse_glimmer_kernels = [_][]const u8{
     "mg_attn_nax_slide.metal",
     "mg_dflash2.metal",
     "mg_df_q6.metal",
+    "mg_df_q4.metal",
     "mg_vision.metal",
     "mg_exl3.metal",
 };

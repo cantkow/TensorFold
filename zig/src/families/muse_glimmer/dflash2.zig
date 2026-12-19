@@ -184,6 +184,10 @@ pub const DfQ6Pipes = struct {
     qkv_m16: mtl.Pipeline,
     gu_m16: mtl.Pipeline,
     head_topk_m16: mtl.Pipeline,
+    q4_quant: mtl.Pipeline,
+    q4_mat_m16: mtl.Pipeline,
+    q4_qkv_m16: mtl.Pipeline,
+    q4_gu_m16: mtl.Pipeline,
 
     pub fn init(dev: mtl.Device, lib: mtl.Library) !DfQ6Pipes {
         const bf16_to_f16 = try mtl.Pipeline.init(dev, lib, "mg_df_bf16_to_f16", false);
@@ -203,6 +207,14 @@ pub const DfQ6Pipes = struct {
         const gu_m16 = try mtl.Pipeline.init(dev, lib, "mg_df_q6_nax_gu_m16", false);
         errdefer gu_m16.deinit();
         const head_topk_m16 = try mtl.Pipeline.init(dev, lib, "mg_df_q6_nax_head_topk_m16", false);
+        errdefer head_topk_m16.deinit();
+        const q4_quant = try mtl.Pipeline.init(dev, lib, "mg_df_quant_q4_nax", false);
+        errdefer q4_quant.deinit();
+        const q4_mat_m16 = try mtl.Pipeline.init(dev, lib, "mg_df_q4_nax_m16", false);
+        errdefer q4_mat_m16.deinit();
+        const q4_qkv_m16 = try mtl.Pipeline.init(dev, lib, "mg_df_q4_nax_qkv_m16", false);
+        errdefer q4_qkv_m16.deinit();
+        const q4_gu_m16 = try mtl.Pipeline.init(dev, lib, "mg_df_q4_nax_gu_m16", false);
         return .{
             .bf16_to_f16 = bf16_to_f16,
             .conv_prep_f16 = conv_prep_f16,
@@ -213,10 +225,18 @@ pub const DfQ6Pipes = struct {
             .qkv_m16 = qkv_m16,
             .gu_m16 = gu_m16,
             .head_topk_m16 = head_topk_m16,
+            .q4_quant = q4_quant,
+            .q4_mat_m16 = q4_mat_m16,
+            .q4_qkv_m16 = q4_qkv_m16,
+            .q4_gu_m16 = q4_gu_m16,
         };
     }
 
     pub fn deinit(p: *DfQ6Pipes) void {
+        p.q4_gu_m16.deinit();
+        p.q4_qkv_m16.deinit();
+        p.q4_mat_m16.deinit();
+        p.q4_quant.deinit();
         p.head_topk_m16.deinit();
         p.gu_m16.deinit();
         p.qkv_m16.deinit();
@@ -226,6 +246,67 @@ pub const DfQ6Pipes = struct {
         p.swiglu_f16.deinit();
         p.conv_prep_f16.deinit();
         p.bf16_to_f16.deinit();
+    }
+};
+
+pub const Q4Mat = struct {
+    wlo: mtl.Buffer,
+    sc: mtl.Buffer,
+    mn: mtl.Buffer,
+    n: u32,
+    k: u32,
+
+    pub fn alloc(dev: mtl.Device, n: u32, k: u32) !Q4Mat {
+        const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+        const n_tiles: usize = (n + 31) / 32;
+        const k_groups: usize = k / 64;
+        const tiles: usize = n_tiles * k_groups;
+        const wlo = try dev.buffer(tiles * 64 * 16, opts);
+        errdefer wlo.deinit();
+        const sc = try dev.buffer(tiles * 8 * 8, opts);
+        errdefer sc.deinit();
+        const mn = try dev.buffer(tiles * 8 * 8, opts);
+        return .{ .wlo = wlo, .sc = sc, .mn = mn, .n = n, .k = k };
+    }
+
+    pub fn deinit(m: *Q4Mat) void {
+        m.mn.deinit();
+        m.sc.deinit();
+        m.wlo.deinit();
+    }
+
+    pub fn appendBuffers(m: *const Q4Mat, out: *std.ArrayList(mtl.Buffer), a: std.mem.Allocator) !void {
+        try out.appendSlice(a, &.{ m.wlo, m.sc, m.mn });
+    }
+};
+
+pub const Q4Layer = struct {
+    q: Q4Mat,
+    k: Q4Mat,
+    v: Q4Mat,
+    o: Q4Mat,
+    gate: Q4Mat,
+    up: Q4Mat,
+    down: Q4Mat,
+
+    pub fn deinit(l: *Q4Layer) void {
+        l.down.deinit();
+        l.up.deinit();
+        l.gate.deinit();
+        l.o.deinit();
+        l.v.deinit();
+        l.k.deinit();
+        l.q.deinit();
+    }
+
+    pub fn appendBuffers(l: *const Q4Layer, out: *std.ArrayList(mtl.Buffer), a: std.mem.Allocator) !void {
+        try l.q.appendBuffers(out, a);
+        try l.k.appendBuffers(out, a);
+        try l.v.appendBuffers(out, a);
+        try l.o.appendBuffers(out, a);
+        try l.gate.appendBuffers(out, a);
+        try l.up.appendBuffers(out, a);
+        try l.down.appendBuffers(out, a);
     }
 };
 
@@ -291,9 +372,9 @@ pub const Q6Layer = struct {
 };
 
 pub const Q6State = struct {
-    fc: Q6Mat,
+    fc: Q4Mat,
     lm_head: Q6Mat,
-    layers: []Q6Layer,
+    layers: []Q4Layer,
     xh: mtl.Buffer,
 
     pub fn deinit(s: *Q6State, a: std.mem.Allocator) void {
@@ -626,7 +707,12 @@ pub const Drafter = struct {
         }
     }
 
-    /// One-time GPU quantization of drafter layers + fc + drafter copy of lm_head into Metal 4 NAX Q6 (~15 ms).
+    /// Expose quantized Q6 lm_head so target Metal backend can share the exact same 1.05 GiB buffer.
+    pub fn q6LmHead(dr: *const Drafter) ?Q6Mat {
+        return if (dr.q6) |q6| q6.lm_head else null;
+    }
+
+    /// One-time GPU quantization: asymmetric Q4 NAX for 5 drafter layers + fc (1.48 GiB), Q6 NAX for shared lm_head (1.05 GiB).
     pub fn buildQ6(dr: *Drafter, device: mtl.Device, queue: mtl.Queue, target_lm_head: Ref) !void {
         const qp = dr.pipes.q6 orelse return;
         if (dr.q6 != null) return;
@@ -638,37 +724,37 @@ pub const Drafter = struct {
         const tap_k = c.ntaps * H;
         if (H % 64 != 0 or I % 64 != 0 or Q % 64 != 0 or KV % 32 != 0 or c.vocab % 32 != 0) return;
 
-        var fc_q = try Q6Mat.alloc(device, H, tap_k);
+        var fc_q = try Q4Mat.alloc(device, H, tap_k);
         errdefer fc_q.deinit();
         var lm_q = try Q6Mat.alloc(device, c.vocab, H);
         errdefer lm_q.deinit();
-        const q_layers = try dr.a.alloc(Q6Layer, c.layers);
+        const q_layers = try dr.a.alloc(Q4Layer, c.layers);
         var built: usize = 0;
         errdefer {
             for (q_layers[0..built]) |*l| l.deinit();
             dr.a.free(q_layers);
         }
         for (q_layers) |*ql| {
-            ql.q = try Q6Mat.alloc(device, Q, H);
+            ql.q = try Q4Mat.alloc(device, Q, H);
             errdefer ql.q.deinit();
-            ql.k = try Q6Mat.alloc(device, KV, H);
+            ql.k = try Q4Mat.alloc(device, KV, H);
             errdefer ql.k.deinit();
-            ql.v = try Q6Mat.alloc(device, KV, H);
+            ql.v = try Q4Mat.alloc(device, KV, H);
             errdefer ql.v.deinit();
-            ql.o = try Q6Mat.alloc(device, H, Q);
+            ql.o = try Q4Mat.alloc(device, H, Q);
             errdefer ql.o.deinit();
-            ql.gate = try Q6Mat.alloc(device, I, H);
+            ql.gate = try Q4Mat.alloc(device, I, H);
             errdefer ql.gate.deinit();
-            ql.up = try Q6Mat.alloc(device, I, H);
+            ql.up = try Q4Mat.alloc(device, I, H);
             errdefer ql.up.deinit();
-            ql.down = try Q6Mat.alloc(device, H, I);
+            ql.down = try Q4Mat.alloc(device, H, I);
             built += 1;
         }
         const max_k: usize = @max(I, tap_k);
         const xh = try device.buffer(@as(usize, c.block_size) * max_k * 2, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
         errdefer xh.deinit();
 
-        const encodeQuant = struct {
+        const encodeQuantQ6 = struct {
             fn go(e: mtl.ComputeEncoder, pipe: mtl.Pipeline, src: Ref, dst: Q6Mat) void {
                 e.setPipeline(pipe);
                 e.setBuffer(src.buf, src.off, 0);
@@ -680,20 +766,32 @@ pub const Drafter = struct {
             }
         }.go;
 
+        const encodeQuantQ4 = struct {
+            fn go(e: mtl.ComputeEncoder, pipe: mtl.Pipeline, src: Ref, dst: Q4Mat) void {
+                e.setPipeline(pipe);
+                e.setBuffer(src.buf, src.off, 0);
+                e.setBuffer(dst.wlo, 0, 1);
+                e.setBuffer(dst.sc, 0, 2);
+                e.setBuffer(dst.mn, 0, 3);
+                e.setValue(DfQ6QuantArgs{ .n = dst.n, .k = dst.k }, 4);
+                e.dispatchGroups(mtl.Size.of(dst.k / 64, ceilDiv(dst.n, 32), 1), mtl.Size.of(32, 1, 1));
+            }
+        }.go;
+
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = queue.commandBufferUnretained();
         const enc = cb.compute(.concurrent);
-        encodeQuant(enc, qp.quant, dr.fc, fc_q);
-        encodeQuant(enc, qp.quant, target_lm_head, lm_q);
+        encodeQuantQ4(enc, qp.q4_quant, dr.fc, fc_q);
+        encodeQuantQ6(enc, qp.quant, target_lm_head, lm_q);
         for (dr.layers, q_layers) |*lay, ql| {
-            encodeQuant(enc, qp.quant, lay.q_proj, ql.q);
-            encodeQuant(enc, qp.quant, lay.k_proj, ql.k);
-            encodeQuant(enc, qp.quant, lay.v_proj, ql.v);
-            encodeQuant(enc, qp.quant, lay.o_proj, ql.o);
-            encodeQuant(enc, qp.quant, lay.mlp_gate, ql.gate);
-            encodeQuant(enc, qp.quant, lay.mlp_up, ql.up);
-            encodeQuant(enc, qp.quant, lay.mlp_down, ql.down);
+            encodeQuantQ4(enc, qp.q4_quant, lay.q_proj, ql.q);
+            encodeQuantQ4(enc, qp.q4_quant, lay.k_proj, ql.k);
+            encodeQuantQ4(enc, qp.q4_quant, lay.v_proj, ql.v);
+            encodeQuantQ4(enc, qp.q4_quant, lay.o_proj, ql.o);
+            encodeQuantQ4(enc, qp.q4_quant, lay.mlp_gate, ql.gate);
+            encodeQuantQ4(enc, qp.q4_quant, lay.mlp_up, ql.up);
+            encodeQuantQ4(enc, qp.q4_quant, lay.mlp_down, ql.down);
         }
         enc.end();
         cb.commit();
@@ -765,29 +863,29 @@ pub const Drafter = struct {
         e.dispatchGroups(mtl.Size.of(ceilDiv(count4, 256), 1, 1), mtl.Size.of(256, 1, 1));
     }
 
-    fn q6Mat(qp: *const DfQ6Pipes, e: mtl.ComputeEncoder, xh: mtl.Buffer, w: Q6Mat, y: mtl.Buffer, rows: u32) void {
-        e.setPipeline(qp.mat_m16);
+    fn q6Mat(qp: *const DfQ6Pipes, e: mtl.ComputeEncoder, xh: mtl.Buffer, w: Q4Mat, y: mtl.Buffer, rows: u32) void {
+        e.setPipeline(qp.q4_mat_m16);
         e.setBuffer(xh, 0, 0);
         e.setBuffer(w.wlo, 0, 1);
-        e.setBuffer(w.whi, 0, 2);
-        e.setBuffer(w.sc, 0, 3);
+        e.setBuffer(w.sc, 0, 2);
+        e.setBuffer(w.mn, 0, 3);
         e.setBuffer(y, 0, 4);
         e.setValue(DfQ6MatArgs{ .rows = rows, .n = w.n, .k = w.k, .y_stride = w.n }, 5);
         e.dispatchGroups(mtl.Size.of(ceilDiv(w.n, 32), 1, 1), mtl.Size.of(256, 1, 1));
     }
 
-    fn q6Qkv(qp: *const DfQ6Pipes, e: mtl.ComputeEncoder, xh: mtl.Buffer, q: Q6Mat, km: Q6Mat, v: Q6Mat, yq: mtl.Buffer, yk: mtl.Buffer, yv: mtl.Buffer, rows: u32) void {
-        e.setPipeline(qp.qkv_m16);
+    fn q6Qkv(qp: *const DfQ6Pipes, e: mtl.ComputeEncoder, xh: mtl.Buffer, q: Q4Mat, km: Q4Mat, v: Q4Mat, yq: mtl.Buffer, yk: mtl.Buffer, yv: mtl.Buffer, rows: u32) void {
+        e.setPipeline(qp.q4_qkv_m16);
         e.setBuffer(xh, 0, 0);
         e.setBuffer(q.wlo, 0, 1);
-        e.setBuffer(q.whi, 0, 2);
-        e.setBuffer(q.sc, 0, 3);
+        e.setBuffer(q.sc, 0, 2);
+        e.setBuffer(q.mn, 0, 3);
         e.setBuffer(km.wlo, 0, 4);
-        e.setBuffer(km.whi, 0, 5);
-        e.setBuffer(km.sc, 0, 6);
+        e.setBuffer(km.sc, 0, 5);
+        e.setBuffer(km.mn, 0, 6);
         e.setBuffer(v.wlo, 0, 7);
-        e.setBuffer(v.whi, 0, 8);
-        e.setBuffer(v.sc, 0, 9);
+        e.setBuffer(v.sc, 0, 8);
+        e.setBuffer(v.mn, 0, 9);
         e.setBuffer(yq, 0, 10);
         e.setBuffer(yk, 0, 11);
         e.setBuffer(yv, 0, 12);
@@ -795,15 +893,15 @@ pub const Drafter = struct {
         e.dispatchGroups(mtl.Size.of((q.n + km.n + v.n) / 32, 1, 1), mtl.Size.of(256, 1, 1));
     }
 
-    fn q6Gu(qp: *const DfQ6Pipes, e: mtl.ComputeEncoder, xh: mtl.Buffer, g: Q6Mat, u: Q6Mat, yg: mtl.Buffer, yu: mtl.Buffer, rows: u32) void {
-        e.setPipeline(qp.gu_m16);
+    fn q6Gu(qp: *const DfQ6Pipes, e: mtl.ComputeEncoder, xh: mtl.Buffer, g: Q4Mat, u: Q4Mat, yg: mtl.Buffer, yu: mtl.Buffer, rows: u32) void {
+        e.setPipeline(qp.q4_gu_m16);
         e.setBuffer(xh, 0, 0);
         e.setBuffer(g.wlo, 0, 1);
-        e.setBuffer(g.whi, 0, 2);
-        e.setBuffer(g.sc, 0, 3);
+        e.setBuffer(g.sc, 0, 2);
+        e.setBuffer(g.mn, 0, 3);
         e.setBuffer(u.wlo, 0, 4);
-        e.setBuffer(u.whi, 0, 5);
-        e.setBuffer(u.sc, 0, 6);
+        e.setBuffer(u.sc, 0, 5);
+        e.setBuffer(u.mn, 0, 6);
         e.setBuffer(yg, 0, 7);
         e.setBuffer(yu, 0, 8);
         e.setValue(DfQ6GuArgs{ .rows = rows, .k = g.k, .ng = g.n, .nu = u.n }, 9);

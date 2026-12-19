@@ -321,6 +321,136 @@ inline void mg_df_q6_nax_m16_tile(
   }
 }
 
+// Fused plain RMSNorm -> direct FP16 output (for target Q6 NAX lm_head).
+[[kernel, max_total_threads_per_threadgroup(256)]] void mg_rms_norm_plain_f16(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* w [[buffer(1)]],
+    device half* y_f16 [[buffer(2)]],
+    constant uint2& dims [[buffer(3)]], // x=D, y=rows
+    constant float& eps [[buffer(4)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[8];
+  const uint D = dims.x, rows = dims.y;
+  if (r >= rows) return;
+  const device bfloat* xr = x + ulong(r) * D;
+  float ss = 0.0f;
+  for (uint d = tid; d < D; d += 256u) {
+    const float v = float(xr[d]);
+    ss += v * v;
+  }
+  ss = simd_sum(ss);
+  if (lane == 0u) part[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float tot = (part[0] + part[1] + part[2] + part[3]) + (part[4] + part[5] + part[6] + part[7]);
+  const float rstd = rsqrt(tot / float(D) + eps);
+  device half* yh = y_f16 + ulong(r) * D;
+  for (uint d = tid; d < D; d += 256u) {
+    const bfloat vb = bfloat(float(xr[d]) * rstd * float(w[d]));
+    yh[d] = mg_df_f32_to_f16_clamped(float(vb));
+  }
+}
+
+// 0-ULP bit-exact Metal 4 NAX Q6 target LM head (rows 1..128 in 16-row tiles -> float logits).
+// Grid: (ceil(vocab / 32), ceil(rows / 16), 1), TG: (256, 1, 1).
+[[kernel, max_total_threads_per_threadgroup(256)]] void mg_q6_nax_lm_head_f32(
+    const device half* Xh [[buffer(0)]],
+    const device uint4* Wlo [[buffer(1)]],
+    const device uint4* Whi [[buffer(2)]],
+    const device half4* Sc [[buffer(3)]],
+    device float* Y [[buffer(4)]],
+    constant MgDfQ6MatArgs& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[2048];
+  const uint nt = tg.x;
+  const uint w0 = nt * 32u;
+  const uint r_base = tg.y * 16u;
+  if (w0 >= a.n || r_base >= a.rows) return;
+  const uint r_rem = min(16u, a.rows - r_base);
+  const uint k_groups = a.k >> 6;
+  const short2 home = mg_df_q6_frag_home(ushort(lane));
+  const uint hx = uint(home.x), hy = uint(home.y);
+
+  using namespace mpp::tensor_ops;
+  constexpr auto shape = matmul2d_descriptor(
+      16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<shape, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<half, half, float>();
+  auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+  auto acc = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+  #pragma clang loop unroll(full)
+  for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
+
+  const bool live0 = hy < r_rem;
+  const bool live1 = (hy + 8u) < r_rem;
+  const ulong k8 = ulong(8u) * a.k;
+  const device half* xp = Xh + ulong(r_base + (live0 ? hy : 0u)) * a.k + hx;
+  const device uint4* wlo = Wlo + ulong(nt) * k_groups * 64u + lane;
+  const device uint4* whi = Whi + ulong(nt) * k_groups * 32u + lane;
+  const device half4* sp = Sc + ulong(nt) * k_groups * 8u + hy;
+
+  const uint k_beg = (sg * k_groups) >> 3;
+  const uint k_end = ((sg + 1u) * k_groups) >> 3;
+  for (uint kg = k_beg; kg < k_end; ++kg) {
+    const uint4 lo0 = wlo[kg * 64u];
+    const uint4 lo1 = wlo[kg * 64u + 32u];
+    const uint4 hi = whi[kg * 32u];
+    const half4 s4 = sp[kg * 8u];
+    const half4 b4 = half4(-31.0h) * s4;
+    const uint los[4][2] = { { lo0.x, lo0.y }, { lo0.z, lo0.w }, { lo1.x, lo1.y }, { lo1.z, lo1.w } };
+    const uint his[4] = { hi.x, hi.y, hi.z, hi.w };
+    const device half* xk = xp + ulong(kg) * 64u;
+    #pragma clang loop unroll(full)
+    for (uint st = 0u; st < 4u; ++st) {
+      const half4 lx0 = live0 ? *(const device half4*)(xk + st * 16u) : half4(0.0h);
+      const half4 lx1 = live1 ? *(const device half4*)(xk + k8 + st * 16u) : half4(0.0h);
+      left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
+      left[4] = lx1[0]; left[5] = lx1[1]; left[6] = lx1[2]; left[7] = lx1[3];
+      mg_df_q6_unpack_step(los[st][0], los[st][1], his[st], s4, b4, right);
+      op.run(left, right, acc);
+    }
+  }
+
+  if (live0) {
+    const uint base0 = (sg * 8u + hy) * 32u + hx;
+    #pragma clang loop unroll(full)
+    for (short e = 0; e < 4; ++e) {
+      part[base0 + uint(e)] = acc[e];
+      part[base0 + 16u + uint(e)] = acc[8 + e];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < r_rem && w0 + lane < a.n) {
+    float v = part[sg * 32u + lane];
+    #pragma clang loop unroll(full)
+    for (uint o = 1u; o < 8u; ++o) v += part[(o * 8u + sg) * 32u + lane];
+    Y[ulong(r_base + sg) * a.y_stride + w0 + lane] = v;
+  }
+  if (r_rem > 8u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (live1) {
+      const uint base1 = (sg * 8u + hy) * 32u + hx;
+      #pragma clang loop unroll(full)
+      for (short e = 0; e < 4; ++e) {
+        part[base1 + uint(e)] = acc[4 + e];
+        part[base1 + 16u + uint(e)] = acc[12 + e];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg + 8u < r_rem && w0 + lane < a.n) {
+      float v = part[sg * 32u + lane];
+      #pragma clang loop unroll(full)
+      for (uint o = 1u; o < 8u; ++o) v += part[(o * 8u + sg) * 32u + lane];
+      Y[ulong(r_base + sg + 8u) * a.y_stride + w0 + lane] = v;
+    }
+  }
+}
+
 [[kernel, max_total_threads_per_threadgroup(256)]] void mg_df_q6_nax_m16(
     const device half* Xh [[buffer(0)]],
     const device uint4* Wlo [[buffer(1)]],

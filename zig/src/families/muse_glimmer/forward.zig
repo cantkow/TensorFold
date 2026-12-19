@@ -21,6 +21,13 @@ pub const VisOverride = struct {
     chunk_pos: u32,
 };
 
+pub const LmHeadQ6 = struct {
+    wlo: mtl.Buffer,
+    whi: mtl.Buffer,
+    sc: mtl.Buffer,
+    xh: mtl.Buffer,
+};
+
 pub const Options = struct {
     /// Number of trailing rows to compute final norm + LM head + softcap + argmax for (0 = skip head, 1 = last row, rows = all).
     logits_rows: u32 = 1,
@@ -28,6 +35,8 @@ pub const Options = struct {
     drafter: ?*const dflash2.Drafter = null,
     /// Optional pre-encoded multimodal (image/video) embeddings to splice into `sc.h` during single-slot prefill.
     vis: ?VisOverride = null,
+    /// Optional load-time Q6 NAX quantized target LM head (shared with drafter when present; 0-ULP bit-exact for rows 1..128).
+    lm_head_q6: ?LmHeadQ6 = null,
 };
 
 inline fn sync(e: mtl.ComputeEncoder) void {
@@ -378,23 +387,30 @@ pub fn encode(
     if (lrows > 0) {
         const first_row: usize = rows - lrows;
         const h_tail = sc.ref("h").at(first_row * H * 2);
-        k.rmsNormPlain(e, h_tail, m.final_norm, sc.ref("x"), .{
-            .D = H,
-            .rows = lrows,
-            .x_stride = H,
-            .y_stride = H,
-            .eps = c.rms_norm_eps,
-        });
-        sync(e);
+        if (opt.lm_head_q6) |lq| {
+            k.rmsNormPlainF16(e, h_tail, m.final_norm, lq.xh, H, lrows, c.rms_norm_eps);
+            sync(e);
+            k.q6LmHeadF32(e, lq.xh, lq.wlo, lq.whi, lq.sc, sc.ref("logits"), lrows, c.vocab, H);
+            sync(e);
+        } else {
+            k.rmsNormPlain(e, h_tail, m.final_norm, sc.ref("x"), .{
+                .D = H,
+                .rows = lrows,
+                .x_stride = H,
+                .y_stride = H,
+                .eps = c.rms_norm_eps,
+            });
+            sync(e);
 
-        k.denseLmHead(e, sc.ref("x"), m.lm_head, sc.ref("logits"), .{
-            .K = H,
-            .N = c.vocab,
-            .rows = lrows,
-            .x_stride = H,
-            .y_stride = c.vocab,
-        });
-        sync(e);
+            k.denseLmHead(e, sc.ref("x"), m.lm_head, sc.ref("logits"), .{
+                .K = H,
+                .N = c.vocab,
+                .rows = lrows,
+                .x_stride = H,
+                .y_stride = c.vocab,
+            });
+            sync(e);
+        }
 
         k.softcapArgmax(e, sc.ref("logits"), sc.ref("tokens"), .{
             .vocab = c.vocab,
