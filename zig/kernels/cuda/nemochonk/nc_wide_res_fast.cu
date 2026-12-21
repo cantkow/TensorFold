@@ -38,7 +38,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_wide_read_norm_fast(
   const uint32_t D8 = D >> 3;
   const uint4* base = reinterpret_cast<const uint4*>(streams + static_cast<uint64_t>(r) * 3u * D);
 
-  float4 m1a[2], m1b[2], m2a[2], m2b[2];
+  float4 m1a[4], m1b[4], m2a[4], m2b[4];
   float ss1 = 0.0f, ss2 = 0.0f;
   uint32_t cnt = 0u;
   for (uint32_t d8 = t; d8 < D8; d8 += 256u) {
@@ -130,7 +130,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_wide_write_read_fast(
   const uint4* upd = reinterpret_cast<const uint4*>(update + static_cast<uint64_t>(r) * D);
   const uint4* ext = reinterpret_cast<const uint4*>(extra_update + static_cast<uint64_t>(r) * D);
 
-  float4 m1a[2], m1b[2], m2a[2], m2b[2];
+  float4 m1a[4], m1b[4], m2a[4], m2b[4];
   float ss1 = 0.0f, ss2 = 0.0f;
   uint32_t cnt = 0u;
   for (uint32_t d8 = t; d8 < D8; d8 += 256u) {

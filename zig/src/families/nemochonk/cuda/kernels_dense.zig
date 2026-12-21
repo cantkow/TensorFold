@@ -149,7 +149,7 @@ pub const Ops = struct {
     pub fn denseMat(k: anytype, s: Stream, x: Ref, w: DenseWeight, y: Ref, tmp_bf16: ?Ref, out_f32: bool, da: DenseArgs) !void {
         switch (w) {
             .bf16 => |p| {
-                if (da.rows >= 16 and (da.K % 64 == 0 or (da.N < 64 and da.K % 8 == 0))) {
+                if (da.rows >= 17 and (da.K % 64 == 0 or (da.N < 64 and da.K % 8 == 0))) {
                     try runBf16Prefill(k, s, x, p.w.ptr, y, out_f32, da);
                     return;
                 }
@@ -164,11 +164,6 @@ pub const Ops = struct {
                 try launch(f, .{ .grid = .{ .x = (da.N + rpb - 1) / rpb }, .block = .{ .x = 128 } }, s, &args);
             },
             .lbf11 => |p| {
-                // Direct LBF11 MMA (r=9..16): 1x weight read, zero unpack; r=1..8 uses 0-ULP register GEMV.
-                if (da.rows >= 9 and da.rows <= 16 and da.K % 256 == 0) {
-                    try lbf11Mma(k, s, x, p, y, out_f32, da);
-                    return;
-                }
                 if (da.rows >= 17 and da.K % 64 == 0) {
                     if (tmp_bf16) |tmp| {
                         try lbf11UnpackBf16(k, s, p, tmp);
@@ -180,37 +175,41 @@ pub const Ops = struct {
                         return;
                     }
                 }
-                const bi = rbBucket(da.rows);
                 const G = da.K >> 8;
-                // Intra-block Split-K LBF11 GEMV for r=1..8 (bf16 outputs): 0-ULP invariant with r=1 across r=1..8!
-                if (!out_f32 and bi <= 5 and da.N <= 16384) {
-                    const sk: u32 = if (G == 3)
-                        3
-                    else if (G >= 16 and G % 4 == 0 and da.N <= 4096)
-                        4
-                    else if (G >= 6 and G % 2 == 0 and da.N <= 14336)
-                        2
-                    else
-                        1;
-                    if (sk > 1) {
+                // Intra-block Split-K LBF11 GEMV for r=1..16 (chunked by <=8): 0-ULP invariant with r=1 across r=1..16!
+                const sk: u32 = if (!out_f32 and da.N <= 16384) blk: {
+                    if (G == 3) break :blk 3;
+                    if (G >= 16 and G % 4 == 0 and da.N <= 4096) break :blk 4;
+                    if (G >= 6 and G % 2 == 0 and da.N <= 14336) break :blk 2;
+                    break :blk 1;
+                } else 1;
+                if (sk > 1) {
+                    var r0: u32 = 0;
+                    while (r0 < da.rows) {
+                        const chunk = @min(@as(u32, 8), da.rows - r0);
+                        const bi = rbBucket(chunk);
                         const f = switch (sk) {
                             2 => k.lbf11.sk2[bi],
                             3 => k.lbf11.sk3[bi],
                             else => k.lbf11.sk4[bi],
                         };
+                        var da_c = da;
+                        da_c.rows = chunk;
                         var args = Args{};
-                        args.add(x.ptr);
+                        args.add(x.at(@as(usize, r0) * da.x_stride * 2).ptr);
                         args.add(p.sm.ptr);
                         args.add(p.bp.ptr);
                         args.add(p.esc_off.ptr);
                         args.add(p.esc.ptr);
-                        args.add(y.ptr);
-                        args.add(da);
+                        args.add(y.at(@as(usize, r0) * da.y_stride * 2).ptr);
+                        args.add(da_c);
                         args.add(p.e_base);
                         try launch(f, .{ .grid = .{ .x = da.N }, .block = .{ .x = sk * 32 } }, s, &args);
-                        return;
+                        r0 += chunk;
                     }
+                    return;
                 }
+                const bi = rbBucket(da.rows);
                 const use_1rw = (bi <= 4 and da.N <= 4096);
                 const f = if (use_1rw)
                     (if (out_f32) k.lbf11.f32_1rw[bi] else k.lbf11.bf16_1rw[bi])
@@ -228,6 +227,7 @@ pub const Ops = struct {
                 args.add(p.e_base);
                 try launch(f, .{ .grid = .{ .x = (da.N + rpb - 1) / rpb }, .block = .{ .x = 128 } }, s, &args);
             },
+            .exl3 => return error.Exl3RequiresScratch,
         }
     }
 
@@ -235,7 +235,7 @@ pub const Ops = struct {
         const total_N = ga.N_gate + ga.N_down;
         switch (w) {
             .bf16 => |p| {
-                if (ga.rows >= 16 and ga.K % 32 == 0) {
+                if (ga.rows >= 17 and ga.K % 32 == 0) {
                     var args = Args{};
                     args.add(x.ptr);
                     args.add(p.w.ptr);
@@ -256,20 +256,6 @@ pub const Ops = struct {
                 try launch(k.bf16_gate_down[bi], .{ .grid = .{ .x = (total_N + rpb - 1) / rpb }, .block = .{ .x = 128 } }, s, &args);
             },
             .lbf11 => |p| {
-                if (ga.rows >= 9 and ga.rows <= 16 and ga.K % 256 == 0) {
-                    var args = Args{};
-                    args.add(x.ptr);
-                    args.add(p.sm.ptr);
-                    args.add(p.bp.ptr);
-                    args.add(p.esc_off.ptr);
-                    args.add(p.esc.ptr);
-                    args.add(y_gate.ptr);
-                    args.add(y_down.ptr);
-                    args.add(ga);
-                    args.add(p.e_base);
-                    try launch(k.lbf11.mma_gd, .{ .grid = .{ .x = (total_N + 15) / 16, .y = (ga.rows + 15) / 16 }, .block = .{ .x = 64 } }, s, &args);
-                    return;
-                }
                 if (ga.rows >= 17 and ga.K % 64 == 0) {
                     if (tmp_bf16) |tmp| {
                         try lbf11UnpackBf16(k, s, p, tmp);
@@ -292,21 +278,29 @@ pub const Ops = struct {
                         return;
                     }
                 }
-                const bi = rbBucket(ga.rows);
-                if (bi <= 5 and (ga.K >> 8) >= 4 and ((ga.K >> 8) % 4) == 0) {
-                    var args = Args{};
-                    args.add(x.ptr);
-                    args.add(p.sm.ptr);
-                    args.add(p.bp.ptr);
-                    args.add(p.esc_off.ptr);
-                    args.add(p.esc.ptr);
-                    args.add(y_gate.ptr);
-                    args.add(y_down.ptr);
-                    args.add(ga);
-                    args.add(p.e_base);
-                    try launch(k.lbf11.sk4_gd[bi], .{ .grid = .{ .x = total_N }, .block = .{ .x = 128 } }, s, &args);
+                if ((ga.K >> 8) >= 4 and ((ga.K >> 8) % 4) == 0) {
+                    var r0: u32 = 0;
+                    while (r0 < ga.rows) {
+                        const chunk = @min(@as(u32, 8), ga.rows - r0);
+                        const bi = rbBucket(chunk);
+                        var ga_c = ga;
+                        ga_c.rows = chunk;
+                        var args = Args{};
+                        args.add(x.at(@as(usize, r0) * ga.K * 2).ptr);
+                        args.add(p.sm.ptr);
+                        args.add(p.bp.ptr);
+                        args.add(p.esc_off.ptr);
+                        args.add(p.esc.ptr);
+                        args.add(y_gate.at(@as(usize, r0) * ga.N_gate * 4).ptr);
+                        args.add(y_down.at(@as(usize, r0) * ga.N_down * 2).ptr);
+                        args.add(ga_c);
+                        args.add(p.e_base);
+                        try launch(k.lbf11.sk4_gd[bi], .{ .grid = .{ .x = total_N }, .block = .{ .x = 128 } }, s, &args);
+                        r0 += chunk;
+                    }
                     return;
                 }
+                const bi = rbBucket(ga.rows);
                 var args = Args{};
                 args.add(x.ptr);
                 args.add(p.sm.ptr);
@@ -319,7 +313,82 @@ pub const Ops = struct {
                 args.add(p.e_base);
                 try launch(k.lbf11_gate_down[bi], .{ .grid = .{ .x = (total_N + 7) / 8 }, .block = .{ .x = 128 } }, s, &args);
             },
+            .exl3 => return error.Exl3RequiresScratch,
         }
+    }
+
+    /// Run LBF11 LM-head argmax on a single local shard [row_off .. row_off + N) -> local best (val, idx) pairs [rows].
+    pub fn lmheadArgmaxLocalPairs(
+        k: anytype,
+        s: Stream,
+        x: Ref,
+        w_local: DenseWeight,
+        row_off: u32,
+        parts: Ref,
+        out_pairs: Ref,
+        da: DenseArgs,
+    ) !bool {
+        if (da.rows == 0 or da.rows > 16 or da.K % 256 != 0) return false;
+        if (w_local != .lbf11) return false;
+        const p = w_local.lbf11;
+        var da0 = da;
+        da0.N = p.N;
+        if (da.rows == 1) {
+            const n_parts: u32 = 1024;
+            var a0 = Args{};
+            a0.add(x.ptr);
+            a0.add(p.sm.ptr);
+            a0.add(p.bp.ptr);
+            a0.add(p.esc_off.ptr);
+            a0.add(p.esc.ptr);
+            a0.add(@as(u64, 0));
+            a0.add(parts.ptr);
+            a0.add(da0);
+            a0.add(p.e_base);
+            a0.add(row_off);
+            try launch(k.lbf11_lmhead_argmax_r1, .{ .grid = .{ .x = n_parts }, .block = .{ .x = 128 } }, s, &a0);
+            var aj = Args{};
+            aj.add(parts.ptr);
+            aj.add(out_pairs.ptr);
+            aj.add(n_parts);
+            try launch(k.argmax_parts_to_pairs, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, s, &aj);
+            return true;
+        }
+        const blks_per: u32 = 1024;
+        var r0: u32 = 0;
+        while (r0 < da.rows) {
+            const chunk = @min(@as(u32, 8), da.rows - r0);
+            const fn_lmh = switch (chunk) {
+                1, 2 => k.lbf11.lmh_reg[0],
+                3 => k.lbf11.lmh_reg[1],
+                4 => k.lbf11.lmh_reg[2],
+                5 => k.lbf11.lmh_reg[3],
+                else => k.lbf11.lmh_reg[4],
+            };
+            var da_c = da0;
+            da_c.rows = chunk;
+            var a0 = Args{};
+            a0.add(x.at(@as(usize, r0) * da.x_stride * 2).ptr);
+            a0.add(p.sm.ptr);
+            a0.add(p.bp.ptr);
+            a0.add(p.esc_off.ptr);
+            a0.add(p.esc.ptr);
+            a0.add(@as(u64, 0));
+            a0.add(parts.ptr);
+            a0.add(da_c);
+            a0.add(p.e_base);
+            a0.add(row_off);
+            a0.add(@as(u32, 0));
+            a0.add(blks_per);
+            try launch(fn_lmh, .{ .grid = .{ .x = blks_per }, .block = .{ .x = 128 } }, s, &a0);
+            var aj = Args{};
+            aj.add(parts.ptr);
+            aj.add(out_pairs.at(@as(usize, r0) * 8).ptr);
+            aj.add(blks_per);
+            try launch(k.argmax_parts_to_pairs, .{ .grid = .{ .x = chunk }, .block = .{ .x = 256 } }, s, &aj);
+            r0 += chunk;
+        }
+        return true;
     }
 
     pub fn lmheadArgmaxMr(
@@ -403,7 +472,9 @@ pub const Ops = struct {
         out_tok: Ref,
         da: DenseArgs,
     ) !bool {
-        if (da.rows != 1 or da.K > 4096) return false;
+        if (da.rows != 1) return false;
+        if (w_lo == .bf16 and da.K > 4096) return false;
+        if (w_lo == .exl3) return false;
         const lut_ptr: u64 = if (row_lut) |r| r.ptr else 0;
         switch (w_lo) {
             .bf16 => |p0| {
@@ -492,6 +563,7 @@ pub const Ops = struct {
                 try launch(k.lbf11_lmhead_argmax_join, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, s, &aj);
                 return true;
             },
+            .exl3 => return false,
         }
         var aj = Args{};
         aj.add(parts.ptr);

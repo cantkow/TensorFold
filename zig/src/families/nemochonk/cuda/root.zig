@@ -19,6 +19,8 @@ pub const dflash2_state = @import("dflash2_state.zig");
 pub const dflash2_forward = @import("dflash2_forward.zig");
 pub const dflash2 = @import("dflash2.zig");
 pub const snapshot = @import("snapshot.zig");
+pub const tp = @import("tp.zig");
+pub const vision = @import("vision.zig");
 pub const backend = @import("backend.zig");
 
 test {

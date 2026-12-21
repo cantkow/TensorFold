@@ -102,6 +102,8 @@ extern "C" __global__ void __launch_bounds__(512) nc_gdp_dec(
         *reinterpret_cast<float4*>(S_head + (sg * 4u + j) * DK + 4u * lane) = st[j];
       }
     }
+    // Wait for all 16 warps to finish reading lg_slot/lk_slot/lu_slot/lx_slot before r=0 overwrites slot 0!
+    __syncthreads();
   }
 
   const float neg_A = -expf(__bfloat162float(w.A_log[h]));
@@ -143,7 +145,7 @@ extern "C" __global__ void __launch_bounds__(512) nc_gdp_dec(
       if (!commit) lxr[ch_lc[c]] = __float2bfloat16(x);
     }
     if (t == 0u) {
-      const float ge = expf(neg_A * nc_softplus(__bfloat162float(qkvg_row[D_OFF + h]) + dt_b));
+      const float ge = expf(nc_gdp_log_decay(neg_A, __bfloat162float(qkvg_row[D_OFF + h]), dt_b, a.decay_lower_bound));
       t_gb[0] = ge;
       t_gb[1] = nc_sigmoid(__bfloat162float(qkvg_row[B_OFF + h * NH + 0u]));
       t_gb[2] = nc_sigmoid(__bfloat162float(qkvg_row[B_OFF + h * NH + 1u]));
@@ -291,7 +293,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_dec4_commit(
     const float neg_A = -expf(__bfloat162float(w.A_log[h]));
     const float dt_b = __bfloat162float(w.dt_bias[h]);
     const __nv_bfloat16* qkvg_row = qkvg + static_cast<uint64_t>(seg.first + t) * QKVG_STRIDE;
-    t_gb[t * 4u + 0u] = expf(neg_A * nc_softplus(__bfloat162float(qkvg_row[D_OFF + h]) + dt_b));
+    t_gb[t * 4u + 0u] = expf(nc_gdp_log_decay(neg_A, __bfloat162float(qkvg_row[D_OFF + h]), dt_b, a.decay_lower_bound));
     t_gb[t * 4u + 1u] = nc_sigmoid(__bfloat162float(qkvg_row[B_OFF + h * NH + 0u]));
     t_gb[t * 4u + 2u] = nc_sigmoid(__bfloat162float(qkvg_row[B_OFF + h * NH + 1u]));
     t_gb[t * 4u + 3u] = nc_sigmoid(__bfloat162float(qkvg_row[B_OFF + h * NH + 2u]));
@@ -461,6 +463,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_gdp_conv(
       conv_head[2u * HEAD_CH + ch_lc[c]] = __float2bfloat16(win[c][2]);
     }
   }
+  if (seg.kept > 0u) __syncthreads();
 
   const float neg_A = -expf(__bfloat162float(w.A_log[h]));
   const float dt_b = __bfloat162float(w.dt_bias[h]);
@@ -481,7 +484,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_gdp_conv(
     }
     if (t == 0u) {
       float* gbr = gdp_gb + (static_cast<uint64_t>(row) * H_NUM + h) * 4u;
-      gbr[0] = expf(neg_A * nc_softplus(__bfloat162float(qkvg_row[D_OFF + h]) + dt_b));
+      gbr[0] = expf(nc_gdp_log_decay(neg_A, __bfloat162float(qkvg_row[D_OFF + h]), dt_b, a.decay_lower_bound));
       gbr[1] = nc_sigmoid(__bfloat162float(qkvg_row[B_OFF + h * NH + 0u]));
       gbr[2] = nc_sigmoid(__bfloat162float(qkvg_row[B_OFF + h * NH + 1u]));
       gbr[3] = nc_sigmoid(__bfloat162float(qkvg_row[B_OFF + h * NH + 2u]));

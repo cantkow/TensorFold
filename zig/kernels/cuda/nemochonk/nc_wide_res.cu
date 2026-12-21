@@ -89,7 +89,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_wide_read_norm(
   }
 
   const uint2* base = reinterpret_cast<const uint2*>(streams + static_cast<uint64_t>(r) * 3u * D);
-  float4 m1_reg[4], m2_reg[4];
+  float4 m1_reg[8], m2_reg[8];
   float ss1 = 0.0f, ss2 = 0.0f;
   uint32_t cnt = 0;
   for (uint32_t d4 = t; d4 < D4; d4 += 256u) {
@@ -186,7 +186,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_wide_write_read(
   uint2* base = reinterpret_cast<uint2*>(streams + static_cast<uint64_t>(r) * 3u * D);
   const uint2* upd = reinterpret_cast<const uint2*>(update + static_cast<uint64_t>(r) * D);
   const uint2* ext = reinterpret_cast<const uint2*>(extra_update + static_cast<uint64_t>(r) * D);
-  float4 m1_reg[4], m2_reg[4];
+  float4 m1_reg[8], m2_reg[8];
   float ss1 = 0.0f, ss2 = 0.0f;
   uint32_t cnt = 0;
   for (uint32_t d4 = t; d4 < D4; d4 += 256u) {
@@ -301,7 +301,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_rms_norm(
   const uint32_t D4 = a.D >> 2;
   const uint2* xr = reinterpret_cast<const uint2*>(x + static_cast<uint64_t>(r) * a.x_stride);
   uint2* yr = reinterpret_cast<uint2*>(y + static_cast<uint64_t>(r) * a.y_stride);
-  float4 vr[4];
+  float4 vr[8];
   float ss = 0.0f;
   uint32_t cnt = 0;
   for (uint32_t d4 = t; d4 < D4; d4 += 256u) {
@@ -345,7 +345,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_add_rms_norm(
   const uint2* ur = reinterpret_cast<const uint2*>(upd + static_cast<uint64_t>(r) * a.D);
   const uint2* er = reinterpret_cast<const uint2*>(extra + static_cast<uint64_t>(r) * a.D);
   uint2* yr = reinterpret_cast<uint2*>(y + static_cast<uint64_t>(r) * a.D);
-  float4 vr[4];
+  float4 vr[8];
   float ss = 0.0f;
   uint32_t cnt = 0;
   for (uint32_t d4 = t; d4 < D4; d4 += 256u) {
@@ -435,7 +435,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_dual_rms_norm(
   const uint2* xr = reinterpret_cast<const uint2*>(x + static_cast<uint64_t>(r) * a.x_stride);
   uint2* yr1 = reinterpret_cast<uint2*>(y1 + static_cast<uint64_t>(r) * a.y_stride);
   uint2* yr2 = reinterpret_cast<uint2*>(y2 + static_cast<uint64_t>(r) * a.y_stride);
-  float4 vr[4];
+  float4 vr[8];
   float ss = 0.0f;
   uint32_t cnt = 0;
   for (uint32_t d4 = t; d4 < D4; d4 += 256u) {

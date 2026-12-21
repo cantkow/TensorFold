@@ -19,9 +19,9 @@ fn align256(n: u64) u64 {
     return (n + 255) & ~@as(u64, 255);
 }
 
-pub fn gdpChunkArgs(rows: u32, slot: u32, eps: f32) struct { args: kernels.GdpChunkArgs, total_bytes: u64 } {
+pub fn gdpChunkArgs(rows: u32, slot: u32, eps: f32, h_num: u32, decay_lb: f32) struct { args: kernels.GdpChunkArgs, total_bytes: u64 } {
     const nc: u64 = (rows + 20) / 21;
-    const h: u64 = 24;
+    const h: u64 = h_num;
     const dk: u64 = 128;
     const dv: u64 = 64;
     var off: u64 = 0;
@@ -51,6 +51,8 @@ pub fn gdpChunkArgs(rows: u32, slot: u32, eps: f32) struct { args: kernels.GdpCh
             .nc = @intCast(nc),
             .slot = slot,
             .eps = eps,
+            .h_num = h_num,
+            .decay_lower_bound = decay_lb,
             .off_q = off_q,
             .off_k = off_k,
             .off_v = off_v,
@@ -88,8 +90,9 @@ pub const Scratch = struct {
     total_bytes: u64 = 0,
 
     // WDDM-safe slabs (<= 384 MiB each) owning all device scratch buffers.
-    slabs: [8]DeviceBuffer = undefined,
+    slabs: [16]DeviceBuffer = undefined,
     n_slabs: usize = 0,
+    world: u32 = 1,
     ids: DeviceBuffer,
     gseg: DeviceBuffer,
     mrows: DeviceBuffer,
@@ -150,6 +153,23 @@ pub const Scratch = struct {
     lbf11_tmp_a: DeviceBuffer,
     lbf11_tmp_b: DeviceBuffer,
 
+    // EXL3 dense + EP=2 pruned MoE + TP=2 collective scratch
+    exl3_x_rot: DeviceBuffer,
+    exl3_sums: DeviceBuffer,
+    exl3_deq_w: DeviceBuffer,
+    exl3_xp_x_rot: DeviceBuffer,
+    exl3_xp_x_sorted: DeviceBuffer,
+    exl3_xp_sums: DeviceBuffer,
+    exl3_buckets: DeviceBuffer,
+    exl3_bpairs: DeviceBuffer,
+    exl3_bcount: DeviceBuffer,
+    lat_sum: DeviceBuffer,
+    tp_send: DeviceBuffer,
+    tp_recv: DeviceBuffer,
+    lmh_local_pairs: DeviceBuffer,
+    tp_send_bytes: usize = 0,
+    tp_recv_bytes: usize = 0,
+
     s_moe: cuda.Stream = undefined,
     ev_fork: cuda.Event = undefined,
     ev_join: cuda.Event = undefined,
@@ -165,16 +185,51 @@ pub const Scratch = struct {
     h_draft_top4: HostBuffer,
 
     pub fn init(d: *const Driver, c: *const Config, rows_max: u32, max_ctx: u32) !Scratch {
+        return initEx(d, c, rows_max, max_ctx, 1, false);
+    }
+
+    pub fn initEx(d: *const Driver, c: *const Config, rows_max: u32, max_ctx: u32, world: u32, has_exl3: bool) !Scratch {
         const R: usize = rows_max;
         const H: usize = c.hidden;
         const P: usize = R * c.topk;
+        const local_gdp_h: u32 = c.gdp_heads / world;
+        const local_attn_h: u32 = c.attn_heads / world;
+        const local_gdp_out: usize = @as(usize, local_gdp_h) * c.gdp_v_dim;
+        const local_gdp_qkvg: usize = @as(usize, local_gdp_h) * (c.gdp_qk_dim + c.gdp_householder * (c.gdp_qk_dim + c.gdp_v_dim) + c.gdp_v_dim);
+        const local_gdp_qkvg_db: usize = local_gdp_qkvg + @as(usize, local_gdp_h) * (1 + c.gdp_householder);
+        const local_dsa_q: usize = @as(usize, local_attn_h) * c.head_dim;
+        const local_dsa_qkv_ix: usize = local_dsa_q + 2 * @as(usize, c.kv_heads) * c.head_dim + c.ix_dim;
+        const local_dense_inter: usize = c.dense_inter / world;
+        const local_shared_inter: usize = c.moe_inter / world;
+
         const logits_rows: u32 = @min(rows_max, 16);
-        const max_ix_raw: u32 = @max(@as(u32, 1), @as(u32, @intCast((32 * 1024 * 1024) / (@as(u64, max_ctx) * 4))));
+        const max_ix_raw: u32 = @max(@as(u32, 1), @as(u32, @intCast((64 * 1024 * 1024) / (@as(u64, max_ctx) * 4))));
         const ix_rows: u32 = @min(rows_max, if (max_ix_raw >= 64) (max_ix_raw & ~@as(u32, 63)) else max_ix_raw);
         const partial_rows: usize = @min(R, 32);
-        const tree_min_bytes: usize = 14 * 1024 * 1024;
-        const chunk_bytes: usize = @max(tree_min_bytes, if (rows_max >= 32) @as(usize, @intCast(gdpChunkArgs(rows_max, 0, 1e-5).total_bytes)) else 16);
+        const tree_min_bytes: usize = 15 * @as(usize, local_gdp_h) * (64 * 128 * 4 + 3 * 704 * 2) + 4096;
+        const chunk_bytes: usize = @max(tree_min_bytes, if (rows_max >= 32) @as(usize, @intCast(gdpChunkArgs(rows_max, 0, 1e-5, local_gdp_h, c.gdp_decay_lower_bound).total_bytes)) else 16);
         const tiles_stride: u32 = @intCast(c.experts + P / 16 + 32);
+
+        const max_exl3_k: usize = @max(H, @max(local_dense_inter, @max(local_dsa_q, local_shared_inter)));
+        const max_exl3_n: usize = @max(local_gdp_qkvg, @max(local_dense_inter, @max(local_dsa_qkv_ix, H)));
+        const max_exl3_w_elems: usize = @max(local_gdp_qkvg * H, @max(local_dense_inter * H, local_dsa_q * H));
+        const lbf11_tmp_a_need: usize = if (has_exl3) @max(@as(usize, c.experts + c.latent) * H * 2, 2 * H * H * 2) else local_gdp_qkvg_db * H * 2;
+        const exl3_x_rot_b: usize = if (has_exl3) R * max_exl3_k * 2 else 16;
+        const exl3_sums_b: usize = if (has_exl3) @max(R * max_exl3_n * 4, 16 * 4 * max_exl3_n * 4) else 16;
+        // When has_exl3, lbf11_tmp_a aliases exl3_deq_w (saves 144+ MiB VRAM on GB10; never used concurrently).
+        const exl3_deq_w_b: usize = if (has_exl3) @max(max_exl3_w_elems * 2, lbf11_tmp_a_need) else 16;
+        const exl3_xp_x_rot_b: usize = if (has_exl3) R * c.latent * 2 else 16;
+        const exl3_xp_x_sorted_b: usize = if (has_exl3) P * c.latent * 2 else 16;
+        // Fused W1/W2 prefill uses zero sums; decode W2 only needs 16*topk*latent*4 (~768 KiB vs 151 MiB!).
+        const exl3_xp_sums_b: usize = if (has_exl3) @as(usize, 16) * c.topk * c.latent * 4 else 16;
+        const exl3_buckets_b: usize = if (has_exl3) (@as(usize, c.experts) + P / 8 + 64) * 16 else 16;
+        const exl3_bpairs_b: usize = if (has_exl3) P * 4 else 16;
+        const lat_sum_b: usize = if (has_exl3 or world > 1) R * c.latent * 4 else 16;
+        // Direct ncclAllReduce handles world==2 prefill > 512 KiB; tp_send only needs RoCE small paired cap (1 MiB).
+        const tp_send_b: usize = if (world == 2) (1024 * 1024) else if (world > 2) @max(R * (H * 2 + c.latent * 4), 16 * 8) else 16;
+        const tp_recv_b: usize = if (world > 1) @max(@as(usize, world) * tp_send_b, @as(usize, logits_rows) * c.vocab * 4) else 16;
+        const lbf11_tmp_a_b: usize = if (has_exl3) 16 else lbf11_tmp_a_need;
+        const lbf11_tmp_b_b: usize = if (has_exl3) @as(usize, c.experts + c.latent) * H * 2 else local_shared_inter * H * 2;
 
         var s: Scratch = undefined;
         s.d = d;
@@ -184,6 +239,7 @@ pub const Scratch = struct {
         s.logits_rows_max = logits_rows;
         s.tiles_stride = tiles_stride;
         s.n_slabs = 0;
+        s.world = world;
         s.rows = 0;
         s.nseg = 0;
         s.max_pos = 0;
@@ -196,6 +252,8 @@ pub const Scratch = struct {
         s.graph_mode = false;
         s.graph_sparse_len = 0;
         s.total_bytes = 0;
+        s.tp_send_bytes = tp_send_b;
+        s.tp_recv_bytes = tp_recv_b;
 
         const dev_specs = .{
             .{ "ids", R * 4 },
@@ -209,20 +267,20 @@ pub const Scratch = struct {
             .{ "f_out", R * H * 2 },
             .{ "s_out", R * H * 2 },
             .{ "h_final", R * H * 2 },
-            .{ "qkvg", R * c.gdpQkvgDbDim() * 2 },
-            .{ "gdp_gb", R * c.gdp_heads * 4 * 4 },
-            .{ "gdp_u", R * c.gdpOutDim() * 4 },
-            .{ "gdp_y", R * c.gdpOutDim() * 2 },
+            .{ "qkvg", R * local_gdp_qkvg_db * 2 },
+            .{ "gdp_gb", R * local_gdp_h * 4 * 4 },
+            .{ "gdp_u", R * local_gdp_out * 4 },
+            .{ "gdp_y", R * local_gdp_out * 2 },
             .{ "gdp_chunk_scr", chunk_bytes },
-            .{ "dsa_qkv", R * c.dsaQkvIxDim() * 2 },
-            .{ "dsa_y", R * c.dsaOutDim() * 2 },
+            .{ "dsa_qkv", R * local_dsa_qkv_ix * 2 },
+            .{ "dsa_y", R * local_dsa_q * 2 },
             .{ "ix_qn", R * H * 2 },
             .{ "ix_q", R * c.ix_heads * c.ix_dim * 2 },
             .{ "ix_w", R * c.ix_heads * 2 },
             .{ "ix_scores", @as(usize, ix_rows) * max_ctx * 4 },
             .{ "topk_idx", R * c.dsa_topk * 4 },
-            .{ "dsa_partial", partial_rows * c.attn_heads * 16 * (c.head_dim + 2) * 4 },
-            .{ "dense_act", R * c.dense_inter * 2 },
+            .{ "dsa_partial", partial_rows * local_attn_h * 16 * (c.head_dim + 2) * 4 },
+            .{ "dense_act", R * local_dense_inter * 2 },
             .{ "rlogits", R * c.experts * 4 },
             .{ "tids", P * 4 },
             .{ "tw", P * 4 },
@@ -235,7 +293,7 @@ pub const Scratch = struct {
             .{ "xp_act", P * c.moe_inter * 2 },
             .{ "xp_out", P * c.latent * 2 },
             .{ "lat_norm", R * c.latent * 2 },
-            .{ "sh_act", R * c.moe_inter * 2 },
+            .{ "sh_act", R * local_shared_inter * 2 },
             .{ "mtp_sync_ids", R * 4 },
             .{ "mtp_cat", R * 2 * H * 2 },
             .{ "mtp_res", R * H * 2 },
@@ -248,12 +306,25 @@ pub const Scratch = struct {
             .{ "logits", @as(usize, logits_rows) * c.vocab * 4 },
             .{ "argmax_part", @max(@as(usize, logits_rows) * 2048 * 8, 2048 * 8) },
             .{ "tokens", R * 4 },
-            .{ "lbf11_tmp_a", @as(usize, c.gdpQkvgDbDim()) * H * 2 },
-            .{ "lbf11_tmp_b", @as(usize, c.moe_inter) * H * 2 },
+            .{ "lbf11_tmp_a", lbf11_tmp_a_b },
+            .{ "lbf11_tmp_b", lbf11_tmp_b_b },
+            .{ "exl3_x_rot", exl3_x_rot_b },
+            .{ "exl3_sums", exl3_sums_b },
+            .{ "exl3_deq_w", exl3_deq_w_b },
+            .{ "exl3_xp_x_rot", exl3_xp_x_rot_b },
+            .{ "exl3_xp_x_sorted", exl3_xp_x_sorted_b },
+            .{ "exl3_xp_sums", exl3_xp_sums_b },
+            .{ "exl3_buckets", exl3_buckets_b },
+            .{ "exl3_bpairs", exl3_bpairs_b },
+            .{ "exl3_bcount", 64 },
+            .{ "lat_sum", lat_sum_b },
+            .{ "tp_send", tp_send_b },
+            .{ "tp_recv", tp_recv_b },
+            .{ "lmh_local_pairs", 16 * 8 },
         };
-        @setEvalBranchQuota(20000);
+        @setEvalBranchQuota(40000);
         const max_slab: usize = 384 * 1024 * 1024;
-        var slab_sizes: [8]usize = @splat(0);
+        var slab_sizes: [16]usize = @splat(0);
         var buf_slab: [dev_specs.len]usize = undefined;
         var buf_off: [dev_specs.len]usize = undefined;
         var n_slabs: usize = 1;
@@ -275,6 +346,9 @@ pub const Scratch = struct {
         inline for (dev_specs, 0..) |b, bi| {
             const sz = @max(b[1], 16);
             @field(s, b[0]) = .{ .d = d, .ptr = s.slabs[buf_slab[bi]].ptr + buf_off[bi], .len = sz, .borrowed = true };
+        }
+        if (has_exl3) {
+            s.lbf11_tmp_a = s.exl3_deq_w;
         }
 
         s.h_ids = try HostBuffer.alloc(d, @max(R * 4, 16));
@@ -303,6 +377,29 @@ pub const Scratch = struct {
 
     pub fn ref(s: *const Scratch, comptime field: []const u8) kernels.Ref {
         return kernels.Ref.fromBuf(@field(s, field));
+    }
+
+    pub fn exl3Refs(s: *const Scratch) kernels.Exl3ScratchRefs {
+        return .{
+            .x_rot = s.ref("exl3_x_rot"),
+            .sums = s.ref("exl3_sums"),
+            .deq_w = s.ref("exl3_deq_w"),
+        };
+    }
+
+    pub fn exl3MoeRefs(s: *const Scratch) kernels.Exl3MoeScratchRefs {
+        return .{
+            .x_rot = s.ref("exl3_xp_x_rot"),
+            .x_sorted = s.ref("exl3_xp_x_sorted"),
+            .sums = s.ref("exl3_xp_sums"),
+            .act_rot = s.ref("xp_act"),
+            .xp_out = s.ref("xp_out"),
+            .buckets = s.ref("exl3_buckets"),
+            .bpairs = s.ref("exl3_bpairs"),
+            .where = s.ref("where"),
+            .bcount = s.ref("exl3_bcount"),
+            .lat_sum = s.ref("lat_sum"),
+        };
     }
 
     pub fn loadMeta(s: *Scratch, state: *const State, segs: []const Segment, stream: cuda.Stream) !u32 {

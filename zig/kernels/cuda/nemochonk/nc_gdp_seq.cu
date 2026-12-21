@@ -109,20 +109,21 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_state(
   }
 }
 
-// Grid: (24, rows, 1), Block: (32, 1, 1).
+// Grid: (h_num, rows, 1), Block: (32, 1, 1).
 extern "C" __global__ void __launch_bounds__(32) nc_gdp_onorm(
     const float* __restrict__ gdp_u,
     const __nv_bfloat16* __restrict__ o_norm,
     __nv_bfloat16* __restrict__ y,
-    float eps) {
+    float eps,
+    uint32_t h_num) {
   const uint32_t h = blockIdx.x, row = blockIdx.y;
   const uint32_t lane = threadIdx.x;
-  const float* ur = gdp_u + static_cast<uint64_t>(row) * (H_NUM * DV) + h * DV;
+  const float* ur = gdp_u + static_cast<uint64_t>(row) * (h_num * DV) + h * DV;
   const float u0 = ur[lane];
   const float u1 = ur[32u + lane];
   const float tot = nc_warp_sum(fmaf(u0, u0, u1 * u1));
   const float rstd = rsqrtf(tot / static_cast<float>(DV) + eps);
-  __nv_bfloat16* yr = y + static_cast<uint64_t>(row) * (H_NUM * DV) + h * DV;
+  __nv_bfloat16* yr = y + static_cast<uint64_t>(row) * (h_num * DV) + h * DV;
   yr[lane] = __float2bfloat16(u0 * rstd * __bfloat162float(o_norm[h * DV + lane]));
   yr[32u + lane] = __float2bfloat16(u1 * rstd * __bfloat162float(o_norm[h * DV + 32u + lane]));
 }
@@ -249,7 +250,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_qkv(
     K_c[(p0 + 2u) * DK + tid] = __float2bfloat16(k_act[2] * ik2);
 
     if (tid == 0u) {
-      LG_c[p0 + 0u] = neg_A * nc_softplus(__bfloat162float(qkvg_row[D_OFF + h]) + dt_b);
+      LG_c[p0 + 0u] = nc_gdp_log_decay(neg_A, __bfloat162float(qkvg_row[D_OFF + h]), dt_b, a.decay_lower_bound);
       LG_c[p0 + 1u] = 0.0f;
       LG_c[p0 + 2u] = 0.0f;
       BT_c[p0 + 0u] = nc_sigmoid(__bfloat162float(qkvg_row[B_OFF + h * NH + 0u]));

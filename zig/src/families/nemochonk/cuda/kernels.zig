@@ -6,6 +6,7 @@ const kt = @import("kernel_types.zig");
 const cublas_mod = @import("cublas.zig");
 const dense_ops = @import("kernels_dense.zig").Ops;
 const seq_ops = @import("kernels_seq.zig").Ops;
+const exl3_ops = @import("kernels_exl3.zig").Ops;
 const df2_k = @import("dflash2_kernels.zig");
 
 const Driver = cuda.Driver;
@@ -18,6 +19,12 @@ const launch = cuda.launch.launch;
 pub const Ref = kt.Ref;
 pub const Bf16Weight = kt.Bf16Weight;
 pub const Lbf11Weight = kt.Lbf11Weight;
+pub const Exl3DenseWeight = kt.Exl3DenseWeight;
+pub const Exl3ExpertDesc = kt.Exl3ExpertDesc;
+pub const Exl3MoeWeight = kt.Exl3MoeWeight;
+pub const Exl3ScratchRefs = kt.Exl3ScratchRefs;
+pub const Exl3MoeScratchRefs = kt.Exl3MoeScratchRefs;
+pub const PutWords = kt.PutWords;
 pub const DenseWeight = kt.DenseWeight;
 pub const WideArgs = kt.WideArgs;
 pub const WideFastArgs = kt.WideFastArgs;
@@ -53,7 +60,7 @@ fn loadAlignedModule(gpa: std.mem.Allocator, d: *const Driver, raw: []const u8) 
 
 pub const Kernels = struct {
     gpa: std.mem.Allocator,
-    mods: [16]Module,
+    mods: [19]Module,
     cublas: ?*cublas_mod.Cublas = null,
     df2: df2_k.Funcs,
 
@@ -130,6 +137,46 @@ pub const Kernels = struct {
     xp_combine_norm: Function,
     xp_lut_selftest: Function,
 
+    // TP=2 / EP=2 helpers
+    put_words: Function,
+    reduce_add_bf16: Function,
+    reduce_add_f32: Function,
+    pack_bf16_f32: Function,
+    unpack_reduce_bf16_f32: Function,
+    rms_norm_f32_to_bf16: Function,
+    argmax_parts_to_pairs: Function,
+    argmax_pairs_reduce: Function,
+    deinterleave_logits: Function,
+
+    // EXL3 4.0 bpw (mcg) dense + EP=2 pruned MoE
+    exl3_rot_in: Function,
+    exl3_rot_out: Function,
+    exl3_rot_out_relu2_rot_in: Function,
+    exl3_k4_small: Function,
+    exl3_k4_deq_f16: Function,
+    xp_exl3_bucket: Function,
+    xp_exl3_gather_x: Function,
+    xp_exl3_act_rot_in: Function,
+    xp_exl3_w2_out: Function,
+    xp_exl3_combine_local: Function,
+    xp_exl3_w1_m16: Function,
+    xp_exl3_w2_m4: Function,
+    xp_exl3_w2_m16: Function,
+    xp_exl3_w2_out_combine: Function,
+    xp_exl3_w1_p64: Function,
+    xp_exl3_w2_p64: Function,
+
+    // Pixtral Vision Encoder + wide scatter
+    scatter_vis_wide: Function,
+    vis_rmsnorm: Function,
+    vis_add_rmsnorm: Function,
+    vis_add_inplace: Function,
+    vis_rope2d_pack: Function,
+    vis_attn: Function,
+    vis_swiglu: Function,
+    vis_patch_merge: Function,
+    vis_gelu_tanh: Function,
+
     pub fn load(gpa: std.mem.Allocator, d: *const Driver) !Kernels {
         if (!opts.with_kernels) return error.KernelsNotEmbedded;
         const blobs = [_][]const u8{
@@ -149,8 +196,11 @@ pub const Kernels = struct {
             @embedFile("nemochonk_fatbin_lbf11_gemv"),
             @embedFile("nemochonk_fatbin_lbf11_sk"),
             @embedFile("nemochonk_fatbin_dflash2"),
+            @embedFile("nemochonk_fatbin_exl3_dense"),
+            @embedFile("nemochonk_fatbin_exl3_moe"),
+            @embedFile("nemochonk_fatbin_vision"),
         };
-        var mods: [16]Module = undefined;
+        var mods: [19]Module = undefined;
         var loaded: usize = 0;
         errdefer for (mods[0..loaded]) |*m| m.unload();
         for (blobs, 0..) |b, i| {
@@ -184,6 +234,9 @@ pub const Kernels = struct {
         const m_lg = mods[13];
         const m_sk = mods[14];
         const m_df2 = mods[15];
+        const m_exd = mods[16];
+        const m_exm = mods[17];
+        const m_vis = mods[18];
         return .{
             .gpa = gpa,
             .mods = mods,
@@ -331,6 +384,40 @@ pub const Kernels = struct {
             .xp_w2_mma64 = try m_xp_mma.function("nc_xp_w2_mma64"),
             .xp_combine_norm = try m_xp_mma.function("nc_xp_combine_norm"),
             .xp_lut_selftest = try m_xp_mma.function("nc_xp_lut_selftest"),
+            .put_words = try m_route.function("nc_put_words"),
+            .reduce_add_bf16 = try m_route.function("nc_reduce_add_bf16"),
+            .reduce_add_f32 = try m_route.function("nc_reduce_add_f32"),
+            .pack_bf16_f32 = try m_route.function("nc_pack_bf16_f32"),
+            .unpack_reduce_bf16_f32 = try m_route.function("nc_unpack_reduce_bf16_f32"),
+            .rms_norm_f32_to_bf16 = try m_route.function("nc_rms_norm_f32_to_bf16"),
+            .argmax_parts_to_pairs = try m_route.function("nc_argmax_parts_to_pairs"),
+            .argmax_pairs_reduce = try m_route.function("nc_argmax_pairs_reduce"),
+            .deinterleave_logits = try m_route.function("nc_deinterleave_logits"),
+            .exl3_rot_in = try m_exd.function("nc_exl3_rot_in"),
+            .exl3_rot_out = try m_exd.function("nc_exl3_rot_out"),
+            .exl3_rot_out_relu2_rot_in = try m_exd.function("nc_exl3_rot_out_relu2_rot_in"),
+            .exl3_k4_small = try m_exd.function("nc_exl3_k4_small"),
+            .exl3_k4_deq_f16 = try m_exd.function("nc_exl3_k4_deq_f16"),
+            .xp_exl3_bucket = try m_exm.function("nc_xp_exl3_bucket"),
+            .xp_exl3_gather_x = try m_exm.function("nc_xp_exl3_gather_x"),
+            .xp_exl3_act_rot_in = try m_exm.function("nc_xp_exl3_act_rot_in"),
+            .xp_exl3_w2_out = try m_exm.function("nc_xp_exl3_w2_out"),
+            .xp_exl3_combine_local = try m_exm.function("nc_xp_exl3_combine_local"),
+            .xp_exl3_w1_m16 = try m_exm.function("nc_xp_exl3_w1_m16"),
+            .xp_exl3_w2_m4 = try m_exm.function("nc_xp_exl3_w2_m4"),
+            .xp_exl3_w2_m16 = try m_exm.function("nc_xp_exl3_w2_m16"),
+            .xp_exl3_w2_out_combine = try m_exm.function("nc_xp_exl3_w2_out_combine"),
+            .xp_exl3_w1_p64 = try m_exm.function("nc_xp_exl3_w1_p64"),
+            .xp_exl3_w2_p64 = try m_exm.function("nc_xp_exl3_w2_p64"),
+            .scatter_vis_wide = try m_vis.function("nc_scatter_vis_wide"),
+            .vis_rmsnorm = try m_vis.function("nc_vis_rmsnorm"),
+            .vis_add_rmsnorm = try m_vis.function("nc_vis_add_rmsnorm"),
+            .vis_add_inplace = try m_vis.function("nc_vis_add_inplace"),
+            .vis_rope2d_pack = try m_vis.function("nc_vis_rope2d_pack"),
+            .vis_attn = try m_vis.function("nc_vis_attn"),
+            .vis_swiglu = try m_vis.function("nc_vis_swiglu"),
+            .vis_patch_merge = try m_vis.function("nc_vis_patch_merge"),
+            .vis_gelu_tanh = try m_vis.function("nc_vis_gelu_tanh"),
         };
     }
 
@@ -372,6 +459,91 @@ pub const Kernels = struct {
     }
     pub fn lmheadArgmaxMr(k: *const Kernels, s: Stream, x: Ref, w_lo: DenseWeight, w_hi: ?DenseWeight, row_lut: ?Ref, parts: Ref, out_tok: Ref, da: DenseArgs) !bool {
         return dense_ops.lmheadArgmaxMr(k, s, x, w_lo, w_hi, row_lut, parts, out_tok, da);
+    }
+    pub fn lmheadArgmaxLocalPairs(k: *const Kernels, s: Stream, x: Ref, w_local: DenseWeight, row_off: u32, parts: Ref, out_pairs: Ref, da: DenseArgs) !bool {
+        return dense_ops.lmheadArgmaxLocalPairs(k, s, x, w_local, row_off, parts, out_pairs, da);
+    }
+    pub fn exl3Dense(k: *const Kernels, s: Stream, x: Ref, w: Exl3DenseWeight, y: Ref, scr: Exl3ScratchRefs, rows: u32, x_stride: u32, y_stride: u32) !void {
+        return exl3_ops.dense(k, s, x, w, y, scr, rows, x_stride, y_stride);
+    }
+    pub fn exl3DenseFfn(k: *const Kernels, s: Stream, x: Ref, w1: Exl3DenseWeight, w2: Exl3DenseWeight, y: Ref, scr: Exl3ScratchRefs, act_rot: Ref, rows: u32, clamp_scale: f32) !void {
+        return exl3_ops.denseFfn(k, s, x, w1, w2, y, scr, act_rot, rows, clamp_scale);
+    }
+    pub fn exl3MoeLocal(k: *const Kernels, s: Stream, lat_in: Ref, tids: Ref, tw: Ref, mw: *const Exl3MoeWeight, scr: Exl3MoeScratchRefs, rows: u32, latent: u32, experts: u32, topk: u32, clamp_scale: f32) !void {
+        return exl3_ops.routedMoeLocal(k, s, lat_in, tids, tw, mw, scr, rows, latent, experts, topk, clamp_scale);
+    }
+    pub fn rmsNorm(k: *const Kernels, s: Stream, x: Ref, w: Ref, y: Ref, rows: u32, na: NormArgs) !void {
+        var args = Args{};
+        args.add(x.ptr);
+        args.add(w.ptr);
+        args.add(y.ptr);
+        args.add(na);
+        try launch(k.rms_norm, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &args);
+    }
+    pub fn reduceAddBf16(k: *const Kernels, s: Stream, dst: Ref, gathered: Ref, n: u32, world: u32) !void {
+        var args = Args{};
+        args.add(dst.ptr);
+        args.add(gathered.ptr);
+        args.add(n);
+        args.add(world);
+        try launch(k.reduce_add_bf16, .{ .grid = .{ .x = (((n + 3) >> 2) + 255) / 256 }, .block = .{ .x = 256 } }, s, &args);
+    }
+    pub fn reduceAddF32(k: *const Kernels, s: Stream, dst: Ref, gathered: Ref, n: u32, world: u32) !void {
+        var args = Args{};
+        args.add(dst.ptr);
+        args.add(gathered.ptr);
+        args.add(n);
+        args.add(world);
+        try launch(k.reduce_add_f32, .{ .grid = .{ .x = (n + 255) / 256 }, .block = .{ .x = 256 } }, s, &args);
+    }
+    pub fn packBf16F32(k: *const Kernels, s: Stream, dst: Ref, a: Ref, na: u32, b: Ref, nb: u32) !void {
+        var args = Args{};
+        args.add(dst.ptr);
+        args.add(a.ptr);
+        args.add(na);
+        args.add(b.ptr);
+        args.add(nb);
+        const total = (na >> 1) + nb;
+        try launch(k.pack_bf16_f32, .{ .grid = .{ .x = (total + 255) / 256 }, .block = .{ .x = 256 } }, s, &args);
+    }
+    pub fn unpackReduceBf16F32(k: *const Kernels, s: Stream, gathered: Ref, out_a: Ref, na: u32, out_b: Ref, nb: u32, world: u32) !void {
+        var args = Args{};
+        args.add(gathered.ptr);
+        args.add(out_a.ptr);
+        args.add(na);
+        args.add(out_b.ptr);
+        args.add(nb);
+        args.add(world);
+        const total = (na >> 1) + nb;
+        try launch(k.unpack_reduce_bf16_f32, .{ .grid = .{ .x = (total + 255) / 256 }, .block = .{ .x = 256 } }, s, &args);
+    }
+    pub fn rmsNormF32ToBf16(k: *const Kernels, s: Stream, x: Ref, w: Ref, y: Ref, rows: u32, D: u32, eps: f32) !void {
+        var args = Args{};
+        args.add(x.ptr);
+        args.add(w.ptr);
+        args.add(y.ptr);
+        args.add(rows);
+        args.add(D);
+        args.add(eps);
+        try launch(k.rms_norm_f32_to_bf16, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &args);
+    }
+    pub fn argmaxPairsReduce(k: *const Kernels, s: Stream, gathered: Ref, out_tok: Ref, rows: u32, pair_stride: u32, world: u32) !void {
+        var args = Args{};
+        args.add(gathered.ptr);
+        args.add(out_tok.ptr);
+        args.add(rows);
+        args.add(pair_stride);
+        args.add(world);
+        try launch(k.argmax_pairs_reduce, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, s, &args);
+    }
+    pub fn deinterleaveLogits(k: *const Kernels, s: Stream, gathered: Ref, dst: Ref, rows: u32, v_local: u32, world: u32) !void {
+        var args = Args{};
+        args.add(gathered.ptr);
+        args.add(dst.ptr);
+        args.add(rows);
+        args.add(v_local);
+        args.add(world);
+        try launch(k.deinterleave_logits, .{ .grid = .{ .x = (v_local + 255) / 256, .y = rows, .z = world }, .block = .{ .x = 256 } }, s, &args);
     }
 
     pub fn embedWide(k: *const Kernels, s: Stream, ids: Ref, table_lo: Ref, table_hi: Ref, streams: Ref, rows: u32, D: u32, half_v: u32) !void {

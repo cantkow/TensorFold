@@ -1,13 +1,11 @@
 // NemoChonk NoPE DSA Sparse MQA (16 Q heads, 1 KV head, head_dim=256, topk=2048, exact BF16 KV + BF16 MMA prefill).
 #include "nc_common.cuh"
 
-static constexpr uint32_t N_HEADS = 16;
 static constexpr uint32_t HEAD_DIM = 256;
-static constexpr uint32_t IDX_HEADS = 4;
+static constexpr uint32_t IDX_HEADS_MAX = 8;
 static constexpr uint32_t IDX_DIM = 128;
 static constexpr uint32_t FP8_IX_ROW = 132;
 static constexpr float MQA_SCALE = 0.0625f;
-static constexpr float IDX_W_SCALE = 0.04419417382415922f;
 
 struct DsaRow {
   uint32_t slot;
@@ -25,6 +23,10 @@ struct DsaArgs {
   uint32_t qkv_stride;
   uint32_t has_ix;
   uint32_t row_base;
+  uint32_t scores_stride;
+  uint32_t n_heads;
+  uint32_t ix_heads;
+  float ix_w_scale;
 };
 
 // Fused exact BF16 KV cache write + optional checkpoint-native FP8 Indexer K write in 1 launch.
@@ -45,7 +47,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_kv_ix_write(
   const DsaRow mr = mrows[r];
   const uint64_t entry = static_cast<uint64_t>(mr.slot) * a.slot_keys + mr.pos;
   const __nv_bfloat16* qkv_row = qkv + static_cast<uint64_t>(r) * a.qkv_stride;
-  const __nv_bfloat16* k_src = qkv_row + 4096;
+  const uint32_t q_dim = a.n_heads * HEAD_DIM;
+  const __nv_bfloat16* k_src = qkv_row + q_dim;
   const __nv_bfloat16* v_src = k_src + 256;
 
   __nv_bfloat16* dst = kv_cache + entry * 512u;
@@ -55,7 +58,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_kv_ix_write(
   if (a.has_ix) {
     float x = 0.0f;
     if (t < IDX_DIM) {
-      x = __bfloat162float(qkv_row[4608u + t]);
+      x = __bfloat162float(qkv_row[q_dim + 512u + t]);
       const float s = nc_warp_sum(x);
       if (lane == 0u) part[sg] = s;
     }
@@ -96,8 +99,8 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_ix_scores(
     const DsaRow* __restrict__ mrows,
     float* __restrict__ scores,
     DsaArgs a) {
-  __shared__ float sq[IDX_HEADS * IDX_DIM];
-  __shared__ float sw[IDX_HEADS];
+  __shared__ float sq[IDX_HEADS_MAX * IDX_DIM];
+  __shared__ float sw[IDX_HEADS_MAX];
   const uint32_t r_loc = blockIdx.y;
   if (r_loc >= a.rows) return;
   const uint32_t r = a.row_base + r_loc;
@@ -110,11 +113,13 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_ix_scores(
   const uint32_t tid = threadIdx.x;
   const uint32_t sg = tid >> 5;
   const uint32_t lane = tid & 31u;
+  const uint32_t ih = a.ix_heads;
+  const uint32_t stride = (a.scores_stride != 0u) ? a.scores_stride : a.slot_keys;
 
-  for (uint32_t i = tid; i < IDX_HEADS * IDX_DIM; i += 128u) {
-    sq[i] = __bfloat162float(q_ix[static_cast<uint64_t>(r) * (IDX_HEADS * IDX_DIM) + i]);
+  for (uint32_t i = tid; i < ih * IDX_DIM; i += 128u) {
+    sq[i] = __bfloat162float(q_ix[static_cast<uint64_t>(r) * (ih * IDX_DIM) + i]);
   }
-  if (tid < IDX_HEADS) sw[tid] = __bfloat162float(w_ix[static_cast<uint64_t>(r) * IDX_HEADS + tid]) * IDX_W_SCALE;
+  if (tid < ih) sw[tid] = __bfloat162float(w_ix[static_cast<uint64_t>(r) * ih + tid]) * a.ix_w_scale;
   __syncthreads();
 
   const uint32_t j = j_base + sg;
@@ -122,7 +127,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_ix_scores(
   if (mr.anc_mask != 0u && j >= mr.base_pos) {
     const uint32_t bit = j - mr.base_pos;
     if (bit >= 32u || ((mr.anc_mask >> bit) & 1u) == 0u) {
-      if (lane == 0u) scores[static_cast<uint64_t>(r_loc) * a.slot_keys + j] = -INFINITY;
+      if (lane == 0u) scores[static_cast<uint64_t>(r_loc) * stride + j] = -INFINITY;
       return;
     }
   }
@@ -132,14 +137,13 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_ix_scores(
   const float4 kv = nc_e4m3x4(kw, ksc256);
 
   float total = 0.0f;
-#pragma unroll
-  for (uint32_t h = 0; h < IDX_HEADS; ++h) {
+  for (uint32_t h = 0; h < ih; ++h) {
     const float* qp = sq + h * IDX_DIM + lane * 4u;
     float d = qp[0] * kv.x + qp[1] * kv.y + qp[2] * kv.z + qp[3] * kv.w;
     d = nc_warp_sum(d);
     if (d > 0.0f) total = fmaf(sw[h], d, total);
   }
-  if (lane == 0u) scores[static_cast<uint64_t>(r_loc) * a.slot_keys + j] = total;
+  if (lane == 0u) scores[static_cast<uint64_t>(r_loc) * stride + j] = total;
 }
 
 // Exact top-2048 selection using 256-bin IEEE float radix threshold.
@@ -161,7 +165,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_topk(
     for (uint32_t j = t; j < c_end; j += 256u) dst[j] = j;
     return;
   }
-  const float* sr = scores + static_cast<uint64_t>(r_loc) * a.slot_keys;
+  const uint32_t stride = (a.scores_stride != 0u) ? a.scores_stride : a.slot_keys;
+  const float* sr = scores + static_cast<uint64_t>(r_loc) * stride;
   if (t == 0u) thresh_prefix = 0u;
   uint32_t target = a.topk;
   uint32_t matched_prefix = 0u;
@@ -238,7 +243,8 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_mqa_prefill_mma(
   __shared__ float sm_l[16];
 
   const uint32_t r = blockIdx.x;
-  if (r >= a.rows) return;
+  const uint32_t h_base = blockIdx.y * 16u;
+  if (r >= a.rows || h_base >= a.n_heads) return;
   const uint32_t tid = threadIdx.x;
   const uint32_t sg = tid >> 5;
   const uint32_t lane = tid & 31u;
@@ -251,7 +257,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_mqa_prefill_mma(
   const uint32_t n_keys = sparse ? a.topk : c_end;
   const uint64_t slot_base = static_cast<uint64_t>(mr.slot) * a.slot_keys;
   const uint32_t* idx_row = topk_idx + static_cast<uint64_t>(r) * a.topk;
-  const __nv_bfloat16* q_base = qkv + static_cast<uint64_t>(r) * a.qkv_stride;
+  const __nv_bfloat16* q_base = qkv + static_cast<uint64_t>(r) * a.qkv_stride + h_base * HEAD_DIM;
 
   for (uint32_t i = tid; i < 512u; i += 128u) {
     const uint32_t h = i >> 5;
@@ -366,7 +372,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_mqa_prefill_mma(
 
   const float inv0 = (sm_l[gq] > 0.0f) ? (1.0f / sm_l[gq]) : 0.0f;
   const float inv1 = (sm_l[gq + 8u] > 0.0f) ? (1.0f / sm_l[gq + 8u]) : 0.0f;
-  __nv_bfloat16* y_base = out + static_cast<uint64_t>(r) * (N_HEADS * HEAD_DIM);
+  __nv_bfloat16* y_base = out + static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + blockIdx.y * 16u * HEAD_DIM;
 #pragma unroll
   for (uint32_t dt = 0u; dt < 8u; ++dt) {
     const uint32_t d0 = sg * 64u + dt * 8u + 2u * tl;
@@ -396,16 +402,17 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_direct(
   __shared__ float sk[HEAD_DIM];
   __shared__ float sv[HEAD_DIM];
   const uint32_t r = blockIdx.x;
+  const uint32_t h_base = blockIdx.y * 16u;
   const uint32_t t = threadIdx.x;
   const uint32_t sg = t >> 5;
   const uint32_t lane = t & 31u;
-  if (r >= a.rows) return;
+  if (r >= a.rows || h_base >= a.n_heads) return;
   const DsaRow mr = mrows[r];
   const uint32_t c_end = (mr.anc_mask != 0u) ? (mr.base_pos + static_cast<uint32_t>(__popc(mr.anc_mask))) : (mr.pos + 1u);
   const bool sparse = (a.use_sparse != 0u && c_end > a.topk);
   const uint32_t n_keys = sparse ? a.topk : c_end;
 
-  const uint32_t h0 = sg * 2u;
+  const uint32_t h0 = h_base + sg * 2u;
   const uint32_t h1 = h0 + 1u;
   const __nv_bfloat16* q_base = qkv + static_cast<uint64_t>(r) * a.qkv_stride;
   float q0[8], q1[8], acc0[8], acc1[8];
@@ -462,8 +469,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_direct(
 
   const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
   const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
-  __nv_bfloat16* y0 = out + static_cast<uint64_t>(r) * (N_HEADS * HEAD_DIM) + h0 * HEAD_DIM + lane * 8u;
-  __nv_bfloat16* y1 = out + static_cast<uint64_t>(r) * (N_HEADS * HEAD_DIM) + h1 * HEAD_DIM + lane * 8u;
+  __nv_bfloat16* y0 = out + static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + h0 * HEAD_DIM + lane * 8u;
+  __nv_bfloat16* y1 = out + static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + h1 * HEAD_DIM + lane * 8u;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     y0[i] = __float2bfloat16(acc0[i] * inv0);
@@ -483,16 +490,17 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend(
   __shared__ float sv[HEAD_DIM];
   const uint32_t split = blockIdx.x;
   const uint32_t r = blockIdx.y;
+  const uint32_t h_base = blockIdx.z * 16u;
   const uint32_t t = threadIdx.x;
   const uint32_t sg = t >> 5;
   const uint32_t lane = t & 31u;
-  if (r >= a.rows || split >= a.splits) return;
+  if (r >= a.rows || split >= a.splits || h_base >= a.n_heads) return;
   const DsaRow mr = mrows[r];
   const uint32_t c_end = (mr.anc_mask != 0u) ? (mr.base_pos + static_cast<uint32_t>(__popc(mr.anc_mask))) : (mr.pos + 1u);
   const bool sparse = (a.use_sparse != 0u && c_end > a.topk);
   const uint32_t n_keys = sparse ? a.topk : c_end;
 
-  const uint32_t h0 = sg * 2u;
+  const uint32_t h0 = h_base + sg * 2u;
   const uint32_t h1 = h0 + 1u;
   const __nv_bfloat16* q_base = qkv + static_cast<uint64_t>(r) * a.qkv_stride;
   float q0[8], q1[8], acc0[8], acc1[8];
@@ -552,8 +560,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend(
   }
 
   const uint64_t p_stride = HEAD_DIM + 2u;
-  float* p0 = partial + ((static_cast<uint64_t>(r) * N_HEADS + h0) * a.splits + split) * p_stride;
-  float* p1 = partial + ((static_cast<uint64_t>(r) * N_HEADS + h1) * a.splits + split) * p_stride;
+  float* p0 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h0) * a.splits + split) * p_stride;
+  float* p1 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h1) * a.splits + split) * p_stride;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     p0[lane * 8u + i] = acc0[i];
@@ -565,16 +573,16 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend(
   }
 }
 
-// Merge split-K partials into output [rows, 16 * 256] bf16.
+// Merge split-K partials into output [rows, n_heads * 256] bf16.
 extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_merge(
     const float* __restrict__ partial,
     __nv_bfloat16* __restrict__ out,
     DsaArgs a) {
   const uint32_t h = blockIdx.x, r = blockIdx.y;
   const uint32_t t = threadIdx.x;
-  if (h >= N_HEADS || r >= a.rows) return;
+  if (h >= a.n_heads || r >= a.rows) return;
   const uint64_t p_stride = HEAD_DIM + 2u;
-  const float* base = partial + (static_cast<uint64_t>(r) * N_HEADS + h) * a.splits * p_stride;
+  const float* base = partial + (static_cast<uint64_t>(r) * a.n_heads + h) * a.splits * p_stride;
   float mmax = -INFINITY;
   for (uint32_t s = 0; s < a.splits; ++s) {
     const float ms = base[s * p_stride + HEAD_DIM + 0u];
@@ -591,6 +599,6 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_merge(
       acc = fmaf(base[s * p_stride + t], w, acc);
     }
   }
-  out[static_cast<uint64_t>(r) * (N_HEADS * HEAD_DIM) + h * HEAD_DIM + t] =
+  out[static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + h * HEAD_DIM + t] =
       __float2bfloat16(ltot > 0.0f ? (acc / ltot) : 0.0f);
 }

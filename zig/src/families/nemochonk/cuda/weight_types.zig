@@ -14,6 +14,9 @@ const DenseWeight = kernels.DenseWeight;
 pub const LoadOptions = struct {
     load_mtp: bool = true,
     build_shortlist: bool = false,
+    load_vision: bool = false,
+    rank: u32 = 0,
+    world: u32 = 1,
 };
 
 pub const WideConn = struct {
@@ -53,6 +56,7 @@ pub fn precomputeReadSc(v: [3]f32) [3]f32 {
 
 pub const Gdp = struct {
     qkvg_fused: DenseWeight,
+    db_bf16: ?DenseWeight = null, // [w_decay, w_beta] when qkvg_fused is EXL3
     wo: DenseWeight,
     conv_q: Ref,
     conv_k: Ref,
@@ -73,6 +77,7 @@ pub const Indexer = struct {
 
 pub const Dsa = struct {
     qkv_fused: DenseWeight,
+    ix_wk_bf16: ?DenseWeight = null, // indexer.wk when qkv_fused is EXL3
     wo: DenseWeight,
     indexer: ?Indexer = null,
 };
@@ -85,7 +90,7 @@ pub const DenseFfn = struct {
 pub const Moe = struct {
     shortcut_read_logit: ?Ref = null,
     shortcut_rd: [3]f32 = .{ 0, 0, 0 },
-    shortcut_norm: Ref,
+    shortcut_norm: ?Ref = null,
     gate_down_fused: DenseWeight,
     gate: DenseWeight,
     router_biases: Ref,
@@ -94,9 +99,10 @@ pub const Moe = struct {
     up_proj: DenseWeight,
     shared_w1: DenseWeight,
     shared_w2: DenseWeight,
-    table: DeviceBuffer,
-    experts_lo: DeviceBuffer,
-    experts_hi: DeviceBuffer,
+    exl3_moe: ?kernels.Exl3MoeWeight = null,
+    table: ?DeviceBuffer = null,
+    experts_lo: ?DeviceBuffer = null,
+    experts_hi: ?DeviceBuffer = null,
 };
 
 pub const Block = struct {
@@ -117,7 +123,9 @@ pub const Head = struct {
     read_sc: [3]f32 = .{ 0, 0, 0 },
     norm: Ref,
     lm_head_lo: DenseWeight,
-    lm_head_hi: DenseWeight,
+    lm_head_hi: ?DenseWeight = null,
+    lm_head_row_off: u32 = 0,
+    lm_head_local_v: u32 = 0,
     draft_lm_head: ?DenseWeight = null,
     draft_lut: ?Ref = null,
 };
@@ -190,6 +198,8 @@ pub const PackJob = struct {
     n_items: u8 = 0,
     N: u32,
     K: u32,
+    k_off: u32 = 0,
+    k_full: u32 = 0,
     dst: *DenseWeight,
 
     pub fn lessThan(_: void, a: PackJob, b: PackJob) bool {

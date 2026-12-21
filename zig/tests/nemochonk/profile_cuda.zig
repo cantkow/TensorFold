@@ -248,7 +248,7 @@ pub fn runComponentProfile(
         try stream.synchronize();
         var t0 = nowNs(io);
         for (0..iters) |_| {
-            try nc.forward.encodeMtpEx(model, k, state, sc, stream, sc.ref("ids"), sc.ref("h_final"), sc.ref("mtp_mrows"), sc.ref("mtp_h_out"), null, 1, 10);
+            try nc.forward.encodeMtpEx(model, k, state, sc, stream, sc.ref("ids"), sc.ref("h_final"), sc.ref("mtp_mrows"), sc.ref("mtp_h_out"), null, 1, 10, .{});
         }
         try stream.synchronize();
         const mtp_body_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
@@ -436,10 +436,10 @@ pub fn runPrefillAndVerifySuite(
         for (0..2) |_| {
             if (rows == 1) {
                 try sc.load(state, &.{.{ .slot = 0, .rows = 1, .commit = true }}, toks16[0..1], stream);
-                try graphs.runTargetDecode1(model, k, state, sc, stream, true, null);
+                try graphs.runTargetDecode1(model, k, state, sc, stream, true, null, .{});
             } else {
                 try sc.load(state, &.{.{ .slot = 0, .rows = rows, .commit = false }}, toks16[0..rows], stream);
-                try graphs.runVerifySingle(model, k, state, sc, stream, rows, true, null);
+                try graphs.runVerifySingle(model, k, state, sc, stream, rows, true, null, .{});
             }
             try stream.synchronize();
             state.streams[0].pos = 16;
@@ -449,10 +449,10 @@ pub fn runPrefillAndVerifySuite(
         for (0..iters) |_| {
             if (rows == 1) {
                 try sc.load(state, &.{.{ .slot = 0, .rows = 1, .commit = true }}, toks16[0..1], stream);
-                try graphs.runTargetDecode1(model, k, state, sc, stream, true, null);
+                try graphs.runTargetDecode1(model, k, state, sc, stream, true, null, .{});
             } else {
                 try sc.load(state, &.{.{ .slot = 0, .rows = rows, .commit = false }}, toks16[0..rows], stream);
-                try graphs.runVerifySingle(model, k, state, sc, stream, rows, true, null);
+                try graphs.runVerifySingle(model, k, state, sc, stream, rows, true, null, .{});
             }
             try stream.synchronize();
             state.streams[0].pos = 16;

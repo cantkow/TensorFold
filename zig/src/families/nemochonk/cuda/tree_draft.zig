@@ -4,6 +4,7 @@ const cuda = @import("cuda");
 const weights = @import("weights.zig");
 const kernels = @import("kernels.zig");
 const forward = @import("forward.zig");
+const tp_mod = @import("tp.zig");
 const State = @import("state.zig").State;
 const Scratch = @import("round.zig").Scratch;
 
@@ -14,6 +15,12 @@ const Ref = kernels.Ref;
 pub const verify_ms = [17]f32{
     26.61, 26.61, 30.25, 32.66, 34.62, 37.84, 40.30, 42.50, 44.50,
     51.00, 54.50, 58.00, 61.31, 62.60, 63.80, 65.00, 66.20,
+};
+
+// Measured Flash-422B 2x DGX Spark (TP=2 + EP=2 EXL3-4bpw) verify latency (ms) by rows = 1 + M_draft.
+pub const flash_verify_ms = [17]f32{
+    40.00, 40.00, 44.50, 47.00, 50.00, 53.00, 56.00, 59.00, 62.00,
+    66.00, 70.00, 74.00, 78.00, 82.00, 86.00, 90.00, 94.00,
 };
 
 pub const TreeConfig = struct {
@@ -54,7 +61,7 @@ const TreeCand = struct {
 };
 
 // Throughput-optimal CPU tree selection (<2us); any prefix of (cum_p desc, depth asc) is parent-closed.
-pub fn selectOptimalTree(cands: []const TreeCand, max_nodes: u32, cal: f32, draft_ms: f32, levels_run: u32) TreePlan {
+pub fn selectOptimalTree(cands: []const TreeCand, max_nodes: u32, cal: f32, draft_ms: f32, levels_run: u32, vms: *const [17]f32) TreePlan {
     var plan = TreePlan{ .levels_run = levels_run };
     const nc = @min(cands.len, 64);
     const max_m = @min(@as(usize, @min(max_nodes, 15)), nc);
@@ -75,12 +82,12 @@ pub fn selectOptimalTree(cands: []const TreeCand, max_nodes: u32, cal: f32, draf
     }
 
     var best_m: usize = 1;
-    var best_tps: f32 = 1.0 / (draft_ms + verify_ms[1]);
+    var best_tps: f32 = 1.0 / (draft_ms + vms[1]);
     var ev: f32 = 0.0;
     for (0..max_m) |i| {
         ev += cal * cands[ord[i]].cum_p;
         const m = i + 1;
-        const tps = (1.0 + ev) / (draft_ms + verify_ms[m + 1]);
+        const tps = (1.0 + ev) / (draft_ms + vms[m + 1]);
         if (tps > best_tps) {
             best_tps = tps;
             best_m = m;
@@ -136,6 +143,7 @@ pub fn absorbAndDraftTree(
     mtp_start: u32,
     cfg: TreeConfig,
     graphs: *forward.GraphCache,
+    tp: tp_mod.TpGroup,
 ) !TreePlan {
     var plan = TreePlan{};
     const sync_rows: u32 = @intCast(sync_ids.len);
@@ -153,7 +161,7 @@ pub fn absorbAndDraftTree(
     const mr = sc.h_mtp_mrows.slice(kernels.DsaRow)[0..sync_rows];
     for (0..sync_rows) |i| mr[i] = .{ .slot = slot, .pos = mtp_start + @as(u32, @intCast(i)) };
     try sc.uploadMtpMeta(sync_ids[0..sync_rows], mr, s);
-    try graphs.runMtpTop4(m, k, st, sc, s, sync_rows, mtp_root, true);
+    try graphs.runMtpTop4(m, k, st, sc, s, sync_rows, mtp_root, true, tp);
     try d.check(d.api.cuMemcpyDtoDAsync_v2(
         sc.mtp_h_pool.ptr,
         sc.mtp_h_out.ptr + @as(usize, sync_rows - 1) * h_bytes,
@@ -189,7 +197,9 @@ pub fn absorbAndDraftTree(
     var next_kv_slot: u32 = 0;
     var next_h_slot: u32 = 1;
     var depth: u32 = 1;
-    var draft_ms: f32 = 1.65;
+    const is_large = (m.c.hidden >= 4096);
+    const vms = if (is_large) &flash_verify_ms else &verify_ms;
+    var draft_ms: f32 = if (is_large) 2.8 else 1.65;
     const exp_cap: u32 = @min(@max(cfg.expand_max, 1), 4);
 
     while (depth < cfg.max_depth and f_len > 0 and next_kv_slot < 15 and next_h_slot < 16) : (depth += 1) {
@@ -220,7 +230,7 @@ pub fn absorbAndDraftTree(
         }
 
         try sc.uploadMtpMeta(exp_ids[0..expand_n], exp_mr[0..expand_n], s);
-        try graphs.runMtpTop4(m, k, st, sc, s, expand_n, mtp_base + next_kv_slot - 1, false);
+        try graphs.runMtpTop4(m, k, st, sc, s, expand_n, mtp_base + next_kv_slot - 1, false, tp);
         for (0..expand_n) |i| {
             try d.check(d.api.cuMemcpyDtoDAsync_v2(
                 sc.mtp_h_pool.ptr + @as(usize, exp_h_out[i]) * h_bytes,
@@ -232,7 +242,7 @@ pub fn absorbAndDraftTree(
         try d.check(d.api.cuMemcpyDtoHAsync_v2(h_top.ptr, sc.draft_top4.ptr, expand_n * @sizeOf(kernels.DraftTop4Out), s.handle), "cuMemcpyDtoHAsync");
         try s.synchronize();
         plan.levels_run += 1;
-        draft_ms += 1.45;
+        draft_ms += if (is_large) 2.5 else 1.45;
 
         var nxt: [16]NodeMeta = undefined;
         var n_nxt: usize = 0;
@@ -283,9 +293,9 @@ pub fn absorbAndDraftTree(
     }
 
     if (cfg.use_cost_prune) {
-        return selectOptimalTree(all_cands[0..n_all], max_nodes, cfg.cal, draft_ms, plan.levels_run);
+        return selectOptimalTree(all_cands[0..n_all], max_nodes, cfg.cal, draft_ms, plan.levels_run, vms);
     }
-    return selectOptimalTree(all_cands[0..n_all], max_nodes, 100.0, 0.0, plan.levels_run);
+    return selectOptimalTree(all_cands[0..n_all], max_nodes, 100.0, 0.0, plan.levels_run, vms);
 }
 
 // Compact DSA KV + IX caches along a non-contiguous accepted tree path (no-op for contiguous chains!).
@@ -339,6 +349,7 @@ pub fn runDraftSlot(
     depth: u32,
     use_tree: bool,
     graphs: *forward.GraphCache,
+    tp: tp_mod.TpGroup,
 ) !void {
     const sync_rows: u32 = @intCast(sync_ids.len);
     if (mtp_start + sync_rows + depth > st.limits.max_ctx) {
@@ -349,10 +360,10 @@ pub fn runDraftSlot(
     if (use_tree and depth >= 2 and m.head.draft_lm_head != null) {
         const plan = try absorbAndDraftTree(m, k, st, sc, s, slot, sync_ids, mtp_start, .{
             .max_nodes = @min(depth, 7),
-        }, graphs);
+        }, graphs, tp);
         rec.mtp_pos = mtp_start + sync_rows;
         rec.held_count = plan.len;
-        rec.held_is_tree = (plan.len > 1);
+        rec.held_is_tree = (plan.len > 0);
         @memcpy(rec.held[0..plan.len], plan.tokens[0..plan.len]);
         @memcpy(rec.held_parents[0..plan.len], plan.parents[0..plan.len]);
         return;
@@ -363,7 +374,7 @@ pub fn runDraftSlot(
     for (0..sync_rows) |j| mr[j] = .{ .slot = slot, .pos = mtp_start + @as(u32, @intCast(j)) };
     for (0..extra_steps) |j| mr[sync_rows + j] = .{ .slot = slot, .pos = mtp_start + sync_rows + @as(u32, @intCast(j)) };
     try sc.uploadMtpMeta(sync_ids, mr, s);
-    try graphs.runDraftChain(m, k, st, sc, s, sync_rows, depth, mtp_start);
+    try graphs.runDraftChain(m, k, st, sc, s, sync_rows, depth, mtp_start, tp);
 
     if (depth > 0) {
         const dst = sc.h_ids.slice(u32)[1 .. depth + 1];

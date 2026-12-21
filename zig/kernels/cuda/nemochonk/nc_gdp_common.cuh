@@ -2,22 +2,27 @@
 // NemoChonk Gated Delta Product (num_householder = 3, 24 heads, K=128, V=64, conv=4) on CUDA SM12.1. Paths: 1.
 #include "nc_common.cuh"
 
-static constexpr uint32_t H_NUM = 24;
 static constexpr uint32_t DK = 128;
 static constexpr uint32_t DV = 64;
 static constexpr uint32_t NH = 3;
 static constexpr uint32_t TAPS = 4;
 static constexpr uint32_t HEAD_CH = DK + NH * DK + NH * DV; // 704
 static constexpr uint32_t Q_OFF = 0;
-static constexpr uint32_t K_OFF = H_NUM * DK;               // 3072
-static constexpr uint32_t V_OFF = K_OFF + H_NUM * NH * DK;  // 12288
-static constexpr uint32_t G_OFF = V_OFF + H_NUM * NH * DV;  // 16896
-static constexpr uint32_t D_OFF = G_OFF + H_NUM * DV;       // 18432 (decay [24])
-static constexpr uint32_t B_OFF = D_OFF + H_NUM;            // 18456 (beta [72])
-static constexpr uint32_t QKVG_STRIDE = B_OFF + H_NUM * NH; // 18528
 static constexpr uint32_t SEG_COMMIT = 1;
 static constexpr uint32_t SEG_TREE = 2;
 static constexpr float Q_SCALE = 0.08838834764831845f;      // 128^-0.5
+
+#define H_NUM (a.h_num)
+#define K_OFF (a.h_num * DK)
+#define V_OFF (a.h_num * (DK + NH * DK))
+#define G_OFF (a.h_num * (DK + NH * DK + NH * DV))
+#define D_OFF (a.h_num * (DK + NH * DK + NH * DV + DV))
+#define B_OFF (a.h_num * (DK + NH * DK + NH * DV + DV + 1u))
+#define QKVG_STRIDE (a.h_num * (DK + NH * DK + NH * DV + DV + 1u + NH))
+
+__device__ __forceinline__ float nc_gdp_log_decay(float neg_A, float d_val, float dt_b, float lb) {
+  return fmaxf(neg_A * nc_softplus(d_val + dt_b), lb);
+}
 
 static constexpr uint32_t C_TOK = 21u;
 static constexpr uint32_t C_STEP = 64u;
@@ -38,26 +43,28 @@ struct GdpSeg {
 struct GdpArgs {
   uint32_t log_rows;
   float eps;
+  uint32_t h_num;
+  float decay_lower_bound;
 };
 
 struct GdpState {
-  float* S;               // [slots, 24, 64, 128]
-  __nv_bfloat16* conv;    // [slots, 24, 3, 704]
-  float* log_g;           // [slots, log_rows, 24]
-  float* log_k;           // [slots, log_rows, 24, 3, 128]
-  float* log_u;           // [slots, log_rows, 24, 3, 64]
-  __nv_bfloat16* log_x;   // [slots, log_rows, 24, 704]
-  float* tree_S;          // [15, 24, 64, 128] (reuses gdp_chunk_scr)
-  __nv_bfloat16* tree_conv; // [15, 24, 3, 704] (reuses gdp_chunk_scr)
+  float* S;               // [slots, h_num, 64, 128]
+  __nv_bfloat16* conv;    // [slots, h_num, 3, 704]
+  float* log_g;           // [slots, log_rows, h_num]
+  float* log_k;           // [slots, log_rows, h_num, 3, 128]
+  float* log_u;           // [slots, log_rows, h_num, 3, 64]
+  __nv_bfloat16* log_x;   // [slots, log_rows, h_num, 704]
+  float* tree_S;          // [15, h_num, 64, 128] (reuses gdp_chunk_scr)
+  __nv_bfloat16* tree_conv; // [15, h_num, 3, 704] (reuses gdp_chunk_scr)
 };
 
 struct GdpWeights {
-  const __nv_bfloat16* conv_q; // [3072, 4]
-  const __nv_bfloat16* conv_k; // [9216, 4]
-  const __nv_bfloat16* conv_v; // [4608, 4]
-  const __nv_bfloat16* A_log;  // [24]
-  const __nv_bfloat16* dt_bias;// [24]
-  const __nv_bfloat16* o_norm; // [1536]
+  const __nv_bfloat16* conv_q; // [h_num*128, 4]
+  const __nv_bfloat16* conv_k; // [h_num*384, 4]
+  const __nv_bfloat16* conv_v; // [h_num*192, 4]
+  const __nv_bfloat16* A_log;  // [h_num]
+  const __nv_bfloat16* dt_bias;// [h_num]
+  const __nv_bfloat16* o_norm; // [h_num*64]
 };
 
 struct GdpChunkArgs {
@@ -65,6 +72,8 @@ struct GdpChunkArgs {
   uint32_t nc;
   uint32_t slot;
   float eps;
+  uint32_t h_num;
+  float decay_lower_bound;
   uint64_t off_q;
   uint64_t off_k;
   uint64_t off_v;

@@ -238,7 +238,6 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
         });
     } else {
         const lo_n = ctx.target.head.lm_head_lo.rows();
-        const hi_n = ctx.target.head.lm_head_hi.rows();
         try ctx.k.denseMat(s, x_draft, ctx.target.head.lm_head_lo, sc.ref("logits"), null, false, .{
             .K = h,
             .N = lo_n,
@@ -246,13 +245,16 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
             .x_stride = h,
             .y_stride = head_v,
         });
-        try ctx.k.denseMat(s, x_draft, ctx.target.head.lm_head_hi, sc.ref("logits").at(@as(usize, lo_n) * 2), null, false, .{
-            .K = h,
-            .N = hi_n,
-            .rows = slots,
-            .x_stride = h,
-            .y_stride = head_v,
-        });
+        if (ctx.target.head.lm_head_hi) |wh| {
+            const hi_n = wh.rows();
+            try ctx.k.denseMat(s, x_draft, wh, sc.ref("logits").at(@as(usize, lo_n) * 2), null, false, .{
+                .K = h,
+                .N = hi_n,
+                .rows = slots,
+                .x_stride = h,
+                .y_stride = head_v,
+            });
+        }
     }
     try ctx.k.denseMat(s, x_draft, w.hproj, sc.ref("hid"), null, false, .{
         .K = h,

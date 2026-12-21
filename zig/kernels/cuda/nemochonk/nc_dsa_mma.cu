@@ -1,13 +1,11 @@
 // NemoChonk SM12.1 Sparse DSA: MMA 64x64 indexer, 2-pass 11-bit radix top-2048, and 256-th sparse MQA prefill.
 #include "nc_common.cuh"
 
-static constexpr uint32_t N_HEADS = 16;
 static constexpr uint32_t HEAD_DIM = 256;
-static constexpr uint32_t IDX_HEADS = 4;
+static constexpr uint32_t IDX_HEADS_MAX = 8;
 static constexpr uint32_t IDX_DIM = 128;
 static constexpr uint32_t FP8_IX_ROW = 132;
 static constexpr float MQA_SCALE = 0.0625f;
-static constexpr float IDX_W_SCALE = 0.04419417382415922f;
 
 struct DsaRow {
   uint32_t slot;
@@ -25,6 +23,10 @@ struct DsaArgs {
   uint32_t qkv_stride;
   uint32_t has_ix;
   uint32_t row_base;
+  uint32_t scores_stride;
+  uint32_t n_heads;
+  uint32_t ix_heads;
+  float ix_w_scale;
 };
 
 __device__ __forceinline__ uint32_t nc_f32_ord(float v) {
@@ -44,7 +46,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_scores_mma(
   __shared__ __nv_bfloat16 sm_k[64 * LD];
   __shared__ __nv_bfloat16 sm_q[64 * LD];
   __shared__ uint32_t sm_cend[64];
-  __shared__ float sm_w[64][4];
+  __shared__ float sm_w[64][IDX_HEADS_MAX];
   __shared__ uint32_t sm_max[8];
   __shared__ uint32_t sm_min[8];
 
@@ -55,6 +57,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_scores_mma(
   const uint32_t tid = threadIdx.x;
   const uint32_t sg = tid >> 5;
   const uint32_t lane = tid & 31u;
+  const uint32_t ih = a.ix_heads;
+  const uint32_t stride = (a.scores_stride != 0u) ? a.scores_stride : a.slot_keys;
 
   uint32_t c_val = 0u;
   uint32_t c_min_v = 0xFFFFFFFFu;
@@ -63,11 +67,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_scores_mma(
     c_val = mrows[r].pos + 1u;
     c_min_v = c_val;
     sm_cend[tid] = c_val;
-    const __nv_bfloat16* wr = w_ix + static_cast<uint64_t>(r) * IDX_HEADS;
-    sm_w[tid][0] = __bfloat162float(wr[0]) * IDX_W_SCALE;
-    sm_w[tid][1] = __bfloat162float(wr[1]) * IDX_W_SCALE;
-    sm_w[tid][2] = __bfloat162float(wr[2]) * IDX_W_SCALE;
-    sm_w[tid][3] = __bfloat162float(wr[3]) * IDX_W_SCALE;
+    const __nv_bfloat16* wr = w_ix + static_cast<uint64_t>(r) * ih;
+    for (uint32_t h = 0u; h < ih; ++h) sm_w[tid][h] = __bfloat162float(wr[h]) * a.ix_w_scale;
   }
   const uint32_t wmax = nc_warp_max_u32(c_val);
   const uint32_t wmin = nc_warp_min_u32(c_min_v);
@@ -117,12 +118,12 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_scores_mma(
   const uint32_t q_row = tid >> 2;
   const uint32_t q_sub = (tid & 3u) * 32u;
 
-  for (uint32_t h = 0u; h < IDX_HEADS; ++h) {
+  for (uint32_t h = 0u; h < ih; ++h) {
     uint4* qdst = reinterpret_cast<uint4*>(sm_q + q_row * LD + q_sub);
     if (q_row < q_rem) {
       const uint64_t r_glob = static_cast<uint64_t>(a.row_base + r0 + q_row);
       const uint4* qsrc = reinterpret_cast<const uint4*>(
-          q_ix + r_glob * (IDX_HEADS * IDX_DIM) + h * IDX_DIM + q_sub);
+          q_ix + r_glob * (ih * IDX_DIM) + h * IDX_DIM + q_sub);
       qdst[0] = __ldg(qsrc + 0);
       qdst[1] = __ldg(qsrc + 1);
       qdst[2] = __ldg(qsrc + 2);
@@ -161,16 +162,16 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_scores_mma(
       if (d[nt][2] > 0.0f) tot[nt][2] = fmaf(wb, d[nt][2], tot[nt][2]);
       if (d[nt][3] > 0.0f) tot[nt][3] = fmaf(wb, d[nt][3], tot[nt][3]);
     }
-    if (h + 1u < IDX_HEADS) __syncthreads();
+    if (h + 1u < ih) __syncthreads();
   }
 
-  float* dst = scores + static_cast<uint64_t>(r0) * a.slot_keys + j0;
-  if (q_rem == 64u && k_rem == 64u && (j0 + 64u) <= min_cend && min_cend > a.topk && ((a.slot_keys & 1u) == 0u)) {
+  float* dst = scores + static_cast<uint64_t>(r0) * stride + j0;
+  if (q_rem == 64u && k_rem == 64u && (j0 + 64u) <= min_cend && min_cend > a.topk && ((stride & 1u) == 0u)) {
 #pragma unroll
     for (uint32_t nt = 0u; nt < 4u; ++nt) {
       const uint32_t c0 = wn + nt * 8u + 2u * tl;
-      *reinterpret_cast<float2*>(dst + static_cast<uint64_t>(ra) * a.slot_keys + c0) = make_float2(tot[nt][0], tot[nt][1]);
-      *reinterpret_cast<float2*>(dst + static_cast<uint64_t>(rb) * a.slot_keys + c0) = make_float2(tot[nt][2], tot[nt][3]);
+      *reinterpret_cast<float2*>(dst + static_cast<uint64_t>(ra) * stride + c0) = make_float2(tot[nt][0], tot[nt][1]);
+      *reinterpret_cast<float2*>(dst + static_cast<uint64_t>(rb) * stride + c0) = make_float2(tot[nt][2], tot[nt][3]);
     }
   } else {
     const uint32_t cea = (ra < q_rem) ? sm_cend[ra] : 0u;
@@ -179,12 +180,12 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_scores_mma(
     for (uint32_t nt = 0u; nt < 4u; ++nt) {
       const uint32_t c0 = wn + nt * 8u + 2u * tl;
       if (ra < q_rem && cea > a.topk) {
-        if (j0 + c0 + 0u < cea) dst[static_cast<uint64_t>(ra) * a.slot_keys + c0 + 0u] = tot[nt][0];
-        if (j0 + c0 + 1u < cea) dst[static_cast<uint64_t>(ra) * a.slot_keys + c0 + 1u] = tot[nt][1];
+        if (j0 + c0 + 0u < cea) dst[static_cast<uint64_t>(ra) * stride + c0 + 0u] = tot[nt][0];
+        if (j0 + c0 + 1u < cea) dst[static_cast<uint64_t>(ra) * stride + c0 + 1u] = tot[nt][1];
       }
       if (rb < q_rem && ceb > a.topk) {
-        if (j0 + c0 + 0u < ceb) dst[static_cast<uint64_t>(rb) * a.slot_keys + c0 + 0u] = tot[nt][2];
-        if (j0 + c0 + 1u < ceb) dst[static_cast<uint64_t>(rb) * a.slot_keys + c0 + 1u] = tot[nt][3];
+        if (j0 + c0 + 0u < ceb) dst[static_cast<uint64_t>(rb) * stride + c0 + 0u] = tot[nt][2];
+        if (j0 + c0 + 1u < ceb) dst[static_cast<uint64_t>(rb) * stride + c0 + 1u] = tot[nt][3];
       }
     }
   }
@@ -218,7 +219,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_topk_fast(
     return;
   }
 
-  const float* sr = scores + static_cast<uint64_t>(r_loc) * a.slot_keys;
+  const uint32_t stride = (a.scores_stride != 0u) ? a.scores_stride : a.slot_keys;
+  const float* sr = scores + static_cast<uint64_t>(r_loc) * stride;
   const bool aligned4 = ((reinterpret_cast<uintptr_t>(sr) & 15u) == 0u);
   const float4* sr4 = reinterpret_cast<const float4*>(sr);
   const uint32_t n4 = aligned4 ? (c_end >> 2) : 0u;
@@ -383,7 +385,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_prefill_sparse(
   __shared__ uint32_t sm_idx[32];
 
   const uint32_t r = blockIdx.x;
-  if (r >= a.rows) return;
+  const uint32_t h_base = blockIdx.y * 16u;
+  if (r >= a.rows || h_base >= a.n_heads) return;
   const uint32_t tid = threadIdx.x;
   const uint32_t sg = tid >> 5;
   const uint32_t lane = tid & 31u;
@@ -396,7 +399,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_prefill_sparse(
   const uint32_t n_keys = sparse ? a.topk : c_end;
   const uint64_t slot_base = static_cast<uint64_t>(mr.slot) * a.slot_keys;
   const uint32_t* idx_row = topk_idx + static_cast<uint64_t>(r) * a.topk;
-  const __nv_bfloat16* q_base = qkv + static_cast<uint64_t>(r) * a.qkv_stride;
+  const __nv_bfloat16* q_base = qkv + static_cast<uint64_t>(r) * a.qkv_stride + h_base * HEAD_DIM;
 
   for (uint32_t i = tid; i < 512u; i += 256u) {
     const uint32_t h = i >> 5;
@@ -514,7 +517,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_prefill_sparse(
 
   const float inv0 = (sm_l[gq] > 0.0f) ? (1.0f / sm_l[gq]) : 0.0f;
   const float inv1 = (sm_l[gq + 8u] > 0.0f) ? (1.0f / sm_l[gq + 8u]) : 0.0f;
-  __nv_bfloat16* y_base = out + static_cast<uint64_t>(r) * (N_HEADS * HEAD_DIM);
+  __nv_bfloat16* y_base = out + static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + h_base * HEAD_DIM;
 #pragma unroll
   for (uint32_t dt = 0u; dt < 4u; ++dt) {
     const uint32_t d0 = sg * 32u + dt * 8u + 2u * tl;
