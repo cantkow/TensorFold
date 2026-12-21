@@ -49,6 +49,9 @@ pub const nemochonk_kernels = [_][]const u8{
     "dsa_tree.metal",
     "dflash2.metal",
     "dflash2_lbf11.metal",
+    "exl3_dense.metal",
+    "exl3_moe.metal",
+    "hessian.metal",
     "vision.metal",
 };
 

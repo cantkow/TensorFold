@@ -145,7 +145,7 @@ pub fn encodeMoeXpW1(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows:
         }
         e.setPipeline(k.xp_w1_r1);
         e.setBuffer(sc.lat_in, 0, 0);
-        e.setBuffer(m.table, 0, 1);
+        e.setBuffer(m.table.?, 0, 1);
         e.setBuffer(sc.tids, 0, 2);
         e.setBuffer(sc.xp_act, 0, 3);
         e.setValue(up_args, 4);
@@ -170,12 +170,12 @@ pub fn encodeMoeXpW1(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows:
     } else if (rows > 16 and !sc.force_rp4_moe and k.xp_w1_nax != null and k.xp_w2_nax != null) {
         e.setPipeline(k.xp_w1_nax.?);
         e.setBuffer(sc.lat_in, 0, 0);
-        e.setBuffer(m.table, 0, 1);
+        e.setBuffer(m.table.?, 0, 1);
         e.setBuffer(sc.xp_tiles, 0, 2);
         e.setBuffer(sc.pairs, 0, 3);
         e.setBuffer(sc.xp_act, 0, 4);
         e.setValue(up_args, 5);
-        e.dispatchIndirect(sc.xp_ind, 32, mtl.Size.of(256, 1, 1));
+        e.dispatchIndirect(sc.xp_ind, 32, mtl.Size.of(128, 1, 1));
     } else if (m.slab) |sb| {
         // Keep 0-ULP parity with rows==1 scalar xp_w1_r1_slab (skip NAX b32 during rows<=16 verify).
         e.setPipeline(k.xp_w1_rp5_slab);
@@ -191,7 +191,7 @@ pub fn encodeMoeXpW1(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows:
     } else {
         e.setPipeline(k.xp_w1_rp4);
         e.setBuffer(sc.lat_in, 0, 0);
-        e.setBuffer(m.table, 0, 1);
+        e.setBuffer(m.table.?, 0, 1);
         e.setBuffer(sc.slots, 0, 2);
         e.setBuffer(sc.nslots, 0, 3);
         e.setBuffer(sc.pairs, 0, 4);
@@ -220,7 +220,7 @@ pub fn encodeMoeXpW2(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows:
         }
         e.setPipeline(k.xp_w2_r1);
         e.setBuffer(sc.xp_act, 0, 0);
-        e.setBuffer(m.table, 0, 1);
+        e.setBuffer(m.table.?, 0, 1);
         e.setBuffer(sc.tids, 0, 2);
         e.setBuffer(sc.xp_out, 0, 3);
         e.setValue(dn_args, 4);
@@ -245,11 +245,11 @@ pub fn encodeMoeXpW2(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows:
     } else if (rows > 16 and !sc.force_rp4_moe and k.xp_w1_nax != null and k.xp_w2_nax != null) {
         e.setPipeline(k.xp_w2_nax.?);
         e.setBuffer(sc.xp_act, 0, 0);
-        e.setBuffer(m.table, 0, 1);
+        e.setBuffer(m.table.?, 0, 1);
         e.setBuffer(sc.xp_tiles, 0, 2);
         e.setBuffer(sc.xp_out, 0, 3);
         e.setValue(dn_args, 4);
-        e.dispatchIndirect(sc.xp_ind, 48, mtl.Size.of(256, 1, 1));
+        e.dispatchIndirect(sc.xp_ind, 48, mtl.Size.of(128, 1, 1));
     } else if (m.slab) |sb| {
         // Keep 0-ULP parity with rows==1 scalar xp_w2_r1_slab (skip NAX b32 during rows<=16 verify).
         e.setPipeline(k.xp_w2_rp5_slab);
@@ -265,7 +265,7 @@ pub fn encodeMoeXpW2(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows:
     } else {
         e.setPipeline(k.xp_w2_rp4);
         e.setBuffer(sc.xp_act, 0, 0);
-        e.setBuffer(m.table, 0, 1);
+        e.setBuffer(m.table.?, 0, 1);
         e.setBuffer(sc.slots, 0, 2);
         e.setBuffer(sc.nslots, 0, 3);
         e.setBuffer(sc.pairs, 0, 4);
@@ -311,6 +311,10 @@ pub fn encodeMoeUp(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u
 }
 
 pub fn encodeMoeSharedW1(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32) void {
+    if (m.shared_w1_exl3) |ew1| if (m.shared_w2_exl3) |ew2| {
+        x.k.exl3.denseFfn(e, x.sc.ref("x_ffn"), ew1, ew2, x.sc.ref("s_out"), rows, x.c.clamp_scale, x.sc.exl3Refs());
+        return;
+    };
     const wv_act = (rows >= 6 and rows <= 16 and m.shared_w1.lbf11 != null and m.shared_w2.lbf11 != null);
     x.k.denseEx(e, x.sc.ref("x_ffn"), x.sc.ref("x_ffn_aux"), x.auxMode(rows), m.shared_w1, x.sc.ref("sh_act"), false, wv_act, .{
         .K = x.c.hidden,
@@ -323,6 +327,7 @@ pub fn encodeMoeSharedW1(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, r
 }
 
 pub fn encodeMoeSharedW2(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32) void {
+    if (m.shared_w1_exl3 != null and m.shared_w2_exl3 != null) return;
     const wv_act = (rows >= 6 and rows <= 16 and m.shared_w1.lbf11 != null and m.shared_w2.lbf11 != null);
     x.k.denseEx(e, x.sc.ref("sh_act"), x.sc.ref("sh_act"), if (wv_act) .wv else .bf16, m.shared_w2, x.sc.ref("s_out"), false, false, .{
         .K = x.c.moe_inter,
@@ -337,7 +342,24 @@ pub fn encodeMoeSharedW2(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, r
 pub fn stepRoutedStage(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32, stage: *u8) void {
     switch (stage.*) {
         0 => {
-            if (useP4SlabPrefill(x, m, rows)) {
+            if (m.exl3) |*xm| {
+                sync(e);
+                x.k.exl3.routedMoe(
+                    e,
+                    x.sc.ref("lat_in"),
+                    xm,
+                    x.sc.ref("tids"),
+                    x.sc.ref("xp_out"),
+                    rows,
+                    x.c.latent,
+                    x.c.moe_inter,
+                    x.c.experts,
+                    x.c.topk,
+                    x.c.clamp_scale,
+                    x.sc.exl3Refs(),
+                );
+                stage.* = 4;
+            } else if (useP4SlabPrefill(x, m, rows)) {
                 encodeMoePlan(x, e, m, rows);
                 stage.* = 1;
             } else if (rows > 16) {
@@ -387,7 +409,29 @@ pub fn runMoeFrom(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, routed_i
     encodeMoeTopk(x, e, m, rows);
     sync(e);
 
-    // Waves 3..6: routed MXFP4 experts (overlapped with shared_w2) -> combine_norm -> up_proj
+    // Waves 3..6: routed EXL3 or MXFP4 experts (overlapped with shared_w2) -> combine_norm -> up_proj
+    if (m.exl3) |*xm| {
+        encodeMoeSharedW2(x, e, m, rows);
+        x.k.exl3.routedMoe(
+            e,
+            x.sc.ref("lat_in"),
+            xm,
+            x.sc.ref("tids"),
+            x.sc.ref("xp_out"),
+            rows,
+            x.c.latent,
+            x.c.moe_inter,
+            x.c.experts,
+            x.c.topk,
+            x.c.clamp_scale,
+            x.sc.exl3Refs(),
+        );
+        sync(e);
+        encodeMoeCombineNorm(x, e, m, rows);
+        sync(e);
+        encodeMoeUp(x, e, m, rows);
+        return;
+    }
     if (useP4SlabPrefill(x, m, rows) or rows > 16) {
         encodeMoePlan(x, e, m, rows);
         sync(e);

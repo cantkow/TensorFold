@@ -6,6 +6,7 @@ const nc = @import("nemochonk");
 const nc_lib = @import("nemochonk_metallib");
 const check_bench = @import("check_bench.zig");
 const check_profile = @import("check_profile.zig");
+const check_hessian = @import("check_hessian.zig");
 
 fn bf16ToF32(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
@@ -113,6 +114,8 @@ pub fn main(init: std.process.Init) !void {
     var prefill_len: u32 = 1024;
     var chunk_size: u32 = 1024;
     var decode_tokens: u32 = 128;
+    var hess_cal_path: ?[]const u8 = null;
+    var hess_out_dir: ?[]const u8 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -143,6 +146,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--decode") and i + 1 < args.len) {
             i += 1;
             decode_tokens = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--dump-hessians") and i + 2 < args.len) {
+            i += 1;
+            hess_cal_path = args[i];
+            i += 1;
+            hess_out_dir = args[i];
         }
     }
 
@@ -206,7 +214,7 @@ pub fn main(init: std.process.Init) !void {
         .log_rows = 16,
     }, model.mtp != null);
     defer state.deinit();
-    var sc = try nc.round.Scratch.init(device, &cfg, rows_max, max_ctx);
+    var sc = try nc.round.Scratch.initEx(device, &cfg, rows_max, max_ctx, model.has_exl3);
     defer sc.deinit();
 
     var all_bufs: std.ArrayList(mtl.Buffer) = .empty;
@@ -335,6 +343,10 @@ pub fn main(init: std.process.Init) !void {
     if (do_profile) {
         try check_profile.runProfile(gpa, io, &model, &k, &state, &sc, queue);
     }
+
+    if (hess_cal_path) |cp| if (hess_out_dir) |od| {
+        try check_hessian.dumpHessians(gpa, io, device, &model, &k, &state, &sc, queue, cp, od);
+    };
 
     if (run_bench) {
         std.debug.print("\n--- Throughput Benchmark (prefill={d}, chunk={d}, decode={d}) ---\n", .{ prefill_len, chunk_size, decode_tokens });

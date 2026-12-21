@@ -4,8 +4,12 @@ const mtl = @import("metal");
 const abi = @import("kernels_abi.zig");
 const loader = @import("kernels_load.zig");
 const lbf = @import("kernels_lbf11.zig");
+const exl3_k = @import("kernels_exl3.zig");
 const prefill_k = @import("kernels_prefill.zig");
 pub const Lbf11SampleArgs = lbf.Lbf11SampleArgs;
+pub const Exl3DenseWeight = exl3_k.DenseWeight;
+pub const Exl3MoeWeight = exl3_k.MoeWeight;
+pub const Exl3ScratchRefs = exl3_k.ScratchRefs;
 
 pub const Ref = abi.Ref;
 pub const WideArgs = abi.WideArgs;
@@ -63,6 +67,7 @@ pub const Kernels = struct {
     bf16_lmhead_argmax: [5]mtl.Pipeline,
     bf16_lmhead_tree: [3]mtl.Pipeline,
     lbf11: lbf.Pipelines,
+    exl3: exl3_k.Pipelines,
     bf16_shortlist_top4: [4]mtl.Pipeline,
     bf16_shortlist_top4_reduce: mtl.Pipeline,
     bf16_shortlist_top8_r1: mtl.Pipeline,
@@ -139,6 +144,9 @@ pub const Kernels = struct {
     dsa_tree_mqa_split: mtl.Pipeline,
     dsa_tree_mqa_merge: mtl.Pipeline,
     dsa_tree_commit_kv: mtl.Pipeline,
+    gram_add_bf16: mtl.Pipeline,
+    diag_add_bf16: mtl.Pipeline,
+    routed_diag_add_bf16: mtl.Pipeline,
     vis: loader.VisionPipelines,
 
     pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {

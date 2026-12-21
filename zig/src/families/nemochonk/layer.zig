@@ -67,12 +67,41 @@ pub fn encodeGdpProj(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp) void 
     const H = c.hidden;
     const stride = c.gdpQkvgDbDim();
 
+    if (g.qkvg_exl3) |ew| {
+        k.exl3.dense(e, sc.ref("x_mixer"), ew, sc.ref("qkvg"), sc.rows, H, stride, sc.exl3Refs());
+        k.denseWv(e, sc.ref("x_mixer"), g.db_bf16.?, sc.ref("qkvg").at(@as(usize, c.gdpQkvgDim()) * 2), false, .{
+            .K = H,
+            .N = c.gdpDecayBetaDim(),
+            .rows = sc.rows,
+            .x_stride = H,
+            .y_stride = stride,
+        }, sc.ref("lbf11_xp"));
+        return;
+    }
+
     const da = kernels.DenseArgs{ .K = H, .N = stride, .rows = sc.rows, .x_stride = H, .y_stride = stride };
     if (sc.rows >= 17 and g.qkvg_fused.raw_freed) {
         denseUnpack(k, e, sc.ref("x_mixer"), g.qkvg_fused, sc.ref("qkvg"), false, da, sc.ref("lbf11_xp"), sc.ref("lbf11_unpack"));
     } else {
         k.denseEx(e, sc.ref("x_mixer"), sc.ref("x_mixer_aux"), x.auxMode(sc.rows), g.qkvg_fused, sc.ref("qkvg"), false, false, da, sc.ref("lbf11_xp"));
     }
+}
+
+pub fn encodeGdpWo(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp, wv_y: bool) void {
+    const c = x.c;
+    const sc = x.sc;
+    const H = c.hidden;
+    if (g.wo_exl3) |ew| {
+        x.k.exl3.dense(e, sc.ref("gdp_y"), ew, sc.ref("m_out"), sc.rows, c.gdpOutDim(), H, sc.exl3Refs());
+        return;
+    }
+    x.k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
+        .K = c.gdpOutDim(),
+        .N = H,
+        .rows = sc.rows,
+        .x_stride = c.gdpOutDim(),
+        .y_stride = H,
+    }, sc.ref("lbf11_xp"));
 }
 
 pub fn gdpWeightsOf(g: *const weights.Gdp) kernels.GdpWeights {
@@ -185,7 +214,7 @@ pub fn runGdp(x: Ctx, e: mtl.ComputeEncoder, gdp_idx: u32, g: *const weights.Gdp
 
     // Keep 0-ULP parity with nc_gdp_tree_onorm and avoid nc_gdp_dec8_wv cross-tile conv_head race.
     const use_dec8 = false;
-    const wv_y = (!sc.is_tree and sc.gdp_commit_nokept and sc.rows >= 6 and sc.rows <= 16 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
+    const wv_y = (!sc.is_tree and sc.gdp_commit_nokept and sc.rows >= 6 and sc.rows <= 16 and g.wo_exl3 == null and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
     if (use_dec8) {
         k.gdpDec8Wv(e, sc.ref("qkvg"), sc.ref("gdp_u"), sc.ref("gdp_head_ss"), sc.ref("gseg"), x.st.gdpState(gdp_idx), gdpWeightsOf(g), .{
             .log_rows = 0,
@@ -232,24 +261,53 @@ pub fn runGdp(x: Ctx, e: mtl.ComputeEncoder, gdp_idx: u32, g: *const weights.Gdp
     }
     sync(e);
 
-    k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
-        .K = c.gdpOutDim(),
-        .N = H,
-        .rows = sc.rows,
-        .x_stride = c.gdpOutDim(),
-        .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    encodeGdpWo(x, e, g, wv_y);
 }
 
-pub fn encodeDsaProj(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, rows: u32, stride: u32) void {
+pub fn encodeDsaProjTo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, dst: Ref, rows: u32, stride: u32) void {
     const H = x.c.hidden;
-    x.k.denseEx(e, x.sc.ref("x_mixer"), x.sc.ref("x_mixer_aux"), x.auxMode(rows), d.qkv_fused, x.sc.ref("dsa_qkv"), false, false, .{
+    if (d.qkv_exl3) |ew| {
+        x.k.exl3.dense(e, x.sc.ref("x_mixer"), ew, dst, rows, H, stride, x.sc.exl3Refs());
+        if (d.ix_wk_bf16) |ixw| {
+            x.k.denseWv(e, x.sc.ref("x_mixer"), ixw, dst.at(@as(usize, x.c.dsaQkvDim()) * 2), false, .{
+                .K = H,
+                .N = x.c.ix_dim,
+                .rows = rows,
+                .x_stride = H,
+                .y_stride = stride,
+            }, x.sc.ref("lbf11_xp"));
+        }
+        return;
+    }
+    x.k.denseEx(e, x.sc.ref("x_mixer"), x.sc.ref("x_mixer_aux"), x.auxMode(rows), d.qkv_fused, dst, false, false, .{
         .K = H,
         .N = stride,
         .rows = rows,
         .x_stride = H,
         .y_stride = stride,
     }, x.sc.ref("lbf11_xp"));
+}
+
+pub fn encodeDsaProj(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, rows: u32, stride: u32) void {
+    encodeDsaProjTo(x, e, d, x.sc.ref("dsa_qkv"), rows, stride);
+}
+
+pub fn encodeDsaWo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, rows: u32) void {
+    const c = x.c;
+    const sc = x.sc;
+    const q_dim = c.dsaOutDim();
+    const H = c.hidden;
+    if (d.wo_exl3) |ew| {
+        x.k.exl3.dense(e, sc.ref("dsa_y"), ew, sc.ref("m_out"), rows, q_dim, H, sc.exl3Refs());
+        return;
+    }
+    x.k.denseWv(e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
+        .K = q_dim,
+        .N = H,
+        .rows = rows,
+        .x_stride = q_dim,
+        .y_stride = H,
+    }, sc.ref("lbf11_xp"));
 }
 
 pub fn runDsa(
@@ -270,7 +328,6 @@ pub fn runDsa(
     const has_ix = (d.indexer != null);
     const qkv_dim = c.dsaQkvDim();
     const stride = if (has_ix) c.dsaQkvIxDim() else qkv_dim;
-    const q_dim = c.dsaOutDim();
     const active_len = max_pos + 1;
     const splits: u32 = if (rows >= 64) 1 else if (!use_sparse) @max(@as(u32, 1), @min(@as(u32, 16), (active_len + 127) / 128)) else if (active_len <= 128) 1 else if (active_len <= 512) 4 else 16;
     const sparse_active = use_sparse and active_len > c.dsa_topk;
@@ -346,19 +403,17 @@ pub fn runDsa(
     }
     sync(e);
 
-    k.denseWv(e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
-        .K = q_dim,
-        .N = H,
-        .rows = rows,
-        .x_stride = q_dim,
-        .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    encodeDsaWo(x, e, d, rows);
 }
 
 pub fn runDenseFfn(x: Ctx, e: mtl.ComputeEncoder, df: *const weights.DenseFfn, rows: u32) void {
     const c = x.c;
     const k = x.k;
     const sc = x.sc;
+    if (df.w1_exl3) |ew1| if (df.w2_exl3) |ew2| {
+        k.exl3.denseFfn(e, sc.ref("x_ffn"), ew1, ew2, sc.ref("f_out"), rows, c.clamp_scale, sc.exl3Refs());
+        return;
+    };
     const wv_act = (rows >= 6 and rows <= 8 and df.w1.lbf11 != null and df.w2.lbf11 != null);
     k.denseEx(e, sc.ref("x_ffn"), sc.ref("x_ffn_aux"), x.auxMode(rows), df.w1, sc.ref("dense_act"), false, wv_act, .{
         .K = c.hidden,

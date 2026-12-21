@@ -9,13 +9,7 @@ const Ctx = layer.Ctx;
 const Ref = kernels.Ref;
 
 pub fn encodeDsaProjTo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, dst: Ref, rows: u32, stride: u32) void {
-    x.k.denseEx(e, x.sc.ref("x_mixer"), x.sc.ref("x_mixer_aux"), x.auxMode(rows), d.qkv_fused, dst, false, false, .{
-        .K = x.c.hidden,
-        .N = stride,
-        .rows = rows,
-        .x_stride = x.c.hidden,
-        .y_stride = stride,
-    }, x.sc.ref("lbf11_xp"));
+    layer.encodeDsaProjTo(x, e, d, dst, rows, stride);
 }
 
 /// Concurrent Speculative Tree GDP + WideWriteRead + Latent Shortcut MoE (rows <= 16, arbitrary parent[i] < i).
@@ -66,7 +60,7 @@ pub fn runGdpMoeTreeConcurrent(
     layer.sync(e);
 
     // Wave 4: GDP tree_onorm (fused wave-packed gdp_y for r>=6!) || MoE xp_w2_rp5_slab
-    const wv_y = (rows >= 6 and rows <= 16 and g.wo.lbf11 != null);
+    const wv_y = (rows >= 6 and rows <= 16 and g.wo_exl3 == null and g.wo.lbf11 != null);
     var ta_on = ta;
     if (wv_y) ta_on.save_snap |= 2;
     k.gdpTreeOnorm(e, sc.ref("gdp_u"), g.o_norm, sc.ref("gdp_y"), ta_on);
@@ -74,13 +68,7 @@ pub fn runGdpMoeTreeConcurrent(
     layer.sync(e);
 
     // Wave 5: GDP wo || MoE combine_norm
-    k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
-        .K = c.gdpOutDim(),
-        .N = H,
-        .rows = rows,
-        .x_stride = c.gdpOutDim(),
-        .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    layer.encodeGdpWo(x, e, g, wv_y);
     layer.stepRoutedStage(x, e, m, rows, &stage);
     layer.sync(e);
 
@@ -134,7 +122,6 @@ pub fn runDsaMoeTreeConcurrent(
     const H = c.hidden;
     const has_ix = (d.indexer != null);
     const stride = if (has_ix) c.dsaQkvIxDim() else c.dsaQkvDim();
-    const q_dim = c.dsaOutDim();
     const sparse_active = use_sparse and prefix_len > c.dsa_topk;
     const active_len = prefix_len + rows;
     const splits: u32 = if (!sparse_active) @max(@as(u32, 1), @min(@as(u32, 16), (active_len + 127) / 128)) else if (prefix_len <= 128) 1 else if (prefix_len <= 512) 4 else 16;
@@ -222,13 +209,7 @@ pub fn runDsaMoeTreeConcurrent(
     layer.sync(e);
 
     // Wave 5: DSA wo || routed MoE
-    k.denseWv(e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
-        .K = q_dim,
-        .N = H,
-        .rows = rows,
-        .x_stride = q_dim,
-        .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    layer.encodeDsaWo(x, e, d, rows);
     layer.stepRoutedStage(x, e, m, rows, &stage);
     layer.sync(e);
 
@@ -282,7 +263,6 @@ pub fn runDsaTree(
     const H = c.hidden;
     const has_ix = (d.indexer != null);
     const stride = if (has_ix) c.dsaQkvIxDim() else c.dsaQkvDim();
-    const q_dim = c.dsaOutDim();
     const sparse_active = use_sparse and prefix_len > c.dsa_topk;
     const active_len = prefix_len + rows;
     const splits: u32 = if (!sparse_active) @max(@as(u32, 1), @min(@as(u32, 16), (active_len + 127) / 128)) else if (prefix_len <= 128) 1 else if (prefix_len <= 512) 4 else 16;
@@ -349,13 +329,7 @@ pub fn runDsaTree(
     layer.sync(e);
     k.dsaTreeMqaMerge(e, sc.ref("dsa_partial"), sc.ref("dsa_y"), ta);
     layer.sync(e);
-    k.denseWv(e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
-        .K = q_dim,
-        .N = H,
-        .rows = rows,
-        .x_stride = q_dim,
-        .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    layer.encodeDsaWo(x, e, d, rows);
 }
 
 pub fn encodeGdpTreeCore(x: Ctx, e: mtl.ComputeEncoder, gdp_idx: u32, g: *const weights.Gdp) void {

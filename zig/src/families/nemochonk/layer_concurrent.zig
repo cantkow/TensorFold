@@ -77,13 +77,7 @@ pub fn runGdpMoeConcurrent(
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
 
-        k.denseWv(e, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{
-            .K = c.gdpOutDim(),
-            .N = H,
-            .rows = rows,
-            .x_stride = c.gdpOutDim(),
-            .y_stride = H,
-        }, sc.ref("lbf11_xp"));
+        layer.encodeGdpWo(x, e, g, false);
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
 
@@ -109,7 +103,7 @@ pub fn runGdpMoeConcurrent(
     } else if (rows <= 16) {
         // Keep 0-ULP parity with nc_gdp_tree_onorm and avoid nc_gdp_dec8_wv cross-tile conv_head race.
         const use_dec8 = false;
-        const wv_y = (sc.gdp_commit_nokept and rows >= 6 and rows <= 16 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
+        const wv_y = (sc.gdp_commit_nokept and rows >= 6 and rows <= 16 and g.wo_exl3 == null and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
         if (use_dec8) {
             k.gdpDec8Wv(e, sc.ref("qkvg"), sc.ref("gdp_u"), sc.ref("gdp_head_ss"), sc.ref("gseg"), x.st.gdpState(gdp_idx), layer.gdpWeightsOf(g), .{
                 .log_rows = 0,
@@ -155,13 +149,7 @@ pub fn runGdpMoeConcurrent(
             layer.encodeMoeTopk(x, e, m, rows);
             layer.sync(e);
 
-            k.denseEx(e, sc.ref("gdp_y"), sc.ref("gdp_y"), if (wv_y) .wv else .bf16, g.wo, sc.ref("m_out"), false, false, .{
-                .K = c.gdpOutDim(),
-                .N = H,
-                .rows = rows,
-                .x_stride = c.gdpOutDim(),
-                .y_stride = H,
-            }, sc.ref("lbf11_xp"));
+            layer.encodeGdpWo(x, e, g, wv_y);
             layer.stepRoutedStage(x, e, m, rows, &stage);
             layer.sync(e);
         }
@@ -214,13 +202,7 @@ pub fn runGdpMoeConcurrent(
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
 
-        k.denseWv(e, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{
-            .K = c.gdpOutDim(),
-            .N = H,
-            .rows = rows,
-            .x_stride = c.gdpOutDim(),
-            .y_stride = H,
-        }, sc.ref("lbf11_xp"));
+        layer.encodeGdpWo(x, e, g, false);
         layer.stepRoutedStage(x, e, m, rows, &stage);
         layer.sync(e);
 
@@ -279,7 +261,6 @@ pub fn runDsaMoeConcurrent(
     const has_ix = (d.indexer != null);
     const qkv_dim = c.dsaQkvDim();
     const stride = if (has_ix) c.dsaQkvIxDim() else qkv_dim;
-    const q_dim = c.dsaOutDim();
     const active_len = max_pos + 1;
     const splits: u32 = if (rows >= 64) 1 else if (!use_sparse) @max(@as(u32, 1), @min(@as(u32, 16), (active_len + 127) / 128)) else if (active_len <= 128) 1 else if (active_len <= 512) 4 else 16;
     const sparse_active = use_sparse and active_len > c.dsa_topk;
@@ -378,13 +359,7 @@ pub fn runDsaMoeConcurrent(
     }
 
     // DSA wo(dsa_y -> m_out) || next routed MoE stage (xp_w2_nax on prefill!)
-    k.denseWv(e, sc.ref("dsa_y"), d.wo, sc.ref("m_out"), false, .{
-        .K = q_dim,
-        .N = H,
-        .rows = rows,
-        .x_stride = q_dim,
-        .y_stride = H,
-    }, sc.ref("lbf11_xp"));
+    layer.encodeDsaWo(x, e, d, rows);
     layer.stepRoutedStage(x, e, m, rows, &stage);
     layer.sync(e);
 

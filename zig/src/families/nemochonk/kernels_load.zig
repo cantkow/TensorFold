@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const Kernels = @import("kernels.zig").Kernels;
 const lbf = @import("kernels_lbf11.zig");
+const exl3_k = @import("kernels_exl3.zig");
 
 /// Loads a Metal 4 NAX pipeline only on Apple10/M5+ (tensorUnits), avoiding M1-M4 emulated matmul2d.
 pub fn loadOptionalNax(comptime PipelineT: type, device: anytype, lib: anytype, name: []const u8) ?PipelineT {
@@ -92,6 +93,7 @@ pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
         k.bf16_lmhead_tree[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&tb, "nc_bf16_u4_lmhead_argmax_r{d}", .{rb}), false);
     }
     k.lbf11 = try lbf.Pipelines.load(device, lib);
+    k.exl3 = try exl3_k.Pipelines.load(device, lib);
     k.bf16_nax_tree_bf16 = loadOptionalNax(mtl.Pipeline, device, lib, "nc_bf16_nax_tree_bf16");
     k.bf16_nax_tree_f32 = loadOptionalNax(mtl.Pipeline, device, lib, "nc_bf16_nax_tree_f32");
     k.bf16_nax_64_bf16 = loadOptionalNax(mtl.Pipeline, device, lib, "nc_bf16_nax_64_bf16");
@@ -164,6 +166,9 @@ pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
     k.dsa_tree_mqa_split = try mtl.Pipeline.init(device, lib, "nc_dsa_tree_mqa_split", false);
     k.dsa_tree_mqa_merge = try mtl.Pipeline.init(device, lib, "nc_dsa_tree_mqa_merge", false);
     k.dsa_tree_commit_kv = try mtl.Pipeline.init(device, lib, "nc_dsa_tree_commit_kv", false);
+    k.gram_add_bf16 = try mtl.Pipeline.init(device, lib, "nc_gram_add_bf16", false);
+    k.diag_add_bf16 = try mtl.Pipeline.init(device, lib, "nc_diag_add_bf16", false);
+    k.routed_diag_add_bf16 = try mtl.Pipeline.init(device, lib, "nc_routed_diag_add_bf16", false);
 
     k.vis = try VisionPipelines.init(device, lib);
     return k;
@@ -171,6 +176,7 @@ pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
 
 pub fn deinit(k: *Kernels) void {
     k.vis.deinit();
+    k.exl3.deinit();
     k.lbf11.deinit();
     for (0..3) |i| k.bf16_lmhead_tree[i].deinit();
     inline for (@typeInfo(Kernels).@"struct".field_names, @typeInfo(Kernels).@"struct".field_types) |f, T| {
