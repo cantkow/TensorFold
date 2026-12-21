@@ -128,6 +128,7 @@ pub const Kernels = struct {
     gdp_tree_conv: mtl.Pipeline,
     gdp_tree_step: mtl.Pipeline,
     gdp_tree_step_r8: mtl.Pipeline,
+    gdp_tree_step_r32: mtl.Pipeline,
     gdp_tree_onorm: mtl.Pipeline,
     gdp_tree_commit: mtl.Pipeline,
 
@@ -175,13 +176,38 @@ pub const Kernels = struct {
         a: DenseArgs,
         xp_wv: ?Ref,
     ) void {
-        const use_lbf = (a.rows <= 16);
-        if (use_lbf) if (w.lbf11) |lw| {
+        if (a.rows <= 16) if (w.lbf11) |lw| {
             const use_aux = (x_aux != null) and ((x_mode == .xf32 and a.rows <= 2) or (x_mode == .wv and a.rows >= 6 and a.rows <= 16));
             const xm: XMode = if (use_aux) x_mode else .bf16;
             k.lbf11.denseEx(e, x, if (use_aux) x_aux else null, xm, lw, y, out_f32, out_wv, a.K, a.N, a.rows, a.x_stride, a.y_stride, a.clamp_scale, xp_wv);
             return;
         };
+        // 0-ULP bit-exact rows=17..32 verify slice on LBF11 & thin BF16 projections (db_bf16 / ix_wk / up_proj / lm_head).
+        if (a.rows > 16 and a.rows <= 32) {
+            const y_elem: usize = if (out_f32) 4 else 2;
+            if (w.lbf11) |lw| {
+                var off: u32 = 0;
+                while (off < a.rows) : (off += 16) {
+                    if (off > 0 and xp_wv != null and e.dispatchType() == .concurrent) e.barrier();
+                    const sub: u32 = @min(16, a.rows - off);
+                    const xs = x.at(@as(usize, off) * a.x_stride * 2);
+                    const ys = y.at(@as(usize, off) * a.y_stride * y_elem);
+                    k.lbf11.denseEx(e, xs, null, .bf16, lw, ys, out_f32, false, a.K, a.N, sub, a.x_stride, a.y_stride, a.clamp_scale, xp_wv);
+                }
+                return;
+            }
+            if (a.N <= 1024) {
+                var off: u32 = 0;
+                while (off < a.rows) : (off += 16) {
+                    var sub_a = a;
+                    sub_a.rows = @min(16, a.rows - off);
+                    const xs = x.at(@as(usize, off) * a.x_stride * 2);
+                    const ys = y.at(@as(usize, off) * a.y_stride * y_elem);
+                    k.denseRaw(e, xs, w, ys, out_f32, sub_a);
+                }
+                return;
+            }
+        }
         k.denseRaw(e, x, w, y, out_f32, a);
     }
 
@@ -203,6 +229,27 @@ pub const Kernels = struct {
             const use_aux = (x_aux != null) and ((x_mode == .xf32 and a.rows <= 2) or (x_mode == .wv and a.rows >= 6 and a.rows <= 16));
             const xm: XMode = if (use_aux) x_mode else .bf16;
             k.lbf11.gateDownEx(e, x, if (use_aux) x_aux else null, xm, lw, y_gate, y_down, a.K, a.N_gate, a.N_down, a.rows);
+            return;
+        };
+        // 0-ULP bit-exact rows=17..32 verify slice on LBF11 gate+down (both halves run concurrently!).
+        if (a.rows > 16 and a.rows <= 32) if (w.lbf11) |lw| {
+            var off: u32 = 0;
+            while (off < a.rows) : (off += 16) {
+                const sub: u32 = @min(16, a.rows - off);
+                k.lbf11.gateDownEx(
+                    e,
+                    x.at(@as(usize, off) * a.K * 2),
+                    null,
+                    .bf16,
+                    lw,
+                    y_gate.at(@as(usize, off) * a.N_gate * 4),
+                    y_down.at(@as(usize, off) * a.N_down * 2),
+                    a.K,
+                    a.N_gate,
+                    a.N_down,
+                    sub,
+                );
+            }
             return;
         };
         if (a.rows >= 17 and (a.K % 64 == 0)) if (k.bf16_nax_gate_down) |p| {
@@ -380,18 +427,34 @@ pub const Kernels = struct {
         e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(128, 1, 1));
     }
 
-    /// Fused exact BF16 LMHead + Argmax for 1..16 rows (ZERO FP32 logits buffer write/read!).
-    pub fn lmheadSampleEx(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, x_aux: ?Ref, x_mode: XMode, w: DenseWeight, parts: Ref, out: Ref, rows: u32, K: u32, V: u32, xp_wv: ?Ref, sa: Lbf11SampleArgs) void {
+    /// Fused exact BF16 LMHead + Argmax for 1..32 rows (ZERO FP32 logits buffer write/read; 17..32 slices 2x<=16 for 0-ULP parity!).
+    pub fn lmheadSampleEx(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, x_aux: ?Ref, x_mode: XMode, w: DenseWeight, parts: Ref, out: Ref, rows: u32, K: u32, V: u32, xp_wv: ?Ref, sa: Lbf11SampleArgs, key_base_hi: [16]u64) void {
         if (rows <= 16) if (w.lbf11) |lw| {
             k.lbf11.lmheadSampleEx(e, x, x_aux, x_mode, lw, parts, out, k.argmax_f32_join_n, rows, K, V, xp_wv, sa);
+            return;
+        };
+        if (rows > 16 and rows <= 32) if (w.lbf11) |lw| {
+            k.lbf11.lmheadSampleEx(e, x, null, .bf16, lw, parts, out, k.argmax_f32_join_n, 16, K, V, xp_wv, sa);
+            if (e.dispatchType() == .concurrent) e.barrier();
+            var sa_hi = sa;
+            sa_hi.key_base = key_base_hi;
+            k.lbf11.lmheadSampleEx(e, x.at(16 * @as(usize, K) * 2), null, .bf16, lw, parts, out.at(16 * 4), k.argmax_f32_join_n, rows - 16, K, V, xp_wv, sa_hi);
             return;
         };
         k.lmheadSampleWv(e, x, w, parts, out, rows, K, V, xp_wv, sa);
     }
 
-    pub fn lmheadMinpEx(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, x_aux: ?Ref, x_mode: XMode, w: DenseWeight, logits: Ref, parts: Ref, out: Ref, rows: u32, K: u32, V: u32, xp_wv: ?Ref, sa: Lbf11SampleArgs) void {
+    pub fn lmheadMinpEx(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, x_aux: ?Ref, x_mode: XMode, w: DenseWeight, logits: Ref, parts: Ref, out: Ref, rows: u32, K: u32, V: u32, xp_wv: ?Ref, sa: Lbf11SampleArgs, key_base_hi: [16]u64) void {
         if (rows <= 16) if (w.lbf11) |lw| {
             k.lbf11.lmheadMinpEx(e, x, x_aux, x_mode, lw, logits, parts, out, k.argmax_f32_join, rows, K, V, xp_wv, sa);
+            return;
+        };
+        if (rows > 16 and rows <= 32) if (w.lbf11) |lw| {
+            k.lbf11.lmheadMinpEx(e, x, null, .bf16, lw, logits, parts, out, k.argmax_f32_join, 16, K, V, xp_wv, sa);
+            if (e.dispatchType() == .concurrent) e.barrier();
+            var sa_hi = sa;
+            sa_hi.key_base = key_base_hi;
+            k.lbf11.lmheadMinpEx(e, x.at(16 * @as(usize, K) * 2), null, .bf16, lw, logits.at(16 * @as(usize, V) * 4), parts, out.at(16 * 4), k.argmax_f32_join, rows - 16, K, V, xp_wv, sa_hi);
             return;
         };
         k.lmheadSampleWv(e, x, w, parts, out, rows, K, V, xp_wv, sa);
@@ -400,6 +463,12 @@ pub const Kernels = struct {
     pub fn lmheadSampleWv(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: DenseWeight, parts: Ref, out: Ref, rows: u32, K: u32, V: u32, xp_wv: ?Ref, sa: Lbf11SampleArgs) void {
         if (rows <= 16) if (w.lbf11) |lw| {
             k.lbf11.lmheadArgmax(e, k.argmax_f32_join_n, x, lw, parts, out, rows, K, V, xp_wv, sa);
+            return;
+        };
+        if (rows > 16 and rows <= 32) if (w.lbf11) |lw| {
+            k.lbf11.lmheadArgmax(e, k.argmax_f32_join_n, x, lw, parts, out, 16, K, V, xp_wv, sa);
+            if (e.dispatchType() == .concurrent) e.barrier();
+            k.lbf11.lmheadArgmax(e, k.argmax_f32_join_n, x.at(16 * @as(usize, K) * 2), lw, parts, out.at(16 * 4), rows - 16, K, V, xp_wv, sa);
             return;
         };
         k.lmheadArgmaxRaw(e, x, w, parts, out, rows, K, V);
@@ -561,7 +630,7 @@ pub const Kernels = struct {
     }
 
     pub fn gdpTreeStep(k: *const Kernels, e: mtl.ComputeEncoder, t_qk: Ref, t_v: Ref, t_gb: Ref, qkvg: Ref, parents: Ref, s_comm: Ref, s_tree: Ref, gdp_u: Ref, a: TreeGdpArgs) void {
-        e.setPipeline(if (a.rows <= 8) k.gdp_tree_step_r8 else k.gdp_tree_step);
+        e.setPipeline(if (a.rows <= 8) k.gdp_tree_step_r8 else if (a.rows <= 16) k.gdp_tree_step else k.gdp_tree_step_r32);
         bind(e, .{ t_qk, t_v, t_gb, qkvg, parents, s_comm, s_tree, gdp_u });
         e.setValue(a, 8);
         e.dispatchGroups(mtl.Size.of(a.h_num, 64, 1), mtl.Size.of(32, 1, 1));

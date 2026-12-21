@@ -159,7 +159,10 @@ pub fn runGdpMoeConcurrent(
             .f1 = ffn_conn.rd,
             .f2 = .{ 0, 0, 0 },
         });
-        layer.stepRoutedStage(x, e, m, rows, &stage);
+        // On EXL3 rows==1, defer xp_w2 (stage==4) into Wave 5a so sh_w1_body overlaps xp_w2 instead of sitting behind wideWriteReadFast!
+        if (!(m.exl3 != null and rows == 1 and stage == 4)) {
+            layer.stepRoutedStage(x, e, m, rows, &stage);
+        }
         layer.sync(e);
 
         layer.encodeMoeSharedW1WithRouted(x, e, m, rows, &stage);
@@ -217,7 +220,7 @@ pub fn runGdpMoeConcurrent(
         layer.encodeMoeSharedW2WithRouted(x, e, m, rows, &stage);
     }
 
-    while (stage < 7) {
+    while (stage < 8) {
         layer.sync(e);
         layer.stepRoutedStage(x, e, m, rows, &stage);
     }
@@ -360,7 +363,7 @@ pub fn runDsaMoeConcurrent(
     // Shared expert w2 || next routed MoE stage
     layer.encodeMoeSharedW2WithRouted(x, e, m, rows, &stage);
 
-    while (stage < 7) {
+    while (stage < 8) {
         layer.sync(e);
         layer.stepRoutedStage(x, e, m, rows, &stage);
     }

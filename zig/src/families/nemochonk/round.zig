@@ -240,17 +240,17 @@ pub const Scratch = struct {
             .{ "short_out_ids", 256 },
             .{ "short_out_probs", 256 },
             .{ "tokens", R * 4 },
-            .{ "tree_parents", 16 * 4 },
-            .{ "tree_anc_mask", 16 * 8 },
-            .{ "tree_accept_ids", 16 * 4 },
-            .{ "tree_ix_mrows", 16 * @sizeOf(kernels.DsaRow) },
+            .{ "tree_parents", 32 * 4 },
+            .{ "tree_anc_mask", 32 * 8 },
+            .{ "tree_accept_ids", 32 * 4 },
+            .{ "tree_ix_mrows", 32 * @sizeOf(kernels.DsaRow) },
             .{ "mtp_tree_h_idx", 64 * 4 },
             .{ "mtp_tree_anc", 48 * 8 },
             .{ "mtp_tree_state", 8192 },
-            .{ "mtp_draft_ids", 16 * 4 },
-            .{ "mtp_held_gpu", 16 * 4 },
-            .{ "mtp_alt_ids", 16 * 16 },
-            .{ "mtp_alt_probs", 16 * 16 },
+            .{ "mtp_draft_ids", 32 * 4 },
+            .{ "mtp_held_gpu", 32 * 4 },
+            .{ "mtp_alt_ids", 32 * 16 },
+            .{ "mtp_alt_probs", 32 * 16 },
         };
         const priv_specs = .{
             .{ "x_mixer", R * H * 2 },
@@ -306,17 +306,17 @@ pub const Scratch = struct {
             .{ "mtp_cat", R * 2 * H * 2 },
             .{ "mtp_res", R * H * 2 },
             .{ "mtp_h_b", H * 2 },
-            .{ "tree_t_qk", 16 * @as(usize, c.gdp_heads) * 4 * 32 * 16 },
-            .{ "tree_t_v", 16 * @as(usize, c.gdp_heads) * 3 * 64 * 2 },
-            .{ "tree_t_gb", 16 * @as(usize, c.gdp_heads) * 16 },
+            .{ "tree_t_qk", 32 * @as(usize, c.gdp_heads) * 4 * 32 * 16 },
+            .{ "tree_t_v", 32 * @as(usize, c.gdp_heads) * 3 * 64 * 2 },
+            .{ "tree_t_gb", 32 * @as(usize, c.gdp_heads) * 16 },
             .{ "mtp_tree_h", 48 * H * 2 },
             .{ "mtp_tree_qkv", 48 * c.dsaQkvIxDim() * 2 },
             .{ "mtp_tree_h_in", 4 * H * 2 },
             .{ "exl3_x_rot", if (has_exl3) R * @max(@as(usize, c.dense_inter), @max(H, @max(@as(usize, c.moe_inter), @as(usize, c.dsaOutDim())))) * 2 else 16 },
-            .{ "exl3_sums", if (has_exl3) @max(@as(usize, 64) * @max(@as(usize, c.gdpQkvgDim()), @as(usize, c.dense_inter)) * 4, R * @as(usize, c.dense_inter) * 2) else 16 },
+            .{ "exl3_sums", if (has_exl3) @max(@as(usize, 128) * @max(@as(usize, c.gdpQkvgDim()), @as(usize, c.dense_inter)) * 4, R * @as(usize, c.dense_inter) * 2) else 16 },
             .{ "exl3_deq_w", if (has_exl3) @max(@as(usize, c.gdpQkvgDim()) * H, @max(@as(usize, c.dense_inter) * H, @as(usize, c.dsaOutDim()) * H)) * 2 else 16 },
             .{ "exl3_xp_x_rot", if (has_exl3) R * c.latent * 2 else 16 },
-            .{ "exl3_xp_sums", if (has_exl3) @max(@as(usize, 16) * c.topk * c.moe_inter * 4, P * c.latent * 2) else 16 },
+            .{ "exl3_xp_sums", if (has_exl3) @max(@as(usize, 32) * c.topk * c.moe_inter * 4, P * c.latent * 2) else 16 },
             .{ "exl3_buckets", if (has_exl3) (@as(usize, c.experts) + P / 8 + 64) * 16 else 16 },
             .{ "exl3_bpairs", if (has_exl3) P * 4 else 16 },
             .{ "exl3_bcount", 16 },
@@ -346,6 +346,7 @@ pub const Scratch = struct {
             .xp_x_rot = s.ref("exl3_xp_x_rot"),
             .xp_x_sorted = s.ref("xp_x_sorted"),
             .xp_act_rot = s.ref("xp_act"),
+            .xp_out = s.ref("xp_out"),
             .xp_sums = s.ref("exl3_xp_sums"),
             .buckets = s.ref("exl3_buckets"),
             .bpairs = s.ref("exl3_bpairs"),
@@ -401,7 +402,7 @@ pub const Scratch = struct {
     /// Load tree metadata (parents, anc_mask, mrows) without touching ids[1..rows] (for pipelined GPU.
     pub fn loadTreeMeta(s: *Scratch, state: *const State, slot: u32, parents: []const i32) !void {
         const rows: u32 = @intCast(parents.len);
-        if (rows == 0 or rows > 16) return error.InvalidRound;
+        if (rows == 0 or rows > 32) return error.InvalidRound;
         const st = state.streams[slot];
         if (st.pos + rows > state.limits.max_ctx) return error.ContextFull;
         const p_dst = s.tree_parents.slice(i32, rows);
@@ -409,7 +410,7 @@ pub const Scratch = struct {
         const mr = s.mrows.slice(kernels.DsaRow, rows);
         const ix_mr = s.tree_ix_mrows.slice(kernels.DsaRow, rows);
         const pref_last: u32 = if (st.pos > 0) st.pos - 1 else 0;
-        var depth: [16]u32 = @splat(0);
+        var depth: [32]u32 = @splat(0);
         var max_d: u32 = 0;
         for (0..rows) |r| {
             const p = parents[r];

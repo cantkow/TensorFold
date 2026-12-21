@@ -309,8 +309,8 @@ struct TreeState {
   float best_fp;
   uint out_count;
   uint frontier[4];
-  uint out_tokens[16];
-  int out_parents[16];
+  uint out_tokens[32];
+  int out_parents[32];
   TreeCand cands[160];
 };
 
@@ -458,7 +458,7 @@ struct TreeBeamArgs {
   if (nc == 0u) { st->out_count = 0u; return; }
   uint ord[160];
   for (uint i = 0u; i < nc; ++i) ord[i] = i;
-  uint M = min(min(a.max_nodes, 15u), nc);
+  uint M = min(min(a.max_nodes, 31u), nc);
   for (uint i = 0u; i < M; ++i) {
     uint best = i;
     for (uint j = i + 1u; j < nc; ++j) {
@@ -489,7 +489,7 @@ struct TreeBeamArgs {
       if (ev8 < 0.24f) M = 7u;
     }
   }
-  uint ch[16];
+  uint ch[32];
   for (uint i = 0u; i < M; ++i) ch[i] = ord[i];
   for (uint i = 1u; i < M; ++i) {
     const uint key = ch[i];

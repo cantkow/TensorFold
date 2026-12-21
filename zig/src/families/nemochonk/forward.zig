@@ -19,6 +19,7 @@ pub const draft_vocab: u32 = 32768;
 pub const ForwardOpts = struct {
     logits_only_argmax: bool = false,
     sample_args: kernels.Lbf11SampleArgs = .{},
+    sample_key_base_hi: [16]u64 = @splat(0),
     /// Compute FP32 logits for the last `logits_rows` rows (0 = skip lm_head, e.g. intermediate prefill chunk).
     logits_rows: u32 = 1,
     /// Optional early stop after block index (inclusive) for layer-by-layer parity verification.
@@ -244,12 +245,12 @@ pub fn encodeTarget(
     if (lr > 0) {
         const row0 = rows - lr;
         const h_ref = sc.ref("h_final").at(@as(usize, row0) * H * 2);
-        if (opts.logits_only_argmax and lr <= 16) {
+        if (opts.logits_only_argmax and lr <= 32) {
             const h_aux: ?Ref = if (use_aux and lr == rows) sc.ref("h_final_aux") else null;
             if (opts.sample_args.inv_t > 0.0 and opts.sample_args.min_log > -std.math.inf(f32)) {
-                k.lmheadMinpEx(e, h_ref, h_aux, x.auxMode(lr), m.head.lm_head, sc.ref("logits"), sc.ref("argmax_part"), sc.ref("tokens"), lr, H, c.vocab, sc.ref("lbf11_xp"), opts.sample_args);
+                k.lmheadMinpEx(e, h_ref, h_aux, x.auxMode(lr), m.head.lm_head, sc.ref("logits"), sc.ref("argmax_part"), sc.ref("tokens"), lr, H, c.vocab, sc.ref("lbf11_xp"), opts.sample_args, opts.sample_key_base_hi);
             } else {
-                k.lmheadSampleEx(e, h_ref, h_aux, x.auxMode(lr), m.head.lm_head, sc.ref("argmax_part"), sc.ref("tokens"), lr, H, c.vocab, sc.ref("lbf11_xp"), opts.sample_args);
+                k.lmheadSampleEx(e, h_ref, h_aux, x.auxMode(lr), m.head.lm_head, sc.ref("argmax_part"), sc.ref("tokens"), lr, H, c.vocab, sc.ref("lbf11_xp"), opts.sample_args, opts.sample_key_base_hi);
             }
         } else {
             k.denseWv(e, h_ref, m.head.lm_head, sc.ref("logits"), true, .{

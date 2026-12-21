@@ -20,10 +20,19 @@ pub fn runProfile(
     const iters: u32 = 5;
     std.debug.print("\n--- Per-Component Decode Profile (rows=1 vs rows=4, avg of {d} runs) ---\n", .{iters});
 
-    for ([_]u32{ 1, 2, 4, 8, 12, 16 }) |rows| {
+    for ([_]u32{ 1, 2, 4, 8, 12, 16, 24, 32 }) |rows| {
         state.reset(0);
-        const toks = [16]u32{ 1, 2599, 9056, 1398, 2599, 9056, 1398, 2599, 9056, 1398, 2599, 9056, 1398, 2599, 9056, 1398 };
-        try sc.load(state, &.{.{ .slot = 0, .rows = rows, .commit = true }}, toks[0..rows]);
+        const toks = [32]u32{
+            1, 2599, 9056, 1398, 2599, 9056, 1398, 2599, 9056, 1398, 2599, 9056, 1398, 2599, 9056, 1398,
+            2599, 9056, 1398, 2599, 9056, 1398, 2599, 9056, 1398, 2599, 9056, 1398, 2599, 9056, 1398, 2599,
+        };
+        if (rows > 16) {
+            var pars: [32]i32 = undefined;
+            for (0..rows) |ri| pars[ri] = @as(i32, @intCast(ri)) - 1;
+            try sc.loadTree(state, 0, toks[0..rows], pars[0..rows]);
+        } else {
+            try sc.load(state, &.{.{ .slot = 0, .rows = rows, .commit = true }}, toks[0..rows]);
+        }
         {
             const pool = mtl.objc.Pool.push();
             defer pool.pop();
@@ -129,6 +138,43 @@ pub fn runProfile(
         std.debug.print("  rows={d}: GDP({d})={d:.2}ms  DSA({d})={d:.2}ms  DenseFFN({d})={d:.2}ms  MoE({d})={d:.2}ms  LMHead={d:.2}ms  |  FullTarget={d:.2}ms  MTP(1+head)={d:.2}ms\n", .{
             rows, c.num_gdp, gdp_ms, c.num_dsa, dsa_ms, c.num_dense_ffn, dense_ffn_ms, c.num_moe, moe_ms, head_ms, full_ms, mtp_ms,
         });
+        if (rows == 32) {
+            // Verify 0-ULP greedy parity: 32-node tree verify vs 32 sequential rows=1 steps!
+            var seq_toks: [32]u32 = undefined;
+            state.reset(0);
+            for (0..32) |ri| {
+                try sc.load(state, &.{.{ .slot = 0, .rows = 1, .commit = true }}, toks[ri .. ri + 1]);
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.concurrent);
+                nc.forward.encodeTarget(model, k, state, sc, enc, .{ .logits_rows = 1, .logits_only_argmax = true });
+                enc.end();
+                try runCmd(cb);
+                seq_toks[ri] = sc.tokens.slice(u32, 1)[0];
+                state.advance(0, 1, true, 1);
+            }
+            var pars: [32]i32 = undefined;
+            for (0..32) |ri| pars[ri] = @as(i32, @intCast(ri)) - 1;
+            state.reset(0);
+            try sc.loadTree(state, 0, toks[0..32], pars[0..32]);
+            {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.concurrent);
+                nc.forward.encodeTarget(model, k, state, sc, enc, .{ .logits_rows = 32, .logits_only_argmax = true });
+                enc.end();
+                try runCmd(cb);
+            }
+            const tree_toks = sc.tokens.slice(u32, 32);
+            var matches: u32 = 0;
+            for (0..32) |ri| if (seq_toks[ri] == tree_toks[ri]) {
+                matches += 1;
+            };
+            std.debug.print("  [32-node Tree Parity] {d}/32 exact greedy argmax match vs sequential rows=1\n", .{matches});
+        }
+        if (rows > 16) continue;
 
         // Sub-breakdown
         t0 = nowNs(io);
@@ -251,6 +297,88 @@ pub fn runProfile(
             }
             db_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
             std.debug.print("    -> GDP_proj detail (rows=1): qkvg={d:.2}ms  wo={d:.2}ms  db_bf16={d:.2}ms\n", .{ qkvg_ms, wo_ms, db_ms });
+
+            var xp_w1_ms: f64 = 0;
+            var xp_act_ms: f64 = 0;
+            var xp_w2_ms: f64 = 0;
+            var xp_comb_ms: f64 = 0;
+            var sh_w1_ms: f64 = 0;
+            var sh_w2_ms: f64 = 0;
+            t0 = nowNs(io);
+            for (0..iters) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.serial);
+                for (model.blocks) |*blk| if (blk.ffn == .moe) if (blk.ffn.moe.exl3) |*xm| {
+                    k.exl3.routedW1(enc, xm, sc.ref("tids"), rows, c.latent, c.moe_inter, c.experts, c.topk, c.clamp_scale, sc.exl3Refs());
+                };
+                enc.end();
+                try runCmd(cb);
+            }
+            xp_w1_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
+            t0 = nowNs(io);
+            for (0..iters) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.serial);
+                for (model.blocks) |*blk| if (blk.ffn == .moe) if (blk.ffn.moe.exl3) |*xm| {
+                    k.exl3.routedAct(enc, xm, sc.ref("tids"), rows, c.latent, c.moe_inter, c.experts, c.topk, c.clamp_scale, sc.exl3Refs());
+                };
+                enc.end();
+                try runCmd(cb);
+            }
+            xp_act_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
+            t0 = nowNs(io);
+            for (0..iters) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.serial);
+                for (model.blocks) |*blk| if (blk.ffn == .moe) if (blk.ffn.moe.exl3) |*xm| {
+                    k.exl3.routedW2(enc, xm, sc.ref("tids"), rows, c.latent, c.moe_inter, c.experts, c.topk, sc.exl3Refs());
+                };
+                enc.end();
+                try runCmd(cb);
+            }
+            xp_w2_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
+            t0 = nowNs(io);
+            for (0..iters) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.serial);
+                for (model.blocks) |*blk| if (blk.ffn == .moe) if (blk.ffn.moe.exl3) |*xm| {
+                    k.exl3.routedOutCombine(enc, xm, sc.ref("tids"), sc.ref("tw"), blk.ffn.moe.expert_norm, sc.ref("lat_norm"), rows, c.latent, c.moe_inter, c.experts, c.topk, sc.exl3Refs());
+                };
+                enc.end();
+                try runCmd(cb);
+            }
+            xp_comb_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
+            t0 = nowNs(io);
+            for (0..iters) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.serial);
+                for (model.blocks) |*blk| if (blk.ffn == .moe) nc.layer.encodeMoeSharedW1(x, enc, &blk.ffn.moe, rows);
+                enc.end();
+                try runCmd(cb);
+            }
+            sh_w1_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
+            t0 = nowNs(io);
+            for (0..iters) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.serial);
+                for (model.blocks) |*blk| if (blk.ffn == .moe) nc.layer.encodeMoeSharedW2(x, enc, &blk.ffn.moe, rows);
+                enc.end();
+                try runCmd(cb);
+            }
+            sh_w2_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
+            std.debug.print("    -> MoE detail (rows=1): xp_w1={d:.2}ms  xp_act={d:.2}ms  xp_w2={d:.2}ms  xp_comb={d:.2}ms  |  sh_w1={d:.2}ms  sh_w2={d:.2}ms\n", .{ xp_w1_ms, xp_act_ms, xp_w2_ms, xp_comb_ms, sh_w1_ms, sh_w2_ms });
         }
     }
 

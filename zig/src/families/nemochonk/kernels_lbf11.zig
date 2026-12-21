@@ -59,8 +59,8 @@ pub const TreeStateHdr = extern struct {
     best_fp: f32,
     out_count: u32,
     frontier: [4]u32,
-    out_tokens: [16]u32,
-    out_parents: [16]i32,
+    out_tokens: [32]u32,
+    out_parents: [32]i32,
 };
 
 pub const Lbf11Meta = extern struct {

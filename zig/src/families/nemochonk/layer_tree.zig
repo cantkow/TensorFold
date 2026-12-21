@@ -70,7 +70,7 @@ pub fn runGdpMoeTreeConcurrent(
     layer.encodeGdpWoWithRouted(x, e, g, wv_y, m, rows, &stage);
     layer.sync(e);
 
-    // Wave 6: WideWriteReadFast (inline scales + fused x_ffn_aux!) || MoE up_proj
+    // Wave 6: WideWriteReadFast (inline scales + fused x_ffn_aux!) || MoE (defer EXL3 xp_w2 to overlap sh_w1_body!)
     k.wideWriteReadFast(e, sc.ref("streams"), sc.ref("m_out"), null, ffn_norm, sc.ref("x_ffn"), null, null, sc.ref("x_ffn_aux"), null, .{
         .D = H,
         .rows = rows,
@@ -81,14 +81,16 @@ pub fn runGdpMoeTreeConcurrent(
         .f1 = ffn_conn.rd,
         .f2 = .{ 0, 0, 0 },
     });
-    layer.stepRoutedStage(x, e, m, rows, &stage);
+    if (!(m.exl3 != null and stage == 4)) {
+        layer.stepRoutedStage(x, e, m, rows, &stage);
+    }
     layer.sync(e);
 
     // Waves 7-8: Shared expert w1 -> w2 (draining any leftover routed stage if needed).
     layer.encodeMoeSharedW1WithRouted(x, e, m, rows, &stage);
     layer.sync(e);
     layer.encodeMoeSharedW2WithRouted(x, e, m, rows, &stage);
-    while (stage < 7) {
+    while (stage < 8) {
         layer.sync(e);
         layer.stepRoutedStage(x, e, m, rows, &stage);
     }
@@ -214,7 +216,7 @@ pub fn runDsaMoeTreeConcurrent(
     layer.encodeMoeSharedW1WithRouted(x, e, m, rows, &stage);
     layer.sync(e);
     layer.encodeMoeSharedW2WithRouted(x, e, m, rows, &stage);
-    while (stage < 7) {
+    while (stage < 8) {
         layer.sync(e);
         layer.stepRoutedStage(x, e, m, rows, &stage);
     }

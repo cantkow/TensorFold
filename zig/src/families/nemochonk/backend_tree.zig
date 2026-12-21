@@ -35,8 +35,8 @@ pub const PendingCommit = struct { slot: u32, prefix_len: u32, accepted_node: i3
 pub const TreeOut = struct {
     count: u32 = 0,
     levels: u32 = 0,
-    tokens: [16]u32 = @splat(0),
-    parents: [16]i32 = @splat(-1),
+    tokens: [window]u32 = @splat(0),
+    parents: [window]i32 = @splat(-1),
 };
 
 const TreeCand = extern struct {
@@ -57,7 +57,7 @@ const TreeStateFull = extern struct {
 };
 
 comptime {
-    if (@sizeOf(lbf.TreeStateHdr) != 168 or @sizeOf(TreeCand) != 32 or @offsetOf(TreeStateFull, "cands") != 168)
+    if (@sizeOf(lbf.TreeStateHdr) != 296 or @sizeOf(TreeCand) != 32 or @offsetOf(TreeStateFull, "cands") != 296)
         @compileError("TreeStateFull ABI mismatch with wide_res.metal TreeState");
 }
 
@@ -70,10 +70,12 @@ const flash_verify_ms_table = [17]f32{
     30.41, 30.41, 34.51, 37.10, 39.61, 41.80, 44.00, 46.20, 48.35,
     51.80, 55.25, 58.70, 62.14, 67.95, 73.75, 79.55, 85.36,
 };
-// Calibrated exact 4bpw EXL3 dead-neuron-pruned Flash-422B FullTarget verify latency (ms) by rows = 1 + M_draft.
-const flash_exl3_verify_ms_table = [17]f32{
-    18.59, 18.59, 22.27, 24.35, 26.20, 27.25, 28.25, 29.15, 30.00,
-    30.75, 31.50, 32.25, 32.90, 33.65, 34.45, 35.25, 35.99,
+// Calibrated exact 4bpw EXL3 dead-neuron-pruned Flash-422B FullTarget verify latency (ms) by rows = 1 + M_draft (1..32).
+const flash_exl3_verify_ms_table = [33]f32{
+    18.53, 18.53, 21.78, 23.90, 26.05, 26.90, 27.75, 28.60, 29.47,
+    30.19, 30.91, 31.62, 32.34, 33.25, 34.15, 35.05, 35.96,
+    37.15, 38.30, 39.45, 40.60, 41.75, 42.90, 44.05, 45.20,
+    46.00, 46.80, 47.60, 48.40, 49.20, 50.00, 50.80, 51.60,
 };
 
 fn runCb(cb: mtl.CommandBuffer) !void {
@@ -84,10 +86,11 @@ fn runCb(cb: mtl.CommandBuffer) !void {
 
 /// Throughput-optimal CPU tree selection (<2us); any prefix of (cum_p desc, depth asc) is parent-closed.
 fn selectOptimalTree(st: *const TreeStateFull, max_nodes: u32, cal: f32, t_draft_ms: f32, is_flash: bool, has_exl3: bool) TreeOut {
-    const vms = if (is_flash and has_exl3) &flash_exl3_verify_ms_table else if (is_flash) &flash_verify_ms_table else &verify_ms_table;
+    const vms: []const f32 = if (is_flash and has_exl3) &flash_exl3_verify_ms_table else if (is_flash) &flash_verify_ms_table else &verify_ms_table;
+    const max_cap: usize = if (is_flash and has_exl3) 31 else 15;
     const nc: usize = @min(st.hdr.ncands, 160);
     if (nc == 0 or max_nodes == 0) return .{ .levels = st.hdr.levels_used };
-    const max_m: usize = @min(@min(max_nodes, 15), nc);
+    const max_m: usize = @min(@min(max_nodes, max_cap), nc);
 
     var ord: [160]u32 = undefined;
     for (0..nc) |i| ord[i] = @intCast(i);
@@ -115,7 +118,7 @@ fn selectOptimalTree(st: *const TreeStateFull, max_nodes: u32, cal: f32, t_draft
             best_m = m;
         }
     }
-    var ch: [16]u32 = undefined;
+    var ch: [window]u32 = undefined;
     for (0..best_m) |i| ch[i] = ord[i];
     // Topological sort: depth asc, then cum_p desc.
     for (1..best_m) |i| {
@@ -210,7 +213,10 @@ pub fn growDynamicTree(
     const v_full = head.draft_head.N;
     const v_d0: u32 = @min(cfg.d0_vocab, v_full);
     const v_deep: u32 = @min(cfg.deep_vocab, v_full);
-    const max_nodes: u32 = @min(cfg.max_nodes, 15);
+    const is_large = (c.hidden >= 4096);
+    const is_flash_exl3 = is_large and model.has_exl3;
+    const max_nodes_cap: u32 = if (is_flash_exl3) 31 else 15;
+    const max_nodes: u32 = @min(cfg.max_nodes, max_nodes_cap);
     const bw: u32 = @min(cfg.beam_w, 4);
     const stride_k: u32 = if (head.draft_head.lbf11 != null) 6 else 4;
     const has_lut: u32 = @intFromBool(head.short_to_vocab != null);
@@ -225,7 +231,6 @@ pub fn growDynamicTree(
     const ix_mr = sc.tree_ix_mrows.slice(kernels.DsaRow, 4);
     for (0..4) |j| ix_mr[j] = .{ .slot = slot, .pos = pref_last };
 
-    const is_large = (c.hidden >= 4096);
     const base_ba = lbf.TreeBeamArgs{
         .d = 0,
         .bn_prev = bw,
@@ -290,7 +295,8 @@ pub fn growDynamicTree(
     const st_full = &sc.mtp_tree_state.slice(TreeStateFull, 1)[0];
     const st_hdr = &st_full.hdr;
     var cur_d: u32 = cb1_levels;
-    var draft_ms: f32 = 0.8 + 0.65 * @as(f32, @floatFromInt(cb1_levels - 1));
+    const lvl_ms: f32 = if (is_large) 1.35 else 0.60;
+    var draft_ms: f32 = (if (is_large) @as(f32, 1.35) else @as(f32, 0.80)) + lvl_ms * @as(f32, @floatFromInt(cb1_levels - 1));
 
     // CB 2 (mid levels, e.g. d=2..3 when cb1_levels==2): ONLY if frontier survives above cb2_thresh!
     if (cur_d < 4 and cur_d < cfg.max_depth and st_hdr.flen > 0 and st_hdr.best_fp >= cfg.cb2_thresh) {
@@ -302,8 +308,9 @@ pub fn growDynamicTree(
         const enc = cb.compute(.concurrent);
         var d: u32 = cur_d;
         while (d < end_d and q_off + 2 <= 47) : (d += 1) {
-            const cur_bn: u32 = if (d == cur_d) @min(@min(bw, 2), st_hdr.flen) else if (is_large) 1 else @min(bw, 2);
-            const nxt_bn: u32 = if (is_large) 1 else @min(bw, 2);
+            const wide_mid = !is_large or is_flash_exl3;
+            const cur_bn: u32 = if (d == cur_d) @min(@min(bw, 2), st_hdr.flen) else if (wide_mid) @min(bw, 2) else 1;
+            const nxt_bn: u32 = if (wide_mid) @min(bw, 2) else 1;
             var ba = base_ba;
             ba.d = d;
             ba.bn_prev = cur_bn;
@@ -313,7 +320,7 @@ pub fn growDynamicTree(
             encodeLevel(model, k, state, sc, enc, lut_ref, slot, prefix_after_sync, q_off, cur_bn, v_deep, ba);
             q_off += cur_bn;
             layer.sync(enc);
-            draft_ms += 0.60;
+            draft_ms += lvl_ms;
         }
         if (!cfg.use_cost_prune) k.lbf11.treeFinalize(enc, sc.ref("mtp_tree_state"), base_ba);
         enc.end();
@@ -342,7 +349,36 @@ pub fn growDynamicTree(
             encodeLevel(model, k, state, sc, enc, lut_ref, slot, prefix_after_sync, q_off, cur_bn, v_deep, ba);
             q_off += cur_bn;
             layer.sync(enc);
-            draft_ms += 0.55;
+            draft_ms += lvl_ms;
+        }
+        if (!cfg.use_cost_prune) k.lbf11.treeFinalize(enc, sc.ref("mtp_tree_state"), base_ba);
+        enc.end();
+        try runCb(cb);
+        cur_d = end_d;
+    }
+
+    // CB 4 (ultra-confident burst d=7..9 on Flash EXL3 window=32): ONLY if frontier stays >= 0.42!
+    if (is_flash_exl3 and cur_d >= 7 and cur_d < cfg.max_depth and st_hdr.flen > 0 and st_hdr.best_fp >= 0.42) {
+        const end_d: u32 = @min(@as(u32, cfg.max_depth), cur_d + 3);
+        var q_off: u32 = st_hdr.qkv_cursor;
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        var d: u32 = cur_d;
+        while (d < end_d and q_off + 2 <= 47) : (d += 1) {
+            const cur_bn: u32 = 1;
+            const nxt_bn: u32 = 1;
+            var ba = base_ba;
+            ba.d = d;
+            ba.bn_prev = cur_bn;
+            ba.beam_w = nxt_bn;
+            ba.next_bn = nxt_bn;
+            ba.v_short = v_deep;
+            encodeLevel(model, k, state, sc, enc, lut_ref, slot, prefix_after_sync, q_off, cur_bn, v_deep, ba);
+            q_off += cur_bn;
+            layer.sync(enc);
+            draft_ms += lvl_ms;
         }
         if (!cfg.use_cost_prune) k.lbf11.treeFinalize(enc, sc.ref("mtp_tree_state"), base_ba);
         enc.end();
@@ -352,7 +388,7 @@ pub fn growDynamicTree(
     if (cfg.use_cost_prune) {
         return selectOptimalTree(st_full, max_nodes, cfg.cal, draft_ms, model.c.hidden >= 4096, model.has_exl3);
     }
-    var res = TreeOut{ .count = @min(st_hdr.out_count, 15), .levels = st_hdr.levels_used };
+    var res = TreeOut{ .count = @min(st_hdr.out_count, max_nodes_cap), .levels = st_hdr.levels_used };
     for (0..res.count) |i| {
         res.tokens[i] = st_hdr.out_tokens[i];
         res.parents[i] = st_hdr.out_parents[i];
@@ -401,8 +437,10 @@ pub fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
             m.state.limits.max_ctx - (mtp_start + sync_rows)
         else
             0;
-        const want_nodes: u32 = if (r.depth == 0 or room == 0) 0 else if (requests.len > 1) @min(r.depth, 4) else @min(@as(u32, 15), room);
         const is_large = (m.graph.c.hidden >= 4096);
+        const is_flash_exl3 = is_large and m.graph.model.has_exl3;
+        const max_cap: u32 = if (is_flash_exl3) 31 else 15;
+        const want_nodes: u32 = if (r.depth == 0 or room == 0) 0 else if (requests.len > 1) @min(r.depth, 4) else @min(max_cap, room);
         const cfg: TreeCfg = if (requests.len > 1)
             .{
                 .max_nodes = want_nodes,
@@ -412,6 +450,19 @@ pub fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
                 .node_prune = 0.0,
                 .cb1_levels = 4,
                 .use_cost_prune = false,
+            }
+        else if (is_flash_exl3)
+            .{
+                .max_nodes = @min(want_nodes, 31),
+                .max_depth = @intCast(@min(@as(u32, 10), @max(room, 1))),
+                .beam_w0 = 6,
+                .beam_w = 4,
+                .d0_vocab = 65536,
+                .deep_vocab = 32768,
+                .cb1_levels = 2,
+                .cb2_thresh = 0.20,
+                .cb3_thresh = 0.30,
+                .use_cost_prune = true,
             }
         else if (is_large)
             .{
@@ -500,11 +551,15 @@ pub fn verifyTree(m: *Metal, w: be.Window, o: be.Verified) !void {
     };
     const argmax_only = (is_greedy or gpu_gumbel or gpu_minp) and w.masks.len == 0 and o.rows.len == 0;
     var sa = kernels.Lbf11SampleArgs{};
+    var key_base_hi: [16]u64 = @splat(0);
     if (gpu_gumbel or gpu_minp) {
         const sp = w.stream.sampling.?;
         sa.inv_t = @floatCast(1.0 / @max(sp.temperature, 1e-6));
         sa.min_log = if (gpu_minp) @floatCast(sp.minLog()) else -std.math.inf(f32);
-        for (0..rows) |r| sa.key_base[r] = lanes.sampling.keyBase(sp.seed, w.positions[r]);
+        for (0..rows) |r| {
+            const kb = lanes.sampling.keyBase(sp.seed, w.positions[r]);
+            if (r < 16) sa.key_base[r] = kb else key_base_hi[r - 16] = kb;
+        }
     }
     {
         const pool = mtl.objc.Pool.push();
@@ -519,6 +574,7 @@ pub fn verifyTree(m: *Metal, w: be.Window, o: be.Verified) !void {
             .logits_rows = @intCast(rows),
             .logits_only_argmax = argmax_only,
             .sample_args = sa,
+            .sample_key_base_hi = key_base_hi,
             .taps = m.tapCtx(),
         });
         enc.end();

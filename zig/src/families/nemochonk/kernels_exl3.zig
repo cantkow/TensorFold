@@ -97,6 +97,7 @@ pub const ScratchRefs = struct {
     xp_x_rot: Ref,
     xp_x_sorted: Ref,
     xp_act_rot: Ref,
+    xp_out: Ref,
     xp_sums: Ref,
     buckets: Ref,
     bpairs: Ref,
@@ -113,10 +114,11 @@ pub const Pipelines = struct {
     rot_in: mtl.Pipeline,
     rot_out: mtl.Pipeline,
     rot_out_relu2_rot_in: mtl.Pipeline,
-    k4_m: [5]?mtl.Pipeline = .{ null, null, null, null, null },
-    k4_sk4_m: [5]?mtl.Pipeline = .{ null, null, null, null, null },
+    k4_m: [6]?mtl.Pipeline = .{ null, null, null, null, null, null },
+    k4_sk4_m: [6]?mtl.Pipeline = .{ null, null, null, null, null, null },
     k4_deq_f16: ?mtl.Pipeline = null,
     fp16_gemm_out: ?mtl.Pipeline = null,
+    fp16_gemm_out_m128: ?mtl.Pipeline = null,
     fp16_gemm_relu2_rot: ?mtl.Pipeline = null,
 
     xp_bucket: mtl.Pipeline,
@@ -128,10 +130,15 @@ pub const Pipelines = struct {
     xp_w1_m1: ?mtl.Pipeline = null,
     xp_w1_m8: ?mtl.Pipeline = null,
     xp_w1_m16: ?mtl.Pipeline = null,
+    xp_w1_act_m1: ?mtl.Pipeline = null,
+    xp_w1_act_m8: ?mtl.Pipeline = null,
+    xp_w1_act_m16: ?mtl.Pipeline = null,
+    xp_w1_act_m32: ?mtl.Pipeline = null,
     xp_w1_p128_act: ?mtl.Pipeline = null,
     xp_w2_m1: ?mtl.Pipeline = null,
     xp_w2_m8: ?mtl.Pipeline = null,
     xp_w2_m16: ?mtl.Pipeline = null,
+    xp_w2_m32: ?mtl.Pipeline = null,
     xp_w2_p128_out: ?mtl.Pipeline = null,
 
     pub fn load(device: mtl.Device, lib: mtl.Library) !Pipelines {
@@ -146,23 +153,29 @@ pub const Pipelines = struct {
             .xp_w2_out_combine_norm = try mtl.Pipeline.init(device, lib, "nc_xp_exl3_w2_out_combine_norm", false),
             .xp_combine_norm_bf16 = try mtl.Pipeline.init(device, lib, "nc_xp_exl3_combine_norm_bf16", false),
         };
-        const m_names = [_][]const u8{ "nc_exl3_k4_m1", "nc_exl3_k4_m2", "nc_exl3_k4_m4", "nc_exl3_k4_m8", "nc_exl3_k4_m16" };
-        const sk_names = [_][]const u8{ "nc_exl3_k4_sk4_m1", "nc_exl3_k4_sk4_m2", "nc_exl3_k4_sk4_m4", "nc_exl3_k4_sk4_m8", "nc_exl3_k4_sk4_m16" };
-        for (0..5) |i| {
+        const m_names = [_][]const u8{ "nc_exl3_k4_m1", "nc_exl3_k4_m2", "nc_exl3_k4_m4", "nc_exl3_k4_m8", "nc_exl3_k4_m16", "nc_exl3_k4_m32" };
+        const sk_names = [_][]const u8{ "nc_exl3_k4_sk4_m1", "nc_exl3_k4_sk4_m2", "nc_exl3_k4_sk4_m4", "nc_exl3_k4_sk4_m8", "nc_exl3_k4_sk4_m16", "nc_exl3_k4_sk4_m32" };
+        for (0..6) |i| {
             p.k4_m[i] = loader.loadOptionalNax(mtl.Pipeline, device, lib, m_names[i]);
             p.k4_sk4_m[i] = loader.loadOptionalNax(mtl.Pipeline, device, lib, sk_names[i]);
         }
         p.k4_deq_f16 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_exl3_k4_deq_f16");
         p.fp16_gemm_out = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_exl3_fp16_gemm_out");
+        p.fp16_gemm_out_m128 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_exl3_fp16_gemm_out_m128");
         p.fp16_gemm_relu2_rot = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_exl3_fp16_gemm_relu2_rot");
 
         p.xp_w1_m1 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w1_m1");
         p.xp_w1_m8 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w1_m8");
         p.xp_w1_m16 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w1_m16");
+        p.xp_w1_act_m1 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w1_act_m1");
+        p.xp_w1_act_m8 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w1_act_m8");
+        p.xp_w1_act_m16 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w1_act_m16");
+        p.xp_w1_act_m32 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w1_act_m32");
         p.xp_w1_p128_act = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w1_p128_act");
         p.xp_w2_m1 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w2_m1");
         p.xp_w2_m8 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w2_m8");
         p.xp_w2_m16 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w2_m16");
+        p.xp_w2_m32 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w2_m32");
         p.xp_w2_p128_out = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w2_p128_out");
         return p;
     }
@@ -175,6 +188,7 @@ pub const Pipelines = struct {
         for (p.k4_sk4_m) |opt| if (opt) |pl| pl.deinit();
         if (p.k4_deq_f16) |pl| pl.deinit();
         if (p.fp16_gemm_out) |pl| pl.deinit();
+        if (p.fp16_gemm_out_m128) |pl| pl.deinit();
         if (p.fp16_gemm_relu2_rot) |pl| pl.deinit();
         p.xp_bucket.deinit();
         p.xp_gather_x.deinit();
@@ -185,10 +199,15 @@ pub const Pipelines = struct {
         if (p.xp_w1_m1) |pl| pl.deinit();
         if (p.xp_w1_m8) |pl| pl.deinit();
         if (p.xp_w1_m16) |pl| pl.deinit();
+        if (p.xp_w1_act_m1) |pl| pl.deinit();
+        if (p.xp_w1_act_m8) |pl| pl.deinit();
+        if (p.xp_w1_act_m16) |pl| pl.deinit();
+        if (p.xp_w1_act_m32) |pl| pl.deinit();
         if (p.xp_w1_p128_act) |pl| pl.deinit();
         if (p.xp_w2_m1) |pl| pl.deinit();
         if (p.xp_w2_m8) |pl| pl.deinit();
         if (p.xp_w2_m16) |pl| pl.deinit();
+        if (p.xp_w2_m32) |pl| pl.deinit();
         if (p.xp_w2_p128_out) |pl| pl.deinit();
     }
 
@@ -197,11 +216,12 @@ pub const Pipelines = struct {
         if (rows <= 2) return 1;
         if (rows <= 4) return 2;
         if (rows <= 8) return 3;
-        return 4;
+        if (rows <= 16) return 4;
+        return 5;
     }
 
     fn useSk4(rows: u32, n: u32, k: u32) bool {
-        return rows <= 16 and n <= 8192 and (k % 512 == 0) and k >= 2048;
+        return rows <= 32 and n <= 8192 and (k % 512 == 0) and k >= 2048;
     }
 
     fn encodeMatmulSmall(p: *const Pipelines, e: mtl.ComputeEncoder, x_rot: Ref, w: DenseWeight, sums: Ref, rows: u32) u32 {
@@ -243,10 +263,10 @@ pub const Pipelines = struct {
         e.dispatchGroups(mtl.Size.of((n / 128 + 3) / 4, rows, 1), mtl.Size.of(128, 1, 1));
     }
 
-    fn prefillGrid(rows: u32, n: u32) struct { tn: u32, tm: u32, mb_log: u32, nb_log: u32, gx: u32, gy: u32 } {
+    fn prefillGrid(rows: u32, n: u32, m128: bool) struct { tn: u32, tm: u32, mb_log: u32, nb_log: u32, gx: u32, gy: u32 } {
         const tn: u32 = (n + 127) / 128;
-        const tm: u32 = (rows + 63) / 64;
-        const mb_log: u32 = if (tm >= 16) 4 else if (tm >= 8) 3 else if (tm >= 4) 2 else if (tm >= 2) 1 else 0;
+        const tm: u32 = if (m128) (rows + 127) / 128 else (rows + 63) / 64;
+        const mb_log: u32 = if (!m128 and tm >= 16) 4 else if (tm >= 8) 3 else if (tm >= 4) 2 else if (tm >= 2) 1 else 0;
         const nb_log: u32 = if (tn >= 8) 3 else if (tn >= 4) 2 else if (tn >= 2) 1 else 0;
         const mb: u32 = @as(u32, 1) << @intCast(mb_log);
         const nb: u32 = @as(u32, 1) << @intCast(nb_log);
@@ -264,16 +284,17 @@ pub const Pipelines = struct {
         e.dispatchGroups(mtl.Size.of(w.N / 32, (w.K / 16 + 3) / 4, 1), mtl.Size.of(128, 1, 1));
     }
 
-    /// Wave 0 for dense EXL3: rot_in (always) || deq_f16 (prefill rows > 16) in parallel before 1 single sync!
+    /// Wave 0 for dense EXL3: rot_in (always) || deq_f16 (prefill rows > 32) in parallel before 1 single sync!
     pub fn encodePrep(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: DenseWeight, rows: u32, x_stride: u32, sr: ScratchRefs) void {
         p.encodeRotIn(e, x, w.suh, sr.x_rot, rows, w.K, x_stride);
-        if (rows > 16) p.encodeDeqF16(e, w, sr.deq_w);
+        if (rows > 32) p.encodeDeqF16(e, w, sr.deq_w);
     }
 
     fn encodePrefillOut(p: *const Pipelines, e: mtl.ComputeEncoder, x_rot: Ref, w: DenseWeight, y: Ref, rows: u32, y_stride: u32, deq_w: Ref) void {
-        const g = prefillGrid(rows, w.N);
+        const m128 = (w.K > 8192 and rows >= 128 and p.fp16_gemm_out_m128 != null);
+        const g = prefillGrid(rows, w.N, m128);
         const ga = Fp16GemmArgs{ .rows = rows, .n = w.N, .k = w.K, .swz = g.mb_log, .tn = g.tn, .tm = g.tm, .y_stride = y_stride, .pad1 = g.nb_log };
-        e.setPipeline(p.fp16_gemm_out.?);
+        e.setPipeline(if (m128) p.fp16_gemm_out_m128.? else p.fp16_gemm_out.?);
         e.setBuffer(x_rot.buf, x_rot.off, 0);
         e.setBuffer(deq_w.buf, deq_w.off, 1);
         e.setBuffer(w.svh.buf, w.svh.off, 2);
@@ -285,7 +306,7 @@ pub const Pipelines = struct {
     /// Launch matmul body after encodePrep + sync. Returns 0 when prefill already fused rot_out into y;
     /// returns splits (1 or 4) on decode when caller must call sync + encodeRotOut.
     pub fn denseBody(p: *const Pipelines, e: mtl.ComputeEncoder, w: DenseWeight, y: Ref, rows: u32, y_stride: u32, sr: ScratchRefs) u32 {
-        if (rows > 16) {
+        if (rows > 32) {
             p.encodePrefillOut(e, sr.x_rot, w, y, rows, y_stride, sr.deq_w);
             return 0;
         }
@@ -305,8 +326,8 @@ pub const Pipelines = struct {
     /// Launch W1 matmul body after encodePrep + sync. Returns 0 when prefill already fused relu2+rot_in into sr.sums;
     /// returns splits (1 or 4) on decode when caller must call sync + denseFfnW1Tail.
     pub fn denseFfnW1Body(p: *const Pipelines, e: mtl.ComputeEncoder, w1: DenseWeight, w2: DenseWeight, rows: u32, clamp_scale: f32, sr: ScratchRefs) u32 {
-        if (rows > 16) {
-            const g = prefillGrid(rows, w1.N);
+        if (rows > 32) {
+            const g = prefillGrid(rows, w1.N, false);
             const ga = Fp16GemmArgs{ .rows = rows, .n = w1.N, .k = w1.K, .swz = g.mb_log, .tn = g.tn, .tm = g.tm, .pad1 = g.nb_log, .clamp_scale = clamp_scale };
             e.setPipeline(p.fp16_gemm_relu2_rot.?);
             e.setBuffer(sr.x_rot.buf, sr.x_rot.off, 0);
@@ -332,7 +353,7 @@ pub const Pipelines = struct {
     }
 
     /// Stage 1 of split FFN: (rot_in || deq_f16) -> W1 -> fused rot_out + clamped_relu2 + W2 rot_in.
-    /// Decode (<=16): leaves act_rot in sr.x_rot; Prefill (>16): fused kernel writes act_rot directly to sr.sums!
+    /// Decode (<=32): leaves act_rot in sr.x_rot; Prefill (>32): fused kernel writes act_rot directly to sr.sums!
     pub fn denseFfnW1(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w1: DenseWeight, w2: DenseWeight, rows: u32, clamp_scale: f32, sr: ScratchRefs) void {
         p.encodePrep(e, x, w1, rows, w1.K, sr);
         sync(e);
@@ -344,7 +365,7 @@ pub const Pipelines = struct {
 
     /// Launch W2 matmul body (caller must have called encodeDeqF16 + sync on prefill!). Returns 0 on prefill; splits on decode.
     pub fn denseFfnW2Body(p: *const Pipelines, e: mtl.ComputeEncoder, w2: DenseWeight, y: Ref, rows: u32, sr: ScratchRefs) u32 {
-        if (rows > 16) {
+        if (rows > 32) {
             p.encodePrefillOut(e, sr.sums, w2, y, rows, w2.N, sr.deq_w);
             return 0;
         }
@@ -353,7 +374,7 @@ pub const Pipelines = struct {
 
     /// Stage 2 of split FFN: W2(act_rot) -> rot_out -> y.
     pub fn denseFfnW2(p: *const Pipelines, e: mtl.ComputeEncoder, w2: DenseWeight, y: Ref, rows: u32, sr: ScratchRefs) void {
-        if (rows > 16) {
+        if (rows > 32) {
             p.encodeDeqF16(e, w2, sr.deq_w);
             sync(e);
         }
@@ -413,29 +434,29 @@ pub const Pipelines = struct {
         e.dispatchGroups(mtl.Size.of((pairs + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
     }
 
-    /// Routed MoE Stage D: W1 matmul (m1 / m8 / m16; prefill >16 uses fused W1 + act_rot_in directly to xp_act_rot!).
+    /// Routed MoE Stage D: fused W1 + act_rot_in directly to xp_act_rot (0-ULP identical across m1/m8/m16/m32; p128 for prefill!).
     pub fn routedW1(p: *const Pipelines, e: mtl.ComputeEncoder, xm: *const MoeWeight, tids: Ref, rows: u32, latent: u32, max_inter: u32, experts: u32, topk: u32, clamp_scale: f32, sr: ScratchRefs) void {
         const ma = moeArgs(rows, latent, max_inter, experts, topk, clamp_scale);
         if (rows == 1) {
-            e.setPipeline(p.xp_w1_m1.?);
+            e.setPipeline(p.xp_w1_act_m1.?);
             e.setBuffer(sr.xp_x_rot.buf, sr.xp_x_rot.off, 0);
             e.setBuffer(xm.table, 0, 1);
             e.setBuffer(tids.buf, tids.off, 2);
             e.setBuffer(sr.buckets.buf, sr.buckets.off, 3);
             e.setBuffer(sr.bcount.buf, sr.bcount.off, 4);
-            e.setBuffer(sr.xp_sums.buf, sr.xp_sums.off, 5);
+            e.setBuffer(sr.xp_act_rot.buf, sr.xp_act_rot.off, 5);
             e.setValue(ma, 6);
-            e.dispatchGroups(mtl.Size.of(xm.max_padded_i / 32, topk, 1), mtl.Size.of(128, 1, 1));
-        } else if (rows <= 16) {
-            e.setPipeline(if (rows <= 8) p.xp_w1_m8.? else p.xp_w1_m16.?);
+            e.dispatchGroups(mtl.Size.of((xm.max_padded_i + 127) / 128, topk, 1), mtl.Size.of(256, 1, 1));
+        } else if (rows <= 32) {
+            e.setPipeline(if (rows <= 8) p.xp_w1_act_m8.? else if (rows <= 16) p.xp_w1_act_m16.? else p.xp_w1_act_m32.?);
             e.setBuffer(sr.xp_x_sorted.buf, sr.xp_x_sorted.off, 0);
             e.setBuffer(xm.table, 0, 1);
             e.setBuffer(tids.buf, tids.off, 2);
             e.setBuffer(sr.buckets.buf, sr.buckets.off, 3);
             e.setBuffer(sr.bcount.buf, sr.bcount.off, 4);
-            e.setBuffer(sr.xp_sums.buf, sr.xp_sums.off, 5);
+            e.setBuffer(sr.xp_act_rot.buf, sr.xp_act_rot.off, 5);
             e.setValue(ma, 6);
-            e.dispatchIndirect(sr.ind.buf, sr.ind.off + 0, mtl.Size.of(128, 1, 1));
+            e.dispatchIndirect(sr.ind.buf, sr.ind.off + 32, mtl.Size.of(256, 1, 1));
         } else {
             e.setPipeline(p.xp_w1_p128_act.?);
             e.setBuffer(sr.xp_x_sorted.buf, sr.xp_x_sorted.off, 0);
@@ -475,8 +496,8 @@ pub const Pipelines = struct {
             e.setBuffer(sr.xp_sums.buf, sr.xp_sums.off, 5);
             e.setValue(ma, 6);
             e.dispatchGroups(mtl.Size.of(latent / 32, topk, 1), mtl.Size.of(256, 1, 1));
-        } else if (rows <= 16) {
-            e.setPipeline(if (rows <= 8) p.xp_w2_m8.? else p.xp_w2_m16.?);
+        } else if (rows <= 32) {
+            e.setPipeline(if (rows <= 8) p.xp_w2_m8.? else if (rows <= 16) p.xp_w2_m16.? else p.xp_w2_m32.?);
             e.setBuffer(sr.xp_act_rot.buf, sr.xp_act_rot.off, 0);
             e.setBuffer(xm.table, 0, 1);
             e.setBuffer(tids.buf, tids.off, 2);
@@ -497,7 +518,60 @@ pub const Pipelines = struct {
         }
     }
 
-    /// Routed MoE Stage G: fused W2 rot_out + * w2_svh + top-k combine + RMSNorm -> lat_norm (or fast BF16 combine_norm for prefill).
+    /// Routed MoE Stage G1 (decode/verify): parallel multi-TG FWHT128 * w2_svh -> L2-hot BF16 xp_out (ZERO internal barrier!).
+    pub fn routedW2Out(
+        p: *const Pipelines,
+        e: mtl.ComputeEncoder,
+        xm: *const MoeWeight,
+        tids: Ref,
+        rows: u32,
+        latent: u32,
+        max_inter: u32,
+        experts: u32,
+        topk: u32,
+        sr: ScratchRefs,
+    ) void {
+        const ma = moeArgs(rows, latent, max_inter, experts, topk, 0.0);
+        const pairs = rows * topk;
+        e.setPipeline(p.xp_w2_out);
+        e.setBuffer(sr.xp_sums.buf, sr.xp_sums.off, 0);
+        e.setBuffer(xm.table, 0, 1);
+        e.setBuffer(tids.buf, tids.off, 2);
+        e.setBuffer(sr.bpairs.buf, sr.bpairs.off, 3);
+        e.setBuffer(sr.xp_out.buf, sr.xp_out.off, 4);
+        e.setValue(ma, 5);
+        e.dispatchGroups(mtl.Size.of(latent / 128, pairs, 1), mtl.Size.of(32, 1, 1));
+    }
+
+    /// Routed MoE Stage G2: fast BF16 combine + RMSNorm -> lat_norm (reads xp_sums for prefill, xp_out for decode/verify).
+    pub fn routedCombineBf16(
+        p: *const Pipelines,
+        e: mtl.ComputeEncoder,
+        tids: Ref,
+        tw: Ref,
+        norm_w: Ref,
+        lat_norm: Ref,
+        rows: u32,
+        latent: u32,
+        max_inter: u32,
+        experts: u32,
+        topk: u32,
+        sr: ScratchRefs,
+    ) void {
+        const ma = moeArgs(rows, latent, max_inter, experts, topk, 0.0);
+        const src = if (rows > 32) sr.xp_sums else sr.xp_out;
+        e.setPipeline(p.xp_combine_norm_bf16);
+        e.setBuffer(src.buf, src.off, 0);
+        e.setBuffer(tids.buf, tids.off, 1);
+        e.setBuffer(sr.where.buf, sr.where.off, 2);
+        e.setBuffer(tw.buf, tw.off, 3);
+        e.setBuffer(norm_w.buf, norm_w.off, 4);
+        e.setBuffer(lat_norm.buf, lat_norm.off, 5);
+        e.setValue(ma, 6);
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    /// Standalone routedOutCombine helper (for runMoeFrom & profiler).
     pub fn routedOutCombine(
         p: *const Pipelines,
         e: mtl.ComputeEncoder,
@@ -513,28 +587,10 @@ pub const Pipelines = struct {
         topk: u32,
         sr: ScratchRefs,
     ) void {
-        const ma = moeArgs(rows, latent, max_inter, experts, topk, 0.0);
-        if (rows > 16) {
-            e.setPipeline(p.xp_combine_norm_bf16);
-            e.setBuffer(sr.xp_sums.buf, sr.xp_sums.off, 0);
-            e.setBuffer(tids.buf, tids.off, 1);
-            e.setBuffer(sr.where.buf, sr.where.off, 2);
-            e.setBuffer(tw.buf, tw.off, 3);
-            e.setBuffer(norm_w.buf, norm_w.off, 4);
-            e.setBuffer(lat_norm.buf, lat_norm.off, 5);
-            e.setValue(ma, 6);
-            e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(128, 1, 1));
-            return;
+        if (rows <= 32) {
+            p.routedW2Out(e, xm, tids, rows, latent, max_inter, experts, topk, sr);
+            sync(e);
         }
-        e.setPipeline(p.xp_w2_out_combine_norm);
-        e.setBuffer(sr.xp_sums.buf, sr.xp_sums.off, 0);
-        e.setBuffer(xm.table, 0, 1);
-        e.setBuffer(tids.buf, tids.off, 2);
-        e.setBuffer(sr.where.buf, sr.where.off, 3);
-        e.setBuffer(tw.buf, tw.off, 4);
-        e.setBuffer(norm_w.buf, norm_w.off, 5);
-        e.setBuffer(lat_norm.buf, lat_norm.off, 6);
-        e.setValue(ma, 7);
-        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(128, 1, 1));
+        p.routedCombineBf16(e, tids, tw, norm_w, lat_norm, rows, latent, max_inter, experts, topk, sr);
     }
 };

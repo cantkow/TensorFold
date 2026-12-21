@@ -211,7 +211,7 @@ pub fn main(init: std.process.Init) !void {
     var state = try nc.state.State.init(gpa, device, cfg, .{
         .slots = 1,
         .max_ctx = max_ctx,
-        .log_rows = 16,
+        .log_rows = 32,
     }, model.mtp != null);
     defer state.deinit();
     var sc = try nc.round.Scratch.initEx(device, &cfg, rows_max, max_ctx, model.has_exl3);

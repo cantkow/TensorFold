@@ -97,8 +97,9 @@ pub const State = struct {
         const lk_bytes = n * lr * H_num * nh * dk * 4;
         const lu_bytes = n * lr * H_num * nh * dv * 4;
         const lx_bytes = n * lr * H_num * head_ch * 2;
-        const s_tree_bytes = 16 * H_num * dv * dk * 4;
-        const conv_tree_bytes = 16 * H_num * (c.gdp_conv - 1) * head_ch * 2;
+        const tree_cap: usize = @max(lr, 16);
+        const s_tree_bytes = tree_cap * H_num * dv * dk * 4;
+        const conv_tree_bytes = tree_cap * H_num * (c.gdp_conv - 1) * head_ch * 2;
 
         for (s.gdp) |*g| {
             g.* = .{
@@ -118,7 +119,7 @@ pub const State = struct {
         const kv_row_bytes: usize = 1024;
         const kv_bytes = n * limits.max_ctx * kv_row_bytes;
         const ix_bytes = n * limits.max_ctx * 256;
-        const qkv_tree_bytes: usize = 16 * c.dsaQkvIxDim() * 2;
+        const qkv_tree_bytes: usize = tree_cap * c.dsaQkvIxDim() * 2;
         for (s.dsa) |*d| {
             d.* = .{
                 .kv = try device.buffer(kv_bytes, opts),

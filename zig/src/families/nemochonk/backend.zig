@@ -16,18 +16,18 @@ const taps_mod = @import("taps.zig");
 const backend_taps = @import("backend_taps.zig");
 const vision = @import("vision.zig");
 
-pub const gpu_rows: usize = 4096;
+pub const gpu_rows: usize = 6144;
 pub fn prefillRows(c: *const @import("config.zig").Config) u32 {
     if (c.hidden >= 4096) {
         var ram: u64 = 0;
         var rlen: usize = @sizeOf(u64);
         if (std.c.sysctlbyname("hw.memsize", &ram, &rlen, null, 0) == 0 and ram >= 384 * 1024 * 1024 * 1024) {
-            return 4096;
+            return 6144;
         }
     }
     return 2048;
 }
-pub const window: u32 = 16;
+pub const window: u32 = 32;
 
 const PendingDraft = struct {
     cb: mtl.CommandBuffer,
@@ -45,8 +45,8 @@ pub const Slot = struct {
     start: u32 = 0,
     mtp_pos: u32 = 0,
     held_count: u32 = 0,
-    held: [16]u32 = @splat(0),
-    held_parents: [16]i32 = @splat(-1),
+    held: [window]u32 = @splat(0),
+    held_parents: [window]i32 = @splat(-1),
     tree_verified: bool = false,
     /// GPU argmax of last target row (valid when no grammar mask & greedy).
     last_argmax: u32 = 0,
@@ -296,26 +296,35 @@ pub const Metal = struct {
         .{ .width = 6, .ms = 28.30 },
     };
     const flash_exl3_lane_costs = [_]lanes.config.Cost{
-        .{ .width = 1, .ms = 18.56 },
-        .{ .width = 2, .ms = 22.33 },
-        .{ .width = 3, .ms = 24.35 },
-        .{ .width = 4, .ms = 26.27 },
-        .{ .width = 5, .ms = 27.30 },
-        .{ .width = 6, .ms = 28.30 },
-        .{ .width = 8, .ms = 30.15 },
-        .{ .width = 12, .ms = 32.64 },
-        .{ .width = 16, .ms = 36.08 },
+        .{ .width = 1, .ms = 18.53 },
+        .{ .width = 2, .ms = 21.78 },
+        .{ .width = 3, .ms = 23.90 },
+        .{ .width = 4, .ms = 26.05 },
+        .{ .width = 5, .ms = 26.90 },
+        .{ .width = 6, .ms = 27.75 },
+        .{ .width = 8, .ms = 29.47 },
+        .{ .width = 12, .ms = 32.34 },
+        .{ .width = 16, .ms = 35.96 },
+        .{ .width = 20, .ms = 40.60 },
+        .{ .width = 24, .ms = 45.20 },
+        .{ .width = 28, .ms = 48.40 },
+        .{ .width = 32, .ms = 51.60 },
     };
     const mtp_lane_costs = mtp_window_costs;
     const mtp_prior = [_]f64{ 0.72, 0.56, 0.42, 0.30, 0.22, 0.16 };
+
+    pub fn activeWindow(m: *const Metal) u32 {
+        return if (m.graph.c.hidden >= 4096 and m.graph.model.has_exl3) window else 16;
+    }
 
     pub fn facts(m: *const Metal) lanes.Model {
         const is_large = (m.graph.c.hidden >= 4096);
         const is_flash_exl3 = is_large and m.graph.model.has_exl3;
         const pf_rows = prefillRows(&m.graph.c);
+        const w_cap: u32 = m.activeWindow();
         if (m.use_mtp) {
             return .{
-                .exact_width = window,
+                .exact_width = w_cap,
                 .hidden_rows = true,
                 .batch_rows = pf_rows,
                 .max_streams = @intCast(m.slots.len),
@@ -328,7 +337,7 @@ pub const Metal = struct {
                 .speculate_early = false,
                 .plain_guard = false,
                 .head_trees = false,
-                .drafts = 15,
+                .drafts = w_cap - 1,
                 .mtp_step_ms = if (is_flash_exl3) 1.28 else if (is_large) 1.05 else 0.58,
                 .window_costs = if (is_flash_exl3) &flash_exl3_window_costs else if (is_large) &flash_window_costs else &mtp_window_costs,
                 .lane_costs = if (is_flash_exl3) &flash_exl3_lane_costs else if (is_large) &flash_lane_costs else &mtp_lane_costs,
@@ -336,7 +345,7 @@ pub const Metal = struct {
             };
         }
         return .{
-            .exact_width = window,
+            .exact_width = w_cap,
             .hidden_rows = true,
             .batch_rows = pf_rows,
             .max_streams = @intCast(m.slots.len),
@@ -568,7 +577,7 @@ pub const Metal = struct {
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
         const m = fromPtr(ptr);
         if (windows.len != out.len or windows.len > m.slots.len) return error.NemochonkWindow;
-        if (windows.len == 1 and windows[0].rows() <= window) return tree_mod.verifyTree(m, windows[0], out[0]);
+        if (windows.len == 1 and windows[0].rows() <= m.activeWindow()) return tree_mod.verifyTree(m, windows[0], out[0]);
         var segments: [8]round.Segment = undefined;
         var ids: [gpu_rows]u32 = undefined;
         var total: usize = 0;

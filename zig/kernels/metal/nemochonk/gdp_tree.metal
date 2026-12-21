@@ -47,16 +47,24 @@ struct TreeGdpArgs {
     uint2 w0[16], w1[16], w2[16];
     for (uint r = 0u; r < a.rows; ++r) {
       const int p = parents[r];
-      const uint2 u0 = (p < 0) ? r0 : w0[p];
-      const uint2 u1 = (p < 0) ? r1 : w1[p];
-      const uint2 u2 = (p < 0) ? r2 : w2[p];
+      uint2 u0, u1, u2;
+      if (p < 0) {
+        u0 = r0; u1 = r1; u2 = r2;
+      } else if (p < 16) {
+        u0 = w0[p]; u1 = w1[p]; u2 = w2[p];
+      } else {
+        device const bfloat* psrc = conv_tree + ulong(p) * conv_node_stride + ulong(h) * (3u * HEAD_CH);
+        u0 = *reinterpret_cast<device const uint2*>(psrc + 0u * HEAD_CH + base_lc);
+        u1 = *reinterpret_cast<device const uint2*>(psrc + 1u * HEAD_CH + base_lc);
+        u2 = *reinterpret_cast<device const uint2*>(psrc + 2u * HEAD_CH + base_lc);
+      }
       const uint2 ux = *reinterpret_cast<device const uint2*>(qkvg + ulong(r) * QKVG_STRIDE + ch_qkv);
       const float4 a4 = fma(nc_bf16x4(ux), t3, fma(nc_bf16x4(u2), t2, fma(nc_bf16x4(u1), t1, nc_bf16x4(u0) * t0)));
       const bfloat4 sv = bfloat4(bfloat(nc_silu(a4.x)), bfloat(nc_silu(a4.y)), bfloat(nc_silu(a4.z)), bfloat(nc_silu(a4.w)));
       const float4 sf = float4(sv);
       const float inv = rsqrt(simd_sum(dot(sf, sf)) + 1e-6f) * ((sg == 0u) ? Q_SCALE : 1.0f);
       t_qk[((ulong(r) * H_NUM + h) * 4u + sg) * 32u + lane] = sf * inv;
-      w0[r] = u1; w1[r] = u2; w2[r] = ux;
+      if (r < 16u) { w0[r] = u1; w1[r] = u2; w2[r] = ux; }
       if ((a.save_snap & 1u) != 0u) {
         device bfloat* dst = conv_tree + ulong(r) * conv_node_stride + ulong(h) * (3u * HEAD_CH);
         *reinterpret_cast<device uint2*>(dst + 0u * HEAD_CH + base_lc) = u1;
@@ -81,14 +89,22 @@ struct TreeGdpArgs {
     uint2 w0[16], w1[16], w2[16];
     for (uint r = 0u; r < a.rows; ++r) {
       const int p = parents[r];
-      const uint2 u0 = (p < 0) ? r0 : w0[p];
-      const uint2 u1 = (p < 0) ? r1 : w1[p];
-      const uint2 u2 = (p < 0) ? r2 : w2[p];
+      uint2 u0, u1, u2;
+      if (p < 0) {
+        u0 = r0; u1 = r1; u2 = r2;
+      } else if (p < 16) {
+        u0 = w0[p]; u1 = w1[p]; u2 = w2[p];
+      } else {
+        device const bfloat* psrc = conv_tree + ulong(p) * conv_node_stride + ulong(h) * (3u * HEAD_CH);
+        u0 = *reinterpret_cast<device const uint2*>(psrc + 0u * HEAD_CH + lc);
+        u1 = *reinterpret_cast<device const uint2*>(psrc + 1u * HEAD_CH + lc);
+        u2 = *reinterpret_cast<device const uint2*>(psrc + 2u * HEAD_CH + lc);
+      }
       const uint2 ux = *reinterpret_cast<device const uint2*>(qkvg + ulong(r) * QKVG_STRIDE + ch_qkv);
       const float4 a4 = fma(nc_bf16x4(ux), t3, fma(nc_bf16x4(u2), t2, fma(nc_bf16x4(u1), t1, nc_bf16x4(u0) * t0)));
       *reinterpret_cast<device bfloat4*>(t_v + (ulong(r) * H_NUM + h) * (NH * DV) + vo) =
           bfloat4(bfloat(nc_silu(a4.x)), bfloat(nc_silu(a4.y)), bfloat(nc_silu(a4.z)), bfloat(nc_silu(a4.w)));
-      w0[r] = u1; w1[r] = u2; w2[r] = ux;
+      if (r < 16u) { w0[r] = u1; w1[r] = u2; w2[r] = ux; }
       if ((a.save_snap & 1u) != 0u) {
         device bfloat* dst = conv_tree + ulong(r) * conv_node_stride + ulong(h) * (3u * HEAD_CH);
         *reinterpret_cast<device uint2*>(dst + 0u * HEAD_CH + lc) = u1;
@@ -250,6 +266,80 @@ struct TreeGdpArgs {
   (void)kept7;
 #undef NC_TNODE8
 #undef NC_TPICK8
+}
+
+// Stage 2 (rows <= 32 general): ultra-low register pressure reading L1-hot S_tree[parent] -> 0-ULP bit-exact!
+[[kernel, max_total_threads_per_threadgroup(32)]] void nc_gdp_tree_step_r32(
+    device const float4* t_qk [[buffer(0)]],
+    device const bfloat* t_v [[buffer(1)]],
+    device const float4* t_gb [[buffer(2)]],
+    device const bfloat* qkvg [[buffer(3)]],
+    device const int* parents [[buffer(4)]],
+    device const float* S_comm_all [[buffer(5)]],
+    device float* S_tree_all [[buffer(6)]],
+    device float* gdp_u [[buffer(7)]],
+    constant TreeGdpArgs& a [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint h = tg.x, v = tg.y;
+  if (h >= H_NUM || v >= DV) return;
+  const ulong state_f4_stride = ulong(H_NUM) * DV * 32u;
+  const ulong hv_f4 = (ulong(h) * DV + v) * 32u + lane;
+  device const float4* S_comm = reinterpret_cast<device const float4*>(S_comm_all) + ulong(a.slot) * state_f4_stride;
+  device float4* S_tree = reinterpret_cast<device float4*>(S_tree_all);
+
+  const float4 root = S_comm[hv_f4];
+  float4 kept0 = 0.0f, kept1 = 0.0f, kept2 = 0.0f, kept3 = 0.0f;
+  float4 kept4 = 0.0f, kept5 = 0.0f, kept6 = 0.0f, kept7 = 0.0f;
+  float4 prev_s = root;
+  int prev_r = -1;
+  for (uint r = 0u; r < a.rows; ++r) {
+    const int p = parents[r];
+    float4 s;
+    if (p < 0) s = root;
+    else if (p == prev_r) s = prev_s;
+    else if (p < 8) {
+      switch (p) {
+        case 0: s = kept0; break; case 1: s = kept1; break; case 2: s = kept2; break; case 3: s = kept3; break;
+        case 4: s = kept4; break; case 5: s = kept5; break; case 6: s = kept6; break; default: s = kept7; break;
+      }
+    } else {
+      s = S_tree[ulong(p) * state_f4_stride + hv_f4];
+    }
+    const float4 gb = t_gb[ulong(r) * H_NUM + h];
+    s *= gb.x;
+    const ulong qk_base = (ulong(r) * H_NUM + h) * 128u;
+    const ulong v_base = (ulong(r) * H_NUM + h) * (NH * DV);
+    {
+      const float4 k0 = t_qk[qk_base + 32u + lane];
+      const float d0 = (float(t_v[v_base + 0u * DV + v]) - simd_sum(dot(s, k0))) * gb.y;
+      s = fma(float4(d0), k0, s);
+    }
+    {
+      const float4 k1 = t_qk[qk_base + 64u + lane];
+      const float d1 = (float(t_v[v_base + 1u * DV + v]) - simd_sum(dot(s, k1))) * gb.z;
+      s = fma(float4(d1), k1, s);
+    }
+    {
+      const float4 k2 = t_qk[qk_base + 96u + lane];
+      const float d2 = (float(t_v[v_base + 2u * DV + v]) - simd_sum(dot(s, k2))) * gb.w;
+      s = fma(float4(d2), k2, s);
+    }
+    const float4 qn = t_qk[qk_base + lane];
+    const float oj = float(bfloat(simd_sum(dot(s, qn))));
+    if (lane == 0u) {
+      const float gv = float(qkvg[ulong(r) * QKVG_STRIDE + G_OFF + h * DV + v]);
+      gdp_u[(ulong(r) * H_NUM + h) * DV + v] = oj * nc_silu(gv);
+    }
+    S_tree[ulong(r) * state_f4_stride + hv_f4] = s;
+    prev_s = s;
+    prev_r = int(r);
+    switch (r) {
+      case 0u: kept0 = s; break; case 1u: kept1 = s; break; case 2u: kept2 = s; break; case 3u: kept3 = s; break;
+      case 4u: kept4 = s; break; case 5u: kept5 = s; break; case 6u: kept6 = s; break; case 7u: kept7 = s; break;
+      default: break;
+    }
+  }
 }
 
 // Stage 3: Exact 64-dim per-head RMSNorm across all tree nodes! Grid: (24, rows, 1), TG: (32, 1, 1).

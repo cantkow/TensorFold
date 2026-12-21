@@ -151,6 +151,7 @@ pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
     k.gdp_tree_conv = try mtl.Pipeline.init(device, lib, "nc_gdp_tree_conv", false);
     k.gdp_tree_step = try mtl.Pipeline.init(device, lib, "nc_gdp_tree_step", false);
     k.gdp_tree_step_r8 = try mtl.Pipeline.init(device, lib, "nc_gdp_tree_step_r8", false);
+    k.gdp_tree_step_r32 = try mtl.Pipeline.init(device, lib, "nc_gdp_tree_step_r32", false);
     k.gdp_tree_onorm = try mtl.Pipeline.init(device, lib, "nc_gdp_tree_onorm", false);
     k.gdp_tree_commit = try mtl.Pipeline.init(device, lib, "nc_gdp_tree_commit", false);
 
