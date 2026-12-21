@@ -202,4 +202,42 @@ pub const Cublas = struct {
         );
         return rc == 0;
     }
+
+    // Row-major FP16 Y[rows, N] = FP16 X[rows, K] @ FP16 W[N, K]^T (FP32 Tensor Core accumulate, 2x less DRAM than FP32 output!).
+    pub fn gemmF16ToF16(
+        cb: *Cublas,
+        s: cuda.Stream,
+        x_ptr: u64,
+        w_ptr: u64,
+        y_ptr: u64,
+        rows: u32,
+        N: u32,
+        K: u32,
+    ) bool {
+        const h = cb.pickHandle(s.handle) orelse return false;
+        const alpha: f32 = 1.0;
+        const beta: f32 = 0.0;
+        const rc = cb.fn_gemm_ex(
+            h,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            @intCast(N),
+            @intCast(rows),
+            @intCast(K),
+            &alpha,
+            @ptrFromInt(w_ptr),
+            CUDA_R_16F,
+            @intCast(K),
+            @ptrFromInt(x_ptr),
+            CUDA_R_16F,
+            @intCast(K),
+            &beta,
+            @ptrFromInt(y_ptr),
+            CUDA_R_16F,
+            @intCast(N),
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        );
+        return rc == 0;
+    }
 };

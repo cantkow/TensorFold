@@ -17,6 +17,9 @@ pub const Slot = struct {
     held_parents: [16]i32 = @splat(-1),
     held_count: u32 = 0,
     held_is_tree: bool = false,
+    last_kept_start: u32 = 0,
+    last_kept_len: u32 = 0,
+    last_kept_path: [16]u32 = @splat(0),
 };
 
 // Calibrated verify window costs (ms) for bit-exact LBF11 BF16 + native MXFP4 with CUDA Graphs.

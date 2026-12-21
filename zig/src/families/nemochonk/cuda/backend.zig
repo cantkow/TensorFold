@@ -237,6 +237,122 @@ pub const CudaBackend = struct {
         }
     }
 
+    fn applyReplySnapPrep(
+        m: *CudaBackend,
+        slot: u32,
+        need_mtp_rows: u32,
+        mtp_start: u32,
+        last_h_flag: u32,
+        sync_ids: []const u32,
+        row_indices: []const u32,
+    ) !void {
+        const H: usize = m.model.c.hidden;
+        const st = &m.state.streams[slot];
+        if (st.kept > 0) {
+            const gs = m.scratch.h_gseg.slice(kernels.GdpSeg)[0..1];
+            gs[0] = .{
+                .first = 0,
+                .rows = 0,
+                .kept = st.kept,
+                .flags = 0,
+                .slot = slot,
+                .keep_path = st.keep_path,
+            };
+            try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.gseg.ptr, gs.ptr, @sizeOf(kernels.GdpSeg), m.stream.handle), "cuMemcpyHtoDAsync");
+            const ga = kernels.GdpArgs{
+                .log_rows = m.state.limits.log_rows,
+                .eps = m.model.c.norm_eps,
+                .h_num = m.model.localGdpHeads(),
+                .decay_lower_bound = m.model.c.gdp_decay_lower_bound,
+            };
+            for (m.model.blocks) |*blk| {
+                if (blk.mixer == .gdp) {
+                    const g = &blk.mixer.gdp;
+                    const gw = kernels.GdpWeights{
+                        .conv_q = g.conv_q.ptr,
+                        .conv_k = g.conv_k.ptr,
+                        .conv_v = g.conv_v.ptr,
+                        .A_log = g.A_log.ptr,
+                        .dt_bias = g.dt_bias.ptr,
+                        .o_norm = g.o_norm.ptr,
+                    };
+                    const gst = m.state.gdpState(blk.spec.gdp_idx, m.scratch.ref("gdp_chunk_scr").ptr);
+                    try m.k.gdpDec(m.stream, m.scratch.ref("qkvg"), m.scratch.ref("gdp_y"), m.scratch.ref("gseg"), 1, gst, gw, ga);
+                }
+            }
+            st.kept = 0;
+            st.keep_path = kernels.chain_keep_path;
+        }
+        if (m.use_mtp and need_mtp_rows > 0) {
+            try helpers.copyVerifyRows(&m.scratch.h_final, &m.slot_verify_h, slot, row_indices[0..need_mtp_rows], H, m.stream);
+            const mr = m.scratch.h_mtp_mrows.slice(kernels.DsaRow)[0..need_mtp_rows];
+            for (0..need_mtp_rows) |i| mr[i] = .{ .slot = slot, .pos = mtp_start + @as(u32, @intCast(i)) };
+            try m.scratch.uploadMtpMeta(sync_ids[0..need_mtp_rows], mr, m.stream);
+            try forward.encodeMtpEx(
+                m.model,
+                m.k,
+                &m.state,
+                &m.scratch,
+                m.stream,
+                m.scratch.ref("mtp_sync_ids"),
+                m.scratch.ref("h_final"),
+                m.scratch.ref("mtp_mrows"),
+                m.scratch.ref("mtp_h_out"),
+                null,
+                need_mtp_rows,
+                mtp_start + need_mtp_rows - 1,
+                m.tp,
+            );
+            m.slots[slot].mtp_pos = mtp_start + need_mtp_rows;
+        }
+        if (m.use_mtp and (last_h_flag & 0x8000_0000) != 0) {
+            const last_r: usize = last_h_flag & 0x7FFF_FFFF;
+            const off = (@as(usize, slot) * window + last_r) * H * 2;
+            try m.slot_verify_h.download(off, m.hLastBytes(slot));
+        }
+        try m.stream.synchronize();
+        try m.tp.check();
+    }
+
+    pub fn prepareReplySnap(m: *CudaBackend, slot: u32, at: u32, context_tokens: []const u32) !void {
+        const rec = &m.slots[slot];
+        var need_mtp_rows: u32 = 0;
+        var row_buf: [16]u32 = undefined;
+        var id_buf: [16]u32 = undefined;
+        const mtp_start = rec.mtp_pos;
+        if (m.use_mtp and at > 0 and rec.mtp_pos < at - 1) {
+            need_mtp_rows = (at - 1) - rec.mtp_pos;
+            if (rec.last_kept_len == 0 or rec.mtp_pos < rec.last_kept_start or need_mtp_rows > 16)
+                return error.NemochonkSnapshotPosition;
+            const rel0 = rec.mtp_pos - rec.last_kept_start;
+            if (rel0 + need_mtp_rows > rec.last_kept_len or @as(usize, rec.mtp_pos) + 1 + need_mtp_rows > context_tokens.len)
+                return error.NemochonkSnapshotPosition;
+            for (0..need_mtp_rows) |i| {
+                id_buf[i] = context_tokens[rec.mtp_pos + 1 + i];
+                row_buf[i] = rec.last_kept_path[rel0 + i];
+            }
+        }
+        const last_h_flag: u32 = if (rec.last_kept_len > 0) (rec.last_kept_path[rec.last_kept_len - 1] | 0x8000_0000) else 0;
+        if (m.state.streams[slot].kept == 0 and need_mtp_rows == 0 and last_h_flag == 0) return;
+
+        if (m.link != null) {
+            var pbuf: [32]u32 = undefined;
+            if (need_mtp_rows > 0) {
+                @memcpy(pbuf[0..need_mtp_rows], id_buf[0..need_mtp_rows]);
+                @memcpy(pbuf[need_mtp_rows .. 2 * need_mtp_rows], row_buf[0..need_mtp_rows]);
+            }
+            try m.sendStep(.{
+                .kind = @intFromEnum(tp_mod.StepKind.snap_prep),
+                .slot = slot,
+                .p0 = at,
+                .p1 = need_mtp_rows,
+                .p2 = mtp_start,
+                .p3 = last_h_flag,
+            }, pbuf[0 .. 2 * need_mtp_rows]);
+        }
+        try m.applyReplySnapPrep(slot, need_mtp_rows, mtp_start, last_h_flag, id_buf[0..need_mtp_rows], row_buf[0..need_mtp_rows]);
+    }
+
     pub fn sendEnd(m: *CudaBackend) void {
         const l = m.link orelse return;
         l.send(m.k.put_words, .{ .kind = @intFromEnum(tp_mod.StepKind.end) }, &.{}) catch {};
@@ -264,7 +380,7 @@ pub const CudaBackend = struct {
             f.speculate = true;
             f.speculate_early = false;
             f.plain_guard = true;
-            f.drafts = if (m.use_tree) 7 else 3;
+            f.drafts = if (m.use_tree) 7 else 4;
             f.mtp_step_ms = if (is_large) 2.5 else 2.0;
             f.window_costs = if (is_large) &helpers.flash_window_costs else &helpers.mtp_window_costs;
             f.draft_prior = &helpers.mtp_prior;
@@ -457,14 +573,26 @@ pub const CudaBackend = struct {
 
         const H: usize = m.model.c.hidden;
 
-        // Encode Pixtral images once per stream on rank 0 and broadcast embeddings + spans to rank 1.
+        // Encode Pixtral images once per stream on rank 0 (aliasing prefill scratch when it fits -> zero alloc/sync!) and broadcast to rank 1.
         if (s.images.len > 0 and m.vis_encoded.len > slot and !m.vis_encoded[slot]) {
             const vw = &(m.model.vision orelse return error.NemochonkTextOnly);
             const vemb = m.vis_emb orelse return error.NemochonkTextOnly;
             const vc = m.model.c.vision orelse return error.NemochonkTextOnly;
-            var tmp_vs = try vision_mod.VisScratch.init(m.d, &vc, m.model.c.hidden, vision_mod.max_vis_patches);
+            var need_patches: u32 = 4;
+            for (s.images) |im| {
+                if (im.pixels.len > 0) {
+                    const np: u32 = im.gh * im.gw;
+                    if (np > need_patches) need_patches = np;
+                }
+            }
+            const cap_p = @min(need_patches, vision_mod.max_vis_patches);
+            const need_bytes = vision_mod.VisScratch.bytesNeeded(&vc, m.model.c.hidden, cap_p);
+            var tmp_vs = if (need_bytes <= m.scratch.gdp_chunk_scr.len)
+                try vision_mod.VisScratch.initAliased(m.d, &vc, m.model.c.hidden, cap_p, m.scratch.gdp_chunk_scr)
+            else
+                try vision_mod.VisScratch.init(m.d, &vc, m.model.c.hidden, cap_p);
             defer {
-                m.stream.synchronize() catch {};
+                if (!tmp_vs.slab.borrowed) m.stream.synchronize() catch {};
                 tmp_vs.deinit();
             }
             const n_toks = try vision_mod.encodeSlotImages(m.a, m.stream, m.k, &m.model.c, vw, &tmp_vs, vemb, &m.vis_spans[slot], m.vis_image_tokens, s.images, s.prompt_len, pos);
@@ -545,6 +673,7 @@ pub const CudaBackend = struct {
             try m.scratch.h_final.download(@as(usize, rows - 1) * H * 2, m.hLastBytes(slot));
         }
         m.state.advance(slot, rows, true, rows);
+        m.slots[slot].last_kept_len = 0;
         s.fill_at.store(@intCast(end), .release);
         if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null)
             if (s.reuse.hook) |hook| hook.at(hook.ptr, s, @intCast(end));
@@ -620,6 +749,7 @@ pub const CudaBackend = struct {
         if (m.use_mtp) {
             try m.scratch.h_final.download(0, m.hLastBytes(slot));
         }
+        m.slots[slot].last_kept_len = 0;
         m.state.advance(slot, 1, true, 1);
         return m.answer(try m.draw(s, if (!is_greedy) m.logits(slot) else null, toks[0], pos, &.{}));
     }
@@ -719,6 +849,11 @@ pub const CudaBackend = struct {
             }
         }
 
+        var h_logits_slice: []f32 = &.{};
+        if (any_needs_logits) {
+            h_logits_slice = m.scratch.h_logits.slice(f32)[0 .. total * vocab];
+            try m.d.check(m.d.api.cuMemcpyDtoHAsync_v2(h_logits_slice.ptr, m.scratch.logits.ptr, total * vocab * 4, m.stream.handle), "cuMemcpyDtoHAsync");
+        }
         const all_toks = try m.syncTokens(total);
 
         for (windows, out, segments[0..windows.len]) |w, o, segment| {
@@ -736,8 +871,8 @@ pub const CudaBackend = struct {
                     sampled.* = all_toks[row];
                 } else {
                     std.debug.assert(any_needs_logits);
-                    try m.scratch.logits.download(row * vocab * 4, std.mem.sliceAsBytes(m.logits(sl)));
-                    sampled.* = try m.draw(w.stream, m.logits(sl), all_toks[row], w.positions[r], mask);
+                    const row_logits = h_logits_slice[row * vocab ..][0..vocab];
+                    sampled.* = try m.draw(w.stream, row_logits, all_toks[row], w.positions[r], mask);
                 }
             }
             windowPosition(&m.state, sl, rec.*, @intCast(o.sampled.len));
@@ -777,6 +912,9 @@ pub const CudaBackend = struct {
             for (path, 0..) |p, idx| if (p != idx) {
                 any_compacted = true;
             };
+            m.slots[slot].last_kept_start = rec.start;
+            m.slots[slot].last_kept_len = @intCast(path.len);
+            @memcpy(m.slots[slot].last_kept_path[0..path.len], path);
             m.slots[slot].verified = 0;
         }
         if (any_compacted) try m.stream.synchronize();
@@ -1038,6 +1176,9 @@ pub const CudaBackend = struct {
                         for (path, 0..) |p, idx| if (p != idx) {
                             any_compacted = true;
                         };
+                        m.slots[sl].last_kept_start = rec.start;
+                        m.slots[sl].last_kept_len = @intCast(path.len);
+                        @memcpy(m.slots[sl].last_kept_path[0..path.len], path);
                         m.slots[sl].verified = 0;
                     }
                     if (any_compacted) try m.stream.synchronize();
@@ -1058,6 +1199,15 @@ pub const CudaBackend = struct {
                     }
                     try tree_draft.runDraftSlot(m.model, m.k, &m.state, &m.scratch, m.stream, slot, &m.slots[slot], sync_ids, mtp_start, depth, do_tree, &m.graphs, m.tp);
                     try m.tp.check();
+                },
+                .snap_prep => {
+                    const slot = h.slot;
+                    const need_mtp_rows = h.p1;
+                    const mtp_start = h.p2;
+                    const last_h_flag = h.p3;
+                    const sync_ids = msg.words[0..need_mtp_rows];
+                    const row_indices = msg.words[need_mtp_rows .. 2 * need_mtp_rows];
+                    try m.applyReplySnapPrep(slot, need_mtp_rows, mtp_start, last_h_flag, sync_ids, row_indices);
                 },
                 .snap_save => {
                     const slot = h.slot;

@@ -32,6 +32,16 @@ pub const Ops = struct {
         try launch(k.exl3_rot_out, .{ .grid = .{ .x = gx, .y = rows }, .block = .{ .x = 128 } }, s, &args);
     }
 
+    pub fn rotOutF16(k: anytype, s: Stream, sums_f16: Ref, svh: Ref, y: Ref, rows: u32, N: u32, y_stride: u32) !void {
+        var args = Args{};
+        args.add(sums_f16.ptr);
+        args.add(svh.ptr);
+        args.add(y.ptr);
+        args.add(kt.Exl3RotOutArgs{ .rows = rows, .n = N, .y_stride = y_stride, .splits = 1 });
+        const gx = ((N >> 7) + 3) / 4;
+        try launch(k.exl3_rot_out_f16, .{ .grid = .{ .x = gx, .y = rows }, .block = .{ .x = 128 } }, s, &args);
+    }
+
     pub fn rotOutRelu2RotIn(k: anytype, s: Stream, sums: Ref, svh_w1: Ref, suh_w2: Ref, act_rot: Ref, rows: u32, N: u32, splits: u32, clamp_scale: f32) !void {
         var args = Args{};
         args.add(sums.ptr);
@@ -41,6 +51,17 @@ pub const Ops = struct {
         args.add(kt.Exl3Relu2RotArgs{ .rows = rows, .n = N, .splits = splits, .clamp_scale = clamp_scale });
         const gx = ((N >> 7) + 3) / 4;
         try launch(k.exl3_rot_out_relu2_rot_in, .{ .grid = .{ .x = gx, .y = rows }, .block = .{ .x = 128 } }, s, &args);
+    }
+
+    pub fn rotOutRelu2RotInF16(k: anytype, s: Stream, sums_f16: Ref, svh_w1: Ref, suh_w2: Ref, act_rot: Ref, rows: u32, N: u32, clamp_scale: f32) !void {
+        var args = Args{};
+        args.add(sums_f16.ptr);
+        args.add(svh_w1.ptr);
+        args.add(suh_w2.ptr);
+        args.add(act_rot.ptr);
+        args.add(kt.Exl3Relu2RotArgs{ .rows = rows, .n = N, .splits = 1, .clamp_scale = clamp_scale });
+        const gx = ((N >> 7) + 3) / 4;
+        try launch(k.exl3_rot_out_relu2_rot_in_f16, .{ .grid = .{ .x = gx, .y = rows }, .block = .{ .x = 128 } }, s, &args);
     }
 
     fn chooseSplits(N: u32, K: u32) u32 {
@@ -65,7 +86,7 @@ pub const Ops = struct {
         args.add(w.trellis.ptr);
         args.add(sums.ptr);
         args.add(kt.Exl3DenseArgs{ .rows = rows, .n = w.N, .k = w.K, .splits = splits, .ks = w.ks, .ns = w.ns });
-        const fn_k = if (rows <= 4) k.exl3_k4_small_m4 else k.exl3_k4_small;
+        const fn_k = if (rows <= 4) k.exl3_k4_small_m4 else if (rows <= 8) k.exl3_k4_small_m8 else k.exl3_k4_small;
         try launch(fn_k, .{ .grid = .{ .x = w.N >> 5, .y = 1, .z = splits }, .block = .{ .x = 128 } }, s, &args);
     }
 
@@ -91,8 +112,8 @@ pub const Ops = struct {
         if (rows > 48) {
             if (k.cublas) |cb| {
                 try runDequantF16(k, s, w, scr.deq_w);
-                if (cb.gemmF16ToF32(s, scr.x_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, rows, w.N, w.K)) {
-                    try rotOut(k, s, scr.sums, w.svh, y, rows, w.N, y_stride, 1);
+                if (cb.gemmF16ToF16(s, scr.x_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, rows, w.N, w.K)) {
+                    try rotOutF16(k, s, scr.sums, w.svh, y, rows, w.N, y_stride);
                     return;
                 }
             }
@@ -135,11 +156,11 @@ pub const Ops = struct {
         if (rows > 48) {
             if (k.cublas) |cb| {
                 try runDequantF16(k, s, w1, scr.deq_w);
-                if (cb.gemmF16ToF32(s, scr.x_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, rows, w1.N, w1.K)) {
-                    try rotOutRelu2RotIn(k, s, scr.sums, w1.svh, w2.suh, act_rot, rows, w1.N, 1, clamp_scale);
+                if (cb.gemmF16ToF16(s, scr.x_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, rows, w1.N, w1.K)) {
+                    try rotOutRelu2RotInF16(k, s, scr.sums, w1.svh, w2.suh, act_rot, rows, w1.N, clamp_scale);
                     try runDequantF16(k, s, w2, scr.deq_w);
-                    if (cb.gemmF16ToF32(s, act_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, rows, w2.N, w2.K)) {
-                        try rotOut(k, s, scr.sums, w2.svh, y, rows, w2.N, w2.N, 1);
+                    if (cb.gemmF16ToF16(s, act_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, rows, w2.N, w2.K)) {
+                        try rotOutF16(k, s, scr.sums, w2.svh, y, rows, w2.N, w2.N);
                         return;
                     }
                 }

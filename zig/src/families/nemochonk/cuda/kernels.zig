@@ -99,6 +99,7 @@ pub const Kernels = struct {
     lbf11_lmhead_argmax_r1: Function,
     lbf11_lmhead_argmax_join: Function,
     draft_top4_softmax: Function,
+    mtp_tree_step: Function,
 
     gdp_dec: Function,
     gdp_dec4_commit: Function,
@@ -114,6 +115,7 @@ pub const Kernels = struct {
     dsa_ix_scores: Function,
     dsa_ix_scores_mma: Function,
     dsa_ix_scores_mma_f16: Function,
+    dsa_ix_scores_dec_f16: Function,
     dsa_ix_topk: Function,
     dsa_ix_topk_fast: Function,
     dsa_ix_topk_f16: Function,
@@ -156,8 +158,11 @@ pub const Kernels = struct {
     // EXL3 4.0 bpw (mcg) dense + EP=2 pruned MoE
     exl3_rot_in: Function,
     exl3_rot_out: Function,
+    exl3_rot_out_f16: Function,
     exl3_rot_out_relu2_rot_in: Function,
+    exl3_rot_out_relu2_rot_in_f16: Function,
     exl3_k4_small_m4: Function,
+    exl3_k4_small_m8: Function,
     exl3_k4_small: Function,
     exl3_k4_deq_f16: Function,
     xp_exl3_bucket: Function,
@@ -357,6 +362,7 @@ pub const Kernels = struct {
             .lbf11_lmhead_argmax_r1 = try m_lg.function("nc_lbf11_lmhead_argmax_r1"),
             .lbf11_lmhead_argmax_join = try m_lg.function("nc_lbf11_lmhead_argmax_join"),
             .draft_top4_softmax = try m_lg.function("nc_draft_top4_softmax"),
+            .mtp_tree_step = try m_lg.function("nc_mtp_tree_step"),
             .gdp_dec = try m_gdp_dec.function("nc_gdp_dec"),
             .gdp_dec4_commit = try m_gdp_dec.function("nc_gdp_dec4_commit"),
             .gdp_onorm_tail = try m_gdp_dec.function("nc_gdp_onorm_tail"),
@@ -370,6 +376,7 @@ pub const Kernels = struct {
             .dsa_ix_scores = try m_dsa.function("nc_dsa_ix_scores"),
             .dsa_ix_scores_mma = try m_dm.function("nc_dsa_ix_scores_mma"),
             .dsa_ix_scores_mma_f16 = try m_dm.function("nc_dsa_ix_scores_mma_f16"),
+            .dsa_ix_scores_dec_f16 = try m_dm.function("nc_dsa_ix_scores_dec_f16"),
             .dsa_ix_topk = try m_dsa.function("nc_dsa_ix_topk"),
             .dsa_ix_topk_fast = try m_dm.function("nc_dsa_ix_topk_fast"),
             .dsa_ix_topk_f16 = try m_dm.function("nc_dsa_ix_topk_f16"),
@@ -407,8 +414,11 @@ pub const Kernels = struct {
             .deinterleave_logits = try m_route.function("nc_deinterleave_logits"),
             .exl3_rot_in = try m_exd.function("nc_exl3_rot_in"),
             .exl3_rot_out = try m_exd.function("nc_exl3_rot_out"),
+            .exl3_rot_out_f16 = try m_exd.function("nc_exl3_rot_out_f16"),
             .exl3_rot_out_relu2_rot_in = try m_exd.function("nc_exl3_rot_out_relu2_rot_in"),
+            .exl3_rot_out_relu2_rot_in_f16 = try m_exd.function("nc_exl3_rot_out_relu2_rot_in_f16"),
             .exl3_k4_small_m4 = try m_exd.function("nc_exl3_k4_small_m4"),
+            .exl3_k4_small_m8 = try m_exd.function("nc_exl3_k4_small_m8"),
             .exl3_k4_small = try m_exd.function("nc_exl3_k4_small"),
             .exl3_k4_deq_f16 = try m_exd.function("nc_exl3_k4_deq_f16"),
             .xp_exl3_bucket = try m_exm.function("nc_xp_exl3_bucket"),
@@ -712,14 +722,17 @@ pub const Kernels = struct {
     pub fn dsaIxScoresMma(k: *const Kernels, s: Stream, q_ix: Ref, w_ix: Ref, ix_cache: Ref, mrows: Ref, scores: Ref, active_len: u32, da: DsaArgs) !void {
         return seq_ops.dsaIxScoresMma(k, s, q_ix, w_ix, ix_cache, mrows, scores, active_len, da);
     }
-    pub fn dsaIxScoresMmaF16(k: *const Kernels, s: Stream, q_ix: Ref, w_ix: Ref, ix_cache: Ref, mrows: Ref, scores: Ref, bmax: Ref, active_len: u32, da: DsaArgs) !void {
-        return seq_ops.dsaIxScoresMmaF16(k, s, q_ix, w_ix, ix_cache, mrows, scores, bmax, active_len, da);
+    pub fn dsaIxScoresMmaF16(k: *const Kernels, s: Stream, q_ix: Ref, w_ix: Ref, ix_cache: Ref, mrows: Ref, scores: Ref, bmax: Ref, g_hist: Ref, active_len: u32, da: DsaArgs) !void {
+        return seq_ops.dsaIxScoresMmaF16(k, s, q_ix, w_ix, ix_cache, mrows, scores, bmax, g_hist, active_len, da);
+    }
+    pub fn dsaIxScoresDecF16(k: *const Kernels, s: Stream, q_ix: Ref, w_ix: Ref, ix_cache: Ref, mrows: Ref, scores: Ref, bmax: Ref, g_hist: Ref, active_len: u32, da: DsaArgs) !void {
+        return seq_ops.dsaIxScoresDecF16(k, s, q_ix, w_ix, ix_cache, mrows, scores, bmax, g_hist, active_len, da);
     }
     pub fn dsaIxTopk(k: *const Kernels, s: Stream, scores: Ref, mrows: Ref, topk_idx: Ref, da: DsaArgs) !void {
         return seq_ops.dsaIxTopk(k, s, scores, mrows, topk_idx, da);
     }
-    pub fn dsaIxTopkF16(k: *const Kernels, s: Stream, scores: Ref, bmax: Ref, mrows: Ref, topk_idx: Ref, da: DsaArgs) !void {
-        return seq_ops.dsaIxTopkF16(k, s, scores, bmax, mrows, topk_idx, da);
+    pub fn dsaIxTopkF16(k: *const Kernels, s: Stream, scores: Ref, bmax: Ref, g_hist: Ref, mrows: Ref, topk_idx: Ref, da: DsaArgs) !void {
+        return seq_ops.dsaIxTopkF16(k, s, scores, bmax, g_hist, mrows, topk_idx, da);
     }
     pub fn dsaMqaPrefillMma(k: *const Kernels, s: Stream, qkv: Ref, kv_cache: Ref, mrows: Ref, topk_idx: Ref, out: Ref, da: DsaArgs) !void {
         return seq_ops.dsaMqaPrefillMma(k, s, qkv, kv_cache, mrows, topk_idx, out, da);
@@ -780,7 +793,35 @@ pub const Kernels = struct {
         try launch(k.draft_top4_softmax, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &args);
     }
 
-    pub fn dsaCompactPath(k: *const Kernels, s: Stream, kv_cache: Ref, ix_cache: Ref, slot: u32, slot_keys: u32, base_pos: u32, kept: u32, keep_path: u64, has_ix: bool) !void {
+    pub fn mtpTreeStep(
+        k: *const Kernels,
+        s: Stream,
+        top4: Ref,
+        h_src: Ref,
+        h_dst: Ref,
+        next_ids: Ref,
+        out_ids: Ref,
+        H: u32,
+        n_emit: u32,
+        emit_spec: u32,
+        n_next: u32,
+        next_spec: u32,
+    ) !void {
+        var args = Args{};
+        args.add(top4.ptr);
+        args.add(h_src.ptr);
+        args.add(h_dst.ptr);
+        args.add(next_ids.ptr);
+        args.add(out_ids.ptr);
+        args.add(H);
+        args.add(n_emit);
+        args.add(emit_spec);
+        args.add(n_next);
+        args.add(next_spec);
+        try launch(k.mtp_tree_step, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, s, &args);
+    }
+
+    pub fn dsaCompactPath(k: *const Kernels, s: Stream, kv_cache: Ref, ix_cache: Ref, slot: u32, slot_keys: u32, base_pos: u32, kept: u32, keep_path: u64, has_ix: bool, fp8_kv: bool) !void {
         var args = Args{};
         args.add(kv_cache.ptr);
         args.add(ix_cache.ptr);
@@ -789,7 +830,8 @@ pub const Kernels = struct {
         args.add(base_pos);
         args.add(kept);
         args.add(keep_path);
-        args.add(@as(u32, @intFromBool(has_ix)));
+        const flags: u32 = @as(u32, @intFromBool(has_ix)) | (@as(u32, @intFromBool(fp8_kv)) << 1);
+        args.add(flags);
         try launch(k.dsa_compact_path, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, s, &args);
     }
 };

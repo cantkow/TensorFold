@@ -177,7 +177,7 @@ pub const Ops = struct {
         try launch(k.dsa_ix_scores_mma, .{ .grid = .{ .x = (active_len + 63) / 64, .y = (da.rows + 63) / 64 }, .block = .{ .x = 256 } }, s, &args);
     }
 
-    pub fn dsaIxScoresMmaF16(k: anytype, s: Stream, q_ix: Ref, w_ix: Ref, ix_cache: Ref, mrows: Ref, scores: Ref, bmax: Ref, active_len: u32, da: DsaArgs) !void {
+    pub fn dsaIxScoresMmaF16(k: anytype, s: Stream, q_ix: Ref, w_ix: Ref, ix_cache: Ref, mrows: Ref, scores: Ref, bmax: Ref, g_hist: Ref, active_len: u32, da: DsaArgs) !void {
         var args = Args{};
         args.add(q_ix.ptr);
         args.add(w_ix.ptr);
@@ -185,8 +185,22 @@ pub const Ops = struct {
         args.add(mrows.ptr);
         args.add(scores.ptr);
         args.add(bmax.ptr);
+        args.add(g_hist.ptr);
         args.add(da);
         try launch(k.dsa_ix_scores_mma_f16, .{ .grid = .{ .x = (active_len + 63) / 64, .y = (da.rows + 63) / 64 }, .block = .{ .x = 256 } }, s, &args);
+    }
+
+    pub fn dsaIxScoresDecF16(k: anytype, s: Stream, q_ix: Ref, w_ix: Ref, ix_cache: Ref, mrows: Ref, scores: Ref, bmax: Ref, g_hist: Ref, active_len: u32, da: DsaArgs) !void {
+        var args = Args{};
+        args.add(q_ix.ptr);
+        args.add(w_ix.ptr);
+        args.add(ix_cache.ptr);
+        args.add(mrows.ptr);
+        args.add(scores.ptr);
+        args.add(bmax.ptr);
+        args.add(g_hist.ptr);
+        args.add(da);
+        try launch(k.dsa_ix_scores_dec_f16, .{ .grid = .{ .x = (active_len + 63) / 64 }, .block = .{ .x = 256 } }, s, &args);
     }
 
     pub fn dsaIxTopk(k: anytype, s: Stream, scores: Ref, mrows: Ref, topk_idx: Ref, da: DsaArgs) !void {
@@ -198,10 +212,11 @@ pub const Ops = struct {
         try launch(k.dsa_ix_topk_fast, .{ .grid = .{ .x = da.rows }, .block = .{ .x = 256 } }, s, &args);
     }
 
-    pub fn dsaIxTopkF16(k: anytype, s: Stream, scores: Ref, bmax: Ref, mrows: Ref, topk_idx: Ref, da: DsaArgs) !void {
+    pub fn dsaIxTopkF16(k: anytype, s: Stream, scores: Ref, bmax: Ref, g_hist: Ref, mrows: Ref, topk_idx: Ref, da: DsaArgs) !void {
         var args = Args{};
         args.add(scores.ptr);
         args.add(bmax.ptr);
+        args.add(g_hist.ptr);
         args.add(mrows.ptr);
         args.add(topk_idx.ptr);
         args.add(da);

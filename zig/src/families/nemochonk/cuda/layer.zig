@@ -151,14 +151,15 @@ pub fn runDsa(
         16;
 
     const s_stride: u32 = (active_len + 63) & ~@as(u32, 63);
-    const use_f16_ix = (sc.nseg == 1 and rows >= 17 and !sc.graph_mode);
-    const ix_buf_bytes: usize = @as(usize, sc.ix_rows_max) * x.st.limits.max_ctx * 4;
+    const use_f16_ix = (sc.nseg == 1);
+    const ix_buf_bytes: usize = sc.ix_scores.len;
     const raw_sub: u32 = if (use_f16_ix) blk: {
-        const bytes_per_row: usize = @as(usize, s_stride) * 2 + (@as(usize, s_stride) >> 6) * 2;
-        const usable: usize = if (ix_buf_bytes > 256) ix_buf_bytes - 256 else ix_buf_bytes;
-        break :blk @intCast(@max(@as(usize, 1), @min(@as(usize, rows), usable / @max(bytes_per_row, 128))));
+        const hist_per_row: usize = if (rows <= 16) 2048 * 4 else 0;
+        const bytes_per_row: usize = @as(usize, s_stride) * 2 + (@as(usize, s_stride) >> 6) * 2 + hist_per_row;
+        const usable: usize = if (ix_buf_bytes > 1024) ix_buf_bytes - 1024 else ix_buf_bytes;
+        break :blk @intCast(@max(@as(usize, 1), @min(@as(usize, rows), usable / @max(bytes_per_row, 8320))));
     } else blk: {
-        const ix_buf_floats: usize = @as(usize, sc.ix_rows_max) * x.st.limits.max_ctx;
+        const ix_buf_floats: usize = ix_buf_bytes / 4;
         break :blk @intCast(@max(@as(usize, 1), @min(@as(usize, rows), ix_buf_floats / @max(s_stride, 64))));
     };
     const dyn_ix_rows: u32 = if (raw_sub >= 64) (raw_sub & ~@as(u32, 63)) else raw_sub;
@@ -170,7 +171,7 @@ pub fn runDsa(
         .use_sparse = @intFromBool(sparse_active),
         .splits = splits,
         .qkv_stride = stride,
-        .has_ix = @intFromBool(has_ix),
+        .has_ix = @as(u32, @intFromBool(has_ix)) | (@as(u32, @intFromBool(x.st.fp8_kv)) << 1),
         .scores_stride = s_stride,
         .n_heads = n_heads_loc,
         .ix_heads = c.ix_heads,
@@ -211,9 +212,18 @@ pub fn runDsa(
             if (use_f16_ix) {
                 const sc_ref = sc.ref("ix_scores");
                 const sc_bytes = (@as(usize, sub_r) * s_stride * 2 + 255) & ~@as(usize, 255);
+                const bm_bytes = (@as(usize, sub_r) * (s_stride >> 6) * 2 + 255) & ~@as(usize, 255);
                 const bm_ref = sc_ref.at(sc_bytes);
-                try k.dsaIxScoresMmaF16(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc_ref, bm_ref, active_len, sub_a);
-                try k.dsaIxTopkF16(s, sc_ref, bm_ref, mrows, sc.ref("topk_idx"), sub_a);
+                if (sub_r <= 16) {
+                    const hist_ref = sc_ref.at(sc_bytes + bm_bytes);
+                    try sc.d.check(sc.d.api.cuMemsetD32Async(hist_ref.ptr, 0, @as(usize, sub_r) * 2048, s.handle), "cuMemsetD32Async");
+                    try k.dsaIxScoresDecF16(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc_ref, bm_ref, hist_ref, active_len, sub_a);
+                    try k.dsaIxTopkF16(s, sc_ref, bm_ref, hist_ref, mrows, sc.ref("topk_idx"), sub_a);
+                } else {
+                    const null_ref = Ref{ .ptr = 0 };
+                    try k.dsaIxScoresMmaF16(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc_ref, bm_ref, null_ref, active_len, sub_a);
+                    try k.dsaIxTopkF16(s, sc_ref, bm_ref, null_ref, mrows, sc.ref("topk_idx"), sub_a);
+                }
             } else {
                 try k.dsaIxScores(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc.ref("ix_scores"), active_len, sub_a);
                 try k.dsaIxTopk(s, sc.ref("ix_scores"), mrows, sc.ref("topk_idx"), sub_a);

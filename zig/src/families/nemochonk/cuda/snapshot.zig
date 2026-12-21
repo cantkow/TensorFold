@@ -41,10 +41,10 @@ pub const Snap = struct {
 };
 
 pub fn bound(c: *const Config, at: u32, has_mtp: bool) u64 {
-    return boundLocal(c, c.gdp_heads, at, has_mtp);
+    return boundLocal(c, c.gdp_heads, at, has_mtp, false);
 }
 
-pub fn boundLocal(c: *const Config, local_gdp_heads: u32, at: u32, has_mtp: bool) u64 {
+pub fn boundLocal(c: *const Config, local_gdp_heads: u32, at: u32, has_mtp: bool, fp8_kv: bool) u64 {
     const H_num: u64 = local_gdp_heads;
     const dk: u64 = c.gdp_qk_dim;
     const dv: u64 = c.gdp_v_dim;
@@ -52,8 +52,9 @@ pub fn boundLocal(c: *const Config, local_gdp_heads: u32, at: u32, has_mtp: bool
     const head_ch: u64 = dk + nh * dk + nh * dv;
     const gdp_s = @as(u64, c.num_gdp) * H_num * dv * dk * 4;
     const gdp_conv = @as(u64, c.num_gdp) * H_num * (c.gdp_conv - 1) * head_ch * 2;
-    const dsa = @as(u64, c.num_dsa) * at * (1024 + 132);
-    const mtp: u64 = if (has_mtp) @as(u64, at) * (1024 + 132) else 0;
+    const kv_row: u64 = if (fp8_kv) 528 else 1024;
+    const dsa = @as(u64, c.num_dsa) * at * (kv_row + 132);
+    const mtp: u64 = if (has_mtp) @as(u64, at) * (kv_row + 132) else 0;
     return gdp_s + gdp_conv + dsa + mtp + @as(u64, c.hidden) * 2 + @as(u64, c.vocab) * 4;
 }
 
@@ -66,7 +67,7 @@ pub fn save(a: A, st: *const state_mod.State, slot: u32, at: u32, h_last_slice: 
     const head_ch: usize = dk + nh * dk + nh * dv;
     const s_one = H_num * dv * dk * 4;
     const conv_one = H_num * (c.gdp_conv - 1) * head_ch * 2;
-    const kv_row: usize = 1024;
+    const kv_row: usize = st.kvRowBytes();
     const ix_row: usize = 132;
     const max_ctx: usize = st.limits.max_ctx;
     const has_mtp = st.mtp_dsa != null;
@@ -133,7 +134,7 @@ pub fn restore(st: *state_mod.State, slot: u32, snap: *const Snap, h_last_dst: [
     const head_ch: usize = dk + nh * dk + nh * dv;
     const s_one = H_num * dv * dk * 4;
     const conv_one = H_num * (c.gdp_conv - 1) * head_ch * 2;
-    const kv_row: usize = 1024;
+    const kv_row: usize = st.kvRowBytes();
     const ix_row: usize = 132;
     const max_ctx: usize = st.limits.max_ctx;
     const at: usize = snap.at;

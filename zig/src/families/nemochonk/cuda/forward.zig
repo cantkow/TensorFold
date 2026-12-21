@@ -503,7 +503,7 @@ pub fn encodeFusedMtpVerifyEx(
     try encodeTarget(m, k, st, sc, s, .{ .logits_rows = draft_depth + 1, .argmax_only = true, .tp = tp });
 }
 
-pub fn encodeMtpTop4(
+pub fn encodeMtpTop4Ex(
     m: *const weights.Model,
     k: *const kernels.Kernels,
     st: *const State,
@@ -512,6 +512,7 @@ pub fn encodeMtpTop4(
     rows: u32,
     max_pos: u32,
     absorb_h_final: bool,
+    mrows_off: usize,
     tp: tp_mod.TpGroup,
 ) !void {
     const H: usize = m.c.hidden;
@@ -524,7 +525,7 @@ pub fn encodeMtpTop4(
         s,
         sc.ref("mtp_sync_ids"),
         h_in,
-        sc.ref("mtp_mrows"),
+        sc.ref("mtp_mrows").at(mrows_off),
         sc.ref("mtp_h_out"),
         null,
         rows,
@@ -544,6 +545,20 @@ pub fn encodeMtpTop4(
         .y_stride = dv,
     });
     try k.draftTop4Softmax(s, sc.ref("logits"), m.head.draft_lut, sc.ref("draft_top4"), score_rows, dv, dv);
+}
+
+pub fn encodeMtpTop4(
+    m: *const weights.Model,
+    k: *const kernels.Kernels,
+    st: *const State,
+    sc: *const Scratch,
+    s: Stream,
+    rows: u32,
+    max_pos: u32,
+    absorb_h_final: bool,
+    tp: tp_mod.TpGroup,
+) !void {
+    return encodeMtpTop4Ex(m, k, st, sc, s, rows, max_pos, absorb_h_final, 0, tp);
 }
 
 // CUDA Graph replay cache for zero-overhead decode, verify, draft, tree top-4, and fused MTP+verify.

@@ -280,15 +280,25 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_compact_path(
     uint64_t keep_path,
     uint32_t has_ix) {
   const uint32_t t = threadIdx.x;
+  const uint32_t do_ix = has_ix & 1u;
+  const uint32_t fp8_kv = (has_ix >> 1u) & 1u;
   const uint64_t sbase = static_cast<uint64_t>(slot) * slot_keys + base_pos;
   for (uint32_t k = 1u; k < kept; ++k) {
     const uint32_t src = static_cast<uint32_t>((keep_path >> (k * 4u)) & 0xFu);
     if (src != k) {
-      const __nv_bfloat16* ks = kv_cache + (sbase + src) * 512u;
-      __nv_bfloat16* kd = kv_cache + (sbase + k) * 512u;
-      kd[t] = ks[t];
-      kd[256u + t] = ks[256u + t];
-      if (has_ix != 0u && t < 132u) {
+      if (fp8_kv != 0u) {
+        const uint8_t* ks = reinterpret_cast<const uint8_t*>(kv_cache) + (sbase + src) * 528u;
+        uint8_t* kd = reinterpret_cast<uint8_t*>(kv_cache) + (sbase + k) * 528u;
+        kd[t] = ks[t];
+        kd[256u + t] = ks[256u + t];
+        if (t < 16u) kd[512u + t] = ks[512u + t];
+      } else {
+        const __nv_bfloat16* ks = kv_cache + (sbase + src) * 512u;
+        __nv_bfloat16* kd = kv_cache + (sbase + k) * 512u;
+        kd[t] = ks[t];
+        kd[256u + t] = ks[256u + t];
+      }
+      if (do_ix != 0u && t < 132u) {
         ix_cache[(sbase + k) * 132u + t] = ix_cache[(sbase + src) * 132u + t];
       }
     }

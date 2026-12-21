@@ -184,7 +184,7 @@ const Host = struct {
         const h: *const Host = @ptrCast(@alignCast(ptr));
         const m = h.be_impl.?;
         const df2: u64 = if (h.dflash2) |d| d.snapBytes(at) else 0;
-        return family.snapshot.boundLocal(&m.model.c, m.state.local_gdp_heads, at, m.state.mtp_dsa != null) + df2;
+        return family.snapshot.boundLocal(&m.model.c, m.state.local_gdp_heads, at, m.state.mtp_dsa != null, m.state.fp8_kv) + df2;
     }
 
     fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) !api.prompt_cache.Saved {
@@ -193,7 +193,10 @@ const Host = struct {
         const m = h.be_impl.?;
         try m.ensureCtx();
         const slot = try m.find(stream);
-        if (m.state.streams[slot].pos != at or at > stream.prompt_len) return error.NemochonkSnapshotPosition;
+        if (m.state.streams[slot].pos != at or at > stream.context.items.len) return error.NemochonkSnapshotPosition;
+        if (at > stream.prompt_len) {
+            try m.prepareReplySnap(slot, at, stream.context.items);
+        }
         const saved = try family.snapshot.save(h.a, &m.state, slot, at, m.hLastBytes(slot), m.logits(slot), m.slots[slot].last_argmax);
         errdefer saved.deinit(h.a);
         if (h.dflash2) |d| {
@@ -346,7 +349,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const use_shortlist = envBool("TF_NEMOCHONK_SHORTLIST", true);
     const use_graphs = envBool("TF_NEMOCHONK_GRAPHS", true);
     const use_tp_graphs = envBool("TF_NEMOCHONK_TP_GRAPHS", true);
-    const use_tree = envBool("TF_NEMOCHONK_TREE", false);
+    const use_tree = envBool("TF_NEMOCHONK_TREE", family.tree_draft.fixedTreeShape() != 0);
     const roce_kb: usize = envUsize("TF_ROCE_MAX_KB", 4096);
     const dev_ord: c_int = @intCast(o.device orelse 0);
 
@@ -431,12 +434,13 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const df_vram: u64 = if (h.dflash2) |df| df.fixedBytes() else 0;
     const total_vram = h.model.?.total_vram_bytes + m.state.total_bytes + m.scratch.total_bytes + df_vram;
     const has_roce = if (h.group) |g| (g.fast != null) else false;
-    std.log.info("nemochonk_cuda: rank {d}/{d} ready in {d:.0} ms ({d:.2} GiB VRAM, exl3={}, roce={}, ctx={d}, mtp={}, vision={}, graphs={})", .{
+    std.log.info("nemochonk_cuda: rank {d}/{d} ready in {d:.0} ms ({d:.2} GiB VRAM, exl3={}, fp8_kv={}, roce={}, ctx={d}, mtp={}, vision={}, graphs={})", .{
         rank,
         world,
         boot_ms,
         @as(f64, @floatFromInt(total_vram)) / GiB,
         h.model.?.has_exl3,
+        m.state.fp8_kv,
         has_roce,
         capacity,
         use_mtp,
@@ -463,14 +467,17 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
 
     const active_backend = if (h.drafted) |*dr| dr.backend() else m.backend();
     const model_facts = if (h.drafted) |*dr| dr.facts(m.facts()) else m.facts();
-    const default_drafts: u32 = if (use_dflash2) family.backend.window - 1 else if (use_mtp) (if (use_tree) @as(u32, 7) else @as(u32, 3)) else 0;
+    const default_drafts: u32 = if (use_dflash2) family.backend.window - 1 else if (use_mtp) (if (use_tree) @as(u32, 7) else @as(u32, 4)) else 0;
     const max_drafts: u32 = @intCast(@min(envUsize("TF_NEMOCHONK_MAX_DRAFTS", default_drafts), family.backend.window - 1));
     h.config = try lanes.Config.init(gpa, model_facts, family.backend.window, max_drafts);
     h.clock = .{ .io = io };
     h.core_eng = lanes.Engine.init(gpa, &h.config.?, active_backend, h.clock.clock());
 
     const policy = if (world > 1 and h.model.?.has_exl3)
-        "Mistral 5 Flash native CUDA SM12.1 TP=2+EP=2 (4bpw EXL3 pruned MoE + LBF11 + RoCE RDMA + exact BF16 KV + MTP)"
+        (if (m.state.fp8_kv)
+            "Mistral 5 Flash native CUDA SM12.1 TP=2+EP=2 (4bpw EXL3 pruned MoE + LBF11 + RoCE RDMA + MXFP8 KV + MTP)"
+        else
+            "Mistral 5 Flash native CUDA SM12.1 TP=2+EP=2 (4bpw EXL3 pruned MoE + LBF11 + RoCE RDMA + exact BF16 KV + MTP)")
     else if (use_dflash2)
         "Mistral 5 native CUDA SM12.1 (bit-exact LBF11 BF16 dense/head + exact BF16 KV + native MXFP4 experts + DFlash2 + CUDA Graphs)"
     else if (use_mtp)
@@ -495,7 +502,10 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     });
     h.host.?.explain = .{ .text = words };
     h.host.?.health = .{ .ctx = h, .read = Host.healthy };
-    if (cache > 0) h.host.?.warm_quiet = 150 * std.time.ns_per_ms;
+    if (cache > 0) {
+        h.host.?.warm_quiet = 150 * std.time.ns_per_ms;
+        h.host.?.keep_reply = true;
+    }
 
     if (load_vis) {
         const vc = c.vision.?;

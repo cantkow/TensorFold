@@ -168,6 +168,7 @@ pub const StepKind = enum(u32) {
     snap_drop = 12,
     idle = 13,
     end = 14,
+    snap_prep = 15,
 };
 
 /// 64-byte control header broadcast from Rank 0 -> Rank 1 before every collective step.

@@ -514,3 +514,37 @@ extern "C" __global__ void __launch_bounds__(256) nc_draft_top4_softmax(
     out[r] = res;
   }
 }
+
+// Single-graph GPU Tree-MTP bridge: extracts up to 4 draft tokens into out_ids and prepares up to 2 next-depth
+// (mtp_sync_ids, mtp_h_in) rows directly on GPU with zero host syncs! Grid: (1), Block: (256).
+// emit_spec packed 4x uint8: byte i = (top4_row << 2) | k.
+// next_spec packed 2x uint16: lo16/hi16 = (h_src_row << 8) | (top4_row << 2) | k.
+extern "C" __global__ void __launch_bounds__(256) nc_mtp_tree_step(
+    const DraftTop4Out* __restrict__ top4,
+    const __nv_bfloat16* __restrict__ h_src,
+    __nv_bfloat16* __restrict__ h_dst,
+    uint32_t* __restrict__ next_ids,
+    uint32_t* __restrict__ out_ids,
+    uint32_t H,
+    uint32_t n_emit,
+    uint32_t emit_spec,
+    uint32_t n_next,
+    uint32_t next_spec) {
+  const uint32_t tid = threadIdx.x;
+  if (tid < n_emit) {
+    const uint32_t s = (emit_spec >> (tid * 8u)) & 0xFFu;
+    out_ids[tid] = top4[s >> 2u].ids[s & 3u];
+  }
+  if (tid < n_next) {
+    const uint32_t s = (next_spec >> (tid * 16u)) & 0xFFFFu;
+    next_ids[tid] = top4[(s & 0xFFu) >> 2u].ids[s & 3u];
+  }
+  const uint32_t H8 = H >> 3u;
+  for (uint32_t j = 0u; j < n_next; ++j) {
+    const uint32_t s = (next_spec >> (j * 16u)) & 0xFFFFu;
+    const uint32_t sr = s >> 8u;
+    const uint4* src = reinterpret_cast<const uint4*>(h_src + static_cast<uint64_t>(sr) * H);
+    uint4* dst = reinterpret_cast<uint4*>(h_dst + static_cast<uint64_t>(j) * H);
+    for (uint32_t i = tid; i < H8; i += 256u) dst[i] = __ldg(src + i);
+  }
+}

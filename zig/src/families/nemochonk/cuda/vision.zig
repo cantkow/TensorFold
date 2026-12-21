@@ -73,6 +73,74 @@ pub const VisScratch = struct {
         return (@max(n, 16) + 255) & ~@as(usize, 255);
     }
 
+    pub fn bytesNeeded(vc: *const VisionConfig, hidden: u32, cap_patches: u32) usize {
+        const N: usize = @max(cap_patches, 4);
+        const VD: usize = vc.hidden;
+        const VI: usize = vc.intermediate;
+        const specs = [_]usize{
+            N * vis_patch_pad * 2,
+            N * VD * 2,
+            N * VD * 2,
+            N * VD * 2,
+            N * VD * 2,
+            N * VD * 2,
+            N * VD * 2,
+            N * @max(3 * VD, 2 * VI) * 2,
+            N * @max(VI, @as(usize, hidden)) * 2,
+        };
+        var total: usize = 0;
+        for (specs) |sz| total += align256(sz);
+        return total;
+    }
+
+    pub fn initAliased(d: *const Driver, vc: *const VisionConfig, hidden: u32, cap_patches: u32, borrowed_slab: DeviceBuffer) !VisScratch {
+        const N: usize = @max(cap_patches, 4);
+        const VD: usize = vc.hidden;
+        const VI: usize = vc.intermediate;
+        const specs = [_]usize{
+            N * vis_patch_pad * 2,
+            N * VD * 2,
+            N * VD * 2,
+            N * VD * 2,
+            N * VD * 2,
+            N * VD * 2,
+            N * VD * 2,
+            N * @max(3 * VD, 2 * VI) * 2,
+            N * @max(VI, @as(usize, hidden)) * 2,
+        };
+        var total: usize = 0;
+        var offs: [specs.len]usize = undefined;
+        for (specs, 0..) |sz, i| {
+            offs[i] = total;
+            total += align256(sz);
+        }
+        if (total > borrowed_slab.len) return error.OutOfMemory;
+        const slab = DeviceBuffer{ .d = d, .ptr = borrowed_slab.ptr, .len = total, .borrowed = true };
+        var h_pixels = try HostBuffer.alloc(d, N * vis_patch_pad * 2);
+        errdefer h_pixels.free();
+        const mk = struct {
+            fn f(drv: *const Driver, base: u64, off: usize, sz: usize) DeviceBuffer {
+                return .{ .d = drv, .ptr = base + off, .len = sz, .borrowed = true };
+            }
+        }.f;
+        return .{
+            .d = d,
+            .cap_patches = @intCast(N),
+            .slab = slab,
+            .pixels = mk(d, slab.ptr, offs[0], specs[0]),
+            .x = mk(d, slab.ptr, offs[1], specs[1]),
+            .norm = mk(d, slab.ptr, offs[2], specs[2]),
+            .qh = mk(d, slab.ptr, offs[3], specs[3]),
+            .kh = mk(d, slab.ptr, offs[4], specs[4]),
+            .vh = mk(d, slab.ptr, offs[5], specs[5]),
+            .ao = mk(d, slab.ptr, offs[6], specs[6]),
+            .work = mk(d, slab.ptr, offs[7], specs[7]),
+            .mid = mk(d, slab.ptr, offs[8], specs[8]),
+            .h_pixels = h_pixels,
+            .bytes = total,
+        };
+    }
+
     pub fn init(d: *const Driver, vc: *const VisionConfig, hidden: u32, cap_patches: u32) !VisScratch {
         const N: usize = @max(cap_patches, 4);
         const VD: usize = vc.hidden;
@@ -123,7 +191,7 @@ pub const VisScratch = struct {
 
     pub fn deinit(s: *VisScratch) void {
         s.h_pixels.free();
-        s.slab.free();
+        if (!s.slab.borrowed) s.slab.free();
     }
 };
 

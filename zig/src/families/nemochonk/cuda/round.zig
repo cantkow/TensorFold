@@ -183,6 +183,7 @@ pub const Scratch = struct {
     h_mtp_mrows: HostBuffer,
     h_tokens: HostBuffer,
     h_draft_top4: HostBuffer,
+    h_logits: HostBuffer,
 
     pub fn init(d: *const Driver, c: *const Config, rows_max: u32, max_ctx: u32) !Scratch {
         return initEx(d, c, rows_max, max_ctx, 1, false);
@@ -203,13 +204,21 @@ pub const Scratch = struct {
         const local_shared_inter: usize = c.moe_inter / world;
 
         const logits_rows: u32 = @min(rows_max, 16);
-        // 136 MiB ix_scores budget gives 64 full Q-rows at 1M context in FP16+bmax (100% 64x64 MMA tile fill, 4x less ix_cache DRAM)!
+        // 136 MiB minimum ix_scores budget gives 64 full Q-rows at 1M context in FP16+bmax+hist; aliased with gdp_chunk_scr & dense_act!
         const ix_budget_bytes: u64 = 136 * 1024 * 1024;
         const max_ix_raw: u32 = @max(@as(u32, 1), @as(u32, @intCast(ix_budget_bytes / (@as(u64, max_ctx) * 4))));
         const ix_rows: u32 = @min(rows_max, if (max_ix_raw >= 64) (max_ix_raw & ~@as(u32, 63)) else max_ix_raw);
+        const ix_scores_min_b: usize = @as(usize, ix_rows) * max_ctx * 4;
         const partial_rows: usize = @min(R, 32);
         const tree_min_bytes: usize = 15 * @as(usize, local_gdp_h) * (64 * 128 * 4 + 3 * 704 * 2) + 4096;
-        const chunk_bytes: usize = @max(tree_min_bytes, if (rows_max >= 32) @as(usize, @intCast(gdpChunkArgs(rows_max, 0, 1e-5, local_gdp_h, c.gdp_decay_lower_bound).total_bytes)) else 16);
+        const chunk_bytes_raw: usize = @max(tree_min_bytes, if (rows_max >= 32) @as(usize, @intCast(gdpChunkArgs(rows_max, 0, 1e-5, local_gdp_h, c.gdp_decay_lower_bound).total_bytes)) else 16);
+        const dense_act_need: usize = R * local_dense_inter * 2;
+        const shared_mix_bytes: usize = @max(chunk_bytes_raw, @max(ix_scores_min_b, dense_act_need));
+        const dsa_qkv_b: usize = R * local_dsa_qkv_ix * 2;
+        const dsa_y_b: usize = R * local_dsa_q * 2;
+        const ix_qn_b: usize = R * H * 2;
+        const dsa_bundle_b: usize = ((dsa_qkv_b + 255) & ~@as(usize, 255)) + ((dsa_y_b + 255) & ~@as(usize, 255)) + ((ix_qn_b + 255) & ~@as(usize, 255));
+        const qkvg_shared_b: usize = @max(R * local_gdp_qkvg_db * 2, dsa_bundle_b);
         const tiles_stride: u32 = @intCast(c.experts + P / 16 + 32);
 
         const max_exl3_k: usize = @max(H, @max(local_dense_inter, @max(local_dsa_q, local_shared_inter)));
@@ -217,7 +226,8 @@ pub const Scratch = struct {
         const max_exl3_w_elems: usize = @max(local_gdp_qkvg * H, @max(local_dense_inter * H, local_dsa_q * H));
         const lbf11_tmp_a_need: usize = if (has_exl3) @max(@as(usize, c.experts + c.latent) * H * 2, 2 * H * H * 2) else local_gdp_qkvg_db * H * 2;
         const exl3_x_rot_b: usize = if (has_exl3) R * max_exl3_k * 2 else 16;
-        const exl3_sums_b: usize = if (has_exl3) @max(R * max_exl3_n * 4, 16 * 4 * max_exl3_n * 4) else 16;
+        // Prefill cuBLAS outputs BF16 (2B/elem); small-M decode uses <=16 rows x 4 splits FP32.
+        const exl3_sums_b: usize = if (has_exl3) @max(R * max_exl3_n * 2, 16 * 4 * max_exl3_n * 4) else 16;
         // When has_exl3, lbf11_tmp_a aliases exl3_deq_w (saves 144+ MiB VRAM on GB10; never used concurrently).
         const exl3_deq_w_b: usize = if (has_exl3) @max(max_exl3_w_elems * 2, lbf11_tmp_a_need) else 16;
         const exl3_xp_x_rot_b: usize = if (has_exl3) R * c.latent * 2 else 16;
@@ -269,20 +279,20 @@ pub const Scratch = struct {
             .{ "f_out", R * H * 2 },
             .{ "s_out", R * H * 2 },
             .{ "h_final", R * H * 2 },
-            .{ "qkvg", R * local_gdp_qkvg_db * 2 },
+            .{ "qkvg", qkvg_shared_b },
             .{ "gdp_gb", R * local_gdp_h * 4 * 4 },
             .{ "gdp_u", R * local_gdp_out * 4 },
             .{ "gdp_y", R * local_gdp_out * 2 },
-            .{ "gdp_chunk_scr", chunk_bytes },
-            .{ "dsa_qkv", R * local_dsa_qkv_ix * 2 },
-            .{ "dsa_y", R * local_dsa_q * 2 },
-            .{ "ix_qn", R * H * 2 },
+            .{ "gdp_chunk_scr", shared_mix_bytes },
+            .{ "dsa_qkv", 16 },
+            .{ "dsa_y", 16 },
+            .{ "ix_qn", 16 },
             .{ "ix_q", R * c.ix_heads * c.ix_dim * 2 },
             .{ "ix_w", R * c.ix_heads * 2 },
-            .{ "ix_scores", @as(usize, ix_rows) * max_ctx * 4 },
+            .{ "ix_scores", 16 },
             .{ "topk_idx", R * c.dsa_topk * 4 },
             .{ "dsa_partial", partial_rows * local_attn_h * 16 * (c.head_dim + 2) * 4 },
-            .{ "dense_act", R * local_dense_inter * 2 },
+            .{ "dense_act", 16 },
             .{ "rlogits", R * c.experts * 4 },
             .{ "tids", P * 4 },
             .{ "tw", P * 4 },
@@ -352,6 +362,14 @@ pub const Scratch = struct {
         if (has_exl3) {
             s.lbf11_tmp_a = s.exl3_deq_w;
         }
+        // Alias strictly disjoint Mixer/FFN buffers (GDP vs DSA vs DenseFFN) to save ~232 MiB VRAM/rank!
+        s.ix_scores = .{ .d = d, .ptr = s.gdp_chunk_scr.ptr, .len = shared_mix_bytes, .borrowed = true };
+        s.dense_act = .{ .d = d, .ptr = s.gdp_chunk_scr.ptr, .len = dense_act_need, .borrowed = true };
+        const dsa_off1 = (dsa_qkv_b + 255) & ~@as(usize, 255);
+        const dsa_off2 = dsa_off1 + ((dsa_y_b + 255) & ~@as(usize, 255));
+        s.dsa_qkv = .{ .d = d, .ptr = s.qkvg.ptr, .len = dsa_qkv_b, .borrowed = true };
+        s.dsa_y = .{ .d = d, .ptr = s.qkvg.ptr + dsa_off1, .len = dsa_y_b, .borrowed = true };
+        s.ix_qn = .{ .d = d, .ptr = s.qkvg.ptr + dsa_off2, .len = ix_qn_b, .borrowed = true };
 
         s.h_ids = try HostBuffer.alloc(d, @max(R * 4, 16));
         errdefer s.h_ids.free();
@@ -367,6 +385,8 @@ pub const Scratch = struct {
         errdefer s.h_tokens.free();
         s.h_draft_top4 = try HostBuffer.alloc(d, 16 * @sizeOf(kernels.DraftTop4Out));
         errdefer s.h_draft_top4.free();
+        s.h_logits = try HostBuffer.alloc(d, @max(@as(usize, logits_rows) * c.vocab * 4, 16));
+        errdefer s.h_logits.free();
         s.s_moe = try cuda.Stream.init(d, true);
         errdefer s.s_moe.deinit();
         s.ev_fork = try cuda.Event.init(d, false);
@@ -531,6 +551,7 @@ pub const Scratch = struct {
         s.ev_join.deinit();
         s.ev_fork.deinit();
         s.s_moe.deinit();
+        s.h_logits.free();
         s.h_draft_top4.free();
         s.h_tokens.free();
         s.h_mtp_mrows.free();

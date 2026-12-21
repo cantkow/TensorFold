@@ -51,11 +51,27 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_kv_ix_write(
   const __nv_bfloat16* k_src = qkv_row + q_dim;
   const __nv_bfloat16* v_src = k_src + 256;
 
-  __nv_bfloat16* dst = kv_cache + entry * 512u;
-  dst[t] = k_src[t];
-  dst[256u + t] = v_src[t];
+  if (a.has_ix & 2u) {
+    uint8_t* dst_b = reinterpret_cast<uint8_t*>(kv_cache) + entry * 528u;
+    const float kv = __bfloat162float(k_src[t]);
+    const float vv = __bfloat162float(v_src[t]);
+    const uint8_t e8_k = nc_amax_to_e8m0(fmaxf(nc_warp_max(fabsf(kv)), 1e-10f));
+    const uint8_t e8_v = nc_amax_to_e8m0(fmaxf(nc_warp_max(fabsf(vv)), 1e-10f));
+    const float sc_k = nc_e8m0(e8_k);
+    const float sc_v = nc_e8m0(e8_v);
+    dst_b[t] = nc_fp8_quant((e8_k == 0u || sc_k == 0.0f) ? 0.0f : (kv / sc_k));
+    dst_b[256u + t] = nc_fp8_quant((e8_v == 0u || sc_v == 0.0f) ? 0.0f : (vv / sc_v));
+    if (lane == 0u) {
+      dst_b[512u + sg] = e8_k;
+      dst_b[520u + sg] = e8_v;
+    }
+  } else {
+    __nv_bfloat16* dst = kv_cache + entry * 512u;
+    dst[t] = k_src[t];
+    dst[256u + t] = v_src[t];
+  }
 
-  if (a.has_ix) {
+  if (a.has_ix & 1u) {
     float x = 0.0f;
     if (t < IDX_DIM) {
       x = __bfloat162float(qkv_row[q_dim + 512u + t]);
@@ -284,7 +300,17 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_mqa_prefill_mma(
       uint4* dst = reinterpret_cast<uint4*>(sm_kv.k + j * LD_Q + c);
       if (tile + j < n_keys) {
         const uint32_t kp = sparse ? idx_row[tile + j] : (tile + j);
-        *dst = __ldg(reinterpret_cast<const uint4*>(kv_cache + (slot_base + kp) * 512u + c));
+        if (a.has_ix & 2u) {
+          const uint8_t* kvb = reinterpret_cast<const uint8_t*>(kv_cache) + (slot_base + kp) * 528u;
+          const uint8_t e8 = __ldg(kvb + 512u + (c >> 5));
+          const float sc256 = (e8 == 0u) ? 0.0f : (nc_e8m0(e8) * 256.0f);
+          const uint2 w = __ldg(reinterpret_cast<const uint2*>(kvb + c));
+          const uint2 b0 = nc_pack_bf4(nc_e4m3x4(w.x, sc256));
+          const uint2 b1 = nc_pack_bf4(nc_e4m3x4(w.y, sc256));
+          *dst = make_uint4(b0.x, b0.y, b1.x, b1.y);
+        } else {
+          *dst = __ldg(reinterpret_cast<const uint4*>(kv_cache + (slot_base + kp) * 512u + c));
+        }
       } else {
         *dst = make_uint4(0u, 0u, 0u, 0u);
       }
@@ -330,7 +356,17 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_mqa_prefill_mma(
       uint4 vq = make_uint4(0u, 0u, 0u, 0u);
       if (tile + j < n_keys) {
         const uint32_t kp = sparse ? idx_row[tile + j] : (tile + j);
-        vq = __ldg(reinterpret_cast<const uint4*>(kv_cache + (slot_base + kp) * 512u + 256u + c));
+        if (a.has_ix & 2u) {
+          const uint8_t* kvb = reinterpret_cast<const uint8_t*>(kv_cache) + (slot_base + kp) * 528u;
+          const uint8_t e8 = __ldg(kvb + 520u + (c >> 5));
+          const float sc256 = (e8 == 0u) ? 0.0f : (nc_e8m0(e8) * 256.0f);
+          const uint2 w = __ldg(reinterpret_cast<const uint2*>(kvb + 256u + c));
+          const uint2 b0 = nc_pack_bf4(nc_e4m3x4(w.x, sc256));
+          const uint2 b1 = nc_pack_bf4(nc_e4m3x4(w.y, sc256));
+          vq = make_uint4(b0.x, b0.y, b1.x, b1.y);
+        } else {
+          vq = __ldg(reinterpret_cast<const uint4*>(kv_cache + (slot_base + kp) * 512u + 256u + c));
+        }
       }
       const __nv_bfloat16* vb = reinterpret_cast<const __nv_bfloat16*>(&vq);
 #pragma unroll
@@ -431,9 +467,25 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_direct(
 
   for (uint32_t idx = 0; idx < n_keys; ++idx) {
     const uint32_t key_pos = sparse ? idx_row[idx] : nc_tree_key(mr, idx);
-    const __nv_bfloat16* kvp = kv_cache + (slot_base + key_pos) * 512u;
-    sk[t] = __bfloat162float(__ldg(kvp + t));
-    sv[t] = __bfloat162float(__ldg(kvp + 256u + t));
+    if (a.has_ix & 2u) {
+      const uint8_t* kvb = reinterpret_cast<const uint8_t*>(kv_cache) + (slot_base + key_pos) * 528u;
+      if (t < 64u) {
+        const uint8_t e8 = __ldg(kvb + 512u + (t >> 3));
+        const float sc256 = (e8 == 0u) ? 0.0f : (nc_e8m0(e8) * 256.0f);
+        const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(kvb + t * 4u));
+        *reinterpret_cast<float4*>(sk + t * 4u) = nc_e4m3x4(w, sc256);
+      } else if (t < 128u) {
+        const uint32_t tv = t - 64u;
+        const uint8_t e8 = __ldg(kvb + 520u + (tv >> 3));
+        const float sc256 = (e8 == 0u) ? 0.0f : (nc_e8m0(e8) * 256.0f);
+        const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(kvb + 256u + tv * 4u));
+        *reinterpret_cast<float4*>(sv + tv * 4u) = nc_e4m3x4(w, sc256);
+      }
+    } else {
+      const __nv_bfloat16* kvp = kv_cache + (slot_base + key_pos) * 512u;
+      sk[t] = __bfloat162float(__ldg(kvp + t));
+      sv[t] = __bfloat162float(__ldg(kvp + 256u + t));
+    }
     __syncthreads();
 
     float s0 = 0.0f, s1 = 0.0f;
@@ -523,9 +575,25 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend(
 
   for (uint32_t idx = k_beg; idx < k_end; ++idx) {
     const uint32_t key_pos = sparse ? idx_row[idx] : nc_tree_key(mr, idx);
-    const __nv_bfloat16* kvp = kv_cache + (slot_base + key_pos) * 512u;
-    sk[t] = __bfloat162float(__ldg(kvp + t));
-    sv[t] = __bfloat162float(__ldg(kvp + 256u + t));
+    if (a.has_ix & 2u) {
+      const uint8_t* kvb = reinterpret_cast<const uint8_t*>(kv_cache) + (slot_base + key_pos) * 528u;
+      if (t < 64u) {
+        const uint8_t e8 = __ldg(kvb + 512u + (t >> 3));
+        const float sc256 = (e8 == 0u) ? 0.0f : (nc_e8m0(e8) * 256.0f);
+        const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(kvb + t * 4u));
+        *reinterpret_cast<float4*>(sk + t * 4u) = nc_e4m3x4(w, sc256);
+      } else if (t < 128u) {
+        const uint32_t tv = t - 64u;
+        const uint8_t e8 = __ldg(kvb + 520u + (tv >> 3));
+        const float sc256 = (e8 == 0u) ? 0.0f : (nc_e8m0(e8) * 256.0f);
+        const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(kvb + 256u + tv * 4u));
+        *reinterpret_cast<float4*>(sv + tv * 4u) = nc_e4m3x4(w, sc256);
+      }
+    } else {
+      const __nv_bfloat16* kvp = kv_cache + (slot_base + key_pos) * 512u;
+      sk[t] = __bfloat162float(__ldg(kvp + t));
+      sv[t] = __bfloat162float(__ldg(kvp + 256u + t));
+    }
     __syncthreads();
 
     float s0 = 0.0f, s1 = 0.0f;

@@ -330,12 +330,21 @@ pub fn compactDsaPath(
                 @intCast(path.len),
                 packed_path,
                 blk.mixer.dsa.indexer != null,
+                st.fp8_kv,
             );
         }
     }
 }
 
-// Run adaptive cost-pruned speculative tree drafting (lone stream, depth >= 2) or graphed linear draft chain.
+pub fn fixedTreeShape() u8 {
+    if (std.c.getenv("TF_NEMOCHONK_TREE_SHAPE")) |raw| {
+        const v = std.fmt.parseInt(u8, std.mem.span(raw), 10) catch 0;
+        if (v == 4 or v == 5 or v == 54 or v == 6 or v == 7 or v == 74) return v;
+    }
+    return 0;
+}
+
+// Run adaptive cost-pruned speculative tree drafting, single-CUDA-graph fixed GPU tree, or graphed linear draft chain.
 pub fn runDraftSlot(
     m: *const weights.Model,
     k: *const kernels.Kernels,
@@ -352,9 +361,57 @@ pub fn runDraftSlot(
     tp: tp_mod.TpGroup,
 ) !void {
     const sync_rows: u32 = @intCast(sync_ids.len);
-    if (mtp_start + sync_rows + depth > st.limits.max_ctx) {
+    if (mtp_start + sync_rows + @max(depth, 8) > st.limits.max_ctx) {
         rec.held_count = 0;
         rec.held_is_tree = false;
+        return;
+    }
+    const fixed_sh = fixedTreeShape();
+    if (use_tree and fixed_sh != 0 and depth >= 2 and m.head.draft_lm_head != null) {
+        const d1_n: u32 = if (fixed_sh == 7 or fixed_sh == 74) 2 else 1;
+        const has_d3 = (fixed_sh == 54 or fixed_sh == 6 or fixed_sh == 74);
+        const n_out: u32 = switch (fixed_sh) {
+            4 => 4,
+            5, 54 => 5,
+            6 => 6,
+            7, 74 => 7,
+            else => 5,
+        };
+        const total_mr: usize = sync_rows + d1_n + 1 + @as(usize, @intFromBool(has_d3));
+        const mr = sc.h_mtp_mrows.slice(kernels.DsaRow)[0..total_mr];
+        for (0..sync_rows) |j| mr[j] = .{ .slot = slot, .pos = mtp_start + @as(u32, @intCast(j)) };
+        const base = mtp_start + sync_rows;
+        for (0..d1_n) |i| {
+            mr[sync_rows + i] = .{ .slot = slot, .pos = base + @as(u32, @intCast(i)), .anc_mask = @as(u32, 1) << @intCast(i), .base_pos = base };
+        }
+        mr[sync_rows + d1_n] = .{ .slot = slot, .pos = base + d1_n, .anc_mask = 1 | (@as(u32, 1) << @intCast(d1_n)), .base_pos = base };
+        if (has_d3) {
+            mr[sync_rows + d1_n + 1] = .{
+                .slot = slot,
+                .pos = base + d1_n + 1,
+                .anc_mask = 1 | (@as(u32, 1) << @intCast(d1_n)) | (@as(u32, 1) << @intCast(d1_n + 1)),
+                .base_pos = base,
+            };
+        }
+        try sc.uploadMtpMeta(sync_ids, mr, s);
+        try graphs.runDraftFixedTree(m, k, st, sc, s, sync_rows, fixed_sh, mtp_start, tp);
+        const dst = sc.h_ids.slice(u32)[1 .. n_out + 1];
+        try sc.d.check(sc.d.api.cuMemcpyDtoHAsync_v2(dst.ptr, sc.ids.ptr + 4, n_out * 4, s.handle), "cuMemcpyDtoHAsync");
+        try s.synchronize();
+        const pars: []const i32 = switch (fixed_sh) {
+            4 => &.{ -1, -1, 0, 2 },
+            5 => &.{ -1, -1, 0, 0, 2 },
+            54 => &.{ -1, -1, 0, 2, 3 },
+            6 => &.{ -1, -1, 0, 0, 2, 4 },
+            7 => &.{ -1, -1, 0, 0, 1, 2, 2 },
+            74 => &.{ -1, -1, 0, 0, 1, 2, 5 },
+            else => &.{ -1, -1, 0, 0, 2 },
+        };
+        rec.mtp_pos = mtp_start + sync_rows;
+        rec.held_count = n_out;
+        rec.held_is_tree = true;
+        @memcpy(rec.held[0..n_out], dst);
+        @memcpy(rec.held_parents[0..n_out], pars);
         return;
     }
     if (use_tree and depth >= 2 and m.head.draft_lm_head != null) {

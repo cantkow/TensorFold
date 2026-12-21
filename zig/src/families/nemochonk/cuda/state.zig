@@ -50,6 +50,7 @@ pub const State = struct {
     c: Config,
     world: u32 = 1,
     local_gdp_heads: u32 = 24,
+    fp8_kv: bool = false,
     limits: Limits,
     slab: DeviceBuffer,
     gdp: []GdpArena,
@@ -57,6 +58,20 @@ pub const State = struct {
     mtp_dsa: ?DsaArena = null,
     streams: []StreamState,
     total_bytes: u64 = 0,
+
+    pub fn kvRowBytes(s: *const State) usize {
+        return if (s.fp8_kv) 528 else 1024;
+    }
+
+    fn useFp8Kv(c: Config) bool {
+        if (!c.fp8_kv_cache) return false;
+        if (std.c.getenv("TF_NEMOCHONK_FP8_KV")) |raw| {
+            const sv = std.mem.span(raw);
+            if (std.mem.eql(u8, sv, "0") or std.ascii.eqlIgnoreCase(sv, "false") or std.ascii.eqlIgnoreCase(sv, "off")) return false;
+            if (std.mem.eql(u8, sv, "1") or std.ascii.eqlIgnoreCase(sv, "true") or std.ascii.eqlIgnoreCase(sv, "on")) return true;
+        }
+        return true;
+    }
 
     pub fn init(gpa: std.mem.Allocator, d: *const Driver, c: Config, limits: Limits, has_mtp: bool) !State {
         return initEx(gpa, d, c, limits, has_mtp, 1);
@@ -78,7 +93,9 @@ pub const State = struct {
         const lk_bytes = n * lr * H_num * nh * dk * 4;
         const lu_bytes = n * lr * H_num * nh * dv * 4;
         const lx_bytes = n * lr * H_num * head_ch * 2;
-        const kv_bytes = n * limits.max_ctx * 1024;
+        const fp8_kv = useFp8Kv(c);
+        const kv_row: usize = if (fp8_kv) 528 else 1024;
+        const kv_bytes = n * limits.max_ctx * kv_row;
         const ix_bytes = n * limits.max_ctx * 132;
 
         const gdp_one = align256(s_bytes) + align256(conv_bytes) + align256(lg_bytes) + align256(lk_bytes) + align256(lu_bytes) + align256(lx_bytes);
@@ -124,6 +141,7 @@ pub const State = struct {
             .c = c,
             .world = world,
             .local_gdp_heads = local_h,
+            .fp8_kv = fp8_kv,
             .limits = limits,
             .slab = slab,
             .gdp = gdp,
