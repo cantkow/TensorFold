@@ -71,11 +71,12 @@ const flash_verify_ms_table = [17]f32{
     51.80, 55.25, 58.70, 62.14, 67.95, 73.75, 79.55, 85.36,
 };
 // Calibrated exact 4bpw EXL3 dead-neuron-pruned Flash-422B FullTarget verify latency (ms) by rows = 1 + M_draft (1..32).
+// Note: rows=17..32 crosses the 16-row slice boundary (2x LBF11 LMHead/gateDown/up + m32 EXL3 + gdp_r32), ~+7.1ms step then +0.71ms/row.
 const flash_exl3_verify_ms_table = [33]f32{
-    18.53, 18.53, 21.78, 23.90, 26.05, 26.90, 27.75, 28.60, 29.47,
-    30.19, 30.91, 31.62, 32.34, 33.25, 34.15, 35.05, 35.96,
-    37.15, 38.30, 39.45, 40.60, 41.75, 42.90, 44.05, 45.20,
-    46.00, 46.80, 47.60, 48.40, 49.20, 50.00, 50.80, 51.60,
+    18.44, 18.44, 21.67, 23.75, 25.82, 26.70, 27.60, 28.48, 29.37,
+    30.13, 30.89, 31.65, 32.41, 33.29, 34.17, 35.04, 35.92,
+    43.05, 43.76, 44.47, 45.18, 45.89, 46.60, 47.31, 48.02,
+    48.73, 49.44, 50.15, 50.86, 51.57, 52.28, 52.99, 53.70,
 };
 
 fn runCb(cb: mtl.CommandBuffer) !void {
@@ -295,8 +296,7 @@ pub fn growDynamicTree(
     const st_full = &sc.mtp_tree_state.slice(TreeStateFull, 1)[0];
     const st_hdr = &st_full.hdr;
     var cur_d: u32 = cb1_levels;
-    const lvl_ms: f32 = if (is_large) 1.35 else 0.60;
-    var draft_ms: f32 = (if (is_large) @as(f32, 1.35) else @as(f32, 0.80)) + lvl_ms * @as(f32, @floatFromInt(cb1_levels - 1));
+    var draft_ms: f32 = 0.80 + 0.65 * @as(f32, @floatFromInt(cb1_levels - 1));
 
     // CB 2 (mid levels, e.g. d=2..3 when cb1_levels==2): ONLY if frontier survives above cb2_thresh!
     if (cur_d < 4 and cur_d < cfg.max_depth and st_hdr.flen > 0 and st_hdr.best_fp >= cfg.cb2_thresh) {
@@ -308,9 +308,8 @@ pub fn growDynamicTree(
         const enc = cb.compute(.concurrent);
         var d: u32 = cur_d;
         while (d < end_d and q_off + 2 <= 47) : (d += 1) {
-            const wide_mid = !is_large or is_flash_exl3;
-            const cur_bn: u32 = if (d == cur_d) @min(@min(bw, 2), st_hdr.flen) else if (wide_mid) @min(bw, 2) else 1;
-            const nxt_bn: u32 = if (wide_mid) @min(bw, 2) else 1;
+            const cur_bn: u32 = if (d == cur_d) @min(@min(bw, 2), st_hdr.flen) else if (is_large) 1 else @min(bw, 2);
+            const nxt_bn: u32 = if (is_large) 1 else @min(bw, 2);
             var ba = base_ba;
             ba.d = d;
             ba.bn_prev = cur_bn;
@@ -320,7 +319,7 @@ pub fn growDynamicTree(
             encodeLevel(model, k, state, sc, enc, lut_ref, slot, prefix_after_sync, q_off, cur_bn, v_deep, ba);
             q_off += cur_bn;
             layer.sync(enc);
-            draft_ms += lvl_ms;
+            draft_ms += 0.60;
         }
         if (!cfg.use_cost_prune) k.lbf11.treeFinalize(enc, sc.ref("mtp_tree_state"), base_ba);
         enc.end();
@@ -349,40 +348,12 @@ pub fn growDynamicTree(
             encodeLevel(model, k, state, sc, enc, lut_ref, slot, prefix_after_sync, q_off, cur_bn, v_deep, ba);
             q_off += cur_bn;
             layer.sync(enc);
-            draft_ms += lvl_ms;
+            draft_ms += 0.55;
         }
         if (!cfg.use_cost_prune) k.lbf11.treeFinalize(enc, sc.ref("mtp_tree_state"), base_ba);
         enc.end();
         try runCb(cb);
         cur_d = end_d;
-    }
-
-    // CB 4 (ultra-confident burst d=7..9 on Flash EXL3 window=32): ONLY if frontier stays >= 0.42!
-    if (is_flash_exl3 and cur_d >= 7 and cur_d < cfg.max_depth and st_hdr.flen > 0 and st_hdr.best_fp >= 0.42) {
-        const end_d: u32 = @min(@as(u32, cfg.max_depth), cur_d + 3);
-        var q_off: u32 = st_hdr.qkv_cursor;
-        const pool = mtl.objc.Pool.push();
-        defer pool.pop();
-        const cb = queue.commandBufferUnretained();
-        const enc = cb.compute(.concurrent);
-        var d: u32 = cur_d;
-        while (d < end_d and q_off + 2 <= 47) : (d += 1) {
-            const cur_bn: u32 = 1;
-            const nxt_bn: u32 = 1;
-            var ba = base_ba;
-            ba.d = d;
-            ba.bn_prev = cur_bn;
-            ba.beam_w = nxt_bn;
-            ba.next_bn = nxt_bn;
-            ba.v_short = v_deep;
-            encodeLevel(model, k, state, sc, enc, lut_ref, slot, prefix_after_sync, q_off, cur_bn, v_deep, ba);
-            q_off += cur_bn;
-            layer.sync(enc);
-            draft_ms += lvl_ms;
-        }
-        if (!cfg.use_cost_prune) k.lbf11.treeFinalize(enc, sc.ref("mtp_tree_state"), base_ba);
-        enc.end();
-        try runCb(cb);
     }
 
     if (cfg.use_cost_prune) {
@@ -450,19 +421,6 @@ pub fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
                 .node_prune = 0.0,
                 .cb1_levels = 4,
                 .use_cost_prune = false,
-            }
-        else if (is_flash_exl3)
-            .{
-                .max_nodes = @min(want_nodes, 31),
-                .max_depth = @intCast(@min(@as(u32, 10), @max(room, 1))),
-                .beam_w0 = 6,
-                .beam_w = 4,
-                .d0_vocab = 65536,
-                .deep_vocab = 32768,
-                .cb1_levels = 2,
-                .cb2_thresh = 0.20,
-                .cb3_thresh = 0.30,
-                .use_cost_prune = true,
             }
         else if (is_large)
             .{

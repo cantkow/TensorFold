@@ -434,21 +434,31 @@ pub const Pipelines = struct {
         e.dispatchGroups(mtl.Size.of((pairs + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
     }
 
-    /// Routed MoE Stage D: fused W1 + act_rot_in directly to xp_act_rot (0-ULP identical across m1/m8/m16/m32; p128 for prefill!).
+    /// Routed MoE Stage D: W1 matmul (m1/m8/m16 SK=4 for <=16; fused p128_act for >16).
     pub fn routedW1(p: *const Pipelines, e: mtl.ComputeEncoder, xm: *const MoeWeight, tids: Ref, rows: u32, latent: u32, max_inter: u32, experts: u32, topk: u32, clamp_scale: f32, sr: ScratchRefs) void {
         const ma = moeArgs(rows, latent, max_inter, experts, topk, clamp_scale);
         if (rows == 1) {
-            e.setPipeline(p.xp_w1_act_m1.?);
+            e.setPipeline(p.xp_w1_m1.?);
             e.setBuffer(sr.xp_x_rot.buf, sr.xp_x_rot.off, 0);
             e.setBuffer(xm.table, 0, 1);
             e.setBuffer(tids.buf, tids.off, 2);
             e.setBuffer(sr.buckets.buf, sr.buckets.off, 3);
             e.setBuffer(sr.bcount.buf, sr.bcount.off, 4);
-            e.setBuffer(sr.xp_act_rot.buf, sr.xp_act_rot.off, 5);
+            e.setBuffer(sr.xp_sums.buf, sr.xp_sums.off, 5);
             e.setValue(ma, 6);
-            e.dispatchGroups(mtl.Size.of((xm.max_padded_i + 127) / 128, topk, 1), mtl.Size.of(256, 1, 1));
+            e.dispatchGroups(mtl.Size.of(xm.max_padded_i / 32, topk, 1), mtl.Size.of(128, 1, 1));
+        } else if (rows <= 16) {
+            e.setPipeline(if (rows <= 8) p.xp_w1_m8.? else p.xp_w1_m16.?);
+            e.setBuffer(sr.xp_x_sorted.buf, sr.xp_x_sorted.off, 0);
+            e.setBuffer(xm.table, 0, 1);
+            e.setBuffer(tids.buf, tids.off, 2);
+            e.setBuffer(sr.buckets.buf, sr.buckets.off, 3);
+            e.setBuffer(sr.bcount.buf, sr.bcount.off, 4);
+            e.setBuffer(sr.xp_sums.buf, sr.xp_sums.off, 5);
+            e.setValue(ma, 6);
+            e.dispatchIndirect(sr.ind.buf, sr.ind.off + 0, mtl.Size.of(128, 1, 1));
         } else if (rows <= 32) {
-            e.setPipeline(if (rows <= 8) p.xp_w1_act_m8.? else if (rows <= 16) p.xp_w1_act_m16.? else p.xp_w1_act_m32.?);
+            e.setPipeline(p.xp_w1_act_m32.?);
             e.setBuffer(sr.xp_x_sorted.buf, sr.xp_x_sorted.off, 0);
             e.setBuffer(xm.table, 0, 1);
             e.setBuffer(tids.buf, tids.off, 2);

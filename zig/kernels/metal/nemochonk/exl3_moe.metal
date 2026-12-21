@@ -913,7 +913,7 @@ NC_XP_EXL3_W2_DEC(nc_xp_exl3_w2_m32, 32u, 4096u)
   const bool has_m3 = rem_rows > 48u;
 
   using namespace mpp::tensor_ops;
-  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, true,
+  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false,
                                              matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<shape, execution_simdgroup> op;
   auto left = op.template get_left_input_cooperative_tensor<half, half, float>();
@@ -1102,7 +1102,7 @@ NC_XP_EXL3_W2_DEC(nc_xp_exl3_w2_m32, 32u, 4096u)
   const bool has_m3 = rem_rows > 48u;
 
   using namespace mpp::tensor_ops;
-  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, true,
+  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false,
                                              matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<shape, execution_simdgroup> op;
   auto left = op.template get_left_input_cooperative_tensor<half, half, float>();

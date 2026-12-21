@@ -296,25 +296,29 @@ pub const Metal = struct {
         .{ .width = 6, .ms = 28.30 },
     };
     const flash_exl3_lane_costs = [_]lanes.config.Cost{
-        .{ .width = 1, .ms = 18.53 },
-        .{ .width = 2, .ms = 21.78 },
-        .{ .width = 3, .ms = 23.90 },
-        .{ .width = 4, .ms = 26.05 },
-        .{ .width = 5, .ms = 26.90 },
-        .{ .width = 6, .ms = 27.75 },
-        .{ .width = 8, .ms = 29.47 },
-        .{ .width = 12, .ms = 32.34 },
-        .{ .width = 16, .ms = 35.96 },
-        .{ .width = 20, .ms = 40.60 },
-        .{ .width = 24, .ms = 45.20 },
-        .{ .width = 28, .ms = 48.40 },
-        .{ .width = 32, .ms = 51.60 },
+        .{ .width = 1, .ms = 18.44 },
+        .{ .width = 2, .ms = 21.67 },
+        .{ .width = 3, .ms = 23.75 },
+        .{ .width = 4, .ms = 25.82 },
+        .{ .width = 5, .ms = 26.70 },
+        .{ .width = 6, .ms = 27.60 },
+        .{ .width = 8, .ms = 29.37 },
+        .{ .width = 12, .ms = 32.41 },
+        .{ .width = 16, .ms = 35.92 },
+        .{ .width = 17, .ms = 43.05 },
+        .{ .width = 20, .ms = 45.18 },
+        .{ .width = 24, .ms = 48.02 },
+        .{ .width = 28, .ms = 50.86 },
+        .{ .width = 32, .ms = 53.70 },
     };
     const mtp_lane_costs = mtp_window_costs;
     const mtp_prior = [_]f64{ 0.72, 0.56, 0.42, 0.30, 0.22, 0.16 };
 
     pub fn activeWindow(m: *const Metal) u32 {
-        return if (m.graph.c.hidden >= 4096 and m.graph.model.has_exl3) window else 16;
+        // Keep active verify window at 16 (zero +7.1ms LBF11 LMHead/gateDown slice cliff at rows=17),
+        // while retaining full 32-node Metal/Zig capacity for deep narrow CB4 chains inside rows<=16.
+        _ = m;
+        return 16;
     }
 
     pub fn facts(m: *const Metal) lanes.Model {
