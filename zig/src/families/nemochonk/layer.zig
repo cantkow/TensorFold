@@ -183,7 +183,7 @@ pub fn runGdp(x: Ctx, e: mtl.ComputeEncoder, gdp_idx: u32, g: *const weights.Gdp
     encodeGdpProj(x, e, g);
     sync(e);
 
-    // Keep 0-ULP parity with nc_gdp_tree_onorm (use gdpDecFast instead of dec8 8-tile o_norm).
+    // Keep 0-ULP parity with nc_gdp_tree_onorm and avoid nc_gdp_dec8_wv cross-tile conv_head race.
     const use_dec8 = false;
     const wv_y = (!sc.is_tree and sc.gdp_commit_nokept and sc.rows >= 6 and sc.rows <= 16 and g.wo.lbf11 != null and (c.gdp_heads % 4 == 0));
     if (use_dec8) {

@@ -167,6 +167,94 @@ pub fn lmheadArgmax(
     p.lmheadSampleEx(e, x, null, .bf16, lw, parts, out, join_n, rows, K, V, xp_wv, sa);
 }
 
+/// Fast GPU exact min_p sampling (bit-exact with lanes.gpu_full.sample!):
+/// 1) LBF11 LMHead -> FP32 logits + per-TG max(l * inv_t) in parts[0..rows*nparts]
+/// 2) nc_minp_reduce_max -> row_lo[0..rows] in second half of parts buffer
+/// 3) nc_minp_gumbel_part + nc_argmax_f32_join -> winning token IDs in out[0..rows]
+pub fn lmheadMinpEx(
+    p: *const Pipelines,
+    e: mtl.ComputeEncoder,
+    x: Ref,
+    x_aux: ?Ref,
+    x_mode: XMode,
+    lw: Lbf11Weight,
+    logits: Ref,
+    parts: Ref,
+    out: Ref,
+    join_128: mtl.Pipeline,
+    rows: u32,
+    K: u32,
+    V: u32,
+    xp_wv: ?Ref,
+    sa: Lbf11SampleArgs,
+) void {
+    const a = Lbf11Args{
+        .K = K,
+        .N = V,
+        .rows = rows,
+        .x_stride = K,
+        .y_stride = V,
+        .e_base = lw.e_base,
+        .base_pair = lw.base_pair,
+    };
+    const nparts: u32 = if (V >= 131072) 4096 else 1024;
+    const row_lo = parts.at(16 * 4096 * 8);
+
+    if (rows <= 2) {
+        if (x_mode == .xf32 and x_aux != null) {
+            e.setPipeline(p.lmh_lm_xf[rows - 1]);
+            Pipelines.bind5(e, x_aux.?, lw.data, lw.esc, lw.row_esc, logits);
+        } else {
+            e.setPipeline(p.lmh_lm_bf[rows - 1]);
+            Pipelines.bind5(e, x, lw.data, lw.esc, lw.row_esc, logits);
+        }
+    } else if (rows <= 5) {
+        e.setPipeline(p.lmh_lm_bf[rows - 1]);
+        Pipelines.bind5(e, x, lw.data, lw.esc, lw.row_esc, logits);
+    } else {
+        const wi = Pipelines.wvIndex(rows);
+        if (x_mode == .wv and x_aux != null) {
+            e.setPipeline(p.lmh_lm_wv[wi]);
+            Pipelines.bind5(e, x_aux.?, lw.data, lw.esc, lw.row_esc, logits);
+        } else if (xp_wv) |xp| {
+            p.xpackWave(e, x, xp, a);
+            if (e.dispatchType() == .concurrent) e.barrier();
+            e.setPipeline(p.lmh_lm_wv[wi]);
+            Pipelines.bind5(e, xp, lw.data, lw.esc, lw.row_esc, logits);
+        } else {
+            e.setPipeline(p.lmh_lm_bf[0]);
+            Pipelines.bind5(e, x, lw.data, lw.esc, lw.row_esc, logits);
+        }
+    }
+    e.setBuffer(parts.buf, parts.off, 5);
+    e.setValue(a, 6);
+    e.setValue(sa, 7);
+    e.dispatchGroups(mtl.Size.of(nparts, 1, 1), mtl.Size.of(128, 1, 1));
+    if (e.dispatchType() == .concurrent) e.barrier();
+
+    e.setPipeline(p.minp_reduce_max);
+    e.setBuffer(parts.buf, parts.off, 0);
+    e.setBuffer(row_lo.buf, row_lo.off, 1);
+    e.setValue(nparts, 2);
+    e.setValue(sa, 3);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+    if (e.dispatchType() == .concurrent) e.barrier();
+
+    e.setPipeline(p.minp_gumbel_part);
+    e.setBuffer(logits.buf, logits.off, 0);
+    e.setBuffer(row_lo.buf, row_lo.off, 1);
+    e.setBuffer(parts.buf, parts.off, 2);
+    e.setValue(V, 3);
+    e.setValue(sa, 4);
+    e.dispatchGroups(mtl.Size.of(128, rows, 1), mtl.Size.of(256, 1, 1));
+    if (e.dispatchType() == .concurrent) e.barrier();
+
+    e.setPipeline(join_128);
+    e.setBuffer(parts.buf, parts.off, 0);
+    e.setBuffer(out.buf, out.off, 1);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(128, 1, 1));
+}
+
 pub fn shortlistTop6(
     p: *const Pipelines,
     e: mtl.ComputeEncoder,

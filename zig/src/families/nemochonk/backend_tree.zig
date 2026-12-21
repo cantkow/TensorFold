@@ -67,8 +67,8 @@ const verify_ms_table = [17]f32{
     14.29, 14.98, 15.66, 16.34, 16.93, 17.52, 18.10, 18.69,
 };
 const flash_verify_ms_table = [17]f32{
-    29.70, 29.70, 33.55, 36.40, 39.00, 41.20, 43.30, 45.25, 47.20,
-    49.90, 52.60, 55.30, 58.00, 61.20, 64.40, 67.60, 70.80,
+    30.41, 30.41, 34.51, 37.10, 39.61, 41.80, 44.00, 46.20, 48.35,
+    51.80, 55.25, 58.70, 62.14, 67.95, 73.75, 79.55, 85.36,
 };
 
 fn runCb(cb: mtl.CommandBuffer) !void {
@@ -412,12 +412,12 @@ pub fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
             .{
                 .max_nodes = @min(want_nodes, 15),
                 .max_depth = @intCast(@min(@as(u32, 7), @max(room, 1))),
-                .d0_vocab = 131072,
-                .deep_vocab = 65536,
+                .d0_vocab = 65536,
+                .deep_vocab = 32768,
                 .cb1_levels = 2,
                 .cb2_thresh = 0.18,
                 .cb3_thresh = 0.30,
-                .use_cost_prune = false,
+                .use_cost_prune = true,
             }
         else
             .{
@@ -489,11 +489,16 @@ pub fn verifyTree(m: *Metal, w: be.Window, o: be.Verified) !void {
         const sp = w.stream.sampling.?;
         break :blk_g (sp.top_p >= 1.0 and sp.top_k == 0 and sp.min_p <= 0.0);
     };
-    const argmax_only = (is_greedy or gpu_gumbel) and w.masks.len == 0 and o.rows.len == 0;
+    const gpu_minp = !is_greedy and w.masks.len == 0 and o.rows.len == 0 and m.graph.model.head.lm_head.lbf11 != null and blk_m: {
+        const sp = w.stream.sampling.?;
+        break :blk_m (sp.top_p >= 1.0 and sp.top_k == 0 and sp.min_p > 0.0);
+    };
+    const argmax_only = (is_greedy or gpu_gumbel or gpu_minp) and w.masks.len == 0 and o.rows.len == 0;
     var sa = kernels.Lbf11SampleArgs{};
-    if (gpu_gumbel) {
+    if (gpu_gumbel or gpu_minp) {
         const sp = w.stream.sampling.?;
         sa.inv_t = @floatCast(1.0 / @max(sp.temperature, 1e-6));
+        sa.min_log = if (gpu_minp) @floatCast(sp.minLog()) else -std.math.inf(f32);
         for (0..rows) |r| sa.key_base[r] = lanes.sampling.keyBase(sp.seed, w.positions[r]);
     }
     {

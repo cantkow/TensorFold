@@ -116,8 +116,8 @@ inline void nc_lbf11_top6_ins(float v, uint tok, thread float (&bv)[6], thread u
 
 struct Lbf11SampleArgs {
   float inv_t;        // 0.0f = greedy argmax; >0.0f = exact Gumbel-max (inv_t = 1/T)
-  uint _pad;
-  ulong key_base[16]; // per-row Philox/splitmix64 seed for deterministic GPU sampling
+  float min_log;      // ln(min_p) when min_p > 0, else -INFINITY
+  ulong key_base[16]; // per-row splitmix64 seed for deterministic GPU sampling
 };
 
 // Exact deterministic Gumbel-max score: logit * inv_t - log(-log(u)), u in (0, 1).
@@ -128,4 +128,19 @@ inline float nc_gumbel_score(float logit, float inv_t, ulong key_base, uint tok)
   x ^= (x >> 31);
   const float u = float((x >> 40) + 1ul) * 5.960464477539063e-8f;
   return logit * inv_t - precise::log(-precise::log(u));
+}
+
+// Bit-exact match for lanes.gpu_full.race() RNG & order key (for GPU min_p sampling parity with CPU reference).
+inline uint nc_f32_order_key(float v) {
+  const uint b = as_type<uint>(v);
+  return ((b & 0x80000000u) != 0u) ? ~b : (b | 0x80000000u);
+}
+
+inline float nc_gpu_full_score(float v, ulong key_base, uint tok) {
+  ulong x = key_base ^ ulong(tok);
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ul;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBul;
+  x ^= (x >> 31);
+  const float u = min((float(x >> 40) + 0.5f) * (1.0f / 16777216.0f), as_type<float>(0x3F7FFFFFu));
+  return v - precise::log(-precise::log(u));
 }

@@ -381,6 +381,14 @@ pub const Kernels = struct {
         k.lmheadSampleWv(e, x, w, parts, out, rows, K, V, xp_wv, sa);
     }
 
+    pub fn lmheadMinpEx(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, x_aux: ?Ref, x_mode: XMode, w: DenseWeight, logits: Ref, parts: Ref, out: Ref, rows: u32, K: u32, V: u32, xp_wv: ?Ref, sa: Lbf11SampleArgs) void {
+        if (rows <= 16) if (w.lbf11) |lw| {
+            k.lbf11.lmheadMinpEx(e, x, x_aux, x_mode, lw, logits, parts, out, k.argmax_f32_join, rows, K, V, xp_wv, sa);
+            return;
+        };
+        k.lmheadSampleWv(e, x, w, parts, out, rows, K, V, xp_wv, sa);
+    }
+
     pub fn lmheadSampleWv(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: DenseWeight, parts: Ref, out: Ref, rows: u32, K: u32, V: u32, xp_wv: ?Ref, sa: Lbf11SampleArgs) void {
         if (rows <= 16) if (w.lbf11) |lw| {
             k.lbf11.lmheadArgmax(e, k.argmax_f32_join_n, x, lw, parts, out, rows, K, V, xp_wv, sa);

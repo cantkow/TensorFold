@@ -31,7 +31,7 @@ pub const Lbf11GateDownArgs = extern struct {
 
 pub const Lbf11SampleArgs = extern struct {
     inv_t: f32 = 0.0,
-    _pad: u32 = 0,
+    min_log: f32 = -std.math.inf(f32),
     key_base: [16]u64 = @splat(0),
 };
 
@@ -108,6 +108,11 @@ pub const Pipelines = struct {
     lmh_g_bf: [5]mtl.Pipeline,
     lmh_g_xf: [5]mtl.Pipeline,
     lmh_g_wv: [2]mtl.Pipeline,
+    lmh_lm_bf: [5]mtl.Pipeline,
+    lmh_lm_xf: [5]mtl.Pipeline,
+    lmh_lm_wv: [3]mtl.Pipeline,
+    minp_reduce_max: mtl.Pipeline,
+    minp_gumbel_part: mtl.Pipeline,
     gwo_onorm_wv: [2]mtl.Pipeline,
 
     nax_tree_bf16: ?mtl.Pipeline = null,
@@ -150,15 +155,20 @@ pub const Pipelines = struct {
             p.sk4_gd_xf[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_lbf11_sk4_gd_xf_r{d}", .{rb}), false);
             p.lmh_g_bf[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_lbf11_lmh_g_bf_r{d}", .{rb}), false);
             p.lmh_g_xf[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_lbf11_lmh_g_xf_r{d}", .{rb}), false);
+            p.lmh_lm_bf[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_lbf11_lmh_lm_bf_r{d}", .{rb}), false);
+            p.lmh_lm_xf[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_lbf11_lmh_lm_xf_r{d}", .{rb}), false);
         }
         for (wv_rbs, 0..) |rb, i| {
             var b: [64]u8 = undefined;
             p.sk2_wv[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_lbf11_sk2_wv_bf16_r{d}", .{rb}), false);
             p.sk4_wv[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_lbf11_sk4_wv_bf16_r{d}", .{rb}), false);
             p.sk4_gd_wv[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_lbf11_sk4_gd_wv_r{d}", .{rb}), false);
+            p.lmh_lm_wv[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_lbf11_lmh_lm_wv_r{d}", .{rb}), false);
         }
         p.lmh_g_wv[0] = try mtl.Pipeline.init(device, lib, "nc_lbf11_lmh_g_wv_r8", false);
         p.lmh_g_wv[1] = try mtl.Pipeline.init(device, lib, "nc_lbf11_lmh_g_wv_r12", false);
+        p.minp_reduce_max = try mtl.Pipeline.init(device, lib, "nc_minp_reduce_max", false);
+        p.minp_gumbel_part = try mtl.Pipeline.init(device, lib, "nc_minp_gumbel_part", false);
 
         p.xpack_wv = try mtl.Pipeline.init(device, lib, "nc_lbf11_xpack_wv", false);
         for ([_]u32{ 12, 16 }, 0..) |rb, i| {
@@ -211,12 +221,17 @@ pub const Pipelines = struct {
             p.sk4_gd_xf[i].deinit();
             p.lmh_g_bf[i].deinit();
             p.lmh_g_xf[i].deinit();
+            p.lmh_lm_bf[i].deinit();
+            p.lmh_lm_xf[i].deinit();
         }
         for (0..3) |i| {
             p.sk2_wv[i].deinit();
             p.sk4_wv[i].deinit();
             p.sk4_gd_wv[i].deinit();
+            p.lmh_lm_wv[i].deinit();
         }
+        p.minp_reduce_max.deinit();
+        p.minp_gumbel_part.deinit();
         for (0..2) |i| {
             p.lmh_g_wv[i].deinit();
             p.tree_wv_bf16[i].deinit();
@@ -257,7 +272,7 @@ pub const Pipelines = struct {
         if (out_f32) return 1;
         const nw = ((K >> 3) + 31) >> 5;
         if (nw == 3 and N >= 1024) return 3;
-        if (nw >= 12 and N >= 1024 and N <= 12288 and (nw % 4 == 0)) return 4;
+        if (nw >= 12 and N >= 1024 and N <= 12288) return 4;
         if (nw >= 6 and N >= 1024 and N <= 32768 and (nw % 2 == 0)) return 2;
         return 1;
     }
@@ -460,7 +475,7 @@ pub const Pipelines = struct {
             .base_pair = lw.base_pair,
         };
         const nw = ((K >> 3) + 31) >> 5;
-        if (nw >= 4 and (nw % 4 == 0)) {
+        if (nw >= 4) {
             const xin = if (x_mode == .xf32 and x_aux != null and rows <= 2) blk: {
                 e.setPipeline(p.sk4_gd_xf[rows - 1]);
                 break :blk x_aux.?;
@@ -537,6 +552,9 @@ pub const Pipelines = struct {
 
     pub fn lmheadSampleEx(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, x_aux: ?Ref, x_mode: XMode, lw: Lbf11Weight, parts: Ref, out: Ref, join_n: mtl.Pipeline, rows: u32, K: u32, V: u32, xp_wv: ?Ref, sa: Lbf11SampleArgs) void {
         lmh.lmheadSampleEx(p, e, x, x_aux, x_mode, lw, parts, out, join_n, rows, K, V, xp_wv, sa);
+    }
+    pub fn lmheadMinpEx(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, x_aux: ?Ref, x_mode: XMode, lw: Lbf11Weight, logits: Ref, parts: Ref, out: Ref, join_128: mtl.Pipeline, rows: u32, K: u32, V: u32, xp_wv: ?Ref, sa: Lbf11SampleArgs) void {
+        lmh.lmheadMinpEx(p, e, x, x_aux, x_mode, lw, logits, parts, out, join_128, rows, K, V, xp_wv, sa);
     }
     pub fn lmheadArgmax(p: *const Pipelines, e: mtl.ComputeEncoder, join_n: mtl.Pipeline, x: Ref, lw: Lbf11Weight, parts: Ref, out: Ref, rows: u32, K: u32, V: u32, xp_wv: ?Ref, sa: Lbf11SampleArgs) void {
         lmh.lmheadArgmax(p, e, join_n, x, lw, parts, out, rows, K, V, xp_wv, sa);

@@ -246,7 +246,11 @@ pub fn encodeTarget(
         const h_ref = sc.ref("h_final").at(@as(usize, row0) * H * 2);
         if (opts.logits_only_argmax and lr <= 16) {
             const h_aux: ?Ref = if (use_aux and lr == rows) sc.ref("h_final_aux") else null;
-            k.lmheadSampleEx(e, h_ref, h_aux, x.auxMode(lr), m.head.lm_head, sc.ref("argmax_part"), sc.ref("tokens"), lr, H, c.vocab, sc.ref("lbf11_xp"), opts.sample_args);
+            if (opts.sample_args.inv_t > 0.0 and opts.sample_args.min_log > -std.math.inf(f32)) {
+                k.lmheadMinpEx(e, h_ref, h_aux, x.auxMode(lr), m.head.lm_head, sc.ref("logits"), sc.ref("argmax_part"), sc.ref("tokens"), lr, H, c.vocab, sc.ref("lbf11_xp"), opts.sample_args);
+            } else {
+                k.lmheadSampleEx(e, h_ref, h_aux, x.auxMode(lr), m.head.lm_head, sc.ref("argmax_part"), sc.ref("tokens"), lr, H, c.vocab, sc.ref("lbf11_xp"), opts.sample_args);
+            }
         } else {
             k.denseWv(e, h_ref, m.head.lm_head, sc.ref("logits"), true, .{
                 .K = H,

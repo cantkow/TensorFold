@@ -74,8 +74,15 @@ pub fn packModel(
     defer list.deinit(gpa);
     try packList(gpa, device, queue, k, &m.owned, list.items);
 
-    // Release raw BF16 GDP.qkvg_fused buffers on large models (-13.9 GiB) and unpack on-the-fly for prefill.
-    if (m.c.hidden >= 4096) {
+    // Release raw BF16 GDP.qkvg_fused buffers on large models ONLY on <384 GiB Macs (-13.9 GiB RAM).
+    // On 512 GiB Macs, keep raw BF16 resident to avoid 23.8 GB LBF11 unpack + 40 barriers on every prefill chunk!
+    const low_ram: bool = blk_ram: {
+        var ram: u64 = 0;
+        var rlen: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &ram, &rlen, null, 0) != 0) break :blk_ram true;
+        break :blk_ram ram < 384 * 1024 * 1024 * 1024;
+    };
+    if (m.c.hidden >= 4096 and low_ram) {
         for (m.blocks[0..m.ready]) |*blk| {
             if (blk.mixer == .gdp) {
                 const dw = &blk.mixer.gdp.qkvg_fused;

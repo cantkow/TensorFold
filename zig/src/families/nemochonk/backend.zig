@@ -16,10 +16,16 @@ const taps_mod = @import("taps.zig");
 const backend_taps = @import("backend_taps.zig");
 const vision = @import("vision.zig");
 
-pub const gpu_rows: usize = 2048;
+pub const gpu_rows: usize = 4096;
 pub fn prefillRows(c: *const @import("config.zig").Config) u32 {
-    _ = c;
-    return @intCast(gpu_rows);
+    if (c.hidden >= 4096) {
+        var ram: u64 = 0;
+        var rlen: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &ram, &rlen, null, 0) == 0 and ram >= 384 * 1024 * 1024 * 1024) {
+            return 4096;
+        }
+    }
+    return 2048;
 }
 pub const window: u32 = 16;
 
@@ -263,23 +269,23 @@ pub const Metal = struct {
         .{ .width = 16, .ms = 18.69 },
     };
     const flash_window_costs = [_]lanes.config.Cost{
-        .{ .width = 1, .ms = 29.70 },
-        .{ .width = 2, .ms = 33.55 },
-        .{ .width = 3, .ms = 36.40 },
-        .{ .width = 4, .ms = 39.00 },
-        .{ .width = 5, .ms = 41.20 },
-        .{ .width = 6, .ms = 43.30 },
+        .{ .width = 1, .ms = 30.41 },
+        .{ .width = 2, .ms = 34.51 },
+        .{ .width = 3, .ms = 37.10 },
+        .{ .width = 4, .ms = 39.61 },
+        .{ .width = 5, .ms = 41.80 },
+        .{ .width = 6, .ms = 44.00 },
     };
     const flash_lane_costs = [_]lanes.config.Cost{
-        .{ .width = 1, .ms = 29.70 },
-        .{ .width = 2, .ms = 33.55 },
-        .{ .width = 3, .ms = 36.40 },
-        .{ .width = 4, .ms = 39.00 },
-        .{ .width = 5, .ms = 41.20 },
-        .{ .width = 6, .ms = 43.30 },
-        .{ .width = 8, .ms = 47.20 },
-        .{ .width = 12, .ms = 58.00 },
-        .{ .width = 16, .ms = 70.80 },
+        .{ .width = 1, .ms = 30.41 },
+        .{ .width = 2, .ms = 34.51 },
+        .{ .width = 3, .ms = 37.10 },
+        .{ .width = 4, .ms = 39.61 },
+        .{ .width = 5, .ms = 41.80 },
+        .{ .width = 6, .ms = 44.00 },
+        .{ .width = 8, .ms = 48.35 },
+        .{ .width = 12, .ms = 62.14 },
+        .{ .width = 16, .ms = 85.36 },
     };
     const mtp_lane_costs = mtp_window_costs;
     const mtp_prior = [_]f64{ 0.72, 0.56, 0.42, 0.30, 0.22, 0.16 };
@@ -467,6 +473,54 @@ pub const Metal = struct {
             .handle => |h| try read(ptr, h),
         };
         const prev_pos = m.state.streams[slot].pos;
+        const is_greedy = (s.sampling == null or s.sampling.?.temperature <= 0);
+        const gpu_minp = !is_greedy and m.graph.model.head.lm_head.lbf11 != null and blk_m: {
+            const sp = s.sampling.?;
+            break :blk_m (sp.top_p >= 1.0 and sp.top_k == 0 and sp.min_p > 0.0);
+        };
+        const gpu_gumbel = !is_greedy and m.graph.model.head.lm_head.lbf11 != null and blk_g: {
+            const sp = s.sampling.?;
+            break :blk_g (sp.top_p >= 1.0 and sp.top_k == 0 and sp.min_p <= 0.0);
+        };
+        if (is_greedy or gpu_minp or gpu_gumbel) {
+            try m.finishPendingDraft();
+            try m.flushPendingCommit();
+            if (token >= m.graph.c.vocab) return error.NemochonkTokenOutOfRange;
+            try m.scratch.load(&m.state, &.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token});
+            var sa = kernels.Lbf11SampleArgs{};
+            if (gpu_minp or gpu_gumbel) {
+                const sp = s.sampling.?;
+                sa.inv_t = @floatCast(1.0 / @max(sp.temperature, 1e-6));
+                sa.min_log = if (gpu_minp) @floatCast(sp.minLog()) else -std.math.inf(f32);
+                sa.key_base[0] = lanes.sampling.keyBase(sp.seed, pos);
+            }
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            const cb = m.queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            forward.encodeTarget(&m.graph.model, m.k, &m.state, &m.scratch, enc, .{
+                .logits_rows = 1,
+                .logits_only_argmax = true,
+                .sample_args = sa,
+                .taps = m.tapCtx(),
+            });
+            enc.end();
+            cb.commit();
+            cb.wait();
+            if (cb.failure() != null) {
+                m.healthy.store(false, .release);
+                return error.NemochonkGpuFailed;
+            }
+            const tok = m.scratch.tokens.slice(u32, 1)[0];
+            m.slots[slot].last_argmax = tok;
+            if (m.taps) |*ts| ts.recordOne(slot, prev_pos);
+            if (m.use_mtp) {
+                const H: usize = m.graph.c.hidden;
+                @memcpy(m.hLastBytes(slot), m.scratch.h_final.slice(u8, H * 2));
+            }
+            m.state.advance(slot, 1, true, 1);
+            return m.answer(tok);
+        }
         try m.runTarget(&.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token}, 1);
         m.storeLast(slot, 0);
         if (m.taps) |*ts| ts.recordOne(slot, prev_pos);
