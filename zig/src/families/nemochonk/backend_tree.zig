@@ -70,6 +70,11 @@ const flash_verify_ms_table = [17]f32{
     30.41, 30.41, 34.51, 37.10, 39.61, 41.80, 44.00, 46.20, 48.35,
     51.80, 55.25, 58.70, 62.14, 67.95, 73.75, 79.55, 85.36,
 };
+// Calibrated exact 4bpw EXL3 dead-neuron-pruned Flash-422B FullTarget verify latency (ms) by rows = 1 + M_draft.
+const flash_exl3_verify_ms_table = [17]f32{
+    18.59, 18.59, 22.27, 24.35, 26.20, 27.25, 28.25, 29.15, 30.00,
+    30.75, 31.50, 32.25, 32.90, 33.65, 34.45, 35.25, 35.99,
+};
 
 fn runCb(cb: mtl.CommandBuffer) !void {
     cb.commit();
@@ -78,8 +83,8 @@ fn runCb(cb: mtl.CommandBuffer) !void {
 }
 
 /// Throughput-optimal CPU tree selection (<2us); any prefix of (cum_p desc, depth asc) is parent-closed.
-fn selectOptimalTree(st: *const TreeStateFull, max_nodes: u32, cal: f32, t_draft_ms: f32, is_flash: bool) TreeOut {
-    const vms = if (is_flash) &flash_verify_ms_table else &verify_ms_table;
+fn selectOptimalTree(st: *const TreeStateFull, max_nodes: u32, cal: f32, t_draft_ms: f32, is_flash: bool, has_exl3: bool) TreeOut {
+    const vms = if (is_flash and has_exl3) &flash_exl3_verify_ms_table else if (is_flash) &flash_verify_ms_table else &verify_ms_table;
     const nc: usize = @min(st.hdr.ncands, 160);
     if (nc == 0 or max_nodes == 0) return .{ .levels = st.hdr.levels_used };
     const max_m: usize = @min(@min(max_nodes, 15), nc);
@@ -233,8 +238,8 @@ pub fn growDynamicTree(
         .has_lut = has_lut,
         .node_prune = cfg.node_prune,
         .stop_thresh = cfg.stop_thresh,
-        .verify_base_ms = if (is_large) 33.5 else 0.0,
-        .verify_slope_ms = if (is_large) 2.25 else 0.0,
+        .verify_base_ms = if (is_large and model.has_exl3) 20.5 else if (is_large) 33.5 else 0.0,
+        .verify_slope_ms = if (is_large and model.has_exl3) 0.96 else if (is_large) 2.25 else 0.0,
     };
 
     const cb1_levels: u32 = if (max_nodes == 0) 0 else @min(@as(u32, cfg.max_depth), @max(@min(cfg.cb1_levels, 4), 1));
@@ -345,7 +350,7 @@ pub fn growDynamicTree(
     }
 
     if (cfg.use_cost_prune) {
-        return selectOptimalTree(st_full, max_nodes, cfg.cal, draft_ms, model.c.hidden >= 4096);
+        return selectOptimalTree(st_full, max_nodes, cfg.cal, draft_ms, model.c.hidden >= 4096, model.has_exl3);
     }
     var res = TreeOut{ .count = @min(st_hdr.out_count, 15), .levels = st_hdr.levels_used };
     for (0..res.count) |i| {

@@ -44,9 +44,8 @@ pub fn runGdpMoeTreeConcurrent(
     };
     var stage: u8 = 0;
 
-    // Wave 1: GDP qkvg(x_mixer) || MoE gateDown(x_shortcut)
-    layer.encodeGdpProj(x, e, g);
-    layer.encodeMoeGateDown(x, e, m, rows);
+    // Wave 1: GDP qkvg(x_mixer) || db_bf16 || MoE gateDown(x_shortcut)
+    layer.encodeGdpProjWithGateDown(x, e, g, m, rows);
     layer.sync(e);
 
     // Wave 2: GDP tree_conv || MoE routeTopkPlan
@@ -68,8 +67,7 @@ pub fn runGdpMoeTreeConcurrent(
     layer.sync(e);
 
     // Wave 5: GDP wo || MoE combine_norm
-    layer.encodeGdpWo(x, e, g, wv_y);
-    layer.stepRoutedStage(x, e, m, rows, &stage);
+    layer.encodeGdpWoWithRouted(x, e, g, wv_y, m, rows, &stage);
     layer.sync(e);
 
     // Wave 6: WideWriteReadFast (inline scales + fused x_ffn_aux!) || MoE up_proj
@@ -87,11 +85,10 @@ pub fn runGdpMoeTreeConcurrent(
     layer.sync(e);
 
     // Waves 7-8: Shared expert w1 -> w2 (draining any leftover routed stage if needed).
-    layer.encodeMoeSharedW1(x, e, m, rows);
-    layer.stepRoutedStage(x, e, m, rows, &stage);
+    layer.encodeMoeSharedW1WithRouted(x, e, m, rows, &stage);
     layer.sync(e);
-    layer.encodeMoeSharedW2(x, e, m, rows);
-    while (stage < 6) {
+    layer.encodeMoeSharedW2WithRouted(x, e, m, rows, &stage);
+    while (stage < 7) {
         layer.sync(e);
         layer.stepRoutedStage(x, e, m, rows, &stage);
     }
@@ -143,23 +140,7 @@ pub fn runDsaMoeTreeConcurrent(
     var stage: u8 = 0;
 
     // Wave 1: DSA qkv (directly into qkv_all[q_off..]) (+ indexer norms/weights if sparse) || MoE gateDown
-    encodeDsaProjTo(x, e, d, qkv_dst, rows, stride);
-    if (d.indexer) |*ix| if (sparse_active) {
-        k.layerNorm(e, sc.ref("x_mixer"), ix.q_input_norm_w, ix.q_input_norm_b, sc.ref("ix_qn"), rows, .{
-            .D = H,
-            .x_stride = H,
-            .y_stride = H,
-            .eps = c.ix_norm_eps,
-        });
-        k.dense(e, sc.ref("x_mixer"), ix.weights_proj, sc.ref("ix_w"), false, .{
-            .K = H,
-            .N = c.ix_heads,
-            .rows = rows,
-            .x_stride = H,
-            .y_stride = c.ix_heads,
-        });
-    };
-    layer.encodeMoeGateDown(x, e, m, rows);
+    layer.encodeDsaProjToWithGateDown(x, e, d, qkv_dst, rows, stride, sparse_active, m);
     layer.sync(e);
 
     // Wave 2: MoE routeTopkPlan (+ ix_wq_b if sparse) — ZERO speculative KV cache writes!
@@ -209,8 +190,7 @@ pub fn runDsaMoeTreeConcurrent(
     layer.sync(e);
 
     // Wave 5: DSA wo || routed MoE
-    layer.encodeDsaWo(x, e, d, rows);
-    layer.stepRoutedStage(x, e, m, rows, &stage);
+    layer.encodeDsaWoWithRouted(x, e, d, rows, m, &stage);
     layer.sync(e);
 
     // Wave 6: FFN bridge || routed MoE
@@ -231,11 +211,10 @@ pub fn runDsaMoeTreeConcurrent(
     layer.sync(e);
 
     // Waves 7-8: Shared w1/w2 overlapped with any remaining routed MoE stages.
-    layer.encodeMoeSharedW1(x, e, m, rows);
-    layer.stepRoutedStage(x, e, m, rows, &stage);
+    layer.encodeMoeSharedW1WithRouted(x, e, m, rows, &stage);
     layer.sync(e);
-    layer.encodeMoeSharedW2(x, e, m, rows);
-    while (stage < 6) {
+    layer.encodeMoeSharedW2WithRouted(x, e, m, rows, &stage);
+    while (stage < 7) {
         layer.sync(e);
         layer.stepRoutedStage(x, e, m, rows, &stage);
     }

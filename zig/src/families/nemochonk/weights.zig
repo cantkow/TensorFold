@@ -206,7 +206,7 @@ fn loadDsa(gpa: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, c: *con
     const sv = try fmt(&bv, "{s}.attention.wv", .{prefix});
     const so = try fmt(&bo, "{s}.attention.wo", .{prefix});
     const qkv_exl3 = try exl3_load.tryLoadFusedDense(gpa, device, queue, src, p, &.{ sq, sk, sv }, &.{ q_dim, kv_dim, kv_dim }, H);
-    const wo_exl3 = try exl3_load.tryLoadDense(src, p, so, H, q_dim);
+    const wo_exl3 = try exl3_load.tryLoadDense(gpa, device, queue, src, p, so, H, q_dim);
     if (qkv_exl3 != null or wo_exl3 != null) has_exl3.* = true;
 
     const dummy_w = DenseWeight{ .w = .{ .buf = undefined }, .N = 0, .K = 0 };
@@ -277,8 +277,8 @@ fn loadMoe(gpa: std.mem.Allocator, c: *const Config, prefix: []const u8, has_wid
     const up = try src.get(try fmt(&b, "{s}.routed_expert_up_proj.weight", .{prefix}), .bf16, &.{ H, L });
 
     const dummy_w = DenseWeight{ .w = .{ .buf = undefined }, .N = 0, .K = 0 };
-    const sw1_exl3 = try exl3_load.tryLoadDense(src, p, try fmt(&b1, "{s}.shared_experts.w1", .{prefix}), I, H);
-    const sw2_exl3 = try exl3_load.tryLoadDense(src, p, try fmt(&b2, "{s}.shared_experts.w2", .{prefix}), H, I);
+    const sw1_exl3 = try exl3_load.tryLoadDense(gpa, device, queue, src, p, try fmt(&b1, "{s}.shared_experts.w1", .{prefix}), I, H);
+    const sw2_exl3 = try exl3_load.tryLoadDense(gpa, device, queue, src, p, try fmt(&b2, "{s}.shared_experts.w2", .{prefix}), H, I);
     const sw1_w = if (sw1_exl3 == null) try p.one(try src.get(try fmt(&b, "{s}.shared_experts.w1.weight", .{prefix}), .bf16, &.{ I, H })) else dummy_w;
     const sw2_w = if (sw2_exl3 == null) try p.one(try src.get(try fmt(&b, "{s}.shared_experts.w2.weight", .{prefix}), .bf16, &.{ H, I })) else dummy_w;
 
@@ -440,7 +440,7 @@ pub const Model = struct {
                         &.{ qd, kd, vd, od },
                         H,
                     );
-                    const wo_exl3 = try exl3_load.tryLoadDense(src, &packer, try fmt(&bo, "layers.{d}.attention.wo", .{ms}), H, od);
+                    const wo_exl3 = try exl3_load.tryLoadDense(gpa, device, queue, src, &packer, try fmt(&bo, "layers.{d}.attention.wo", .{ms}), H, od);
                     if (qkvg_exl3 != null or wo_exl3 != null) m.has_exl3 = true;
                     const wd = try src.get(try fmt(&b, "layers.{d}.attention.w_decay.weight", .{ms}), .bf16, &.{ c.gdp_heads, H });
                     const wb = try src.get(try fmt(&b, "layers.{d}.attention.w_beta.weight", .{ms}), .bf16, &.{ c.gdp_heads * c.gdp_householder, H });
@@ -481,8 +481,8 @@ pub const Model = struct {
                     fc_opt = try loadWideConn(src, &packer, fs, "ffn", c.max_forget);
                     var b1: [160]u8 = undefined;
                     var b2: [160]u8 = undefined;
-                    const w1_exl3 = try exl3_load.tryLoadDense(src, &packer, try fmt(&b1, "layers.{d}.ffn.ffn.w1", .{fs}), c.dense_inter, H);
-                    const w2_exl3 = try exl3_load.tryLoadDense(src, &packer, try fmt(&b2, "layers.{d}.ffn.ffn.w2", .{fs}), H, c.dense_inter);
+                    const w1_exl3 = try exl3_load.tryLoadDense(gpa, device, queue, src, &packer, try fmt(&b1, "layers.{d}.ffn.ffn.w1", .{fs}), c.dense_inter, H);
+                    const w2_exl3 = try exl3_load.tryLoadDense(gpa, device, queue, src, &packer, try fmt(&b2, "layers.{d}.ffn.ffn.w2", .{fs}), H, c.dense_inter);
                     if (w1_exl3 != null or w2_exl3 != null) m.has_exl3 = true;
                     const dummy_w = DenseWeight{ .w = .{ .buf = undefined }, .N = 0, .K = 0 };
                     const w1_w = if (w1_exl3 == null) try packer.one(try src.get(try fmt(&b, "layers.{d}.ffn.ffn.w1.weight", .{fs}), .bf16, &.{ c.dense_inter, H })) else dummy_w;

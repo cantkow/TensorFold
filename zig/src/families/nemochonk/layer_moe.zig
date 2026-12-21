@@ -43,6 +43,16 @@ pub fn encodeMoeGateDown(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, r
 }
 
 pub fn encodeMoeTopk(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32) void {
+    if (m.exl3) |*xm| {
+        x.k.routeTopk(e, x.sc.ref("rlogits"), m.router_biases, x.sc.ref("tids"), x.sc.ref("tw"), rows, .{
+            .experts = x.c.experts,
+            .topk = x.c.topk,
+            .routed_scale = x.c.routed_scale,
+            .bias_on_logits = @intFromBool(x.c.router_bias_on_logits),
+        });
+        x.k.exl3.routedRotIn(e, x.sc.ref("lat_in"), xm, rows, x.c.latent, x.sc.exl3Refs());
+        return;
+    }
     if (rows >= 2 and rows <= 16) {
         x.k.routeTopkPlan(e, x.sc.ref("rlogits"), m.router_biases, x.sc.ref("tids"), x.sc.ref("tw"), x.sc.ref("slots"), x.sc.ref("nslots"), x.sc.ref("pairs"), x.sc.ref("where"), x.sc.ref("xp_tiles"), x.sc.ref("xp_ind"), x.sc.ref("xp_tiles_b"), x.sc.ref("xp_ind_p4"), .{
             .rows = rows,
@@ -312,7 +322,7 @@ pub fn encodeMoeUp(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u
 
 pub fn encodeMoeSharedW1(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32) void {
     if (m.shared_w1_exl3) |ew1| if (m.shared_w2_exl3) |ew2| {
-        x.k.exl3.denseFfn(e, x.sc.ref("x_ffn"), ew1, ew2, x.sc.ref("s_out"), rows, x.c.clamp_scale, x.sc.exl3Refs());
+        x.k.exl3.denseFfnW1(e, x.sc.ref("x_ffn"), ew1, ew2, rows, x.c.clamp_scale, x.sc.exl3Refs());
         return;
     };
     const wv_act = (rows >= 6 and rows <= 16 and m.shared_w1.lbf11 != null and m.shared_w2.lbf11 != null);
@@ -326,8 +336,28 @@ pub fn encodeMoeSharedW1(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, r
     }, x.sc.ref("lbf11_xp"));
 }
 
+pub fn encodeMoeSharedW1WithRouted(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32, stage: *u8) void {
+    if (m.shared_w1_exl3) |ew1| if (m.shared_w2_exl3) |ew2| {
+        const sr = x.sc.exl3Refs();
+        x.k.exl3.encodeRotIn(e, x.sc.ref("x_ffn"), ew1.suh, sr.x_rot, rows, ew1.K, ew1.K);
+        sync(e);
+        stepRoutedStage(x, e, m, rows, stage);
+        const s1 = x.k.exl3.denseFfnW1Body(e, ew1, ew2, rows, x.c.clamp_scale, sr);
+        if (s1 != 0) {
+            sync(e);
+            x.k.exl3.denseFfnW1Tail(e, ew1, ew2, rows, s1, x.c.clamp_scale, sr);
+        }
+        return;
+    };
+    encodeMoeSharedW1(x, e, m, rows);
+    stepRoutedStage(x, e, m, rows, stage);
+}
+
 pub fn encodeMoeSharedW2(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32) void {
-    if (m.shared_w1_exl3 != null and m.shared_w2_exl3 != null) return;
+    if (m.shared_w1_exl3 != null) if (m.shared_w2_exl3) |ew2| {
+        x.k.exl3.denseFfnW2(e, ew2, x.sc.ref("s_out"), rows, x.sc.exl3Refs());
+        return;
+    };
     const wv_act = (rows >= 6 and rows <= 16 and m.shared_w1.lbf11 != null and m.shared_w2.lbf11 != null);
     x.k.denseEx(e, x.sc.ref("sh_act"), x.sc.ref("sh_act"), if (wv_act) .wv else .bf16, m.shared_w2, x.sc.ref("s_out"), false, false, .{
         .K = x.c.moe_inter,
@@ -338,28 +368,68 @@ pub fn encodeMoeSharedW2(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, r
     }, x.sc.ref("lbf11_xp"));
 }
 
-/// Advance one stage of routed MoE (`stage`: 0=plan, 1=gather, 2=w1, 3=w2, 4=combine, 5=up, 6=done).
+pub fn encodeMoeSharedW2WithRouted(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32, stage: *u8) void {
+    if (m.shared_w1_exl3 != null) if (m.shared_w2_exl3) |ew2| {
+        const sr = x.sc.exl3Refs();
+        stepRoutedStage(x, e, m, rows, stage);
+        const s2 = x.k.exl3.denseFfnW2Body(e, ew2, x.sc.ref("s_out"), rows, sr);
+        if (s2 != 0) {
+            sync(e);
+            x.k.exl3.encodeRotOut(e, sr.sums, ew2.svh, x.sc.ref("s_out"), rows, ew2.N, ew2.N, s2);
+        }
+        return;
+    };
+    encodeMoeSharedW2(x, e, m, rows);
+    stepRoutedStage(x, e, m, rows, stage);
+}
+
+/// Advance one stage of routed MoE (MXFP4: 0=plan, 1=gather, 2=w1, 3=w2, 4=combine, 5=up, 7=done;
+/// EXL3: rot_in already ran in Wave 2; rows==1: 0=w1->3, 3=act->4, 4=w2->5, 5=out_combine->6, 6=up->7;
+/// rows>=2: 0=bucket->1, 1=gather->2, 2=w1->3, 3=act->4, 4=w2->5, 5=out_combine->6, 6=up->7).
 pub fn stepRoutedStage(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32, stage: *u8) void {
+    if (m.exl3) |*xm| {
+        const sr = x.sc.exl3Refs();
+        switch (stage.*) {
+            0 => {
+                if (rows == 1) {
+                    x.k.exl3.routedW1(e, xm, x.sc.ref("tids"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, x.c.clamp_scale, sr);
+                    stage.* = 3;
+                } else {
+                    x.k.exl3.routedBucket(e, x.sc.ref("tids"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, sr);
+                    stage.* = 1;
+                }
+            },
+            1 => {
+                x.k.exl3.routedGather(e, rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, sr);
+                stage.* = 2;
+            },
+            2 => {
+                x.k.exl3.routedW1(e, xm, x.sc.ref("tids"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, x.c.clamp_scale, sr);
+                stage.* = if (rows > 16) 4 else 3;
+            },
+            3 => {
+                x.k.exl3.routedAct(e, xm, x.sc.ref("tids"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, x.c.clamp_scale, sr);
+                stage.* = 4;
+            },
+            4 => {
+                x.k.exl3.routedW2(e, xm, x.sc.ref("tids"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, sr);
+                stage.* = 5;
+            },
+            5 => {
+                x.k.exl3.routedOutCombine(e, xm, x.sc.ref("tids"), x.sc.ref("tw"), m.expert_norm, x.sc.ref("lat_norm"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, sr);
+                stage.* = 6;
+            },
+            6 => {
+                encodeMoeUp(x, e, m, rows);
+                stage.* = 7;
+            },
+            else => {},
+        }
+        return;
+    }
     switch (stage.*) {
         0 => {
-            if (m.exl3) |*xm| {
-                sync(e);
-                x.k.exl3.routedMoe(
-                    e,
-                    x.sc.ref("lat_in"),
-                    xm,
-                    x.sc.ref("tids"),
-                    x.sc.ref("xp_out"),
-                    rows,
-                    x.c.latent,
-                    x.c.moe_inter,
-                    x.c.experts,
-                    x.c.topk,
-                    x.c.clamp_scale,
-                    x.sc.exl3Refs(),
-                );
-                stage.* = 4;
-            } else if (useP4SlabPrefill(x, m, rows)) {
+            if (useP4SlabPrefill(x, m, rows)) {
                 encodeMoePlan(x, e, m, rows);
                 stage.* = 1;
             } else if (rows > 16) {
@@ -388,13 +458,13 @@ pub fn stepRoutedStage(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, row
         },
         5 => {
             encodeMoeUp(x, e, m, rows);
-            stage.* = 6;
+            stage.* = 7;
         },
         else => {},
     }
 }
 
-/// Standalone Latent Shortcut MoE: overlaps shared_w1 with gate_down and shared_w2 with route_topk when encoding
+/// Standalone Latent Shortcut MoE: overlaps shared_w1 with gate_down and shared_w2 with routed stages when encoding
 pub fn runMoe(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32) void {
     runMoeFrom(x, e, m, x.sc.ref("x_shortcut"), rows);
 }
@@ -405,29 +475,28 @@ pub fn runMoeFrom(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, routed_i
     encodeMoeSharedW1(x, e, m, rows);
     sync(e);
 
-    // Wave 2: route_topk(rlogits) [1 TG - FREE!], then overlap shared_w2 with xp_w1!
+    // Wave 2: route_topk(rlogits) (+ EXL3 rot_in) [1 TG - FREE!], then overlap shared_w2 with routed experts!
     encodeMoeTopk(x, e, m, rows);
     sync(e);
 
-    // Waves 3..6: routed EXL3 or MXFP4 experts (overlapped with shared_w2) -> combine_norm -> up_proj
     if (m.exl3) |*xm| {
+        const sr = x.sc.exl3Refs();
         encodeMoeSharedW2(x, e, m, rows);
-        x.k.exl3.routedMoe(
-            e,
-            x.sc.ref("lat_in"),
-            xm,
-            x.sc.ref("tids"),
-            x.sc.ref("xp_out"),
-            rows,
-            x.c.latent,
-            x.c.moe_inter,
-            x.c.experts,
-            x.c.topk,
-            x.c.clamp_scale,
-            x.sc.exl3Refs(),
-        );
+        if (rows >= 2) {
+            x.k.exl3.routedBucket(e, x.sc.ref("tids"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, sr);
+            sync(e);
+            x.k.exl3.routedGather(e, rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, sr);
+            sync(e);
+        }
+        x.k.exl3.routedW1(e, xm, x.sc.ref("tids"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, x.c.clamp_scale, sr);
         sync(e);
-        encodeMoeCombineNorm(x, e, m, rows);
+        if (rows <= 16) {
+            x.k.exl3.routedAct(e, xm, x.sc.ref("tids"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, x.c.clamp_scale, sr);
+            sync(e);
+        }
+        x.k.exl3.routedW2(e, xm, x.sc.ref("tids"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, sr);
+        sync(e);
+        x.k.exl3.routedOutCombine(e, xm, x.sc.ref("tids"), x.sc.ref("tw"), m.expert_norm, x.sc.ref("lat_norm"), rows, x.c.latent, x.c.moe_inter, x.c.experts, x.c.topk, sr);
         sync(e);
         encodeMoeUp(x, e, m, rows);
         return;

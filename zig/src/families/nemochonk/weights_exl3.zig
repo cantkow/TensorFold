@@ -1,4 +1,4 @@
-//! EXL3 4.0 bpw (mcg) weight loader for NemoChonk: dense fused projections + variable-active_i pruned MoE slabs.
+//! EXL3 4.0 bpw (mcg) weight loader for NemoChonk: pair-repacked dense projections + variable-active_i pruned MoE slabs.
 const std = @import("std");
 const mtl = @import("metal");
 const config = @import("config.zig");
@@ -34,25 +34,51 @@ fn copyHostToPrivate(device: mtl.Device, queue: mtl.Queue, owned: *pack.Owned, d
     return dst;
 }
 
-/// Try to load a single 4.0 bpw mcg EXL3 dense projection `{stem}.{trellis,suh,svh,mcg}`.
-pub fn tryLoadDense(src: store.Source, p: *Packer, stem: []const u8, N: u32, K: u32) !?exl3.DenseWeight {
+/// Try to load a single 4.0 bpw mcg EXL3 dense projection `{stem}.{trellis,suh,svh}` and pair-repack
+/// `[K/16, N/16, 128B]` -> `[N/32, K/16, 256B]` for contiguous linear streaming along K.
+pub fn tryLoadDense(
+    gpa: std.mem.Allocator,
+    device: mtl.Device,
+    queue: mtl.Queue,
+    src: store.Source,
+    p: *Packer,
+    stem: []const u8,
+    N: u32,
+    K: u32,
+) !?exl3.DenseWeight {
     var b: [192]u8 = undefined;
     const tr = (try src.getOptional(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{ K / 16, N / 16, 64 })) orelse return null;
     const su = try src.get(try fmt(&b, "{s}.suh", .{stem}), .f16, &.{K});
     const sv = try src.get(try fmt(&b, "{s}.svh", .{stem}), .f16, &.{N});
-    const tile_b: u64 = 128; // 64 * 2 bytes (4.0 bpw)
+    const k_tiles: usize = K / 16;
+    const n_tiles: usize = N / 16;
+    const n_pairs: usize = n_tiles / 2;
+    const tile_b: usize = 128;
+    const pair_b: usize = 256;
+
+    const repacked = try gpa.alloc(u8, n_pairs * k_tiles * pair_b);
+    defer gpa.free(repacked);
+    const src_tr = tr.ref.buf.contents()[tr.ref.off..][0..tr.bytes()];
+    const src_ks = n_tiles * tile_b;
+    const dst_ns = k_tiles * pair_b;
+    for (0..n_pairs) |np| for (0..k_tiles) |kt| {
+        @memcpy(repacked[np * dst_ns + kt * pair_b ..][0..pair_b], src_tr[kt * src_ks + np * pair_b ..][0..pair_b]);
+    };
+
+    const tr_buf = try copyHostToPrivate(device, queue, p.owned, repacked);
     return .{
-        .trellis = try p.copyPrivate(tr),
+        .trellis = .{ .buf = tr_buf, .off = 0 },
         .suh = try p.copyPrivate(su),
         .svh = try p.copyPrivate(sv),
         .N = N,
         .K = K,
-        .ks = @as(u64, N / 16) * tile_b,
-        .ns = tile_b,
+        .ks = pair_b,
+        .ns = @intCast(dst_ns),
     };
 }
 
-/// Try to load and fuse multiple EXL3 dense projections sharing identical `suh` along the N axis!
+/// Try to load and fuse multiple EXL3 dense projections sharing identical `suh` along the N axis,
+/// pair-repacked directly into `[sum_N/32, K/16, 256B]` for contiguous linear streaming along K.
 pub fn tryLoadFusedDense(
     gpa: std.mem.Allocator,
     device: mtl.Device,
@@ -71,10 +97,12 @@ pub fn tryLoadFusedDense(
     for (ns) |n| sum_n += n;
     const k_tiles: usize = K / 16;
     const total_n_tiles: usize = sum_n / 16;
+    const total_n_pairs: usize = total_n_tiles / 2;
     const tile_b: usize = 128;
+    const pair_b: usize = 256;
+    const dst_ns: usize = k_tiles * pair_b;
 
-    // Concatenate trellises [k_tiles, n_i/16, 128B] -> [k_tiles, total_n_tiles, 128B] and svh [sum_n] f16.
-    const cat_tr = try gpa.alloc(u8, k_tiles * total_n_tiles * tile_b);
+    const cat_tr = try gpa.alloc(u8, total_n_pairs * dst_ns);
     defer gpa.free(cat_tr);
     const cat_sv = try gpa.alloc(u8, @as(usize, sum_n) * 2);
     defer gpa.free(cat_sv);
@@ -85,11 +113,18 @@ pub fn tryLoadFusedDense(
         const sv = try src.get(try fmt(&b, "{s}.svh", .{stem}), .f16, &.{n_i});
         const src_tr = tr.ref.buf.contents()[tr.ref.off..][0..tr.bytes()];
         const nt_i: usize = n_i / 16;
-        const row_src_b = nt_i * tile_b;
-        const row_dst_b = total_n_tiles * tile_b;
-        const dst_col_b = (n_off / 16) * tile_b;
-        for (0..k_tiles) |kt| {
-            @memcpy(cat_tr[kt * row_dst_b + dst_col_b ..][0..row_src_b], src_tr[kt * row_src_b ..][0..row_src_b]);
+        const src_ks = nt_i * tile_b;
+        const base_nt = n_off / 16;
+        for (0..nt_i) |lt| {
+            const gt = base_nt + lt;
+            const np = gt >> 1;
+            const half_off = (gt & 1) * tile_b;
+            for (0..k_tiles) |kt| {
+                @memcpy(
+                    cat_tr[np * dst_ns + kt * pair_b + half_off ..][0..tile_b],
+                    src_tr[kt * src_ks + lt * tile_b ..][0..tile_b],
+                );
+            }
         }
         const src_sv = sv.ref.buf.contents()[sv.ref.off..][0..sv.bytes()];
         @memcpy(cat_sv[n_off * 2 ..][0 .. @as(usize, n_i) * 2], src_sv);
@@ -105,8 +140,8 @@ pub fn tryLoadFusedDense(
         .svh = .{ .buf = sv_buf, .off = 0 },
         .N = sum_n,
         .K = K,
-        .ks = @as(u64, total_n_tiles) * tile_b,
-        .ns = tile_b,
+        .ks = pair_b,
+        .ns = @intCast(dst_ns),
     };
 }
 

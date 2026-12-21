@@ -68,7 +68,9 @@ pub fn encodeGdpProj(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp) void 
     const stride = c.gdpQkvgDbDim();
 
     if (g.qkvg_exl3) |ew| {
-        k.exl3.dense(e, sc.ref("x_mixer"), ew, sc.ref("qkvg"), sc.rows, H, stride, sc.exl3Refs());
+        const sr = sc.exl3Refs();
+        k.exl3.encodeRotIn(e, sc.ref("x_mixer"), ew.suh, sr.x_rot, sc.rows, ew.K, H);
+        sync(e);
         k.denseWv(e, sc.ref("x_mixer"), g.db_bf16.?, sc.ref("qkvg").at(@as(usize, c.gdpQkvgDim()) * 2), false, .{
             .K = H,
             .N = c.gdpDecayBetaDim(),
@@ -76,6 +78,11 @@ pub fn encodeGdpProj(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp) void 
             .x_stride = H,
             .y_stride = stride,
         }, sc.ref("lbf11_xp"));
+        const splits = k.exl3.denseBody(e, ew, sc.ref("qkvg"), sc.rows, stride, sr);
+        if (splits != 0) {
+            sync(e);
+            k.exl3.encodeRotOut(e, sr.sums, ew.svh, sc.ref("qkvg"), sc.rows, ew.N, stride, splits);
+        }
         return;
     }
 
@@ -85,6 +92,36 @@ pub fn encodeGdpProj(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp) void 
     } else {
         k.denseEx(e, sc.ref("x_mixer"), sc.ref("x_mixer_aux"), x.auxMode(sc.rows), g.qkvg_fused, sc.ref("qkvg"), false, false, da, sc.ref("lbf11_xp"));
     }
+}
+
+/// Concurrent Wave 1: overlaps EXL3 qkvg matmul with BOTH db_bf16 and MoE gateDown!
+pub fn encodeGdpProjWithGateDown(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp, m: *const weights.Moe, rows: u32) void {
+    const c = x.c;
+    const k = x.k;
+    const sc = x.sc;
+    const H = c.hidden;
+    const stride = c.gdpQkvgDbDim();
+    if (g.qkvg_exl3) |ew| {
+        const sr = sc.exl3Refs();
+        k.exl3.encodeRotIn(e, sc.ref("x_mixer"), ew.suh, sr.x_rot, rows, ew.K, H);
+        sync(e);
+        k.denseWv(e, sc.ref("x_mixer"), g.db_bf16.?, sc.ref("qkvg").at(@as(usize, c.gdpQkvgDim()) * 2), false, .{
+            .K = H,
+            .N = c.gdpDecayBetaDim(),
+            .rows = rows,
+            .x_stride = H,
+            .y_stride = stride,
+        }, sc.ref("lbf11_xp"));
+        encodeMoeGateDown(x, e, m, rows);
+        const splits = k.exl3.denseBody(e, ew, sc.ref("qkvg"), rows, stride, sr);
+        if (splits != 0) {
+            sync(e);
+            k.exl3.encodeRotOut(e, sr.sums, ew.svh, sc.ref("qkvg"), rows, ew.N, stride, splits);
+        }
+        return;
+    }
+    encodeGdpProj(x, e, g);
+    encodeMoeGateDown(x, e, m, rows);
 }
 
 pub fn encodeGdpWo(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp, wv_y: bool) void {
@@ -102,6 +139,24 @@ pub fn encodeGdpWo(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp, wv_y: b
         .x_stride = c.gdpOutDim(),
         .y_stride = H,
     }, sc.ref("lbf11_xp"));
+}
+
+pub fn encodeGdpWoWithRouted(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp, wv_y: bool, m: *const weights.Moe, rows: u32, stage: *u8) void {
+    if (g.wo_exl3) |ew| {
+        const sc = x.sc;
+        const sr = sc.exl3Refs();
+        x.k.exl3.encodeRotIn(e, sc.ref("gdp_y"), ew.suh, sr.x_rot, rows, ew.K, x.c.gdpOutDim());
+        sync(e);
+        stepRoutedStage(x, e, m, rows, stage);
+        const splits = x.k.exl3.denseBody(e, ew, sc.ref("m_out"), rows, x.c.hidden, sr);
+        if (splits != 0) {
+            sync(e);
+            x.k.exl3.encodeRotOut(e, sr.sums, ew.svh, sc.ref("m_out"), rows, ew.N, x.c.hidden, splits);
+        }
+        return;
+    }
+    encodeGdpWo(x, e, g, wv_y);
+    stepRoutedStage(x, e, m, rows, stage);
 }
 
 pub fn gdpWeightsOf(g: *const weights.Gdp) kernels.GdpWeights {
@@ -267,7 +322,9 @@ pub fn runGdp(x: Ctx, e: mtl.ComputeEncoder, gdp_idx: u32, g: *const weights.Gdp
 pub fn encodeDsaProjTo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, dst: Ref, rows: u32, stride: u32) void {
     const H = x.c.hidden;
     if (d.qkv_exl3) |ew| {
-        x.k.exl3.dense(e, x.sc.ref("x_mixer"), ew, dst, rows, H, stride, x.sc.exl3Refs());
+        const sr = x.sc.exl3Refs();
+        x.k.exl3.encodeRotIn(e, x.sc.ref("x_mixer"), ew.suh, sr.x_rot, rows, ew.K, H);
+        sync(e);
         if (d.ix_wk_bf16) |ixw| {
             x.k.denseWv(e, x.sc.ref("x_mixer"), ixw, dst.at(@as(usize, x.c.dsaQkvDim()) * 2), false, .{
                 .K = H,
@@ -276,6 +333,11 @@ pub fn encodeDsaProjTo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, dst
                 .x_stride = H,
                 .y_stride = stride,
             }, x.sc.ref("lbf11_xp"));
+        }
+        const splits = x.k.exl3.denseBody(e, ew, dst, rows, stride, sr);
+        if (splits != 0) {
+            sync(e);
+            x.k.exl3.encodeRotOut(e, sr.sums, ew.svh, dst, rows, ew.N, stride, splits);
         }
         return;
     }
@@ -286,6 +348,65 @@ pub fn encodeDsaProjTo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, dst
         .x_stride = H,
         .y_stride = stride,
     }, x.sc.ref("lbf11_xp"));
+}
+
+pub fn encodeDsaProjToWithGateDown(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, dst: Ref, rows: u32, stride: u32, sparse_active: bool, m: *const weights.Moe) void {
+    const H = x.c.hidden;
+    const k = x.k;
+    const sc = x.sc;
+    if (d.qkv_exl3) |ew| {
+        const sr = sc.exl3Refs();
+        k.exl3.encodeRotIn(e, sc.ref("x_mixer"), ew.suh, sr.x_rot, rows, ew.K, H);
+        sync(e);
+        if (d.ix_wk_bf16) |ixw| {
+            k.denseWv(e, sc.ref("x_mixer"), ixw, dst.at(@as(usize, x.c.dsaQkvDim()) * 2), false, .{
+                .K = H,
+                .N = x.c.ix_dim,
+                .rows = rows,
+                .x_stride = H,
+                .y_stride = stride,
+            }, sc.ref("lbf11_xp"));
+        }
+        if (d.indexer) |*ix| if (sparse_active) {
+            k.layerNorm(e, sc.ref("x_mixer"), ix.q_input_norm_w, ix.q_input_norm_b, sc.ref("ix_qn"), rows, .{
+                .D = H,
+                .x_stride = H,
+                .y_stride = H,
+                .eps = x.c.ix_norm_eps,
+            });
+            k.denseWv(e, sc.ref("x_mixer"), ix.weights_proj, sc.ref("ix_w"), false, .{
+                .K = H,
+                .N = x.c.ix_heads,
+                .rows = rows,
+                .x_stride = H,
+                .y_stride = x.c.ix_heads,
+            }, sc.ref("lbf11_xp"));
+        };
+        encodeMoeGateDown(x, e, m, rows);
+        const splits = k.exl3.denseBody(e, ew, dst, rows, stride, sr);
+        if (splits != 0) {
+            sync(e);
+            k.exl3.encodeRotOut(e, sr.sums, ew.svh, dst, rows, ew.N, stride, splits);
+        }
+        return;
+    }
+    encodeDsaProjTo(x, e, d, dst, rows, stride);
+    if (d.indexer) |*ix| if (sparse_active) {
+        k.layerNorm(e, sc.ref("x_mixer"), ix.q_input_norm_w, ix.q_input_norm_b, sc.ref("ix_qn"), rows, .{
+            .D = H,
+            .x_stride = H,
+            .y_stride = H,
+            .eps = x.c.ix_norm_eps,
+        });
+        k.denseWv(e, sc.ref("x_mixer"), ix.weights_proj, sc.ref("ix_w"), false, .{
+            .K = H,
+            .N = x.c.ix_heads,
+            .rows = rows,
+            .x_stride = H,
+            .y_stride = x.c.ix_heads,
+        }, sc.ref("lbf11_xp"));
+    };
+    encodeMoeGateDown(x, e, m, rows);
 }
 
 pub fn encodeDsaProj(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, rows: u32, stride: u32) void {
@@ -308,6 +429,24 @@ pub fn encodeDsaWo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, rows: u
         .x_stride = q_dim,
         .y_stride = H,
     }, sc.ref("lbf11_xp"));
+}
+
+pub fn encodeDsaWoWithRouted(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, rows: u32, m: *const weights.Moe, stage: *u8) void {
+    if (d.wo_exl3) |ew| {
+        const sc = x.sc;
+        const sr = sc.exl3Refs();
+        x.k.exl3.encodeRotIn(e, sc.ref("dsa_y"), ew.suh, sr.x_rot, rows, ew.K, x.c.dsaOutDim());
+        sync(e);
+        stepRoutedStage(x, e, m, rows, stage);
+        const splits = x.k.exl3.denseBody(e, ew, sc.ref("m_out"), rows, x.c.hidden, sr);
+        if (splits != 0) {
+            sync(e);
+            x.k.exl3.encodeRotOut(e, sr.sums, ew.svh, sc.ref("m_out"), rows, ew.N, x.c.hidden, splits);
+        }
+        return;
+    }
+    encodeDsaWo(x, e, d, rows);
+    stepRoutedStage(x, e, m, rows, stage);
 }
 
 pub fn runDsa(
@@ -445,7 +584,9 @@ pub const encodeMoeXpW2 = moe.encodeMoeXpW2;
 pub const encodeMoeCombineNorm = moe.encodeMoeCombineNorm;
 pub const encodeMoeUp = moe.encodeMoeUp;
 pub const encodeMoeSharedW1 = moe.encodeMoeSharedW1;
+pub const encodeMoeSharedW1WithRouted = moe.encodeMoeSharedW1WithRouted;
 pub const encodeMoeSharedW2 = moe.encodeMoeSharedW2;
+pub const encodeMoeSharedW2WithRouted = moe.encodeMoeSharedW2WithRouted;
 pub const stepRoutedStage = moe.stepRoutedStage;
 pub const runMoe = moe.runMoe;
 pub const runMoeFrom = moe.runMoeFrom;

@@ -139,8 +139,8 @@ pub fn runProfile(
             const enc = cb.compute(.serial);
             for (model.blocks) |*blk| if (blk.mixer == .gdp) {
                 const g = &blk.mixer.gdp;
-                k.denseWv(enc, sc.ref("x_mixer"), g.qkvg_fused, sc.ref("qkvg"), false, .{ .K = @intCast(H), .N = c.gdpQkvgDbDim(), .rows = rows, .x_stride = @intCast(H), .y_stride = c.gdpQkvgDbDim() }, sc.ref("lbf11_xp"));
-                k.denseWv(enc, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{ .K = c.gdpOutDim(), .N = @intCast(H), .rows = rows, .x_stride = c.gdpOutDim(), .y_stride = @intCast(H) }, sc.ref("lbf11_xp"));
+                nc.layer.encodeGdpProj(x, enc, g);
+                nc.layer.encodeGdpWo(x, enc, g, false);
             };
             enc.end();
             try runCmd(cb);
@@ -171,8 +171,8 @@ pub fn runProfile(
             const enc = cb.compute(.serial);
             for (model.blocks) |*blk| if (blk.ffn == .moe) {
                 const m = &blk.ffn.moe;
-                k.denseWv(enc, sc.ref("x_ffn"), m.shared_w1, sc.ref("sh_act"), false, .{ .K = @intCast(H), .N = c.moe_inter, .rows = rows, .x_stride = @intCast(H), .y_stride = c.moe_inter, .clamp_scale = c.clamp_scale }, sc.ref("lbf11_xp"));
-                k.denseWv(enc, sc.ref("sh_act"), m.shared_w2, sc.ref("s_out"), false, .{ .K = c.moe_inter, .N = @intCast(H), .rows = rows, .x_stride = c.moe_inter, .y_stride = @intCast(H) }, sc.ref("lbf11_xp"));
+                nc.layer.encodeMoeSharedW1(x, enc, m, rows);
+                nc.layer.encodeMoeSharedW2(x, enc, m, rows);
             };
             enc.end();
             try runCmd(cb);
@@ -204,6 +204,54 @@ pub fn runProfile(
         std.debug.print("    -> GDP split: proj={d:.2}ms  gdp_dec={d:.2}ms  |  MoE split: shared={d:.2}ms  gate+down+up={d:.2}ms  routed_xp~={d:.2}ms\n", .{
             gdp_proj_ms, gdp_kern_ms, moe_shared_ms, moe_dense_ms, moe_ms - moe_shared_ms - moe_dense_ms,
         });
+        if (rows == 1 and model.has_exl3) {
+            var qkvg_ms: f64 = 0;
+            var wo_ms: f64 = 0;
+            var db_ms: f64 = 0;
+            t0 = nowNs(io);
+            for (0..iters) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.serial);
+                for (model.blocks) |*blk| if (blk.mixer == .gdp) {
+                    const g = &blk.mixer.gdp;
+                    if (g.qkvg_exl3) |ew| k.exl3.dense(enc, sc.ref("x_mixer"), ew, sc.ref("qkvg"), rows, @intCast(H), c.gdpQkvgDbDim(), sc.exl3Refs());
+                };
+                enc.end();
+                try runCmd(cb);
+            }
+            qkvg_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
+            t0 = nowNs(io);
+            for (0..iters) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.serial);
+                for (model.blocks) |*blk| if (blk.mixer == .gdp) {
+                    const g = &blk.mixer.gdp;
+                    if (g.wo_exl3) |ew| k.exl3.dense(enc, sc.ref("gdp_y"), ew, sc.ref("m_out"), rows, c.gdpOutDim(), @intCast(H), sc.exl3Refs());
+                };
+                enc.end();
+                try runCmd(cb);
+            }
+            wo_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
+            t0 = nowNs(io);
+            for (0..iters) |_| {
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.serial);
+                for (model.blocks) |*blk| if (blk.mixer == .gdp) {
+                    const g = &blk.mixer.gdp;
+                    if (g.db_bf16) |db| k.denseWv(enc, sc.ref("x_mixer"), db, sc.ref("qkvg").at(@as(usize, c.gdpQkvgDim()) * 2), false, .{ .K = @intCast(H), .N = c.gdpDecayBetaDim(), .rows = rows, .x_stride = @intCast(H), .y_stride = c.gdpQkvgDbDim() }, sc.ref("lbf11_xp"));
+                };
+                enc.end();
+                try runCmd(cb);
+            }
+            db_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6 / @as(f64, @floatFromInt(iters));
+            std.debug.print("    -> GDP_proj detail (rows=1): qkvg={d:.2}ms  wo={d:.2}ms  db_bf16={d:.2}ms\n", .{ qkvg_ms, wo_ms, db_ms });
+        }
     }
 
     // Profile PREFILL at chunk = sc.rows_max (e.g. 1024)!
@@ -238,8 +286,8 @@ pub fn runProfile(
             const enc = cb.compute(.serial);
             for (model.blocks) |*blk| if (blk.mixer == .gdp) {
                 const g = &blk.mixer.gdp;
-                nc.layer.denseUnpack(k, enc, sc.ref("x_mixer"), g.qkvg_fused, sc.ref("qkvg"), false, .{ .K = @intCast(H), .N = c.gdpQkvgDbDim(), .rows = pf_rows, .x_stride = @intCast(H), .y_stride = c.gdpQkvgDbDim() }, sc.ref("lbf11_xp"), sc.ref("lbf11_unpack"));
-                k.denseWv(enc, sc.ref("gdp_y"), g.wo, sc.ref("m_out"), false, .{ .K = c.gdpOutDim(), .N = @intCast(H), .rows = pf_rows, .x_stride = c.gdpOutDim(), .y_stride = @intCast(H) }, sc.ref("lbf11_xp"));
+                nc.layer.encodeGdpProj(x, enc, g);
+                nc.layer.encodeGdpWo(x, enc, g, false);
             };
             enc.end();
             try runCmd(cb);
@@ -302,8 +350,8 @@ pub fn runProfile(
                 k.routeTopk(enc, sc.ref("rlogits"), m.router_biases, sc.ref("tids"), sc.ref("tw"), pf_rows, .{ .experts = c.experts, .topk = c.topk, .routed_scale = c.routed_scale, .bias_on_logits = @intFromBool(c.router_bias_on_logits) });
                 k.denseWv(enc, sc.ref("x_shortcut"), m.down_proj, sc.ref("lat_in"), false, .{ .K = @intCast(H), .N = c.latent, .rows = pf_rows, .x_stride = @intCast(H), .y_stride = c.latent }, sc.ref("lbf11_xp"));
                 k.denseWv(enc, sc.ref("lat_norm"), m.up_proj, sc.ref("f_out"), false, .{ .K = c.latent, .N = @intCast(H), .rows = pf_rows, .x_stride = c.latent, .y_stride = @intCast(H) }, sc.ref("lbf11_xp"));
-                k.denseWv(enc, sc.ref("x_ffn"), m.shared_w1, sc.ref("sh_act"), false, .{ .K = @intCast(H), .N = c.moe_inter, .rows = pf_rows, .x_stride = @intCast(H), .y_stride = c.moe_inter, .clamp_scale = c.clamp_scale }, sc.ref("lbf11_xp"));
-                k.denseWv(enc, sc.ref("sh_act"), m.shared_w2, sc.ref("s_out"), false, .{ .K = c.moe_inter, .N = @intCast(H), .rows = pf_rows, .x_stride = c.moe_inter, .y_stride = @intCast(H) }, sc.ref("lbf11_xp"));
+                nc.layer.encodeMoeSharedW1(x, enc, m, pf_rows);
+                nc.layer.encodeMoeSharedW2(x, enc, m, pf_rows);
             };
             enc.end();
             try runCmd(cb);
@@ -401,8 +449,19 @@ pub fn runProfile(
             try runCmd(cb);
         }
         pf_g_on = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6;
+        t0 = nowNs(io);
+        {
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            const cb = queue.commandBuffer();
+            const enc = cb.compute(.concurrent);
+            nc.forward.encodeTarget(model, k, state, sc, enc, .{ .logits_rows = 1 });
+            enc.end();
+            try runCmd(cb);
+        }
+        const pf_full = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1e6;
         std.debug.print("    -> GDP_nax split: qkv={d:.1}ms  wy={d:.1}ms  recur={d:.1}ms  onorm={d:.1}ms\n", .{ pf_g_qkv, pf_g_wy, pf_g_rec, pf_g_on });
-        std.debug.print("  GDP_proj={d:.1}ms  GDP_nax={d:.1}ms  DSA({d})={d:.1}ms  DenseFFN({d})={d:.1}ms  MoE_dense={d:.1}ms  MoE_routed_nax~={d:.1}ms  |  Sum={d:.1}ms ({d:.0} tok/s)\n", .{
+        std.debug.print("  GDP_proj={d:.1}ms  GDP_nax={d:.1}ms  DSA({d})={d:.1}ms  DenseFFN({d})={d:.1}ms  MoE_dense={d:.1}ms  MoE_routed={d:.1}ms  |  FullTarget={d:.1}ms ({d:.0} tok/s)\n", .{
             pf_gdp_proj,
             pf_gdp_kern,
             c.num_dsa,
@@ -411,8 +470,8 @@ pub fn runProfile(
             pf_dffn,
             pf_moe_dense,
             pf_moe_all - pf_moe_dense,
-            pf_gdp_proj + pf_gdp_kern + pf_dsa + pf_dffn + pf_moe_all,
-            @as(f64, @floatFromInt(pf_rows)) / ((pf_gdp_proj + pf_gdp_kern + pf_dsa + pf_dffn + pf_moe_all) / 1e3),
+            pf_full,
+            @as(f64, @floatFromInt(pf_rows)) / (pf_full / 1e3),
         });
     }
 }

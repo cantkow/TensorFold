@@ -287,11 +287,31 @@ pub const Metal = struct {
         .{ .width = 12, .ms = 62.14 },
         .{ .width = 16, .ms = 85.36 },
     };
+    const flash_exl3_window_costs = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 18.56 },
+        .{ .width = 2, .ms = 22.33 },
+        .{ .width = 3, .ms = 24.35 },
+        .{ .width = 4, .ms = 26.27 },
+        .{ .width = 5, .ms = 27.30 },
+        .{ .width = 6, .ms = 28.30 },
+    };
+    const flash_exl3_lane_costs = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 18.56 },
+        .{ .width = 2, .ms = 22.33 },
+        .{ .width = 3, .ms = 24.35 },
+        .{ .width = 4, .ms = 26.27 },
+        .{ .width = 5, .ms = 27.30 },
+        .{ .width = 6, .ms = 28.30 },
+        .{ .width = 8, .ms = 30.15 },
+        .{ .width = 12, .ms = 32.64 },
+        .{ .width = 16, .ms = 36.08 },
+    };
     const mtp_lane_costs = mtp_window_costs;
     const mtp_prior = [_]f64{ 0.72, 0.56, 0.42, 0.30, 0.22, 0.16 };
 
     pub fn facts(m: *const Metal) lanes.Model {
         const is_large = (m.graph.c.hidden >= 4096);
+        const is_flash_exl3 = is_large and m.graph.model.has_exl3;
         const pf_rows = prefillRows(&m.graph.c);
         if (m.use_mtp) {
             return .{
@@ -309,9 +329,9 @@ pub const Metal = struct {
                 .plain_guard = false,
                 .head_trees = false,
                 .drafts = 15,
-                .mtp_step_ms = if (is_large) 1.05 else 0.58,
-                .window_costs = if (is_large) &flash_window_costs else &mtp_window_costs,
-                .lane_costs = if (is_large) &flash_lane_costs else &mtp_lane_costs,
+                .mtp_step_ms = if (is_flash_exl3) 1.28 else if (is_large) 1.05 else 0.58,
+                .window_costs = if (is_flash_exl3) &flash_exl3_window_costs else if (is_large) &flash_window_costs else &mtp_window_costs,
+                .lane_costs = if (is_flash_exl3) &flash_exl3_lane_costs else if (is_large) &flash_lane_costs else &mtp_lane_costs,
                 .draft_prior = &mtp_prior,
             };
         }
