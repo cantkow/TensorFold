@@ -339,7 +339,7 @@ pub fn encodeMoeSharedW1(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, r
 pub fn encodeMoeSharedW1WithRouted(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32, stage: *u8) void {
     if (m.shared_w1_exl3) |ew1| if (m.shared_w2_exl3) |ew2| {
         const sr = x.sc.exl3Refs();
-        x.k.exl3.encodeRotIn(e, x.sc.ref("x_ffn"), ew1.suh, sr.x_rot, rows, ew1.K, ew1.K);
+        x.k.exl3.encodePrep(e, x.sc.ref("x_ffn"), ew1, rows, ew1.K, sr);
         sync(e);
         stepRoutedStage(x, e, m, rows, stage);
         const s1 = x.k.exl3.denseFfnW1Body(e, ew1, ew2, rows, x.c.clamp_scale, sr);
@@ -371,6 +371,10 @@ pub fn encodeMoeSharedW2(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, r
 pub fn encodeMoeSharedW2WithRouted(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32, stage: *u8) void {
     if (m.shared_w1_exl3 != null) if (m.shared_w2_exl3) |ew2| {
         const sr = x.sc.exl3Refs();
+        if (rows > 16) {
+            x.k.exl3.encodeDeqF16(e, ew2, sr.deq_w);
+            sync(e);
+        }
         stepRoutedStage(x, e, m, rows, stage);
         const s2 = x.k.exl3.denseFfnW2Body(e, ew2, x.sc.ref("s_out"), rows, sr);
         if (s2 != 0) {

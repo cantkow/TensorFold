@@ -115,8 +115,9 @@ pub const Pipelines = struct {
     rot_out_relu2_rot_in: mtl.Pipeline,
     k4_m: [5]?mtl.Pipeline = .{ null, null, null, null, null },
     k4_sk4_m: [5]?mtl.Pipeline = .{ null, null, null, null, null },
-    k4_p64x128_out: ?mtl.Pipeline = null,
-    k4_p64x128_relu2_rot: ?mtl.Pipeline = null,
+    k4_deq_f16: ?mtl.Pipeline = null,
+    fp16_gemm_out: ?mtl.Pipeline = null,
+    fp16_gemm_relu2_rot: ?mtl.Pipeline = null,
 
     xp_bucket: mtl.Pipeline,
     xp_gather_x: mtl.Pipeline,
@@ -151,8 +152,9 @@ pub const Pipelines = struct {
             p.k4_m[i] = loader.loadOptionalNax(mtl.Pipeline, device, lib, m_names[i]);
             p.k4_sk4_m[i] = loader.loadOptionalNax(mtl.Pipeline, device, lib, sk_names[i]);
         }
-        p.k4_p64x128_out = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_exl3_k4_p64x128_out");
-        p.k4_p64x128_relu2_rot = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_exl3_k4_p64x128_relu2_rot");
+        p.k4_deq_f16 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_exl3_k4_deq_f16");
+        p.fp16_gemm_out = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_exl3_fp16_gemm_out");
+        p.fp16_gemm_relu2_rot = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_exl3_fp16_gemm_relu2_rot");
 
         p.xp_w1_m1 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w1_m1");
         p.xp_w1_m8 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_w1_m8");
@@ -171,8 +173,9 @@ pub const Pipelines = struct {
         p.rot_out_relu2_rot_in.deinit();
         for (p.k4_m) |opt| if (opt) |pl| pl.deinit();
         for (p.k4_sk4_m) |opt| if (opt) |pl| pl.deinit();
-        if (p.k4_p64x128_out) |pl| pl.deinit();
-        if (p.k4_p64x128_relu2_rot) |pl| pl.deinit();
+        if (p.k4_deq_f16) |pl| pl.deinit();
+        if (p.fp16_gemm_out) |pl| pl.deinit();
+        if (p.fp16_gemm_relu2_rot) |pl| pl.deinit();
         p.xp_bucket.deinit();
         p.xp_gather_x.deinit();
         p.xp_act_rot_in.deinit();
@@ -252,30 +255,45 @@ pub const Pipelines = struct {
         return .{ .tn = tn, .tm = tm, .mb_log = mb_log, .nb_log = nb_log, .gx = n_blocks << @intCast(mb_log + nb_log), .gy = m_blocks };
     }
 
-    fn encodePrefillOut(p: *const Pipelines, e: mtl.ComputeEncoder, x_rot: Ref, w: DenseWeight, y: Ref, rows: u32, y_stride: u32) void {
+    pub fn encodeDeqF16(p: *const Pipelines, e: mtl.ComputeEncoder, w: DenseWeight, deq_w: Ref) void {
+        const da = DenseArgs{ .rows = 0, .n = w.N, .k = w.K, .ks = w.ks, .ns = w.ns };
+        e.setPipeline(p.k4_deq_f16.?);
+        e.setBuffer(w.trellis.buf, w.trellis.off, 0);
+        e.setBuffer(deq_w.buf, deq_w.off, 1);
+        e.setValue(da, 2);
+        e.dispatchGroups(mtl.Size.of(w.N / 32, (w.K / 16 + 3) / 4, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    /// Wave 0 for dense EXL3: rot_in (always) || deq_f16 (prefill rows > 16) in parallel before 1 single sync!
+    pub fn encodePrep(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: DenseWeight, rows: u32, x_stride: u32, sr: ScratchRefs) void {
+        p.encodeRotIn(e, x, w.suh, sr.x_rot, rows, w.K, x_stride);
+        if (rows > 16) p.encodeDeqF16(e, w, sr.deq_w);
+    }
+
+    fn encodePrefillOut(p: *const Pipelines, e: mtl.ComputeEncoder, x_rot: Ref, w: DenseWeight, y: Ref, rows: u32, y_stride: u32, deq_w: Ref) void {
         const g = prefillGrid(rows, w.N);
         const ga = Fp16GemmArgs{ .rows = rows, .n = w.N, .k = w.K, .swz = g.mb_log, .tn = g.tn, .tm = g.tm, .y_stride = y_stride, .pad1 = g.nb_log };
-        e.setPipeline(p.k4_p64x128_out.?);
+        e.setPipeline(p.fp16_gemm_out.?);
         e.setBuffer(x_rot.buf, x_rot.off, 0);
-        e.setBuffer(w.trellis.buf, w.trellis.off, 1);
+        e.setBuffer(deq_w.buf, deq_w.off, 1);
         e.setBuffer(w.svh.buf, w.svh.off, 2);
         e.setBuffer(y.buf, y.off, 3);
         e.setValue(ga, 4);
-        e.dispatchGroups(mtl.Size.of(g.gx, g.gy, 1), mtl.Size.of(128, 1, 1));
+        e.dispatchGroups(mtl.Size.of(g.gx, g.gy, 1), mtl.Size.of(256, 1, 1));
     }
 
-    /// Launch matmul body after encodeRotIn + sync. Returns 0 when prefill already fused rot_out into y;
+    /// Launch matmul body after encodePrep + sync. Returns 0 when prefill already fused rot_out into y;
     /// returns splits (1 or 4) on decode when caller must call sync + encodeRotOut.
     pub fn denseBody(p: *const Pipelines, e: mtl.ComputeEncoder, w: DenseWeight, y: Ref, rows: u32, y_stride: u32, sr: ScratchRefs) u32 {
         if (rows > 16) {
-            p.encodePrefillOut(e, sr.x_rot, w, y, rows, y_stride);
+            p.encodePrefillOut(e, sr.x_rot, w, y, rows, y_stride, sr.deq_w);
             return 0;
         }
         return p.encodeMatmulSmall(e, sr.x_rot, w, sr.sums, rows);
     }
 
     pub fn dense(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w: DenseWeight, y: Ref, rows: u32, x_stride: u32, y_stride: u32, sr: ScratchRefs) void {
-        p.encodeRotIn(e, x, w.suh, sr.x_rot, rows, w.K, x_stride);
+        p.encodePrep(e, x, w, rows, x_stride, sr);
         sync(e);
 
         const splits = p.denseBody(e, w, y, rows, y_stride, sr);
@@ -284,20 +302,20 @@ pub const Pipelines = struct {
         p.encodeRotOut(e, sr.sums, w.svh, y, rows, w.N, y_stride, splits);
     }
 
-    /// Launch W1 matmul body after encodeRotIn + sync. Returns 0 when prefill already fused relu2+rot_in into sr.sums;
+    /// Launch W1 matmul body after encodePrep + sync. Returns 0 when prefill already fused relu2+rot_in into sr.sums;
     /// returns splits (1 or 4) on decode when caller must call sync + denseFfnW1Tail.
     pub fn denseFfnW1Body(p: *const Pipelines, e: mtl.ComputeEncoder, w1: DenseWeight, w2: DenseWeight, rows: u32, clamp_scale: f32, sr: ScratchRefs) u32 {
         if (rows > 16) {
             const g = prefillGrid(rows, w1.N);
             const ga = Fp16GemmArgs{ .rows = rows, .n = w1.N, .k = w1.K, .swz = g.mb_log, .tn = g.tn, .tm = g.tm, .pad1 = g.nb_log, .clamp_scale = clamp_scale };
-            e.setPipeline(p.k4_p64x128_relu2_rot.?);
+            e.setPipeline(p.fp16_gemm_relu2_rot.?);
             e.setBuffer(sr.x_rot.buf, sr.x_rot.off, 0);
-            e.setBuffer(w1.trellis.buf, w1.trellis.off, 1);
+            e.setBuffer(sr.deq_w.buf, sr.deq_w.off, 1);
             e.setBuffer(w1.svh.buf, w1.svh.off, 2);
             e.setBuffer(w2.suh.buf, w2.suh.off, 3);
             e.setBuffer(sr.sums.buf, sr.sums.off, 4);
             e.setValue(ga, 5);
-            e.dispatchGroups(mtl.Size.of(g.gx, g.gy, 1), mtl.Size.of(128, 1, 1));
+            e.dispatchGroups(mtl.Size.of(g.gx, g.gy, 1), mtl.Size.of(256, 1, 1));
             return 0;
         }
         return p.encodeMatmulSmall(e, sr.x_rot, w1, sr.sums, rows);
@@ -313,10 +331,10 @@ pub const Pipelines = struct {
         e.dispatchGroups(mtl.Size.of((w1.N / 128 + 3) / 4, rows, 1), mtl.Size.of(128, 1, 1));
     }
 
-    /// Stage 1 of split FFN: rot_in -> W1 -> fused rot_out + clamped_relu2 + W2 rot_in.
-    /// Decode (<=16): leaves act_rot in sr.x_rot; Prefill (>16): fused kernel writes act_rot directly to sr.sums (zero sums DRAM!).
+    /// Stage 1 of split FFN: (rot_in || deq_f16) -> W1 -> fused rot_out + clamped_relu2 + W2 rot_in.
+    /// Decode (<=16): leaves act_rot in sr.x_rot; Prefill (>16): fused kernel writes act_rot directly to sr.sums!
     pub fn denseFfnW1(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, w1: DenseWeight, w2: DenseWeight, rows: u32, clamp_scale: f32, sr: ScratchRefs) void {
-        p.encodeRotIn(e, x, w1.suh, sr.x_rot, rows, w1.K, w1.K);
+        p.encodePrep(e, x, w1, rows, w1.K, sr);
         sync(e);
         const s1 = p.denseFfnW1Body(e, w1, w2, rows, clamp_scale, sr);
         if (s1 == 0) return;
@@ -324,10 +342,10 @@ pub const Pipelines = struct {
         p.denseFfnW1Tail(e, w1, w2, rows, s1, clamp_scale, sr);
     }
 
-    /// Launch W2 matmul body (no rot_in needed!). Returns 0 on prefill (fused into y); returns splits on decode.
+    /// Launch W2 matmul body (caller must have called encodeDeqF16 + sync on prefill!). Returns 0 on prefill; splits on decode.
     pub fn denseFfnW2Body(p: *const Pipelines, e: mtl.ComputeEncoder, w2: DenseWeight, y: Ref, rows: u32, sr: ScratchRefs) u32 {
         if (rows > 16) {
-            p.encodePrefillOut(e, sr.sums, w2, y, rows, w2.N);
+            p.encodePrefillOut(e, sr.sums, w2, y, rows, w2.N, sr.deq_w);
             return 0;
         }
         return p.encodeMatmulSmall(e, sr.x_rot, w2, sr.sums, rows);
@@ -335,6 +353,10 @@ pub const Pipelines = struct {
 
     /// Stage 2 of split FFN: W2(act_rot) -> rot_out -> y.
     pub fn denseFfnW2(p: *const Pipelines, e: mtl.ComputeEncoder, w2: DenseWeight, y: Ref, rows: u32, sr: ScratchRefs) void {
+        if (rows > 16) {
+            p.encodeDeqF16(e, w2, sr.deq_w);
+            sync(e);
+        }
         const s2 = p.denseFfnW2Body(e, w2, y, rows, sr);
         if (s2 == 0) return;
         sync(e);

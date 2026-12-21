@@ -69,7 +69,7 @@ pub fn encodeGdpProj(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gdp) void 
 
     if (g.qkvg_exl3) |ew| {
         const sr = sc.exl3Refs();
-        k.exl3.encodeRotIn(e, sc.ref("x_mixer"), ew.suh, sr.x_rot, sc.rows, ew.K, H);
+        k.exl3.encodePrep(e, sc.ref("x_mixer"), ew, sc.rows, H, sr);
         sync(e);
         k.denseWv(e, sc.ref("x_mixer"), g.db_bf16.?, sc.ref("qkvg").at(@as(usize, c.gdpQkvgDim()) * 2), false, .{
             .K = H,
@@ -103,7 +103,7 @@ pub fn encodeGdpProjWithGateDown(x: Ctx, e: mtl.ComputeEncoder, g: *const weight
     const stride = c.gdpQkvgDbDim();
     if (g.qkvg_exl3) |ew| {
         const sr = sc.exl3Refs();
-        k.exl3.encodeRotIn(e, sc.ref("x_mixer"), ew.suh, sr.x_rot, rows, ew.K, H);
+        k.exl3.encodePrep(e, sc.ref("x_mixer"), ew, rows, H, sr);
         sync(e);
         k.denseWv(e, sc.ref("x_mixer"), g.db_bf16.?, sc.ref("qkvg").at(@as(usize, c.gdpQkvgDim()) * 2), false, .{
             .K = H,
@@ -145,7 +145,7 @@ pub fn encodeGdpWoWithRouted(x: Ctx, e: mtl.ComputeEncoder, g: *const weights.Gd
     if (g.wo_exl3) |ew| {
         const sc = x.sc;
         const sr = sc.exl3Refs();
-        x.k.exl3.encodeRotIn(e, sc.ref("gdp_y"), ew.suh, sr.x_rot, rows, ew.K, x.c.gdpOutDim());
+        x.k.exl3.encodePrep(e, sc.ref("gdp_y"), ew, rows, x.c.gdpOutDim(), sr);
         sync(e);
         stepRoutedStage(x, e, m, rows, stage);
         const splits = x.k.exl3.denseBody(e, ew, sc.ref("m_out"), rows, x.c.hidden, sr);
@@ -323,7 +323,7 @@ pub fn encodeDsaProjTo(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Dsa, dst
     const H = x.c.hidden;
     if (d.qkv_exl3) |ew| {
         const sr = x.sc.exl3Refs();
-        x.k.exl3.encodeRotIn(e, x.sc.ref("x_mixer"), ew.suh, sr.x_rot, rows, ew.K, H);
+        x.k.exl3.encodePrep(e, x.sc.ref("x_mixer"), ew, rows, H, sr);
         sync(e);
         if (d.ix_wk_bf16) |ixw| {
             x.k.denseWv(e, x.sc.ref("x_mixer"), ixw, dst.at(@as(usize, x.c.dsaQkvDim()) * 2), false, .{
@@ -356,7 +356,7 @@ pub fn encodeDsaProjToWithGateDown(x: Ctx, e: mtl.ComputeEncoder, d: *const weig
     const sc = x.sc;
     if (d.qkv_exl3) |ew| {
         const sr = sc.exl3Refs();
-        k.exl3.encodeRotIn(e, sc.ref("x_mixer"), ew.suh, sr.x_rot, rows, ew.K, H);
+        k.exl3.encodePrep(e, sc.ref("x_mixer"), ew, rows, H, sr);
         sync(e);
         if (d.ix_wk_bf16) |ixw| {
             k.denseWv(e, sc.ref("x_mixer"), ixw, dst.at(@as(usize, x.c.dsaQkvDim()) * 2), false, .{
@@ -435,7 +435,7 @@ pub fn encodeDsaWoWithRouted(x: Ctx, e: mtl.ComputeEncoder, d: *const weights.Ds
     if (d.wo_exl3) |ew| {
         const sc = x.sc;
         const sr = sc.exl3Refs();
-        x.k.exl3.encodeRotIn(e, sc.ref("dsa_y"), ew.suh, sr.x_rot, rows, ew.K, x.c.dsaOutDim());
+        x.k.exl3.encodePrep(e, sc.ref("dsa_y"), ew, rows, x.c.dsaOutDim(), sr);
         sync(e);
         stepRoutedStage(x, e, m, rows, stage);
         const splits = x.k.exl3.denseBody(e, ew, sc.ref("m_out"), rows, x.c.hidden, sr);

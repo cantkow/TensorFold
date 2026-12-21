@@ -356,13 +356,41 @@ NC_EXL3_K4_SK4_KERNEL(nc_exl3_k4_sk4_m4, 4u, 1024)
 NC_EXL3_K4_SK4_KERNEL(nc_exl3_k4_sk4_m8, 8u, 2048)
 NC_EXL3_K4_SK4_KERNEL(nc_exl3_k4_sk4_m16, 16u, 2048)
 
-// 4-SG (128 thr = 1x4 SG) double-buffered M=64xN=128 fused EXL3 NAX prefill (5KB TG, zero wt, zero sums DRAM!)
-// with 2D L2/SLC-blocked dispatch (a.swz = mb_log, a.pad1 = nb_log: 16x8 = 1024 rows x 1024 cols -> 11.5MB X + 2.9MB W!).
-// Reuses Xs (5KB) in epilogue as float stage[8][128] (4KB) for bit-exact fused FWHT128 + svh (or relu2 + w2_rot_in).
+// Dequantize pair-repacked 4.0 bpw mcg trellis [N/32, K/16, 256B] -> FP16 W [N, K] (overlaps with rot_in!).
+[[kernel, max_total_threads_per_threadgroup(128)]] void nc_exl3_k4_deq_f16(
+    const device uchar* trellis [[buffer(0)]],
+    device half* W [[buffer(1)]],
+    constant NcExl3DenseArgs& a [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint pair_n = tg.x;
+  const uint w0 = 32u * pair_n;
+  const uint kt = 4u * tg.y + sg;
+  if (w0 >= a.n || kt * 16u >= a.k) return;
+  const short2 home = tfp::frag_home(ushort(lane));
+  const uint hx = uint(home.x), hy = uint(home.y);
+  const uint s0 = (4u * hy + 2u * (lane & 1u) + 31u) & 31u;
+  const uint s1 = (s0 + 1u) & 31u;
+  const uint sl = lane & 8u;
+  const device uchar* r0 = trellis + ulong(pair_n) * a.ns + ulong(kt) * 256ul;
+  NcExl3Raw2 raw;
+  nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, raw);
+  half w[16];
+  nc_exl3_unpack2(raw, sl, w);
+  const uint k0 = kt * 16u + hx;
+  *reinterpret_cast<device half4*>(W + ulong(w0 + hy) * a.k + k0) = half4(w[0], w[1], w[2], w[3]);
+  *reinterpret_cast<device half4*>(W + ulong(w0 + 8u + hy) * a.k + k0) = half4(w[4], w[5], w[6], w[7]);
+  *reinterpret_cast<device half4*>(W + ulong(w0 + 16u + hy) * a.k + k0) = half4(w[8], w[9], w[10], w[11]);
+  *reinterpret_cast<device half4*>(W + ulong(w0 + 24u + hy) * a.k + k0) = half4(w[12], w[13], w[14], w[15]);
+}
+
+// Pure FP16xFP16->FP32 64x128x128 2D-L2-blocked NAX GEMM (zero TG-SRAM in K-loop!) + FUSED FWHT128 epilogue!
+// Eliminates ~45GB FP32 sums DRAM traffic, rot_out dispatches & barriers while keeping full ~180+ TFLOP/s NAX speed.
 template <bool RELU2_ROT>
-inline void nc_exl3_k4_p64x128_impl(
+inline void nc_exl3_fp16_gemm_fused_impl(
     const device half* X,
-    const device uchar* trellis,
+    const device half* W,
     const device half* svh,
     const device half* suh_w2,
     device bfloat* y_bf16,
@@ -371,9 +399,7 @@ inline void nc_exl3_k4_p64x128_impl(
     uint2 tg,
     uint sg,
     uint lane,
-    uint tid,
-    threadgroup half* Xs) {
-  constexpr uint XLD = 20u;
+    threadgroup float* stage) {
   const uint mb_log = a.swz;
   const uint nb_log = a.pad1;
   const uint blk_log = mb_log + nb_log;
@@ -386,112 +412,103 @@ inline void nc_exl3_k4_p64x128_impl(
   const uint g0 = ty * 64u;
   const uint base128 = tx * 128u;
   if (base128 >= a.n) return;
-  const uint pair_n = tx * 4u + sg;
-  const uint w0 = pair_n * 32u;
-  const bool active_n = (w0 < a.n);
-
-  const uint K = a.k;
-  const uint nblk = K >> 4;
-  const ulong n_stride = ulong(nblk) * 256ul;
-
+  const uint sg_m = sg >> 2u;
+  const uint sg_n = sg & 3u;
+  const uint row0 = g0 + sg_m * 32u;
+  const uint col0 = base128 + sg_n * 32u;
+  const bool active_n = (col0 < a.n);
   const short2 home = tfp::frag_home(ushort(lane));
   const uint hx = uint(home.x), hy = uint(home.y);
-  const uint s0 = (4u * hy + 2u * (lane & 1u) + 31u) & 31u;
-  const uint s1 = (s0 + 1u) & 31u;
-  const uint sl = lane & 8u;
+  const bool full_m = (row0 + 32u <= a.rows);
+  const bool live_sg = (row0 < a.rows) && active_n;
 
-  const uint load_r = tid >> 1;
-  const uint load_c = (tid & 1u) << 3;
-  const bool load_ok = (g0 + load_r) < a.rows;
-  const device half* x_src = X + ulong(load_ok ? (g0 + load_r) : 0u) * K + load_c;
-
-  const device uchar* r0 = active_n ? (trellis + ulong(pair_n) * n_stride) : trellis;
-
-  const uint rem_rows = (g0 < a.rows) ? (a.rows - g0) : 0u;
-  const bool has_m1 = rem_rows > 16u;
-  const bool has_m2 = rem_rows > 32u;
-  const bool has_m3 = rem_rows > 48u;
-
-  using namespace mpp::tensor_ops;
-  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false,
-                                             matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<shape, execution_simdgroup> op;
-  auto left = op.template get_left_input_cooperative_tensor<half, half, float>();
-  auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
-  auto acc0 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
-                                                             metal::remove_addrspace_t<decltype(right)>, float>();
-  auto acc1 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
-                                                             metal::remove_addrspace_t<decltype(right)>, float>();
-  auto acc2 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
-                                                             metal::remove_addrspace_t<decltype(right)>, float>();
-  auto acc3 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,
-                                                             metal::remove_addrspace_t<decltype(right)>, float>();
+  tfp::frag<float> acc[2][2];
   TF_UNROLL
-  for (short e = 0; e < 16; ++e) { acc0[e] = 0.0f; acc1[e] = 0.0f; acc2[e] = 0.0f; acc3[e] = 0.0f; }
-  const half4 z = half4(half(0.0));
-
-  auto load_x = [&](threadgroup half* Xb, uint step) {
-    const uint k0 = step << 4;
-    *(threadgroup half4*)(Xb + load_r * XLD + load_c) = load_ok ? *(const device half4*)(x_src + k0) : z;
-    *(threadgroup half4*)(Xb + load_r * XLD + load_c + 4u) = load_ok ? *(const device half4*)(x_src + k0 + 4u) : z;
-  };
-  auto run_m = [&](threadgroup const half* Xb, uint mb, decltype(acc0)& cc) {
-    const half4 lx0 = *(const threadgroup half4*)(Xb + (mb + hy) * XLD + hx);
-    const half4 lx1 = *(const threadgroup half4*)(Xb + (mb + hy + 8u) * XLD + hx);
-    left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
-    left[4] = lx1[0]; left[5] = lx1[1]; left[6] = lx1[2]; left[7] = lx1[3];
-    op.run(left, right, cc);
-  };
-
-  NcExl3Raw2 cur_raw;
-  if (nblk > 0u) {
-    load_x(Xs, 0u);
-    if (active_n) {
-      nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, cur_raw);
-      r0 += 256u;
-    }
+  for (short i = 0; i < 2; ++i) {
+    TF_UNROLL
+    for (short j = 0; j < 2; ++j) acc[i][j] = tfp::frag<float>(0.0f);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint step = 0u; step < nblk; ++step) {
-    const uint cur = step & 1u, nxt = cur ^ 1u;
-    const bool has_next = (step + 1u) < nblk;
-    NcExl3Raw2 nxt_raw;
-    if (has_next) {
-      load_x(Xs + nxt * (64u * XLD), step + 1u);
-      if (active_n) {
-        nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, nxt_raw);
-        r0 += 256u;
+  const uint rem = (row0 + hy < a.rows) ? (a.rows - (row0 + hy)) : 0u;
+  const ulong s8 = ulong(8u) * a.k;
+  const device half* xb = live_sg ? (X + ulong(row0 + hy) * a.k + hx) : X;
+  const device half* wb = active_n ? (W + ulong(col0 + hy) * a.k + hx) : W;
+
+#pragma clang loop unroll(disable)
+  for (uint kb = 0u; kb < a.k; kb += 128u) {
+    threadgroup_barrier(mem_flags::mem_none);
+    if (full_m && active_n) {
+#pragma clang loop unroll(disable)
+      for (uint kk = 0u; kk < 128u; kk += 32u) {
+        tfp::frag<half> fa[2][2], fb[2][2];
+        TF_UNROLL
+        for (short k = 0; k < 2; ++k) {
+          const uint ko = kb + kk + uint(k) * 16u;
+          const device half* xp = xb + ko;
+          fa[0][k] = tfp::frag<half>(*reinterpret_cast<const device half4*>(xp),
+                                     *reinterpret_cast<const device half4*>(xp + s8));
+          fa[1][k] = tfp::frag<half>(*reinterpret_cast<const device half4*>(xp + 2u * s8),
+                                     *reinterpret_cast<const device half4*>(xp + 3u * s8));
+          const device half* wp = wb + ko;
+          fb[k][0] = tfp::frag<half>(*reinterpret_cast<const device half4*>(wp),
+                                     *reinterpret_cast<const device half4*>(wp + s8));
+          fb[k][1] = tfp::frag<half>(*reinterpret_cast<const device half4*>(wp + 2u * s8),
+                                     *reinterpret_cast<const device half4*>(wp + 3u * s8));
+        }
+        TF_UNROLL
+        for (short m = 0; m < 2; ++m) {
+          TF_UNROLL
+          for (short k = 0; k < 2; ++k) {
+            tfp::mma_16x32<false, true>(acc[m][0], acc[m][1], fa[m][k], fb[k][0], fb[k][1]);
+          }
+        }
+      }
+    } else if (live_sg) {
+#pragma clang loop unroll(disable)
+      for (uint kk = 0u; kk < 128u; kk += 32u) {
+        tfp::frag<half> fa[2][2], fb[2][2];
+        TF_UNROLL
+        for (short k = 0; k < 2; ++k) {
+          const uint ko = kb + kk + uint(k) * 16u;
+          const device half* xp = xb + ko;
+          fa[0][k] = tfp::frag<half>(
+              (rem > 0u) ? *reinterpret_cast<const device half4*>(xp) : half4(half(0.0)),
+              (rem > 8u) ? *reinterpret_cast<const device half4*>(xp + s8) : half4(half(0.0)));
+          fa[1][k] = tfp::frag<half>(
+              (rem > 16u) ? *reinterpret_cast<const device half4*>(xp + 2u * s8) : half4(half(0.0)),
+              (rem > 24u) ? *reinterpret_cast<const device half4*>(xp + 3u * s8) : half4(half(0.0)));
+          const device half* wp = wb + ko;
+          fb[k][0] = tfp::frag<half>(*reinterpret_cast<const device half4*>(wp),
+                                     *reinterpret_cast<const device half4*>(wp + s8));
+          fb[k][1] = tfp::frag<half>(*reinterpret_cast<const device half4*>(wp + 2u * s8),
+                                     *reinterpret_cast<const device half4*>(wp + 3u * s8));
+        }
+        TF_UNROLL
+        for (short m = 0; m < 2; ++m) {
+          TF_UNROLL
+          for (short k = 0; k < 2; ++k) {
+            tfp::mma_16x32<false, true>(acc[m][0], acc[m][1], fa[m][k], fb[k][0], fb[k][1]);
+          }
+        }
       }
     }
-    threadgroup const half* Xcur = Xs + cur * (64u * XLD);
-    if (active_n) {
-      nc_exl3_unpack2(cur_raw, sl, right);
-      run_m(Xcur, 0u, acc0);
-      if (has_m1) run_m(Xcur, 16u, acc1);
-      if (has_m2) run_m(Xcur, 32u, acc2);
-      if (has_m3) run_m(Xcur, 48u, acc3);
-    }
-    cur_raw = nxt_raw;
-    if (has_next) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // Fused FWHT128 epilogue reusing Xs (5120B >= 4096B = 8 rows x 128 floats).
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  threadgroup float* stage = reinterpret_cast<threadgroup float*>(Xs);
-  auto epilogue_8 = [&](uint r_base, const decltype(acc0)& cc, short lo_base, short hi_base) {
-    if (active_n) {
-      threadgroup float* sp = stage + hy * 128u + sg * 32u + hx;
-      *(threadgroup float4*)sp = float4(cc[lo_base], cc[lo_base + 1], cc[lo_base + 2], cc[lo_base + 3]);
-      *(threadgroup float4*)(sp + 16u) = float4(cc[hi_base], cc[hi_base + 1], cc[hi_base + 2], cc[hi_base + 3]);
+  // Fused FWHT128 epilogue using stage[16][128] (8KB TG-SRAM, 4 passes x 16 rows).
+  const uint tile_rows = (g0 < a.rows) ? (a.rows - g0) : 0u;
+  auto epilogue_16 = [&](uint r_off, const thread tfp::frag<float>& f0, const thread tfp::frag<float>& f1, short base_e) {
+    if (active_n && (row0 + r_off + hy) < a.rows) {
+      threadgroup float* sp = stage + (sg_m * 8u + hy) * 128u + sg_n * 32u + hx;
+      *(threadgroup float4*)sp = float4(f0[base_e], f0[base_e + 1], f0[base_e + 2], f0[base_e + 3]);
+      *(threadgroup float4*)(sp + 16u) = float4(f1[base_e], f1[base_e + 1], f1[base_e + 2], f1[base_e + 3]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint rr = 0u; rr < 2u; ++rr) {
-      const uint r_loc = sg * 2u + rr;
-      const uint row = g0 + r_base + r_loc;
+    for (uint half_i = 0u; half_i < 2u; ++half_i) {
+      const uint row = g0 + half_i * 32u + r_off + sg;
       if (row < a.rows) {
+        const uint s_idx = half_i * 8u + sg;
         float v[4];
-        threadgroup const float* rp = stage + r_loc * 128u + lane;
+        threadgroup const float* rp = stage + s_idx * 128u + lane;
         v[0] = rp[0]; v[1] = rp[32]; v[2] = rp[64]; v[3] = rp[96];
         nc_exl3_fwht128(v, lane);
         if constexpr (!RELU2_ROT) {
@@ -518,49 +535,37 @@ inline void nc_exl3_k4_p64x128_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   };
 
-  epilogue_8(0u, acc0, 0, 8);
-  if (rem_rows > 8u) epilogue_8(8u, acc0, 4, 12);
-  if (has_m1) {
-    epilogue_8(16u, acc1, 0, 8);
-    if (rem_rows > 24u) epilogue_8(24u, acc1, 4, 12);
-  }
-  if (has_m2) {
-    epilogue_8(32u, acc2, 0, 8);
-    if (rem_rows > 40u) epilogue_8(40u, acc2, 4, 12);
-  }
-  if (has_m3) {
-    epilogue_8(48u, acc3, 0, 8);
-    if (rem_rows > 56u) epilogue_8(56u, acc3, 4, 12);
-  }
+  epilogue_16(0u, acc[0][0], acc[0][1], 0);
+  if (tile_rows > 8u) epilogue_16(8u, acc[0][0], acc[0][1], 4);
+  if (tile_rows > 16u) epilogue_16(16u, acc[1][0], acc[1][1], 0);
+  if (tile_rows > 24u) epilogue_16(24u, acc[1][0], acc[1][1], 4);
 }
 
-[[kernel, max_total_threads_per_threadgroup(128)]] void nc_exl3_k4_p64x128_out(
+[[kernel, max_total_threads_per_threadgroup(256)]] void nc_exl3_fp16_gemm_out(
     const device half* X [[buffer(0)]],
-    const device uchar* trellis [[buffer(1)]],
+    const device half* W [[buffer(1)]],
     const device half* svh [[buffer(2)]],
     device bfloat* y [[buffer(3)]],
     constant NcExl3Fp16GemmArgs& a [[buffer(4)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup half Xs[2u * 64u * 20u];
-  nc_exl3_k4_p64x128_impl<false>(X, trellis, svh, nullptr, y, nullptr, a, tg, sg, lane, tid, Xs);
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float stage[16u * 128u];
+  nc_exl3_fp16_gemm_fused_impl<false>(X, W, svh, nullptr, y, nullptr, a, tg, sg, lane, stage);
 }
 
-[[kernel, max_total_threads_per_threadgroup(128)]] void nc_exl3_k4_p64x128_relu2_rot(
+[[kernel, max_total_threads_per_threadgroup(256)]] void nc_exl3_fp16_gemm_relu2_rot(
     const device half* X [[buffer(0)]],
-    const device uchar* trellis [[buffer(1)]],
+    const device half* W [[buffer(1)]],
     const device half* svh_w1 [[buffer(2)]],
     const device half* suh_w2 [[buffer(3)]],
     device half* act_rot [[buffer(4)]],
     constant NcExl3Fp16GemmArgs& a [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup half Xs[2u * 64u * 20u];
-  nc_exl3_k4_p64x128_impl<true>(X, trellis, svh_w1, suh_w2, nullptr, act_rot, a, tg, sg, lane, tid, Xs);
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float stage[16u * 128u];
+  nc_exl3_fp16_gemm_fused_impl<true>(X, W, svh_w1, suh_w2, nullptr, act_rot, a, tg, sg, lane, stage);
 }
 
 #endif
