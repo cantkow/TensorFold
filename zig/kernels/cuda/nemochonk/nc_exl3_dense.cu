@@ -124,15 +124,16 @@ extern "C" __global__ void __launch_bounds__(128) nc_exl3_rot_out_relu2_rot_in(
       make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
 }
 
-// 4.0 bpw mcg dense Tensor Core MMA matmul for 1..16 rows (fixed K-split => 0-ULP parity across M=1..16!).
-// 4 warps/CTA (128 threads), 32 N-columns/CTA (two 16x16 tiles), split across K by blockIdx.z in [0, a.splits).
+// 4.0 bpw mcg dense Tensor Core MMA matmul for 1..16 rows on pair-repacked [N/32, K/16, 256B] trellises.
+// Fixed K-split across MAX_R=4 (2 KiB smem, 2x occupancy) and MAX_R=16 => 0-ULP parity across M=1..16!
 // Grid: (N / 32, 1, splits), Block: (128, 1, 1).
-extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_small(
+template <uint32_t MAX_R>
+__device__ __forceinline__ void nc_exl3_k4_small_impl(
     const half* __restrict__ X,
     const uint8_t* __restrict__ trellis,
     float* __restrict__ sums,
     NcExl3DenseArgs a) {
-  __shared__ float part[4][16][32];
+  __shared__ float part[4][MAX_R][32];
   const uint32_t w0 = blockIdx.x * 32u;
   const uint32_t split_id = blockIdx.z;
   if (w0 >= a.n || split_id >= a.splits) return;
@@ -149,7 +150,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_small(
   const uint32_t kt1 = (k_tiles * (my_p + 1u)) / n_parts;
 
   const bool live0 = g < a.rows;
-  const bool live1 = (g + 8u) < a.rows;
+  const bool live1 = (MAX_R > 8u) && ((g + 8u) < a.rows);
   const half* x0 = X + static_cast<uint64_t>(live0 ? g : 0u) * a.k + kt0 * 16u + 2u * t;
   const half* x1 = X + static_cast<uint64_t>(live1 ? (g + 8u) : 0u) * a.k + kt0 * 16u + 2u * t;
   const uint8_t* r0 = trellis + static_cast<uint64_t>(kt0) * a.ks + static_cast<uint64_t>(w0 / 16u) * a.ns;
@@ -218,7 +219,23 @@ extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_small(
   }
 }
 
-// Dequantize 4.0 bpw mcg trellis [K/16, N/16, 128B] -> FP16 row-major W [N, K] for cuBLAS prefill GEMM.
+extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_small_m4(
+    const half* __restrict__ X,
+    const uint8_t* __restrict__ trellis,
+    float* __restrict__ sums,
+    NcExl3DenseArgs a) {
+  nc_exl3_k4_small_impl<4u>(X, trellis, sums, a);
+}
+
+extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_small(
+    const half* __restrict__ X,
+    const uint8_t* __restrict__ trellis,
+    float* __restrict__ sums,
+    NcExl3DenseArgs a) {
+  nc_exl3_k4_small_impl<16u>(X, trellis, sums, a);
+}
+
+// Dequantize pair-repacked 4.0 bpw mcg trellis [N/32, K/16, 256B] -> FP16 row-major W [N, K] for cuBLAS prefill GEMM.
 // Stages each 16x16 tile in 512B warp-private smem and emits 100% coalesced 16B (uint4) DRAM writes!
 // Grid: (N / 16, (K / 16 + 3) / 4, 1), Block: (128, 1, 1).
 extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_deq_f16(

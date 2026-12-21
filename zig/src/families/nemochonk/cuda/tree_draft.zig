@@ -17,10 +17,10 @@ pub const verify_ms = [17]f32{
     51.00, 54.50, 58.00, 61.31, 62.60, 63.80, 65.00, 66.20,
 };
 
-// Measured Flash-422B 2x DGX Spark (TP=2 + EP=2 EXL3-4bpw) verify latency (ms) by rows = 1 + M_draft.
+// Measured Flash-422B 2x DGX Spark (TP=2 + EP=2 EXL3-4bpw + TP overlap + Graphs) verify latency (ms) by rows = 1 + M_draft.
 pub const flash_verify_ms = [17]f32{
-    40.00, 40.00, 44.50, 47.00, 50.00, 53.00, 56.00, 59.00, 62.00,
-    66.00, 70.00, 74.00, 78.00, 82.00, 86.00, 90.00, 94.00,
+    40.50, 40.50, 46.00, 49.50, 53.00, 56.50, 60.00, 63.50, 67.00,
+    72.00, 76.00, 80.00, 83.50, 86.50, 89.50, 92.50, 95.50,
 };
 
 pub const TreeConfig = struct {

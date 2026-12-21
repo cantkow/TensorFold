@@ -347,7 +347,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const use_graphs = envBool("TF_NEMOCHONK_GRAPHS", true);
     const use_tp_graphs = envBool("TF_NEMOCHONK_TP_GRAPHS", true);
     const use_tree = envBool("TF_NEMOCHONK_TREE", false);
-    const roce_kb: usize = envUsize("TF_ROCE_MAX_KB", 512);
+    const roce_kb: usize = envUsize("TF_ROCE_MAX_KB", 4096);
     const dev_ord: c_int = @intCast(o.device orelse 0);
 
     const h = try gpa.create(Host);

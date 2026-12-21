@@ -20,21 +20,39 @@ pub const GraphKey = struct {
     kind: enum(u8) { decode_r1, verify_single, draft_chain, fused_mtp, mtp_top4 },
     p1: u8 = 0,
     p2: u8 = 0,
-    long_ctx: bool = false,
+    ctx_bucket: u8 = 0,
 };
 
+fn sparseBucket(active_len: u32, topk: u32, max_ctx: u32) struct { id: u8, len: u32 } {
+    if (active_len <= topk) return .{ .id = 0, .len = 0 };
+    var cap: u32 = 4096;
+    var id: u8 = 1;
+    while (cap < active_len and cap < max_ctx and id < 15) {
+        cap <<= 1;
+        id += 1;
+    }
+    return .{ .id = id, .len = @min(cap, max_ctx) };
+}
+
 pub const GraphCache = struct {
-    const max_entries = 64;
+    const max_entries = 128;
     enabled: bool = true,
     allow_tp_graphs: bool = true,
     keys: [max_entries]GraphKey = undefined,
     execs: [max_entries]cuda.graph.Exec = undefined,
     len: usize = 0,
 
-    fn canGraphTp(gc: *const GraphCache, tp: tp_mod.TpGroup, needs_full_logits: bool) bool {
+    fn canGraphTp(gc: *const GraphCache, tp: tp_mod.TpGroup, needs_full_logits: bool, logits_bytes: usize) bool {
         if (!tp.active()) return true;
-        if (!gc.allow_tp_graphs or needs_full_logits) return false;
-        return tp.group.?.fast != null;
+        if (!gc.allow_tp_graphs) return false;
+        const g = tp.group.?;
+        if (g.fast == null and g.multi == null) return false;
+        if (needs_full_logits) {
+            const fits_fast = if (g.fast) |f| f.fits(logits_bytes) else false;
+            const fits_multi = if (g.multi) |m| m.fits(m.ctx, logits_bytes) else false;
+            if (!fits_fast and !fits_multi) return false;
+        }
+        return true;
     }
 
     pub fn deinit(gc: *GraphCache) void {
@@ -87,13 +105,14 @@ pub const GraphCache = struct {
         taps: ?taps_mod.TapCtx,
         tp: tp_mod.TpGroup,
     ) !void {
-        const long_ctx = (sc.max_pos + 1 > m.c.dsa_topk);
-        if (!gc.enabled or !gc.canGraphTp(tp, !argmax_only) or long_ctx or sc.nseg != 1 or sc.rows != 1 or !sc.gdp_commit_nokept) {
+        const bkt = sparseBucket(sc.max_pos + 1, m.c.dsa_topk, st.limits.max_ctx);
+        const logits_bytes: usize = @as(usize, m.head.lm_head_local_v) * 4;
+        if (!gc.enabled or !gc.canGraphTp(tp, !argmax_only, logits_bytes) or sc.nseg != 1 or sc.rows != 1 or !sc.gdp_commit_nokept) {
             try encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .taps = taps, .tp = tp });
             return;
         }
         const p2: u8 = @intCast(@as(u32, @intFromBool(argmax_only)) | (@as(u32, @intFromBool(taps != null)) << 1));
-        const key = GraphKey{ .kind = .decode_r1, .p1 = 1, .p2 = p2, .long_ctx = false };
+        const key = GraphKey{ .kind = .decode_r1, .p1 = 1, .p2 = p2, .ctx_bucket = bkt.id };
         if (gc.find(key)) |exec| {
             try exec.launchOn(s);
             return;
@@ -101,7 +120,7 @@ pub const GraphCache = struct {
         const prev_gm = sc.graph_mode;
         const prev_sl = sc.graph_sparse_len;
         sc.graph_mode = true;
-        sc.graph_sparse_len = 0;
+        sc.graph_sparse_len = bkt.len;
         defer {
             sc.graph_mode = prev_gm;
             sc.graph_sparse_len = prev_sl;
@@ -131,13 +150,14 @@ pub const GraphCache = struct {
         taps: ?taps_mod.TapCtx,
         tp: tp_mod.TpGroup,
     ) !void {
-        const long_ctx = (sc.max_pos + 1 > m.c.dsa_topk);
-        if (!gc.enabled or !gc.canGraphTp(tp, !argmax_only) or long_ctx or sc.nseg != 1 or sc.rows > 16 or sc.gdp_commit_nokept) {
+        const bkt = sparseBucket(sc.max_pos + 1, m.c.dsa_topk, st.limits.max_ctx);
+        const logits_bytes: usize = @as(usize, logits_rows) * m.head.lm_head_local_v * 4;
+        if (!gc.enabled or !gc.canGraphTp(tp, !argmax_only, logits_bytes) or sc.nseg != 1 or sc.rows > 16 or sc.gdp_commit_nokept) {
             try encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .taps = taps, .tp = tp });
             return;
         }
         const p2: u8 = @intCast((logits_rows & 0x1F) | (@as(u32, @intFromBool(argmax_only)) << 5) | (@as(u32, @intFromBool(taps != null)) << 6));
-        const key = GraphKey{ .kind = .verify_single, .p1 = @intCast(sc.rows), .p2 = p2, .long_ctx = false };
+        const key = GraphKey{ .kind = .verify_single, .p1 = @intCast(sc.rows), .p2 = p2, .ctx_bucket = bkt.id };
         if (gc.find(key)) |exec| {
             try exec.launchOn(s);
             return;
@@ -145,7 +165,7 @@ pub const GraphCache = struct {
         const prev_gm = sc.graph_mode;
         const prev_sl = sc.graph_sparse_len;
         sc.graph_mode = true;
-        sc.graph_sparse_len = 0;
+        sc.graph_sparse_len = bkt.len;
         defer {
             sc.graph_mode = prev_gm;
             sc.graph_sparse_len = prev_sl;
@@ -175,12 +195,12 @@ pub const GraphCache = struct {
         mtp_pos: u32,
         tp: tp_mod.TpGroup,
     ) !void {
-        const long_ctx = (sc.max_pos + 1 > m.c.dsa_topk) or (mtp_pos + sync_rows + draft_depth > m.c.dsa_topk);
-        if (!gc.enabled or !gc.canGraphTp(tp, false) or long_ctx or sync_rows > 6 or draft_depth > 6) {
+        const bkt = sparseBucket(@max(sc.max_pos + 1, mtp_pos + sync_rows + draft_depth), m.c.dsa_topk, st.limits.max_ctx);
+        if (!gc.enabled or !gc.canGraphTp(tp, false, 0) or sync_rows > 6 or draft_depth > 6) {
             try encodeFusedMtpVerifyEx(m, k, st, sc, s, sync_rows, draft_depth, mtp_pos, tp);
             return;
         }
-        const key = GraphKey{ .kind = .fused_mtp, .p1 = @intCast(sync_rows), .p2 = @intCast(draft_depth), .long_ctx = false };
+        const key = GraphKey{ .kind = .fused_mtp, .p1 = @intCast(sync_rows), .p2 = @intCast(draft_depth), .ctx_bucket = bkt.id };
         if (gc.find(key)) |exec| {
             try exec.launchOn(s);
             return;
@@ -188,7 +208,7 @@ pub const GraphCache = struct {
         const prev_gm = sc.graph_mode;
         const prev_sl = sc.graph_sparse_len;
         sc.graph_mode = true;
-        sc.graph_sparse_len = 0;
+        sc.graph_sparse_len = bkt.len;
         defer {
             sc.graph_mode = prev_gm;
             sc.graph_sparse_len = prev_sl;
@@ -275,12 +295,12 @@ pub const GraphCache = struct {
             }
         }.go;
 
-        const long_ctx = (mtp_start + sync_rows + depth > m.c.dsa_topk);
-        if (!gc.enabled or !gc.canGraphTp(tp, false) or long_ctx or sync_rows == 0 or sync_rows > 8 or depth > 8) {
+        const bkt = sparseBucket(mtp_start + sync_rows + depth, m.c.dsa_topk, st.limits.max_ctx);
+        if (!gc.enabled or !gc.canGraphTp(tp, false, 0) or sync_rows == 0 or sync_rows > 8 or depth > 8) {
             try encodeBody(m, k, st, sc, s, sync_rows, depth, mtp_start, tp);
             return;
         }
-        const key = GraphKey{ .kind = .draft_chain, .p1 = @intCast(sync_rows), .p2 = @intCast(depth), .long_ctx = false };
+        const key = GraphKey{ .kind = .draft_chain, .p1 = @intCast(sync_rows), .p2 = @intCast(depth), .ctx_bucket = bkt.id };
         if (gc.find(key)) |exec| {
             try exec.launchOn(s);
             return;
@@ -288,7 +308,7 @@ pub const GraphCache = struct {
         const prev_gm = sc.graph_mode;
         const prev_sl = sc.graph_sparse_len;
         sc.graph_mode = true;
-        sc.graph_sparse_len = 0;
+        sc.graph_sparse_len = bkt.len;
         defer {
             sc.graph_mode = prev_gm;
             sc.graph_sparse_len = prev_sl;
@@ -318,13 +338,13 @@ pub const GraphCache = struct {
         absorb_h_final: bool,
         tp: tp_mod.TpGroup,
     ) !void {
-        const long_ctx = (max_pos + 1 > m.c.dsa_topk);
+        const bkt = sparseBucket(max_pos + 1, m.c.dsa_topk, st.limits.max_ctx);
         const max_r: u32 = if (absorb_h_final) 8 else 4;
-        if (!gc.enabled or !gc.canGraphTp(tp, false) or long_ctx or rows == 0 or rows > max_r or m.head.draft_lm_head == null) {
+        if (!gc.enabled or !gc.canGraphTp(tp, false, 0) or rows == 0 or rows > max_r or m.head.draft_lm_head == null) {
             try encodeMtpTop4(m, k, st, sc, s, rows, max_pos, absorb_h_final, tp);
             return;
         }
-        const key = GraphKey{ .kind = .mtp_top4, .p1 = @intCast(rows), .p2 = @intFromBool(absorb_h_final), .long_ctx = false };
+        const key = GraphKey{ .kind = .mtp_top4, .p1 = @intCast(rows), .p2 = @intFromBool(absorb_h_final), .ctx_bucket = bkt.id };
         if (gc.find(key)) |exec| {
             try exec.launchOn(s);
             return;
@@ -332,7 +352,7 @@ pub const GraphCache = struct {
         const prev_gm = sc.graph_mode;
         const prev_sl = sc.graph_sparse_len;
         sc.graph_mode = true;
-        sc.graph_sparse_len = 0;
+        sc.graph_sparse_len = bkt.len;
         defer {
             sc.graph_mode = prev_gm;
             sc.graph_sparse_len = prev_sl;

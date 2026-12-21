@@ -30,16 +30,16 @@ pub const mtp_window_costs = [_]lanes.config.Cost{
     .{ .width = 7, .ms = 42.50 },
     .{ .width = 8, .ms = 44.50 },
 };
-// Calibrated Flash-422B 2x DGX Spark (TP=2+EP=2 EXL3-4bpw) verify window costs (ms).
+// Calibrated Flash-422B 2x DGX Spark (TP=2+EP=2 EXL3-4bpw + TP overlap + CUDA Graphs) verify window costs (ms).
 pub const flash_window_costs = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 40.0 },
-    .{ .width = 2, .ms = 44.5 },
-    .{ .width = 3, .ms = 47.0 },
-    .{ .width = 4, .ms = 50.0 },
-    .{ .width = 5, .ms = 53.0 },
-    .{ .width = 6, .ms = 56.0 },
-    .{ .width = 7, .ms = 59.0 },
-    .{ .width = 8, .ms = 62.0 },
+    .{ .width = 1, .ms = 40.5 },
+    .{ .width = 2, .ms = 46.0 },
+    .{ .width = 3, .ms = 49.5 },
+    .{ .width = 4, .ms = 53.0 },
+    .{ .width = 5, .ms = 56.5 },
+    .{ .width = 6, .ms = 60.0 },
+    .{ .width = 7, .ms = 63.5 },
+    .{ .width = 8, .ms = 67.0 },
 };
 pub const mtp_prior = [_]f64{ 0.56, 0.36, 0.24, 0.16 };
 

@@ -204,15 +204,22 @@ pub fn tryLoadMoeEp(
     h_stage: HostBuffer,
     rank: u32,
     world: u32,
+    vision_balance: bool,
 ) !?kernels.Exl3MoeWeight {
     var b: [192]u8 = undefined;
     const E: u32 = c.experts;
     const L: usize = c.latent;
     const act_loc = (try shards.getOptional(try fmt(&b, "{s}.experts.active_i", .{prefix}), .i32, &.{E})) orelse return null;
 
-    const e_per = E / world;
-    const e_lo: u32 = rank * e_per;
-    const e_count: u32 = if (rank + 1 == world) (E - e_lo) else e_per;
+    // When Rank 0 hosts 3.08 GiB Pixtral Vision weights on TP=2, shift 8 experts (~1.4 GiB) to Rank 1 so both Sparks stay balanced (~108 GiB each) & swap-free!
+    const e_lo: u32, const e_count: u32 = if (world == 2 and vision_balance and E >= 64) blk: {
+        const split: u32 = E / 2 - 8;
+        break :blk if (rank == 0) .{ 0, split } else .{ split, E - split };
+    } else blk: {
+        const e_per = E / world;
+        const lo: u32 = rank * e_per;
+        break :blk .{ lo, if (rank + 1 == world) (E - lo) else e_per };
+    };
 
     const act_raw = try gpa.alloc(u8, @as(usize, E) * 4);
     defer gpa.free(act_raw);

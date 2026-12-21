@@ -119,6 +119,7 @@ pub const Head = struct {
     tok_emb_lo: Ref,
     tok_emb_hi: Ref,
     vocab_half: u32,
+    emb_sharded: bool = false,
     read_logit: Ref,
     read_sc: [3]f32 = .{ 0, 0, 0 },
     norm: Ref,

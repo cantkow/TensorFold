@@ -62,6 +62,43 @@ extern "C" __global__ void __launch_bounds__(256) nc_embed_one(
   reinterpret_cast<uint2*>(out + static_cast<uint64_t>(r) * D)[d4] = p;
 }
 
+// Vocab-sharded embedding lookup for TP=2: writes table[(tok - v_lo)*D] if tok in [v_lo, v_hi), else 0.
+extern "C" __global__ void __launch_bounds__(256) nc_embed_shard(
+    const uint32_t* __restrict__ ids,
+    const __nv_bfloat16* __restrict__ table,
+    __nv_bfloat16* __restrict__ out,
+    uint32_t D,
+    uint32_t rows,
+    uint32_t v_lo,
+    uint32_t v_hi) {
+  const uint32_t d4 = blockIdx.x * 256u + threadIdx.x;
+  const uint32_t r = blockIdx.y;
+  const uint32_t D4 = D >> 2;
+  if (d4 >= D4 || r >= rows) return;
+  const uint32_t tok = ids[r];
+  const uint2 p = (tok >= v_lo && tok < v_hi)
+      ? nc_load_bf4_u2(table + static_cast<uint64_t>(tok - v_lo) * D + d4 * 4u)
+      : make_uint2(0u, 0u);
+  reinterpret_cast<uint2*>(out + static_cast<uint64_t>(r) * D)[d4] = p;
+}
+
+// Replicate reduced embedding rows [rows, D] into 3 wide residual streams [rows, 3, D].
+extern "C" __global__ void __launch_bounds__(256) nc_replicate_wide(
+    const __nv_bfloat16* __restrict__ x_emb,
+    __nv_bfloat16* __restrict__ streams,
+    uint32_t D,
+    uint32_t rows) {
+  const uint32_t d4 = blockIdx.x * 256u + threadIdx.x;
+  const uint32_t r = blockIdx.y;
+  const uint32_t D4 = D >> 2;
+  if (d4 >= D4 || r >= rows) return;
+  const uint2 p = reinterpret_cast<const uint2*>(x_emb + static_cast<uint64_t>(r) * D)[d4];
+  uint2* base = reinterpret_cast<uint2*>(streams + static_cast<uint64_t>(r) * 3u * D);
+  base[0u * D4 + d4] = p;
+  base[1u * D4 + d4] = p;
+  base[2u * D4 + d4] = p;
+}
+
 // Vectorized single-pass Read from 3 wide residual streams + RMSNorm (1 or 2 reads). Grid: (rows, 1, 1), Block
 extern "C" __global__ void __launch_bounds__(256) nc_wide_read_norm(
     const __nv_bfloat16* __restrict__ streams,

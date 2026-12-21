@@ -65,7 +65,8 @@ pub const Ops = struct {
         args.add(w.trellis.ptr);
         args.add(sums.ptr);
         args.add(kt.Exl3DenseArgs{ .rows = rows, .n = w.N, .k = w.K, .splits = splits, .ks = w.ks, .ns = w.ns });
-        try launch(k.exl3_k4_small, .{ .grid = .{ .x = w.N >> 5, .y = 1, .z = splits }, .block = .{ .x = 128 } }, s, &args);
+        const fn_k = if (rows <= 4) k.exl3_k4_small_m4 else k.exl3_k4_small;
+        try launch(fn_k, .{ .grid = .{ .x = w.N >> 5, .y = 1, .z = splits }, .block = .{ .x = 128 } }, s, &args);
     }
 
     fn runDequantF16(k: anytype, s: Stream, w: Exl3DenseWeight, deq_w: Ref) !void {
@@ -231,7 +232,8 @@ pub const Ops = struct {
             if (is_prefill) {
                 try launch(k.xp_exl3_w1_p64, .{ .grid = .{ .x = (max_i + 127) >> 7, .y = max_bkt }, .block = .{ .x = 128 } }, s, &args);
             } else {
-                try launch(k.xp_exl3_w1_m16, .{ .grid = .{ .x = (max_i + 127) >> 7, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
+                const w1_fn = if (rows <= 4) k.xp_exl3_w1_m4 else k.xp_exl3_w1_m16;
+                try launch(w1_fn, .{ .grid = .{ .x = (max_i + 127) >> 7, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
             }
         }
 

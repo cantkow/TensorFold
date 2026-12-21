@@ -388,6 +388,7 @@ fn queueMoe(
     bld: *Builder,
     rank: u32,
     world: u32,
+    vision_balance: bool,
     has_exl3: *bool,
     dst: *Moe,
 ) !void {
@@ -420,7 +421,7 @@ fn queueMoe(
 
     const sw1_exl3 = try exl3_load.tryLoadDenseSlice(gpa, d, stream, shards, bld.owned, h_stage, try fmt(&b1, "{s}.shared_experts.w1", .{prefix}), I, H, I_off, I_loc, 0, H);
     const sw2_exl3 = try exl3_load.tryLoadDenseSlice(gpa, d, stream, shards, bld.owned, h_stage, try fmt(&b2, "{s}.shared_experts.w2", .{prefix}), H, I, 0, H, I_off, I_loc);
-    const exl3_moe = try exl3_load.tryLoadMoeEp(gpa, d, stream, c, prefix, shards, bld.owned, h_stage, rank, world);
+    const exl3_moe = try exl3_load.tryLoadMoeEp(gpa, d, stream, c, prefix, shards, bld.owned, h_stage, rank, world, vision_balance);
     if (sw1_exl3 != null or sw2_exl3 != null or exl3_moe != null) has_exl3.* = true;
 
     dst.* = .{
@@ -711,7 +712,7 @@ pub const Model = struct {
                     const fs = spec.ffn_sub;
                     blk.ffn_norm = try bld.rawTensor(try shards.get(try fmt(&b, "layers.{d}.ffn_norm.weight", .{fs}), .bf16, &.{H}));
                     blk.ffn_conn = try loadWideConn(shards, &bld, fs, "ffn", c.max_forget);
-                    try queueMoe(gpa, d, stream, h_stage, &c, try fmt(&b, "layers.{d}", .{fs}), true, c.shortcut_moe, shards, &bld, rank, world, &m.has_exl3, &blk.ffn.moe);
+                    try queueMoe(gpa, d, stream, h_stage, &c, try fmt(&b, "layers.{d}", .{fs}), true, c.shortcut_moe, shards, &bld, rank, world, opts.load_vision and c.vision != null, &m.has_exl3, &blk.ffn.moe);
                 },
             }
             m.ready += 1;
@@ -732,10 +733,16 @@ pub const Model = struct {
         emb_hi_loc.bytes = emb.bytes - half_bytes;
         emb_hi_loc.shape[0] = c.vocab - v_half;
 
+        // On TP=2, vocab-shard tok_embeddings (1.38 GiB/rank instead of 2.75 GiB duplicated on both ranks!).
+        const emb_sharded = (world == 2);
+        const tok_emb_lo: Ref = if (!emb_sharded or rank == 0) try bld.rawTensor(emb_lo_loc) else .{ .ptr = 0 };
+        const tok_emb_hi: Ref = if (!emb_sharded or rank == 1) try bld.rawTensor(emb_hi_loc) else .{ .ptr = 0 };
+
         m.head = .{
-            .tok_emb_lo = try bld.rawTensor(emb_lo_loc),
-            .tok_emb_hi = try bld.rawTensor(emb_hi_loc),
+            .tok_emb_lo = tok_emb_lo,
+            .tok_emb_hi = tok_emb_hi,
             .vocab_half = v_half,
+            .emb_sharded = emb_sharded,
             .read_logit = try bld.rawTensor(frl),
             .read_sc = frl_sc,
             .norm = try bld.rawTensor(fnorm),
@@ -779,7 +786,7 @@ pub const Model = struct {
             const ml = try shards.get("mtp_linear.weight", .bf16, &.{ H, 2 * H });
             try bld.queueLbf11(&.{ml}, 2 * H, &m.mtp.?.linear);
             try queueDsa(gpa, d, stream, h_stage, &c, "mtp_layers.0", true, shards, &bld, rank, world, &m.has_exl3, &m.mtp.?.dsa);
-            try queueMoe(gpa, d, stream, h_stage, &c, "mtp_layers.0", false, mc.shortcut_moe, shards, &bld, rank, world, &m.has_exl3, &m.mtp.?.moe);
+            try queueMoe(gpa, d, stream, h_stage, &c, "mtp_layers.0", false, mc.shortcut_moe, shards, &bld, rank, world, opts.load_vision and c.vision != null, &m.has_exl3, &m.mtp.?.moe);
         }
 
         try bld.executeRaw(shards, stream, h_stage, cpu_stage);

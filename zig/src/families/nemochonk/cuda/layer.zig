@@ -151,8 +151,16 @@ pub fn runDsa(
         16;
 
     const s_stride: u32 = (active_len + 63) & ~@as(u32, 63);
-    const ix_buf_floats: usize = @as(usize, sc.ix_rows_max) * x.st.limits.max_ctx;
-    const raw_sub: u32 = @intCast(@max(@as(usize, 1), @min(@as(usize, rows), ix_buf_floats / @max(s_stride, 64))));
+    const use_f16_ix = (sc.nseg == 1 and rows >= 17 and !sc.graph_mode);
+    const ix_buf_bytes: usize = @as(usize, sc.ix_rows_max) * x.st.limits.max_ctx * 4;
+    const raw_sub: u32 = if (use_f16_ix) blk: {
+        const bytes_per_row: usize = @as(usize, s_stride) * 2 + (@as(usize, s_stride) >> 6) * 2;
+        const usable: usize = if (ix_buf_bytes > 256) ix_buf_bytes - 256 else ix_buf_bytes;
+        break :blk @intCast(@max(@as(usize, 1), @min(@as(usize, rows), usable / @max(bytes_per_row, 128))));
+    } else blk: {
+        const ix_buf_floats: usize = @as(usize, sc.ix_rows_max) * x.st.limits.max_ctx;
+        break :blk @intCast(@max(@as(usize, 1), @min(@as(usize, rows), ix_buf_floats / @max(s_stride, 64))));
+    };
     const dyn_ix_rows: u32 = if (raw_sub >= 64) (raw_sub & ~@as(u32, 63)) else raw_sub;
 
     const dsa_args = kernels.DsaArgs{
@@ -200,12 +208,16 @@ pub fn runDsa(
             var sub_a = dsa_args;
             sub_a.rows = sub_r;
             sub_a.row_base = rb;
-            if (sc.nseg == 1 and rows >= 17 and sub_r >= 16 and !sc.graph_mode) {
-                try k.dsaIxScoresMma(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc.ref("ix_scores"), active_len, sub_a);
+            if (use_f16_ix) {
+                const sc_ref = sc.ref("ix_scores");
+                const sc_bytes = (@as(usize, sub_r) * s_stride * 2 + 255) & ~@as(usize, 255);
+                const bm_ref = sc_ref.at(sc_bytes);
+                try k.dsaIxScoresMmaF16(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc_ref, bm_ref, active_len, sub_a);
+                try k.dsaIxTopkF16(s, sc_ref, bm_ref, mrows, sc.ref("topk_idx"), sub_a);
             } else {
                 try k.dsaIxScores(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc.ref("ix_scores"), active_len, sub_a);
+                try k.dsaIxTopk(s, sc.ref("ix_scores"), mrows, sc.ref("topk_idx"), sub_a);
             }
-            try k.dsaIxTopk(s, sc.ref("ix_scores"), mrows, sc.ref("topk_idx"), sub_a);
             rb += sub_r;
         }
     };

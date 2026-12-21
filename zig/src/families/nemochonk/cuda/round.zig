@@ -203,7 +203,9 @@ pub const Scratch = struct {
         const local_shared_inter: usize = c.moe_inter / world;
 
         const logits_rows: u32 = @min(rows_max, 16);
-        const max_ix_raw: u32 = @max(@as(u32, 1), @as(u32, @intCast((64 * 1024 * 1024) / (@as(u64, max_ctx) * 4))));
+        // 136 MiB ix_scores budget gives 64 full Q-rows at 1M context in FP16+bmax (100% 64x64 MMA tile fill, 4x less ix_cache DRAM)!
+        const ix_budget_bytes: u64 = 136 * 1024 * 1024;
+        const max_ix_raw: u32 = @max(@as(u32, 1), @as(u32, @intCast(ix_budget_bytes / (@as(u64, max_ctx) * 4))));
         const ix_rows: u32 = @min(rows_max, if (max_ix_raw >= 64) (max_ix_raw & ~@as(u32, 63)) else max_ix_raw);
         const partial_rows: usize = @min(R, 32);
         const tree_min_bytes: usize = 15 * @as(usize, local_gdp_h) * (64 * 128 * 4 + 3 * 704 * 2) + 4096;
@@ -225,8 +227,8 @@ pub const Scratch = struct {
         const exl3_buckets_b: usize = if (has_exl3) (@as(usize, c.experts) + P / 8 + 64) * 16 else 16;
         const exl3_bpairs_b: usize = if (has_exl3) P * 4 else 16;
         const lat_sum_b: usize = if (has_exl3 or world > 1) R * c.latent * 4 else 16;
-        // Direct ncclAllReduce handles world==2 prefill > 512 KiB; tp_send only needs RoCE small paired cap (1 MiB).
-        const tp_send_b: usize = if (world == 2) (1024 * 1024) else if (world > 2) @max(R * (H * 2 + c.latent * 4), 16 * 8) else 16;
+        // Direct ncclAllReduce handles world==2 prefill > 4 MiB; tp_send holds up to 4 MiB RoCE paired all-gather.
+        const tp_send_b: usize = if (world == 2) (4 * 1024 * 1024) else if (world > 2) @max(R * (H * 2 + c.latent * 4), 16 * 8) else 16;
         const tp_recv_b: usize = if (world > 1) @max(@as(usize, world) * tp_send_b, @as(usize, logits_rows) * c.vocab * 4) else 16;
         const lbf11_tmp_a_b: usize = if (has_exl3) 16 else lbf11_tmp_a_need;
         const lbf11_tmp_b_b: usize = if (has_exl3) @as(usize, c.experts + c.latent) * H * 2 else local_shared_inter * H * 2;

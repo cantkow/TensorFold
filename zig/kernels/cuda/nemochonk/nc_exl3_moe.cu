@@ -288,10 +288,10 @@ extern "C" __global__ void __launch_bounds__(256) nc_xp_exl3_combine_local(
   }
 }
 
-// Fused 128-col FWHT epilogue operating on smem `ep[r_cnt][132]` -> coalesced `act_rot` (IS_W1) or `xp_out` (!IS_W1).
-template <bool IS_W1, uint32_t N_WARPS>
+// Fused 128-col FWHT epilogue operating on smem `ep[MAX_R][132]` -> coalesced `act_rot` (IS_W1) or `xp_out` (!IS_W1).
+template <bool IS_W1, uint32_t N_WARPS, uint32_t MAX_R>
 __device__ __forceinline__ void nc_xp_exl3_fused_epilogue(
-    const float (&ep)[16][132],
+    const float (&ep)[MAX_R][132],
     const NcExl3Expert* __restrict__ d,
     void* __restrict__ out_ptr,
     uint32_t col0,
@@ -351,9 +351,8 @@ __device__ __forceinline__ void nc_xp_exl3_fused_epilogue(
 }
 
 // Fused Decode / Verify MoE EXL3 Tensor Core MMA + FWHT128 Epilogue (128 N-cols/CTA, fixed SK => 0-ULP parity M=1..16!).
-// IS_W1: SK=2 (256 threads, 8 warps), outputs FP16 act_rot directly (zero sums DRAM!).
-// !IS_W1: SK=4 (512 threads, 16 warps), outputs BF16 xp_out directly (zero sums DRAM!).
-template <bool IS_W1, uint32_t SK>
+// MAX_R=4 uses 2.1 KiB smem (2x occupancy on GB10) with identical SK=2 K-splits to MAX_R=16!
+template <bool IS_W1, uint32_t SK, uint32_t MAX_R>
 __device__ __forceinline__ void nc_xp_exl3_m16_fused_impl(
     const half* __restrict__ X,
     const NcExl3Expert* __restrict__ desc,
@@ -364,7 +363,7 @@ __device__ __forceinline__ void nc_xp_exl3_m16_fused_impl(
     uint32_t out_stride,
     uint32_t latent,
     float clamp_scale) {
-  __shared__ float ep[16][132];
+  __shared__ float ep[MAX_R][132];
 
   const uint32_t bi = blockIdx.y;
   if (bi >= bucket_count[0]) return;
@@ -387,7 +386,7 @@ __device__ __forceinline__ void nc_xp_exl3_m16_fused_impl(
   const uint32_t kt1 = (k_tiles * (sk + 1u)) / SK;
 
   const bool live0 = g < b.count;
-  const bool live1 = (g + 8u) < b.count;
+  const bool live1 = (MAX_R > 8u) && ((g + 8u) < b.count);
   const half* x0 = X + static_cast<uint64_t>(b.offset + (live0 ? g : 0u)) * x_stride + kt0 * 16u + 2u * t;
   const half* x1 = X + static_cast<uint64_t>(b.offset + (live1 ? (g + 8u) : 0u)) * x_stride + kt0 * 16u + 2u * t;
 
@@ -473,7 +472,17 @@ __device__ __forceinline__ void nc_xp_exl3_m16_fused_impl(
     __syncthreads();
   }
 
-  nc_xp_exl3_fused_epilogue<IS_W1, 4u * SK>(ep, d, out_ptr, col0, b.offset, b.count, out_stride, clamp_scale, warp, lane);
+  nc_xp_exl3_fused_epilogue<IS_W1, 4u * SK, MAX_R>(ep, d, out_ptr, col0, b.offset, b.count, out_stride, clamp_scale, warp, lane);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nc_xp_exl3_w1_m4(
+    const half* __restrict__ X,
+    const NcExl3Expert* __restrict__ desc,
+    const NcExl3Bucket* __restrict__ buckets,
+    const uint32_t* __restrict__ bucket_count,
+    half* __restrict__ act_rot,
+    NcExl3MoeArgs a) {
+  nc_xp_exl3_m16_fused_impl<true, 2u, 4u>(X, desc, buckets, bucket_count, act_rot, a.latent, a.max_inter, a.latent, a.clamp_scale);
 }
 
 extern "C" __global__ void __launch_bounds__(256) nc_xp_exl3_w1_m16(
@@ -483,7 +492,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_xp_exl3_w1_m16(
     const uint32_t* __restrict__ bucket_count,
     half* __restrict__ act_rot,
     NcExl3MoeArgs a) {
-  nc_xp_exl3_m16_fused_impl<true, 2u>(X, desc, buckets, bucket_count, act_rot, a.latent, a.max_inter, a.latent, a.clamp_scale);
+  nc_xp_exl3_m16_fused_impl<true, 2u, 16u>(X, desc, buckets, bucket_count, act_rot, a.latent, a.max_inter, a.latent, a.clamp_scale);
 }
 
 // High-CTA (32 N-cols/CTA, SK=8, 256 threads) software-pipelined W2 decode GEMM (0-ULP identical across MAX_R=4 and 16!).

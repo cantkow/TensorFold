@@ -66,6 +66,8 @@ pub const Kernels = struct {
 
     embed_wide: Function,
     embed_one: Function,
+    embed_shard: Function,
+    replicate_wide: Function,
     wide_read_norm: Function,
     wide_write_read: Function,
     wide_write: Function,
@@ -76,6 +78,7 @@ pub const Kernels = struct {
     dual_rms_norm: Function,
     layer_norm: Function,
     mtp_prep: Function,
+    mtp_prep_emb: Function,
     router_topk: Function,
     argmax_part: Function,
     argmax_join: Function,
@@ -110,8 +113,10 @@ pub const Kernels = struct {
     dsa_kv_ix_write: Function,
     dsa_ix_scores: Function,
     dsa_ix_scores_mma: Function,
+    dsa_ix_scores_mma_f16: Function,
     dsa_ix_topk: Function,
     dsa_ix_topk_fast: Function,
+    dsa_ix_topk_f16: Function,
     dsa_mqa_prefill_mma: Function,
     dsa_mqa_prefill_sparse: Function,
     dsa_mqa_direct: Function,
@@ -152,6 +157,7 @@ pub const Kernels = struct {
     exl3_rot_in: Function,
     exl3_rot_out: Function,
     exl3_rot_out_relu2_rot_in: Function,
+    exl3_k4_small_m4: Function,
     exl3_k4_small: Function,
     exl3_k4_deq_f16: Function,
     xp_exl3_bucket: Function,
@@ -159,6 +165,7 @@ pub const Kernels = struct {
     xp_exl3_act_rot_in: Function,
     xp_exl3_w2_out: Function,
     xp_exl3_combine_local: Function,
+    xp_exl3_w1_m4: Function,
     xp_exl3_w1_m16: Function,
     xp_exl3_w2_m4: Function,
     xp_exl3_w2_m16: Function,
@@ -244,6 +251,8 @@ pub const Kernels = struct {
             .df2 = try df2_k.Funcs.load(m_df2, m_route),
             .embed_wide = try m_wide.function("nc_embed_wide"),
             .embed_one = try m_wide.function("nc_embed_one"),
+            .embed_shard = try m_wide.function("nc_embed_shard"),
+            .replicate_wide = try m_wide.function("nc_replicate_wide"),
             .wide_read_norm = try m_wide.function("nc_wide_read_norm"),
             .wide_write_read = try m_wide.function("nc_wide_write_read"),
             .wide_write = try m_wide.function("nc_wide_write"),
@@ -254,6 +263,7 @@ pub const Kernels = struct {
             .dual_rms_norm = try m_wide.function("nc_dual_rms_norm"),
             .layer_norm = try m_wide.function("nc_layer_norm"),
             .mtp_prep = try m_route.function("nc_mtp_prep"),
+            .mtp_prep_emb = try m_route.function("nc_mtp_prep_emb"),
             .router_topk = try m_route.function("nc_router_topk"),
             .argmax_part = try m_route.function("nc_argmax_f32_part"),
             .argmax_join = try m_route.function("nc_argmax_f32_join"),
@@ -359,8 +369,10 @@ pub const Kernels = struct {
             .dsa_kv_ix_write = try m_dsa.function("nc_dsa_kv_ix_write"),
             .dsa_ix_scores = try m_dsa.function("nc_dsa_ix_scores"),
             .dsa_ix_scores_mma = try m_dm.function("nc_dsa_ix_scores_mma"),
+            .dsa_ix_scores_mma_f16 = try m_dm.function("nc_dsa_ix_scores_mma_f16"),
             .dsa_ix_topk = try m_dsa.function("nc_dsa_ix_topk"),
             .dsa_ix_topk_fast = try m_dm.function("nc_dsa_ix_topk_fast"),
+            .dsa_ix_topk_f16 = try m_dm.function("nc_dsa_ix_topk_f16"),
             .dsa_mqa_prefill_mma = try m_dsa.function("nc_dsa_mqa_prefill_mma"),
             .dsa_mqa_prefill_sparse = try m_dm.function("nc_dsa_mqa_prefill_sparse"),
             .dsa_mqa_direct = try m_dsa.function("nc_dsa_mqa_direct"),
@@ -396,6 +408,7 @@ pub const Kernels = struct {
             .exl3_rot_in = try m_exd.function("nc_exl3_rot_in"),
             .exl3_rot_out = try m_exd.function("nc_exl3_rot_out"),
             .exl3_rot_out_relu2_rot_in = try m_exd.function("nc_exl3_rot_out_relu2_rot_in"),
+            .exl3_k4_small_m4 = try m_exd.function("nc_exl3_k4_small_m4"),
             .exl3_k4_small = try m_exd.function("nc_exl3_k4_small"),
             .exl3_k4_deq_f16 = try m_exd.function("nc_exl3_k4_deq_f16"),
             .xp_exl3_bucket = try m_exm.function("nc_xp_exl3_bucket"),
@@ -403,6 +416,7 @@ pub const Kernels = struct {
             .xp_exl3_act_rot_in = try m_exm.function("nc_xp_exl3_act_rot_in"),
             .xp_exl3_w2_out = try m_exm.function("nc_xp_exl3_w2_out"),
             .xp_exl3_combine_local = try m_exm.function("nc_xp_exl3_combine_local"),
+            .xp_exl3_w1_m4 = try m_exm.function("nc_xp_exl3_w1_m4"),
             .xp_exl3_w1_m16 = try m_exm.function("nc_xp_exl3_w1_m16"),
             .xp_exl3_w2_m4 = try m_exm.function("nc_xp_exl3_w2_m4"),
             .xp_exl3_w2_m16 = try m_exm.function("nc_xp_exl3_w2_m16"),
@@ -557,6 +571,25 @@ pub const Kernels = struct {
         args.add(half_v);
         try launch(k.embed_wide, .{ .grid = .{ .x = ((D >> 2) + 255) / 256, .y = rows }, .block = .{ .x = 256 } }, s, &args);
     }
+    pub fn embedShard(k: *const Kernels, s: Stream, ids: Ref, table: Ref, out: Ref, rows: u32, D: u32, v_lo: u32, v_hi: u32) !void {
+        var args = Args{};
+        args.add(ids.ptr);
+        args.add(table.ptr);
+        args.add(out.ptr);
+        args.add(D);
+        args.add(rows);
+        args.add(v_lo);
+        args.add(v_hi);
+        try launch(k.embed_shard, .{ .grid = .{ .x = ((D >> 2) + 255) / 256, .y = rows }, .block = .{ .x = 256 } }, s, &args);
+    }
+    pub fn replicateWide(k: *const Kernels, s: Stream, x_emb: Ref, streams: Ref, rows: u32, D: u32) !void {
+        var args = Args{};
+        args.add(x_emb.ptr);
+        args.add(streams.ptr);
+        args.add(D);
+        args.add(rows);
+        try launch(k.replicate_wide, .{ .grid = .{ .x = ((D >> 2) + 255) / 256, .y = rows }, .block = .{ .x = 256 } }, s, &args);
+    }
 
     pub fn wideReadNormFast(k: *const Kernels, s: Stream, streams: Ref, nw1: Ref, o1: Ref, nw2: ?Ref, o2: ?Ref, wa: WideFastArgs) !void {
         return seq_ops.wideReadNormFast(k, s, streams, nw1, o1, nw2, o2, wa);
@@ -614,6 +647,16 @@ pub const Kernels = struct {
         args.add(half_v);
         try launch(k.mtp_prep, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &args);
     }
+    pub fn mtpPrepEmb(k: *const Kernels, s: Stream, x_emb: Ref, h_in: Ref, ne: Ref, nh: Ref, cat: Ref, rows: u32, na: NormArgs) !void {
+        var args = Args{};
+        args.add(x_emb.ptr);
+        args.add(h_in.ptr);
+        args.add(ne.ptr);
+        args.add(nh.ptr);
+        args.add(cat.ptr);
+        args.add(na);
+        try launch(k.mtp_prep_emb, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &args);
+    }
 
     pub fn dualRmsNorm(k: *const Kernels, s: Stream, x: Ref, w1: Ref, y1: Ref, w2: Ref, y2: Ref, rows: u32, na: NormArgs) !void {
         var args = Args{};
@@ -669,8 +712,14 @@ pub const Kernels = struct {
     pub fn dsaIxScoresMma(k: *const Kernels, s: Stream, q_ix: Ref, w_ix: Ref, ix_cache: Ref, mrows: Ref, scores: Ref, active_len: u32, da: DsaArgs) !void {
         return seq_ops.dsaIxScoresMma(k, s, q_ix, w_ix, ix_cache, mrows, scores, active_len, da);
     }
+    pub fn dsaIxScoresMmaF16(k: *const Kernels, s: Stream, q_ix: Ref, w_ix: Ref, ix_cache: Ref, mrows: Ref, scores: Ref, bmax: Ref, active_len: u32, da: DsaArgs) !void {
+        return seq_ops.dsaIxScoresMmaF16(k, s, q_ix, w_ix, ix_cache, mrows, scores, bmax, active_len, da);
+    }
     pub fn dsaIxTopk(k: *const Kernels, s: Stream, scores: Ref, mrows: Ref, topk_idx: Ref, da: DsaArgs) !void {
         return seq_ops.dsaIxTopk(k, s, scores, mrows, topk_idx, da);
+    }
+    pub fn dsaIxTopkF16(k: *const Kernels, s: Stream, scores: Ref, bmax: Ref, mrows: Ref, topk_idx: Ref, da: DsaArgs) !void {
+        return seq_ops.dsaIxTopkF16(k, s, scores, bmax, mrows, topk_idx, da);
     }
     pub fn dsaMqaPrefillMma(k: *const Kernels, s: Stream, qkv: Ref, kv_cache: Ref, mrows: Ref, topk_idx: Ref, out: Ref, da: DsaArgs) !void {
         return seq_ops.dsaMqaPrefillMma(k, s, qkv, kv_cache, mrows, topk_idx, out, da);

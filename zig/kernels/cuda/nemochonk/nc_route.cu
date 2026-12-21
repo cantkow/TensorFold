@@ -218,6 +218,57 @@ extern "C" __global__ void __launch_bounds__(256) nc_mtp_prep(
   }
 }
 
+// Fused MTP input prep taking pre-reduced BF16 x_emb[rows, D] (for TP=2 vocab-sharded embeddings).
+extern "C" __global__ void __launch_bounds__(256) nc_mtp_prep_emb(
+    const __nv_bfloat16* __restrict__ x_emb,
+    const __nv_bfloat16* __restrict__ h_in,
+    const __nv_bfloat16* __restrict__ norm_e,
+    const __nv_bfloat16* __restrict__ norm_h,
+    __nv_bfloat16* __restrict__ cat_out,
+    NormArgs a) {
+  __shared__ float pe[8], ph[8];
+  const uint32_t r = blockIdx.x;
+  const uint32_t t = threadIdx.x;
+  const uint32_t sg = t >> 5;
+  const uint32_t lane = t & 31u;
+  const uint32_t D = a.D, D4 = D >> 2;
+  const uint2* e_row = reinterpret_cast<const uint2*>(x_emb + static_cast<uint64_t>(r) * D);
+  const uint2* h_row = reinterpret_cast<const uint2*>(h_in + static_cast<uint64_t>(r) * D);
+  float4 ev[8], hv[8];
+  float sse = 0.0f, ssh = 0.0f;
+  uint32_t cnt = 0;
+  for (uint32_t d4 = t; d4 < D4; d4 += 256u) {
+    const float4 e4 = nc_bf16x4(e_row[d4]);
+    const float4 h4 = nc_bf16x4(h_row[d4]);
+    ev[cnt] = e4; hv[cnt] = h4;
+    sse += nc_dot4(e4, e4);
+    ssh += nc_dot4(h4, h4);
+    cnt++;
+  }
+  sse = nc_warp_sum(sse);
+  ssh = nc_warp_sum(ssh);
+  if (lane == 0u) { pe[sg] = sse; ph[sg] = ssh; }
+  __syncthreads();
+  float tote = 0.0f, toth = 0.0f;
+#pragma unroll
+  for (uint32_t i = 0; i < 8; ++i) { tote += pe[i]; toth += ph[i]; }
+  const float rstde = rsqrtf(tote / static_cast<float>(D) + a.eps);
+  const float rstdh = rsqrtf(toth / static_cast<float>(D) + a.eps);
+  uint2* dst = reinterpret_cast<uint2*>(cat_out + static_cast<uint64_t>(r) * (2u * D));
+  cnt = 0;
+  for (uint32_t d4 = t; d4 < D4; d4 += 256u) {
+    const float4 nwe = nc_load_bf16x4(norm_e + d4 * 4u);
+    const float4 nwh = nc_load_bf16x4(norm_h + d4 * 4u);
+    dst[d4] = nc_pack_bf4(make_float4(
+        ev[cnt].x * rstde * nwe.x, ev[cnt].y * rstde * nwe.y,
+        ev[cnt].z * rstde * nwe.z, ev[cnt].w * rstde * nwe.w));
+    dst[D4 + d4] = nc_pack_bf4(make_float4(
+        hv[cnt].x * rstdh * nwh.x, hv[cnt].y * rstdh * nwh.y,
+        hv[cnt].z * rstdh * nwh.z, hv[cnt].w * rstdh * nwh.w));
+    cnt++;
+  }
+}
+
 // Compact accepted non-contiguous speculative tree path rows in exact BF16 DSA KV + FP8 IX caches. Grid: 1, Block: 256.
 extern "C" __global__ void __launch_bounds__(256) nc_dsa_compact_path(
     __nv_bfloat16* __restrict__ kv_cache,

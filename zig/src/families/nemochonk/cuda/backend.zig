@@ -25,7 +25,12 @@ const windowPosition = helpers.windowPosition;
 threadlocal var bound_ctx: cuda.abi.Context = null;
 
 pub fn prefillRows(c: *const config.Config) u32 {
-    return if (c.hidden >= 4096) 1024 else 2048;
+    _ = c;
+    if (std.c.getenv("TF_NEMOCHONK_PREFILL_ROWS")) |raw| {
+        const v = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
+        if (v >= 256 and v <= 4096 and (v % 64) == 0) return v;
+    }
+    return 2048;
 }
 
 pub const CudaBackend = struct {
@@ -121,20 +126,17 @@ pub const CudaBackend = struct {
         const values = try a.alloc(f32, c.vocab);
         errdefer a.free(values);
 
-        var vis_scratch: ?vision_mod.VisScratch = null;
+        const vis_scratch: ?vision_mod.VisScratch = null;
         var vis_emb: ?cuda.DeviceBuffer = null;
         var vis_spans: []std.ArrayList(vision_mod.VisSpan) = &.{};
         var vis_encoded: []bool = &.{};
         errdefer {
-            if (vis_scratch) |*vs| vs.deinit();
             if (vis_emb) |*ve| ve.free();
             if (vis_spans.len > 0) a.free(vis_spans);
             if (vis_encoded.len > 0) a.free(vis_encoded);
         }
         if (vis_image_tokens > 0 and c.vision != null) {
-            if (model.vision != null) {
-                vis_scratch = try vision_mod.VisScratch.init(d, &c.vision.?, c.hidden, vision_mod.max_vis_patches);
-            }
+            // Lazy VisScratch: allocate 758 MiB vision scratch only while encoding an image, freeing it on rank 0 during text serving!
             vis_emb = try cuda.DeviceBuffer.alloc(d, @as(usize, vis_image_tokens) * c.hidden * 2);
             vis_spans = try a.alloc(std.ArrayList(vision_mod.VisSpan), streams);
             @memset(vis_spans, .empty);
@@ -454,9 +456,14 @@ pub const CudaBackend = struct {
         // Encode Pixtral images once per stream on rank 0 and broadcast embeddings + spans to rank 1.
         if (s.images.len > 0 and m.vis_encoded.len > slot and !m.vis_encoded[slot]) {
             const vw = &(m.model.vision orelse return error.NemochonkTextOnly);
-            const vs = &(m.vis_scratch orelse return error.NemochonkTextOnly);
             const vemb = m.vis_emb orelse return error.NemochonkTextOnly;
-            const n_toks = try vision_mod.encodeSlotImages(m.a, m.stream, m.k, &m.model.c, vw, vs, vemb, &m.vis_spans[slot], m.vis_image_tokens, s.images, s.prompt_len, pos);
+            const vc = m.model.c.vision orelse return error.NemochonkTextOnly;
+            var tmp_vs = try vision_mod.VisScratch.init(m.d, &vc, m.model.c.hidden, vision_mod.max_vis_patches);
+            defer {
+                m.stream.synchronize() catch {};
+                tmp_vs.deinit();
+            }
+            const n_toks = try vision_mod.encodeSlotImages(m.a, m.stream, m.k, &m.model.c, vw, &tmp_vs, vemb, &m.vis_spans[slot], m.vis_image_tokens, s.images, s.prompt_len, pos);
             m.vis_encoded[slot] = true;
             if (m.link != null) {
                 const sp = m.vis_spans[slot].items;

@@ -45,7 +45,16 @@ pub fn encodeTarget(
     const wide_args = kernels.WideArgs{ .D = H, .rows = rows, .eps = c.norm_eps, .max_forget = c.max_forget };
     const zero3 = [3]f32{ 0, 0, 0 };
 
-    try k.embedWide(s, sc.ref("ids"), m.head.tok_emb_lo, m.head.tok_emb_hi, sc.ref("streams"), rows, H, m.head.vocab_half);
+    if (m.head.emb_sharded and tp.active()) {
+        const v_lo: u32 = if (tp.rank == 0) 0 else m.head.vocab_half;
+        const v_hi: u32 = if (tp.rank == 0) m.head.vocab_half else c.vocab;
+        const tbl = if (tp.rank == 0) m.head.tok_emb_lo else m.head.tok_emb_hi;
+        try k.embedShard(s, sc.ref("ids"), tbl, sc.ref("x_mixer"), rows, H, v_lo, v_hi);
+        try tp.allReduceBf16(k, s, sc.ref("x_mixer"), sc.ref("tp_recv"), sc.tp_recv_bytes, rows * H);
+        try k.replicateWide(s, sc.ref("x_mixer"), sc.ref("streams"), rows, H);
+    } else {
+        try k.embedWide(s, sc.ref("ids"), m.head.tok_emb_lo, m.head.tok_emb_hi, sc.ref("streams"), rows, H, m.head.vocab_half);
+    }
     if (opts.vision) |vs| {
         if (vs.spans.len > 0) {
             _ = try vision_mod.scatterSpans(k, s, vs.vemb, sc.ref("streams"), vs.spans, vs.chunk_start, rows, H);
@@ -104,7 +113,8 @@ pub fn encodeTarget(
         const is_exl3_sc_moe = (blk.ffn == .moe and blk.ffn.moe.exl3_moe != null and blk.ffn.moe.shortcut_norm != null);
         // When TP=2 + EXL3 shortcut MoE: run Mixer and local EP routed experts BEFORE the single fused RoCE gather!
         const fuse_tp_pair = tp.active() and is_exl3_sc_moe;
-        const overlap_pair = fuse_tp_pair and tp_ov;
+        // Overlap dual streams on prefill (rows >= 17) where compute hides latency; keep decode single-stream so roce.Gather never starves s_moe!
+        const overlap_pair = fuse_tp_pair and tp_ov and (rows >= 17);
         const overlap_moe = sc.concurrent_moe and (rows >= 17) and (blk.ffn == .moe) and !fuse_tp_pair;
         if (overlap_moe or overlap_pair) {
             try sc.ev_fork.record(s);
@@ -335,7 +345,16 @@ pub fn encodeMtpEx(
     const norm_args = kernels.NormArgs{ .D = H, .x_stride = H, .y_stride = H, .eps = c.norm_eps };
     const wide_args = kernels.WideArgs{ .D = H, .rows = rows, .eps = c.norm_eps, .max_forget = 0.0 };
 
-    try k.mtpPrep(s, ids_ref, m.head.tok_emb_lo, m.head.tok_emb_hi, h_in_ref, mtp.norm_e, mtp.norm_h, sc.ref("mtp_cat"), rows, norm_args, m.head.vocab_half);
+    if (m.head.emb_sharded and tp.active()) {
+        const v_lo: u32 = if (tp.rank == 0) 0 else m.head.vocab_half;
+        const v_hi: u32 = if (tp.rank == 0) m.head.vocab_half else c.vocab;
+        const tbl = if (tp.rank == 0) m.head.tok_emb_lo else m.head.tok_emb_hi;
+        try k.embedShard(s, ids_ref, tbl, sc.ref("x_mixer"), rows, H, v_lo, v_hi);
+        try tp.allReduceBf16(k, s, sc.ref("x_mixer"), sc.ref("tp_recv"), sc.tp_recv_bytes, rows * H);
+        try k.mtpPrepEmb(s, sc.ref("x_mixer"), h_in_ref, mtp.norm_e, mtp.norm_h, sc.ref("mtp_cat"), rows, norm_args);
+    } else {
+        try k.mtpPrep(s, ids_ref, m.head.tok_emb_lo, m.head.tok_emb_hi, h_in_ref, mtp.norm_e, mtp.norm_h, sc.ref("mtp_cat"), rows, norm_args, m.head.vocab_half);
+    }
     try k.denseMat(s, sc.ref("mtp_cat"), mtp.linear, sc.ref("mtp_res"), sc.ref("lbf11_tmp_a"), false, .{
         .K = 2 * H,
         .N = H,
