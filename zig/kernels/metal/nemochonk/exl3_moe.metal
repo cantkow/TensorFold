@@ -486,11 +486,12 @@ static inline void nc_xp_exl3_p64_impl(
   auto load_x = [&](threadgroup half* Xb, uint step) {
     const uint k0 = step * 16u;
     const bool has_s1 = (step + 1u) < k_tiles;
-    *(threadgroup half4*)(Xb + load_r0 * XLD + load_c) = load_ok0 ? *(const device half4*)(x_base0 + k0) : half4(half(0.0));
-    *(threadgroup half4*)(Xb + load_r0 * XLD + load_c + 4u) = (load_ok0 && (has_s1 || load_c < 16u)) ? *(const device half4*)(x_base0 + k0 + 4u) : half4(half(0.0));
+    const bool k_ok = (has_s1 || load_c < 16u);
+    *(threadgroup half4*)(Xb + load_r0 * XLD + load_c) = (load_ok0 && k_ok) ? *(const device half4*)(x_base0 + k0) : half4(half(0.0));
+    *(threadgroup half4*)(Xb + load_r0 * XLD + load_c + 4u) = (load_ok0 && k_ok) ? *(const device half4*)(x_base0 + k0 + 4u) : half4(half(0.0));
     if (has_m2) {
-      *(threadgroup half4*)(Xb + load_r1 * XLD + load_c) = load_ok1 ? *(const device half4*)(x_base1 + k0) : half4(half(0.0));
-      *(threadgroup half4*)(Xb + load_r1 * XLD + load_c + 4u) = (load_ok1 && (has_s1 || load_c < 16u)) ? *(const device half4*)(x_base1 + k0 + 4u) : half4(half(0.0));
+      *(threadgroup half4*)(Xb + load_r1 * XLD + load_c) = (load_ok1 && k_ok) ? *(const device half4*)(x_base1 + k0) : half4(half(0.0));
+      *(threadgroup half4*)(Xb + load_r1 * XLD + load_c + 4u) = (load_ok1 && k_ok) ? *(const device half4*)(x_base1 + k0 + 4u) : half4(half(0.0));
     }
   };
   if (k_tiles > 0u) load_x(Xs, 0u);

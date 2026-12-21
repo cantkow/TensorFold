@@ -190,7 +190,7 @@ pub const Pipelines = struct {
     }
 
     fn useSk4(rows: u32, n: u32, k: u32) bool {
-        return rows <= 16 and n <= 8192 and (k % 512 == 0) and k >= 2048;
+        return rows <= 16 and n <= 12288 and (k % 512 == 0) and k >= 2048;
     }
 
     fn encodeMatmul(p: *const Pipelines, e: mtl.ComputeEncoder, x_rot: Ref, w: DenseWeight, sums: Ref, deq_w: Ref, rows: u32) u32 {

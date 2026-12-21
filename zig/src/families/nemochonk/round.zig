@@ -317,7 +317,7 @@ pub const Scratch = struct {
             .{ "exl3_deq_w", if (has_exl3) @as(usize, c.gdpQkvgDim()) * H * 2 else 16 },
             .{ "exl3_xp_x_rot", if (has_exl3) R * c.latent * 2 else 16 },
             .{ "exl3_xp_sums", if (has_exl3) P * c.moe_inter * 4 else 16 },
-            .{ "exl3_buckets", if (has_exl3) @as(usize, b_stride) * 16 else 16 },
+            .{ "exl3_buckets", if (has_exl3) (@as(usize, c.experts) + P / 8 + 64) * 16 else 16 },
             .{ "exl3_bpairs", if (has_exl3) P * 4 else 16 },
             .{ "exl3_bcount", 16 },
             .{ "exl3_ind", 64 },
