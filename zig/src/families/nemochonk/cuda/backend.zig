@@ -436,6 +436,10 @@ pub const CudaBackend = struct {
             s.keepInterruptedPrefill(pos);
             return error.Cancelled;
         }
+        if (s.yields()) {
+            s.keepInterruptedPrefill(pos);
+            return error.Yielded;
+        }
         if (pos == s.prompt_len) return true;
         var end = @min(s.prompt_len, pos + @min(m.gpu_rows, if (max_rows == 0) m.gpu_rows else max_rows));
         for (s.chunks) |cut| if (cut > pos) {

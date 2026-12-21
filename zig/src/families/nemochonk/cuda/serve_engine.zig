@@ -495,6 +495,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     });
     h.host.?.explain = .{ .text = words };
     h.host.?.health = .{ .ctx = h, .read = Host.healthy };
+    if (cache > 0) h.host.?.warm_quiet = 150 * std.time.ns_per_ms;
 
     if (load_vis) {
         const vc = c.vision.?;
@@ -525,7 +526,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
                 .drop = Host.snapDrop,
                 .charged = Host.snapCharge,
             } },
-            .{ .chunk = 512, .min_prompt = 0, .warm = .on, .repeat_min = 1 },
+            .{ .chunk = 2048, .min_prompt = 0, .warm = .waits, .repeat_min = 1 },
             cache,
         );
         if (o.keep) |n| h.cache.?.most = @intCast(n);
