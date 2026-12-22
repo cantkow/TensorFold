@@ -33,6 +33,7 @@ const P = struct {
         const device = try M.Device.init();
         errdefer device.deinit();
         const want_m4 = try @import("sys").environment.read(bool, "TF_METAL4", device.tensorUnits());
+        const explicit_m4 = try @import("sys").environment.read(bool, "TF_METAL4", false);
         const queue = if (want_m4) blk: {
             if (device.queue4()) |q| {
                 std.log.info("qwen4 metal: Metal 4 command queue", .{});
@@ -41,7 +42,7 @@ const P = struct {
             break :blk try device.queue();
         } else try device.queue();
         p.commands = M.CommandSession.init(a, queue);
-        p.storage = .{ .device = device, .queue = queue, .commands = &p.commands };
+        p.storage = .{ .device = device, .queue = queue, .commands = &p.commands, .metal4_kernels = explicit_m4 and queue.isMetal4() and device.tensorUnits() };
         return p;
     }
     /// TFQ-expert packs start at the CUDA window without --context; the trained window costs a 26 GB stream state.
