@@ -26,6 +26,29 @@ inline void q4_nax_decode_2p5bpw_dev(
     decode_one(raw1, 8u);
 }
 
+// Direct-L1 single-load 2.0 bpw (halves == 4) NAX tile decode (16 words/tile = 32 words/pair, 2 shuffles/tile).
+template <bool IS_MCG, typename R>
+inline void q4_nax_decode_2bpw_dev(
+    const device uint* t0, ushort lane, ushort wi0, ushort wi1, uint off0, uint rsh0, thread R& right
+) {
+    const uint raw = t0[lane];
+    auto pair = [&](uint sa, uint sb) -> half2 {
+        if constexpr (IS_MCG) return half2(q4_nax_mcg_half(sa), q4_nax_mcg_half(sb));
+        else return q4_nax_mul1_h2(sa, sb);
+    };
+    auto decode_one = [&](ushort s0, ushort s1, uint base) {
+        const uint w0 = simd_shuffle(raw, s0), w1 = simd_shuffle(raw, s1);
+        const uint u0 = (w0 << off0) | (w1 >> rsh0), mid = (u0 << 16) | ((w1 << off0) >> 16);
+        half2 h;
+        h = pair(uint(ushort(u0 >> 16)), uint(ushort(u0 >> 14)));   right[base + 0u] = h.x; right[base + 1u] = h.y;
+        h = pair(uint(ushort(u0 >> 8)), uint(ushort(u0 >> 6)));     right[base + 4u] = h.x; right[base + 5u] = h.y;
+        h = pair(uint(ushort(mid >> 16)), uint(ushort(mid >> 14))); right[base + 2u] = h.x; right[base + 3u] = h.y;
+        h = pair(uint(ushort(mid >> 8)), uint(ushort(mid >> 6)));   right[base + 6u] = h.x; right[base + 7u] = h.y;
+    };
+    decode_one(wi0, wi1, 0u);
+    decode_one(wi0 | ushort(16u), wi1 | ushort(16u), 8u);
+}
+
 Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mcg, true, 0u, false, 32u * 20u)
 Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mcg, true, 0u, false, 32u * 20u)
 Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1, false, 0u, false, 32u * 20u)
@@ -48,6 +71,16 @@ Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_2p5bpw, false, 2u, false, 32u 
 Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mul1_2p5bpw, false, 2u, false, 32u * 20u)
 Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_2p5bpw, false, 2u, true, 2u * 64u * 36u)
 Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_mul1_2p5bpw, false, 2u, true, 2u * 64u * 36u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m1_mul1_2bpw, false, 3u, 1u, 256u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m8_mul1_2bpw, false, 3u, 8u, 2048u)
+Q4_NAX_GU_KERNEL(qwen4_moe_exl3_nax_gu_m16_mul1_2bpw, false, 3u, 16u, 4096u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m1_mul1_2bpw, false, 3u, 1u, 128u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m8_mul1_2bpw, false, 3u, 8u, 1024u)
+Q4_NAX_DOWN_KERNEL(qwen4_moe_exl3_nax_down_m16_mul1_2bpw, false, 3u, 16u, 2048u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_2bpw, false, 3u, false, 32u * 20u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p32_mul1_2bpw, false, 3u, false, 32u * 20u)
+Q4_NAX_GU_P_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_2bpw, false, 3u, true, 2u * 64u * 36u)
+Q4_NAX_DOWN_P_KERNEL(qwen4_moe_exl3_nax_down_p64_mul1_2bpw, false, 3u, true, 2u * 64u * 36u)
 
 inline float q4_nax_su_scale(const device ushort* p, uint i, uint signs) {
     if (signs) return ((p[i >> 4] >> (i & 15u)) & 1u) ? -1.0f : 1.0f;
@@ -86,7 +119,7 @@ static inline void q4_nax_moe_prefill_gu_fused_impl(
     if (tid < count) row_ids[tid] = bucket_pairs[b_off + tid] / top_k;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    constexpr uint TILE_B = (BPW_MODE == 1u) ? 512u : ((BPW_MODE == 2u) ? 160u : 256u);
+    constexpr uint TILE_B = (BPW_MODE == 1u) ? 512u : ((BPW_MODE == 2u) ? 160u : ((BPW_MODE == 3u) ? 128u : 256u));
     constexpr uint XLD = 132u;
     const device Qwen4Exl3NaxExpert* d = desc + b.expert;
     const short2 home = q4_nax_frag_home(lane);
@@ -97,7 +130,7 @@ static inline void q4_nax_moe_prefill_gu_fused_impl(
     const uint idx8_p = ((w0_8 >> 2) + 15u) & 15u;
     const ushort wm8_src = ushort(((idx8_p & 8u) << 1) | (idx8_p & 7u));
     ushort wi0_25 = 0u, wi1_25 = 0u, wi2_25 = 0u; uint off0_25 = 0u, rsh0_25 = 0u;
-    if constexpr (BPW_MODE == 2u) q4_nax_2p5_addr(hy, lane, wi0_25, wi1_25, wi2_25, off0_25, rsh0_25);
+    if constexpr (BPW_MODE >= 2u) q4_nax_sub_addr<BPW_MODE>(hy, lane, wi0_25, wi1_25, wi2_25, off0_25, rsh0_25);
     const device uchar* r0 = active_sg ? (d->trellis + ulong(tile_n) * d->tile_n_stride) : d->trellis;
     const bool has_m1 = count > 16u, has_m2 = IS_P64 && (count > 32u), has_m3 = IS_P64 && (count > 48u);
 
@@ -148,6 +181,7 @@ static inline void q4_nax_moe_prefill_gu_fused_impl(
             for (uint sub = 0u; sub < 8u; ++sub) {
                 if constexpr (BPW_MODE == 1u) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, wm8_src, right);
                 else if constexpr (BPW_MODE == 2u) q4_nax_decode_2p5bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), lane, wi0_25, wi1_25, wi2_25, off0_25, rsh0_25, right);
+                else if constexpr (BPW_MODE == 3u) q4_nax_decode_2bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), lane, wi0_25, wi1_25, off0_25, rsh0_25, right);
                 else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
                 r0 += TILE_B;
                 run_m(0u, sub * 16u, acc0);
@@ -192,10 +226,12 @@ Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mcg_fused, true, 0u, false, 32
 Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_fused, false, 0u, false, 32u)
 Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_8bpw_fused, false, 1u, false, 32u)
 Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_2p5bpw_fused, false, 2u, false, 32u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p32_mul1_2bpw_fused, false, 3u, false, 32u)
 Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mcg_fused, true, 0u, true, 64u)
 Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_fused, false, 0u, true, 64u)
 Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_8bpw_fused, false, 1u, true, 64u)
 Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_2p5bpw_fused, false, 2u, true, 64u)
+Q4_NAX_GU_PFUSED_KERNEL(qwen4_moe_exl3_nax_gu_p64_mul1_2bpw_fused, false, 3u, true, 64u)
 
 // Device-coherent last-arriving-TG barrier with automatic counter reset to 0.
 inline bool q4_nax_last_tg(device atomic_uint* c, uint expect, uint tid, threadgroup uint* flag) {

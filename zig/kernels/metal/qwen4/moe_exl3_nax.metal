@@ -7,36 +7,15 @@
 #endif
 using namespace metal;
 
-struct Qwen4Exl3NaxArgs {
-    uint rows;
-    uint hidden;
-    uint num_experts;
-    uint top_k;
-    uint moe_inter;
-    uint use_buckets;
-};
+struct Qwen4Exl3NaxArgs { uint rows; uint hidden; uint num_experts; uint top_k; uint moe_inter; uint use_buckets; };
 
 struct Qwen4Exl3NaxExpert {
-    const device uchar* trellis;
-    const device ushort* su;
-    const device ushort* sv;
-    const device half* bias;
-    ulong tile_k_stride;
-    ulong tile_n_stride;
-    uint halves;
-    uint codebook;
-    uint su_signs;
-    uint sv_signs;
-    uint has_bias;
-    uint reserved;
+    const device uchar* trellis; const device ushort* su; const device ushort* sv; const device half* bias;
+    ulong tile_k_stride; ulong tile_n_stride;
+    uint halves; uint codebook; uint su_signs; uint sv_signs; uint has_bias; uint reserved;
 };
 
-struct Qwen4Exl3Bucket {
-    uint expert;
-    uint offset;
-    uint count;
-    uint pad;
-};
+struct Qwen4Exl3Bucket { uint expert; uint offset; uint count; uint pad; };
 
 // Groups active (row, slot) pairs by expert id into <=8-row NAX buckets using a parallel 256-thread prefix scan.
 [[kernel, max_total_threads_per_threadgroup(256)]] void qwen4_moe_exl3_bucket(
@@ -296,15 +275,26 @@ inline void q4_nax_decode_8bpw_dev(const device uint* t0, uint w0, bool hi, usho
 template <bool IS_MCG, typename R>
 inline void q4_nax_decode_2p5bpw_dev(const device uint* t0, ushort lane, ushort wi0, ushort wi1, ushort wi2, uint off0, uint rsh0, thread R& right);
 
-inline void q4_nax_2p5_addr(uint hy, ushort lane, thread ushort& wi0, thread ushort& wi1, thread ushort& wi2, thread uint& off0, thread uint& rsh0) {
-    const uint st0 = (5u * (((4u * hy + 2u * (uint(lane) & 1u)) * 8u + ((uint(lane) & 8u) >> 2)) >> 1) + 626u) % 640u;
-    wi0 = ushort(st0 >> 5);
-    wi1 = (wi0 + 1u == 20u) ? ushort(0u) : ushort(wi0 + 1u);
-    wi2 = (wi1 + 1u == 20u) ? ushort(0u) : ushort(wi1 + 1u);
-    off0 = st0 & 31u; rsh0 = 32u - off0;
+template <bool IS_MCG, typename R>
+inline void q4_nax_decode_2bpw_dev(const device uint* t0, ushort lane, ushort wi0, ushort wi1, uint off0, uint rsh0, thread R& right);
+
+template <uint BPW_MODE>
+inline void q4_nax_sub_addr(uint hy, ushort lane, thread ushort& wi0, thread ushort& wi1, thread ushort& wi2, thread uint& off0, thread uint& rsh0) {
+    if constexpr (BPW_MODE == 2u) {
+        const uint st0 = (5u * (((4u * hy + 2u * (uint(lane) & 1u)) * 8u + ((uint(lane) & 8u) >> 2)) >> 1) + 626u) % 640u;
+        wi0 = ushort(st0 >> 5);
+        wi1 = (wi0 + 1u == 20u) ? ushort(0u) : ushort(wi0 + 1u);
+        wi2 = (wi1 + 1u == 20u) ? ushort(0u) : ushort(wi1 + 1u);
+        off0 = st0 & 31u; rsh0 = 32u - off0;
+    } else {
+        wi0 = ushort((2u * hy + (uint(lane) & 1u) + 15u) & 15u);
+        wi1 = ushort((wi0 + 1u) & 15u);
+        wi2 = 0u;
+        off0 = 18u + ((uint(lane) & 8u) >> 1); rsh0 = 32u - off0;
+    }
 }
 
-// BPW_MODE: 0 = 4.0 bpw (256B), 1 = 8.0 bpw (512B), 2 = 2.5 bpw (160B).
+// BPW_MODE: 0 = 4.0 bpw (256B), 1 = 8.0 bpw (512B), 2 = 2.5 bpw (160B), 3 = 2.0 bpw (128B).
 template <bool IS_MCG, uint BPW_MODE, uint SK, uint MAX_M>
 inline void q4_nax_moe_impl(
     const device half* X, const device Qwen4Exl3NaxExpert* desc, const device int* picks,
@@ -326,7 +316,7 @@ inline void q4_nax_moe_impl(
         }
         expert = uint(e);
     }
-    constexpr uint TILE_B = (BPW_MODE == 1u) ? 512u : ((BPW_MODE == 2u) ? 160u : 256u);
+    constexpr uint TILE_B = (BPW_MODE == 1u) ? 512u : ((BPW_MODE == 2u) ? 160u : ((BPW_MODE == 3u) ? 128u : 256u));
     const device Qwen4Exl3NaxExpert* d = desc + expert;
     const uint w0 = 32u * tg_x, k_tiles = k_dim >> 4;
     const uint kt0 = (k_tiles * uint(sg)) / SK, kt1 = (k_tiles * (uint(sg) + 1u)) / SK, steps = kt1 - kt0;
@@ -338,7 +328,7 @@ inline void q4_nax_moe_impl(
     const uint idx8_p = ((w0_8 >> 2) + 15u) & 15u;
     const ushort wm8_src = ushort(((idx8_p & 8u) << 1) | (idx8_p & 7u));
     ushort wi0_25 = 0u, wi1_25 = 0u, wi2_25 = 0u; uint off0_25 = 0u, rsh0_25 = 0u;
-    if constexpr (BPW_MODE == 2u) q4_nax_2p5_addr(hy, lane, wi0_25, wi1_25, wi2_25, off0_25, rsh0_25);
+    if constexpr (BPW_MODE >= 2u) q4_nax_sub_addr<BPW_MODE>(hy, lane, wi0_25, wi1_25, wi2_25, off0_25, rsh0_25);
     const device uchar* r0 = d->trellis + ulong(tg_x) * d->tile_n_stride + ulong(kt0) * ulong(TILE_B);
     constexpr bool HAS_HI = (MAX_M > 8u);
     const bool live0 = BUCKETED ? (hy < count) : (hy == 0u);
@@ -367,6 +357,7 @@ inline void q4_nax_moe_impl(
         }
         if constexpr (BPW_MODE == 1u) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, wm8_src, right);
         else if constexpr (BPW_MODE == 2u) q4_nax_decode_2p5bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), lane, wi0_25, wi1_25, wi2_25, off0_25, rsh0_25, right);
+        else if constexpr (BPW_MODE == 3u) q4_nax_decode_2bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), lane, wi0_25, wi1_25, off0_25, rsh0_25, right);
         else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
         r0 += TILE_B;
         left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
@@ -458,7 +449,7 @@ static inline void q4_nax_moe_prefill_impl(
     const bool active_sg = w0 < n_dim;
     const Qwen4Exl3Bucket b = buckets[tg_y];
     const uint b_off = b.offset, count = b.count;
-    constexpr uint TILE_B = (BPW_MODE == 1u) ? 512u : ((BPW_MODE == 2u) ? 160u : 256u);
+    constexpr uint TILE_B = (BPW_MODE == 1u) ? 512u : ((BPW_MODE == 2u) ? 160u : ((BPW_MODE == 3u) ? 128u : 256u));
     constexpr uint XLD = IS_P64 ? 36u : 20u;
     const device Qwen4Exl3NaxExpert* d = desc + b.expert;
     const uint k_tiles = k_dim >> 4;
@@ -470,7 +461,7 @@ static inline void q4_nax_moe_prefill_impl(
     const uint idx8_p = ((w0_8 >> 2) + 15u) & 15u;
     const ushort wm8_src = ushort(((idx8_p & 8u) << 1) | (idx8_p & 7u));
     ushort wi0_25 = 0u, wi1_25 = 0u, wi2_25 = 0u; uint off0_25 = 0u, rsh0_25 = 0u;
-    if constexpr (BPW_MODE == 2u) q4_nax_2p5_addr(hy, lane, wi0_25, wi1_25, wi2_25, off0_25, rsh0_25);
+    if constexpr (BPW_MODE >= 2u) q4_nax_sub_addr<BPW_MODE>(hy, lane, wi0_25, wi1_25, wi2_25, off0_25, rsh0_25);
     const device uchar* r0 = active_sg ? (d->trellis + ulong(tile_n) * d->tile_n_stride) : d->trellis;
     const bool has_m1 = count > 16u, has_m2 = IS_P64 && (count > 32u), has_m3 = IS_P64 && (count > 48u);
 
@@ -522,6 +513,7 @@ static inline void q4_nax_moe_prefill_impl(
                     if (sub == 1u && !has_s1) break;
                     if constexpr (BPW_MODE == 1u) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, wm8_src, right);
                     else if constexpr (BPW_MODE == 2u) q4_nax_decode_2p5bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), lane, wi0_25, wi1_25, wi2_25, off0_25, rsh0_25, right);
+                    else if constexpr (BPW_MODE == 3u) q4_nax_decode_2bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), lane, wi0_25, wi1_25, off0_25, rsh0_25, right);
                     else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
                     r0 += TILE_B;
                     run_m(Xcur, 0u, sub * 16u, acc0);
@@ -542,6 +534,7 @@ static inline void q4_nax_moe_prefill_impl(
             if (active_sg) {
                 if constexpr (BPW_MODE == 1u) q4_nax_decode_8bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), w0_8, hi_8, wm8_src, right);
                 else if constexpr (BPW_MODE == 2u) q4_nax_decode_2p5bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), lane, wi0_25, wi1_25, wi2_25, off0_25, rsh0_25, right);
+                else if constexpr (BPW_MODE == 3u) q4_nax_decode_2bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), lane, wi0_25, wi1_25, off0_25, rsh0_25, right);
                 else q4_nax_decode_4bpw_dev<IS_MCG>(reinterpret_cast<const device uint*>(r0), s0, s1, s2, sl, right);
                 r0 += TILE_B;
                 run_m(Xs, 0u, 0u, acc0);

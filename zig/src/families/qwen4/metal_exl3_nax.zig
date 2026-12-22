@@ -263,6 +263,8 @@ pub fn Experts(comptime M: type) type {
                             3
                         else if (pair_repack and info.halves == 5 and info.codebook == 2)
                             4
+                        else if (pair_repack and info.halves == 4 and info.codebook == 2)
+                            5
                         else
                             0;
                         if (cb_slot == 0 or (nax_cb != 0 and nax_cb != cb_slot)) nax_ok = false else nax_cb = cb_slot;

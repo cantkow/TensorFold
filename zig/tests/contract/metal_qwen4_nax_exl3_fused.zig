@@ -1,4 +1,4 @@
-//! Contract suite for Qwen4 Metal 4 fused EXL3 prefill Hadamard+NAX kernels (p32/p64 x mcg/mul1/8bpw/2.5bpw).
+//! Contract suite for Qwen4 Metal 4 fused EXL3 prefill Hadamard+NAX kernels (p32/p64 x mcg/mul1/8/2.5/2 bpw).
 const std = @import("std");
 const mtl = @import("metal");
 const ct = @import("contract");
@@ -30,7 +30,7 @@ fn depthK(s: spec.Shape) usize {
     return s.k;
 }
 
-const FusedControl = enum { production, bad_fp16_sums, bad_8bpw_shuffle, bad_2p5bpw_shift };
+const FusedControl = enum { production, bad_fp16_sums, bad_8bpw_shuffle, bad_2p5bpw_shift, bad_2bpw_shift };
 const p32_shapes = [_]spec.Shape{.{ .rows = 32, .n = 128, .k = 512 }};
 const p64_shapes = [_]spec.Shape{.{ .rows = 50, .n = 128, .k = 512 }};
 
@@ -124,13 +124,10 @@ const Exl3FusedCase = struct {
         const halves: u32 = switch (c.bpw_mode) {
             1 => 16,
             2 => 5,
+            3 => 4,
             else => 8,
         };
-        const tile_b: usize = switch (c.bpw_mode) {
-            1 => 256,
-            2 => 80,
-            else => 128,
-        };
+        const tile_b: usize = halves * 16;
         const trellis = try c.a.alloc(u8, k_tiles * n_tiles * tile_b);
         defer c.a.free(trellis);
         c.w_full.clearRetainingCapacity();
@@ -281,7 +278,7 @@ const Exl3FusedCase = struct {
             .control = switch (c.control) {
                 .production => null,
                 .bad_fp16_sums => .sums,
-                .bad_8bpw_shuffle, .bad_2p5bpw_shift => .shapes,
+                .bad_8bpw_shuffle, .bad_2p5bpw_shift, .bad_2bpw_shift => .shapes,
             },
         };
     }
@@ -289,7 +286,7 @@ const Exl3FusedCase = struct {
 
 pub const Suite = struct {
     a: std.mem.Allocator,
-    cases: [11]Exl3FusedCase = undefined,
+    cases: [14]Exl3FusedCase = undefined,
     made: usize = 0,
 
     pub fn create(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, out: *std.ArrayList(g.Kernel), only: ?[]const u8) !*Suite {
@@ -303,13 +300,16 @@ pub const Suite = struct {
             .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1 production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_fused", .is_mcg = false, .bpw_mode = 0, .is_p64 = false, .control = .production },
             .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1_8bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_8bpw_fused", .is_mcg = false, .bpw_mode = 1, .is_p64 = false, .control = .production },
             .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1_2p5bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_2p5bpw_fused", .is_mcg = false, .bpw_mode = 2, .is_p64 = false, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1_2bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_2bpw_fused", .is_mcg = false, .bpw_mode = 3, .is_p64 = false, .control = .production },
             .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mcg production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mcg_fused", .is_mcg = true, .bpw_mode = 0, .is_p64 = true, .control = .production },
             .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1 production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_fused", .is_mcg = false, .bpw_mode = 0, .is_p64 = true, .control = .production },
             .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_8bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_8bpw_fused", .is_mcg = false, .bpw_mode = 1, .is_p64 = true, .control = .production },
             .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_2p5bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_2p5bpw_fused", .is_mcg = false, .bpw_mode = 2, .is_p64 = true, .control = .production },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_2bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_2bpw_fused", .is_mcg = false, .bpw_mode = 3, .is_p64 = true, .control = .production },
             .{ .label = "metal Qwen4 moe_exl3_nax_fused p32_mul1 bad_fp16_sums", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_fused", .is_mcg = false, .bpw_mode = 0, .is_p64 = false, .control = .bad_fp16_sums },
             .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_8bpw bad_8bpw_shuffle", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_8bpw_fused", .is_mcg = false, .bpw_mode = 1, .is_p64 = true, .control = .bad_8bpw_shuffle },
             .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_2p5bpw bad_2p5bpw_shift", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_2p5bpw_fused", .is_mcg = false, .bpw_mode = 2, .is_p64 = true, .control = .bad_2p5bpw_shift },
+            .{ .label = "metal Qwen4 moe_exl3_nax_fused p64_mul1_2bpw bad_2bpw_shift", .fn_name = "qwen4_moe_exl3_nax_gu_p64_mul1_2bpw_fused", .is_mcg = false, .bpw_mode = 3, .is_p64 = true, .control = .bad_2bpw_shift },
         };
         const base = family.metal_exl3_nax.nax_source;
         for (entries) |item| {
@@ -330,6 +330,11 @@ pub const Suite = struct {
                     const needle = "const uint mid = (u0 << 20) | (u1 >> 12);";
                     if (std.mem.indexOf(u8, base, needle) == null) return error.Qwen4ContractSourceChanged;
                     break :blk try std.mem.replaceOwned(u8, a, base, needle, "const uint mid = 0u;");
+                },
+                .bad_2bpw_shift => blk: {
+                    const needle = "const uint u0 = (w0 << off0) | (w1 >> rsh0), mid = (u0 << 16) | ((w1 << off0) >> 16);";
+                    if (std.mem.indexOf(u8, base, needle) == null) return error.Qwen4ContractSourceChanged;
+                    break :blk try std.mem.replaceOwned(u8, a, base, needle, "const uint u0 = (w0 << off0) | (w1 >> rsh0), mid = 0u;");
                 },
             };
             defer a.free(src);

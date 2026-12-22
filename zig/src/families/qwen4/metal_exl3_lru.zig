@@ -243,6 +243,8 @@ pub fn Cache(comptime M: type) type {
                             3
                         else if (pair_repack and info.halves == 5 and info.codebook == 2)
                             4
+                        else if (pair_repack and info.halves == 4 and info.codebook == 2)
+                            5
                         else
                             0;
                         if (cb_slot == 0 or (nax_cb != 0 and nax_cb != cb_slot)) nax_ok = false else nax_cb = cb_slot;
@@ -331,7 +333,9 @@ pub fn Cache(comptime M: type) type {
                 const n_pairs = proj.n_tiles / 2;
                 const src_ks = proj.n_tiles * proj.tile_b;
                 const d_slice = dst[toff..][0..tlen];
-                if (pair_b == 160) {
+                if (pair_b == 128) {
+                    copyPairTile(128, d_slice, tmp_buf, proj.k_tiles, n_pairs, src_ks);
+                } else if (pair_b == 160) {
                     copyPairTile(160, d_slice, tmp_buf, proj.k_tiles, n_pairs, src_ks);
                 } else if (pair_b == 256) {
                     copyPairTile(256, d_slice, tmp_buf, proj.k_tiles, n_pairs, src_ks);

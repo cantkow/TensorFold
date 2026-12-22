@@ -1,4 +1,4 @@
-//! Contract suite for Qwen4 Metal 4 EXL3 MoE NAX (4/2.5 bpw) and vectorized 2.5 bpw decode GEMV + red controls.
+//! Contract suite for Qwen4 Metal 4 EXL3 MoE NAX (4/2.5/2 bpw) and vectorized 2.5/2 bpw decode GEMV + red controls.
 const std = @import("std");
 const mtl = @import("metal");
 const ct = @import("contract");
@@ -13,8 +13,8 @@ const NaxArgs = r1_cases.NaxArgs;
 const ExpertDesc = r1_cases.ExpertDesc;
 const depthK = r1_cases.depthK;
 
-const Exl3Mode = enum { nax_p32_4bpw, nax_p32_2p5bpw, nax_m1_2p5bpw, gemv_2p5bpw };
-const Exl3Control = enum { production, bad_fp16_sums, bad_2p5bpw_gemv };
+const Exl3Mode = enum { nax_p32_4bpw, nax_p32_2p5bpw, nax_m1_2p5bpw, gemv_2p5bpw, nax_p32_2bpw, nax_m1_2bpw, gemv_2bpw };
+const Exl3Control = enum { production, bad_fp16_sums, bad_2p5bpw_gemv, bad_2bpw_gemv };
 const p32_shapes = [_]spec.Shape{.{ .rows = 32, .n = 128, .k = 512 }};
 const r1_shapes = [_]spec.Shape{.{ .rows = 1, .n = 128, .k = 512 }};
 
@@ -80,9 +80,10 @@ const Exl3NaxCase = struct {
         const k_tiles = k / 16;
         const n_tiles = n / 16;
         const n_pairs = n_tiles / 2;
-        const is_2p5 = c.mode != .nax_p32_4bpw;
-        const halves: u32 = if (is_2p5) 5 else 8;
-        const tile_b: usize = if (is_2p5) 80 else 128;
+        const is_2bpw = c.mode == .nax_p32_2bpw or c.mode == .nax_m1_2bpw or c.mode == .gemv_2bpw;
+        const is_sub = c.mode != .nax_p32_4bpw;
+        const halves: u32 = if (is_2bpw) 4 else if (is_sub) 5 else 8;
+        const tile_b: usize = halves * 16;
         const trellis = try c.a.alloc(u8, k_tiles * n_tiles * tile_b);
         defer c.a.free(trellis);
         c.w_full.clearRetainingCapacity();
@@ -93,7 +94,7 @@ const Exl3NaxCase = struct {
             const tile = trellis[off..][0..tile_b];
             if (fill == .stress) {
                 @memset(tile, 0);
-            } else if (is_2p5) {
+            } else if (is_sub) {
                 for (tile, 0..) |*byte, bi| byte.* = @truncate((kt * 17 + nt * 31 + bi * 13 + 7) & 255);
             } else {
                 const nib: u16 = @intCast((kt * 3 + nt * 5) & 15);
@@ -155,10 +156,10 @@ const Exl3NaxCase = struct {
             .num_experts = 1,
             .top_k = 1,
             .moe_inter = @intCast(c.shape.n),
-            .use_buckets = if (c.mode == .nax_p32_4bpw or c.mode == .nax_p32_2p5bpw) 1 else 0,
+            .use_buckets = if (c.mode == .nax_p32_4bpw or c.mode == .nax_p32_2p5bpw or c.mode == .nax_p32_2bpw) 1 else 0,
         };
         e.useResource(c.trellis_r.buf, mtl.ResourceUsage.read);
-        if (c.mode == .gemv_2p5bpw) {
+        if (c.mode == .gemv_2p5bpw or c.mode == .gemv_2bpw) {
             e.setPipeline(c.gu_pipe);
             e.setBuffer(c.x_r.buf, c.x_r.off, 0);
             e.setBuffer(c.x_r.buf, c.x_r.off, 1);
@@ -195,7 +196,7 @@ const Exl3NaxCase = struct {
         e.setBuffer(c.sg_r.buf, c.sg_r.off, 8);
         e.setBuffer(c.su_r.buf, c.su_r.off, 9);
         e.setBytes(std.mem.asBytes(&nargs), 10);
-        if (c.mode == .nax_m1_2p5bpw) {
+        if (c.mode == .nax_m1_2p5bpw or c.mode == .nax_m1_2bpw) {
             e.dispatchGroups(.{ .width = (c.shape.n + 31) / 32, .height = c.shape.rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
         } else {
             e.dispatchGroups(.{ .width = (c.shape.n + 127) / 128, .height = 1 + c.shape.rows / 32, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
@@ -240,7 +241,7 @@ const Exl3NaxCase = struct {
         const vt = &struct {
             const v = g.hooks(Exl3NaxCase);
         }.v;
-        const served: []const spec.Shape = if (c.mode == .nax_m1_2p5bpw or c.mode == .gemv_2p5bpw) &r1_shapes else &p32_shapes;
+        const served: []const spec.Shape = if (c.mode == .nax_m1_2p5bpw or c.mode == .gemv_2p5bpw or c.mode == .nax_m1_2bpw or c.mode == .gemv_2bpw) &r1_shapes else &p32_shapes;
         return .{
             .spec = .{ .name = name, .accum = .f32, .depth = depthK, .ops = 1, .out = .f32, .served = served, .sums = .{ .f16 = 50, .bf16 = 50, .exact = true } },
             .ctx = c,
@@ -248,7 +249,7 @@ const Exl3NaxCase = struct {
             .control = switch (c.control) {
                 .production => null,
                 .bad_fp16_sums => .sums,
-                .bad_2p5bpw_gemv => .shapes,
+                .bad_2p5bpw_gemv, .bad_2bpw_gemv => .shapes,
             },
         };
     }
@@ -256,7 +257,7 @@ const Exl3NaxCase = struct {
 
 pub const Suite = struct {
     a: std.mem.Allocator,
-    exl3: [6]Exl3NaxCase = undefined,
+    exl3: [10]Exl3NaxCase = undefined,
     exl3_made: usize = 0,
     r1: [r1_cases.count_max]r1_cases.Case = undefined,
     r1_made: usize = 0,
@@ -273,11 +274,15 @@ pub const Suite = struct {
             .{ .label = "metal Qwen4 moe_exl3_nax m1_2p5bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_m1_mul1_2p5bpw", .mode = .nax_m1_2p5bpw, .control = .production, .needs_nax = true },
             .{ .label = "metal Qwen4 moe_exl3 gemv_2p5bpw production", .fn_name = "qwen4_moe_exl3_gu_matmul", .mode = .gemv_2p5bpw, .control = .production, .needs_nax = false },
             .{ .label = "metal Qwen4 moe_exl3 gemv_2p5bpw bad_2p5bpw_gemv", .fn_name = "qwen4_moe_exl3_gu_matmul", .mode = .gemv_2p5bpw, .control = .bad_2p5bpw_gemv, .needs_nax = false },
+            .{ .label = "metal Qwen4 moe_exl3_nax p32_2bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_p32_mul1_2bpw", .mode = .nax_p32_2bpw, .control = .production, .needs_nax = true },
+            .{ .label = "metal Qwen4 moe_exl3_nax m1_2bpw production", .fn_name = "qwen4_moe_exl3_nax_gu_m1_mul1_2bpw", .mode = .nax_m1_2bpw, .control = .production, .needs_nax = true },
+            .{ .label = "metal Qwen4 moe_exl3 gemv_2bpw production", .fn_name = "qwen4_moe_exl3_gu_matmul", .mode = .gemv_2bpw, .control = .production, .needs_nax = false },
+            .{ .label = "metal Qwen4 moe_exl3 gemv_2bpw bad_2bpw_gemv", .fn_name = "qwen4_moe_exl3_gu_matmul", .mode = .gemv_2bpw, .control = .bad_2bpw_gemv, .needs_nax = false },
         };
         for (entries) |item| {
             if (item.needs_nax and !device.tensorUnits()) continue;
             if (only) |needle| if (std.mem.indexOf(u8, item.label, needle) == null) continue;
-            const base = if (item.mode == .gemv_2p5bpw) family.metal_exl3_nax.source else family.metal_exl3_nax.nax_source;
+            const base = if (item.mode == .gemv_2p5bpw or item.mode == .gemv_2bpw) family.metal_exl3_nax.source else family.metal_exl3_nax.nax_source;
             const src = switch (item.control) {
                 .production => try a.dupe(u8, base),
                 .bad_fp16_sums => blk: {
@@ -290,11 +295,16 @@ pub const Suite = struct {
                     if (std.mem.indexOf(u8, base, needle) == null) return error.Qwen4ContractSourceChanged;
                     break :blk try std.mem.replaceOwned(u8, a, base, needle, "const uint u1 = 0u;");
                 },
+                .bad_2bpw_gemv => blk: {
+                    const needle = "const uint u1 = (v0 << 16) | (v1 >> 16), u3 = (v1 << 16) | (v2 >> 16);";
+                    if (std.mem.indexOf(u8, base, needle) == null) return error.Qwen4ContractSourceChanged;
+                    break :blk try std.mem.replaceOwned(u8, a, base, needle, "const uint u1 = 0u, u3 = 0u;");
+                },
             };
             defer a.free(src);
             const lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
             defer lib.deinit();
-            const bkt: ?mtl.Pipeline = if (item.mode == .nax_p32_4bpw or item.mode == .nax_p32_2p5bpw) try mtl.Pipeline.init(device, lib, "qwen4_moe_exl3_bucket", false) else null;
+            const bkt: ?mtl.Pipeline = if (item.mode == .nax_p32_4bpw or item.mode == .nax_p32_2p5bpw or item.mode == .nax_p32_2bpw) try mtl.Pipeline.init(device, lib, "qwen4_moe_exl3_bucket", false) else null;
             errdefer if (bkt) |bp| bp.deinit();
             const gu = try mtl.Pipeline.init(device, lib, item.fn_name, false);
             errdefer gu.deinit();

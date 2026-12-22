@@ -1,29 +1,13 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct Qwen4Exl3Args {
-    uint rows;
-    uint hidden;
-    uint num_experts;
-    uint top_k;
-    uint moe_inter;
-    uint has_shared;
-};
+struct Qwen4Exl3Args { uint rows; uint hidden; uint num_experts; uint top_k; uint moe_inter; uint has_shared; };
 
 // Matches core/exl3_projection.metal::TfExl3Expert (72 bytes).
 struct Qwen4Exl3Expert {
-    const device uchar* trellis;
-    const device ushort* su;
-    const device ushort* sv;
-    const device half* bias;
-    ulong tile_k_stride;
-    ulong tile_n_stride;
-    uint halves;
-    uint codebook;
-    uint su_signs;
-    uint sv_signs;
-    uint has_bias;
-    uint reserved;
+    const device uchar* trellis; const device ushort* su; const device ushort* sv; const device half* bias;
+    ulong tile_k_stride; ulong tile_n_stride;
+    uint halves; uint codebook; uint su_signs; uint sv_signs; uint has_bias; uint reserved;
 };
 
 inline float q4_exl3_scale(const device ushort* p, uint i, uint signs) {
@@ -92,20 +76,13 @@ inline half2 q4_exl3_val_h2(uint sa, uint sb) {
 // Fast 4.0 bpw (halves == 8) tile dot: coalesced uint4 + simd_shuffle, 32-bit shifts, packed half2 decode.
 template <uint CB>
 inline float q4_exl3_tile_4bpw_t(const device uint* tile, const device half* x_ptr, uint cc, ushort src_cur, ushort src_prev) {
-    const float4 fx0 = float4(*(const device half4*)(x_ptr + 0u));
-    const float4 fx1 = float4(*(const device half4*)(x_ptr + 4u));
-    const float4 fx2 = float4(*(const device half4*)(x_ptr + 8u));
-    const float4 fx3 = float4(*(const device half4*)(x_ptr + 12u));
+    const float4 fx0 = float4(*(const device half4*)(x_ptr + 0u)), fx1 = float4(*(const device half4*)(x_ptr + 4u));
+    const float4 fx2 = float4(*(const device half4*)(x_ptr + 8u)), fx3 = float4(*(const device half4*)(x_ptr + 12u));
     const uint4 tv = (cc >= 8u) ? *(const device uint4*)(tile + 4u * (cc & 7u)) : uint4(0u);
-    const uint w1 = simd_shuffle(tv.x, src_cur);
-    const uint w2 = simd_shuffle(tv.y, src_cur);
-    const uint w3 = simd_shuffle(tv.z, src_cur);
-    const uint w4 = simd_shuffle(tv.w, src_cur);
-    const uint w0 = simd_shuffle(tv.w, src_prev);
-    const uint p0 = (cc >= 8u) ? w1 : ((w0 << 16) | (w1 >> 16));
-    const uint p1 = (cc >= 8u) ? w2 : ((w1 << 16) | (w2 >> 16));
-    const uint p2 = (cc >= 8u) ? w3 : ((w2 << 16) | (w3 >> 16));
-    const uint p3 = (cc >= 8u) ? w4 : ((w3 << 16) | (w4 >> 16));
+    const uint w1 = simd_shuffle(tv.x, src_cur), w2 = simd_shuffle(tv.y, src_cur);
+    const uint w3 = simd_shuffle(tv.z, src_cur), w4 = simd_shuffle(tv.w, src_cur), w0 = simd_shuffle(tv.w, src_prev);
+    const uint p0 = (cc >= 8u) ? w1 : ((w0 << 16) | (w1 >> 16)), p1 = (cc >= 8u) ? w2 : ((w1 << 16) | (w2 >> 16));
+    const uint p2 = (cc >= 8u) ? w3 : ((w2 << 16) | (w3 >> 16)), p3 = (cc >= 8u) ? w4 : ((w3 << 16) | (w4 >> 16));
     float acc = 0.0f;
     float2 v;
     v = float2(q4_exl3_val_h2<CB>(p0 >> 12, p0 >> 8)); acc = fma(fx0[0], v.x, fma(fx0[1], v.y, acc));
@@ -160,6 +137,27 @@ inline float q4_exl3_loop_2p5bpw(
     return acc;
 }
 
+// Fast 2.0 bpw (halves == 4) tile dot: 3 direct-L1 32-bit loads/col, zero modulo, exact k-order FP32 FMA.
+template <uint CB>
+inline float q4_exl3_loop_2bpw(
+    const device uchar* col_base, ulong ks, const device half* xr, uint kt0, uint kt1,
+    uint wi0, uint wi1, uint wi2, uint off, uint rsh
+) {
+    float acc = 0.0f;
+    for (uint kt = kt0; kt < kt1; ++kt) {
+        const device uint* tile = reinterpret_cast<const device uint*>(col_base + ulong(kt) * ks);
+        const device half2* xp2 = reinterpret_cast<const device half2*>(xr + (kt << 4));
+        const uint w0 = tile[wi0], w1 = tile[wi1], w2 = tile[wi2];
+        const uint v0 = (w0 << off) | (w1 >> rsh), v1 = (w1 << off) | (w2 >> rsh), v2 = w2 << off;
+        const uint u1 = (v0 << 16) | (v1 >> 16), u3 = (v1 << 16) | (v2 >> 16);
+        acc = q4_exl3_fma2<CB>(q4_exl3_fma2<CB>(acc, xp2[0], v0 >> 16, v0 >> 14), xp2[1], u1 >> 16, u1 >> 14);
+        acc = q4_exl3_fma2<CB>(q4_exl3_fma2<CB>(acc, xp2[2], v1 >> 16, v1 >> 14), xp2[3], u3 >> 16, u3 >> 14);
+        acc = q4_exl3_fma2<CB>(q4_exl3_fma2<CB>(acc, xp2[4], v0 >> 12, v0 >> 10), xp2[5], u1 >> 12, u1 >> 10);
+        acc = q4_exl3_fma2<CB>(q4_exl3_fma2<CB>(acc, xp2[6], v1 >> 12, v1 >> 10), xp2[7], u3 >> 12, u3 >> 10);
+    }
+    return acc;
+}
+
 template <uint SG_COUNT>
 inline void q4_exl3_matmul_ksplit(
     const device half* x_rot, const device Qwen4Exl3Expert* desc, const device int* picks, device float* sums,
@@ -191,23 +189,24 @@ inline void q4_exl3_matmul_ksplit(
     if (halves == 8u && ((ulong(data) | ks | ns) & 15u) == 0u) {
         const ushort src_cur = ushort((lane & 16u) | 8u | (cc & 7u));
         const ushort src_prev = ushort((lane & 16u) | 8u | ((cc + 7u) & 7u));
-        if (codebook == 1u) {
-            acc = q4_exl3_loop_4bpw<1u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
-        } else if (codebook == 2u) {
-            acc = q4_exl3_loop_4bpw<2u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
-        } else {
-            acc = q4_exl3_loop_4bpw<0u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
-        }
+        if (codebook == 1u) acc = q4_exl3_loop_4bpw<1u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
+        else if (codebook == 2u) acc = q4_exl3_loop_4bpw<2u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
+        else acc = q4_exl3_loop_4bpw<0u>(col_base, ks, xr, kt0, kt1, cc, src_cur, src_prev);
     } else if (halves == 5u && ((ulong(data) | ks | ns) & 3u) == 0u) {
         const uint base0 = (80u * (cc & 7u) + 10u * (cc >> 3) + 626u) % 640u;
-        const uint wi0 = base0 >> 5;
-        const uint wi1 = (wi0 + 1u == 20u) ? 0u : (wi0 + 1u);
-        const uint wi2 = (wi1 + 1u == 20u) ? 0u : (wi1 + 1u);
-        const uint wi3 = (wi2 + 1u == 20u) ? 0u : (wi2 + 1u);
+        const uint wi0 = base0 >> 5, wi1 = (wi0 + 1u == 20u) ? 0u : (wi0 + 1u);
+        const uint wi2 = (wi1 + 1u == 20u) ? 0u : (wi1 + 1u), wi3 = (wi2 + 1u == 20u) ? 0u : (wi2 + 1u);
         const uint off = base0 & 31u, rsh = 32u - off;
         if (codebook == 2u) acc = q4_exl3_loop_2p5bpw<2u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, wi3, off, rsh);
         else if (codebook == 1u) acc = q4_exl3_loop_2p5bpw<1u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, wi3, off, rsh);
         else acc = q4_exl3_loop_2p5bpw<0u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, wi3, off, rsh);
+    } else if (halves == 4u && ((ulong(data) | ks | ns) & 3u) == 0u) {
+        const uint base0 = (64u * (cc & 7u) + 8u * (cc >> 3) + 498u) & 511u;
+        const uint wi0 = base0 >> 5, wi1 = (wi0 + 1u) & 15u, wi2 = (wi0 + 2u) & 15u;
+        const uint off = base0 & 31u, rsh = 32u - off;
+        if (codebook == 2u) acc = q4_exl3_loop_2bpw<2u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, off, rsh);
+        else if (codebook == 1u) acc = q4_exl3_loop_2bpw<1u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, off, rsh);
+        else acc = q4_exl3_loop_2bpw<0u>(col_base, ks, xr, kt0, kt1, wi0, wi1, wi2, off, rsh);
     } else {
         const uint ring = 128u * halves;
         uint maps[16];
