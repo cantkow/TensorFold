@@ -6,6 +6,7 @@ pub const cuda_after = @import("registry_media.zig").cuda ++
     @import("glm_cuda_records.zig").cuda ++
     @import("tfq3_records.zig").cuda ++
     @import("tfq5_records.zig").cuda ++
+    @import("tfq6_rows_records.zig").cuda ++
     @import("flashnext_qsa_cl_records.zig").cuda ++
     @import("tfq5_grouped_records.zig").cuda ++
     @import("tfq5_mma_records.zig").cuda ++
@@ -25,6 +26,7 @@ pub const cuda_after = @import("registry_media.zig").cuda ++
     @import("modelopt_lane_records.zig").cuda ++
     @import("nvfp4_fact_records.zig").cuda ++
     @import("nvfp4_thor_records.zig").records ++
+    @import("thor_union_records.zig").records ++
     @import("nvfp4_experts32_records.zig").cuda ++
     @import("experts_bf16_records.zig").cuda ++
     @import("experts_mxfp4_records.zig").cuda ++
@@ -118,6 +120,7 @@ pub const cuda_pending = @import("nvfp4_prefill_records.zig").records ++
     @import("ricursive_dflash2_attn_records.zig").cuda ++
     @import("ricursive_dflash2_records.zig").cuda ++
     @import("inkling2_ops_records.zig").pending ++
+    @import("inkling2_ops_records.zig").conv_v2_pending ++
     @import("inkling2_experts_records.zig").pending ++
     @import("registry_media.zig").cuda_pending ++
     @import("h3_image_cuda_records.zig").records ++
@@ -159,6 +162,7 @@ pub const all_metal = @import("gemma_exlr8_records.zig").metal ++ @import("exlr8
     @import("prompt_index_records.zig").metal ++
     @import("hc_activation_records.zig").metal ++
     @import("qwen4_records.zig").metal ++
+    @import("qwen4_nvfp4_records.zig").metal ++
     @import("qwen4_dflash2_records.zig").metal ++
     @import("qwen4_blocks_records.zig").metal ++
     @import("qwen4_metal4_records.zig").metal ++

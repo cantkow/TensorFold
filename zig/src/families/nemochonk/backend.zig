@@ -1,0 +1,708 @@
+//! NemoChonk resident Metal backend implementing `lanes.backend.Backend` with concurrent Metal 4 compute encoding
+const std = @import("std");
+const mtl = @import("metal");
+const lanes = @import("lanes");
+const be = lanes.backend;
+const Graph = @import("graph.zig").Graph;
+const State = @import("state.zig").State;
+const round = @import("round.zig");
+const forward = @import("forward.zig");
+const layer = @import("layer.zig");
+const Kernels = @import("kernels.zig").Kernels;
+const kernels = @import("kernels.zig");
+const prefill_mod = @import("backend_prefill.zig");
+const tree_mod = @import("backend_tree.zig");
+const taps_mod = @import("taps.zig");
+const backend_taps = @import("backend_taps.zig");
+const vision = @import("vision.zig");
+
+pub const gpu_rows: usize = 6144;
+pub fn prefillRows(c: *const @import("config.zig").Config) u32 {
+    if (c.hidden >= 4096) {
+        var ram: u64 = 0;
+        var rlen: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &ram, &rlen, null, 0) == 0 and ram >= 384 * 1024 * 1024 * 1024) {
+            return 6144;
+        }
+    }
+    return 2048;
+}
+pub const window: u32 = 32;
+
+const PendingDraft = struct {
+    cb: mtl.CommandBuffer,
+    slot: u32,
+    depth: u32,
+    alt_count: u32 = 0,
+    seq: u64,
+    retained: bool,
+};
+
+pub const Slot = struct {
+    stream: ?*lanes.Stream = null,
+    first: usize = 0,
+    verified: usize = 0,
+    start: u32 = 0,
+    mtp_pos: u32 = 0,
+    held_count: u32 = 0,
+    held: [window]u32 = @splat(0),
+    held_parents: [window]i32 = @splat(-1),
+    tree_verified: bool = false,
+    /// GPU argmax of last target row (valid when no grammar mask & greedy).
+    last_argmax: u32 = 0,
+    vis_emb: ?mtl.Buffer = null,
+    vis_spans: std.ArrayList(vision.VisSpan) = .empty,
+    vis_encoded: bool = false,
+};
+
+pub const Metal = struct {
+    a: std.mem.Allocator,
+    graph: *Graph,
+    device: mtl.Device,
+    queue: mtl.Queue,
+    k: *const Kernels,
+    state: State,
+    scratch: round.Scratch,
+    slots: []Slot,
+    use_mtp: bool,
+    /// Per-slot last FP32 logits [slots, vocab] f32.
+    last: mtl.Buffer,
+    /// Per-slot saved prompt-end target h_final [slots, H] bf16 (for initial MTP sync).
+    slot_h_last: mtl.Buffer,
+    /// Per-slot saved verify target h_final [slots, window, H] bf16 (for MTP sync after verify/keep).
+    slot_verify_h: mtl.Buffer,
+    vis_scratch: ?vision.VisScratch = null,
+    vis_image_tokens: u32 = 0,
+    resident: ?mtl.ResidencySet,
+    draft_ev: mtl.Event,
+    draft_seq: u64 = 0,
+    pending_draft: ?PendingDraft = null,
+    pending_commit: ?tree_mod.PendingCommit = null,
+    taps: ?backend_taps.TapStore = null,
+    on_release: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, *lanes.Stream) void } = null,
+    on_restore: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, *lanes.Stream, *const @import("snapshot.zig").Snap) anyerror!void } = null,
+    values: []f32,
+    answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
+    next: u64 = 0,
+    healthy: std.atomic.Value(bool) = .init(true),
+
+    pub fn init(
+        a: std.mem.Allocator,
+        graph: *Graph,
+        device: mtl.Device,
+        queue: mtl.Queue,
+        k: *const Kernels,
+        streams: u32,
+        capacity: u32,
+        use_mtp: bool,
+        source_buffers: []const mtl.Buffer,
+    ) !*Metal {
+        return initWith(a, graph, device, queue, k, streams, capacity, use_mtp, source_buffers, 0);
+    }
+
+    pub fn initWith(
+        a: std.mem.Allocator,
+        graph: *Graph,
+        device: mtl.Device,
+        queue: mtl.Queue,
+        k: *const Kernels,
+        streams: u32,
+        capacity: u32,
+        use_mtp: bool,
+        source_buffers: []const mtl.Buffer,
+        vis_image_tokens: u32,
+    ) !*Metal {
+        if (streams == 0 or streams > 8 or capacity == 0) return error.InvalidNemochonkCapacity;
+        const m = try a.create(Metal);
+        errdefer a.destroy(m);
+        const c = graph.c;
+        const mtp_on = use_mtp and graph.model.mtp != null;
+        var state = try State.init(a, device, c, .{
+            .slots = streams,
+            .log_rows = window,
+            .max_ctx = capacity,
+        }, mtp_on);
+        errdefer state.deinit();
+        var scratch = try round.Scratch.initEx(device, &c, prefillRows(&c), capacity, graph.model.has_exl3);
+        errdefer scratch.deinit();
+        const slots = try a.alloc(Slot, streams);
+        errdefer a.free(slots);
+        @memset(slots, .{});
+
+        const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+        const last = try device.buffer(@as(usize, streams) * c.vocab * 4, opts);
+        errdefer last.deinit();
+        const slot_h_last = try device.buffer(@as(usize, streams) * c.hidden * 2, opts);
+        errdefer slot_h_last.deinit();
+        const slot_verify_h = try device.buffer(@as(usize, streams) * window * c.hidden * 2, opts);
+        errdefer slot_verify_h.deinit();
+        const values = try a.alloc(f32, c.vocab);
+        errdefer a.free(values);
+
+        var vis_scratch: ?vision.VisScratch = null;
+        errdefer if (vis_scratch) |*vs| vs.deinit();
+        var vis_slots_ready: usize = 0;
+        errdefer for (slots[0..vis_slots_ready]) |*sl| {
+            if (sl.vis_emb) |b| b.deinit();
+        };
+        const vis_on = (graph.model.vision != null and c.vision != null and vis_image_tokens > 0);
+        if (vis_on) {
+            vis_scratch = try vision.VisScratch.init(device, &c.vision.?, c.hidden, vision.max_vis_patches);
+            const emb_bytes = @as(usize, vis_image_tokens) * c.hidden * 2;
+            for (slots) |*sl| {
+                sl.vis_emb = try device.buffer(emb_bytes, opts);
+                vis_slots_ready += 1;
+            }
+        }
+
+        var buffers: std.ArrayList(mtl.Buffer) = .empty;
+        defer buffers.deinit(a);
+        try buffers.appendSlice(a, source_buffers);
+        try graph.buffers(&buffers, a);
+        try state.buffers(&buffers, a);
+        try scratch.buffers(&buffers, a);
+        try buffers.append(a, last);
+        try buffers.append(a, slot_h_last);
+        try buffers.append(a, slot_verify_h);
+        if (vis_scratch) |*vs| try vs.buffers(&buffers, a);
+        for (slots) |sl| if (sl.vis_emb) |b| try buffers.append(a, b);
+
+        const draft_ev = try device.event();
+        errdefer draft_ev.deinit();
+        const resident = device.residencySet(buffers.items.len) catch null;
+        errdefer if (resident) |r| r.deinit();
+        if (resident) |r| {
+            for (buffers.items) |b| r.add(b);
+            r.commit();
+            r.requestResidency();
+            queue.addResidencySet(r);
+        }
+
+        m.* = .{
+            .a = a,
+            .graph = graph,
+            .device = device,
+            .queue = queue,
+            .k = k,
+            .state = state,
+            .scratch = scratch,
+            .slots = slots,
+            .use_mtp = mtp_on,
+            .last = last,
+            .slot_h_last = slot_h_last,
+            .slot_verify_h = slot_verify_h,
+            .vis_scratch = vis_scratch,
+            .vis_image_tokens = if (vis_on) vis_image_tokens else 0,
+            .resident = resident,
+            .draft_ev = draft_ev,
+            .values = values,
+        };
+        return m;
+    }
+
+    pub fn flushPendingCommit(m: *Metal) !void {
+        const pc = m.pending_commit orelse return;
+        m.pending_commit = null;
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = m.queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        forward.encodeTreeCommit(&m.graph.model, m.k, &m.state, &m.scratch, enc, pc.slot, pc.prefix_len, pc.accepted_node, pc.n_accept);
+        enc.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure() != null) {
+            m.healthy.store(false, .release);
+            return error.NemochonkGpuFailed;
+        }
+    }
+
+    pub fn finishPendingDraft(m: *Metal) !void {
+        const pd = m.pending_draft orelse return;
+        m.pending_draft = null;
+        defer if (pd.retained) mtl.objc.release(pd.cb.id);
+        pd.cb.wait();
+        if (pd.cb.failure() != null) {
+            m.healthy.store(false, .release);
+            return error.NemochonkGpuFailed;
+        }
+        if (pd.depth > 0) {
+            const drafted = m.scratch.ids.slice(u32, pd.depth + 1)[1 .. pd.depth + 1];
+            @memcpy(m.slots[pd.slot].held[0..pd.depth], drafted);
+        }
+    }
+
+    pub fn deinit(m: *Metal) void {
+        m.finishPendingDraft() catch {};
+        m.flushPendingCommit() catch {};
+        if (m.taps) |*ts| ts.deinit(m.queue);
+        m.draft_ev.deinit();
+        if (m.resident) |r| {
+            m.queue.removeResidencySet(r);
+            r.deinit();
+        }
+        for (m.slots) |*sl| {
+            sl.vis_spans.deinit(m.a);
+            if (sl.vis_emb) |b| b.deinit();
+        }
+        if (m.vis_scratch) |*vs| vs.deinit();
+        m.slot_verify_h.deinit();
+        m.slot_h_last.deinit();
+        m.last.deinit();
+        m.state.deinit();
+        m.scratch.deinit();
+        m.a.free(m.values);
+        m.a.free(m.slots);
+        m.a.destroy(m);
+    }
+
+    // Calibrated exact BF16 + native MXFP4 verify costs (ms) for concurrent Mixer||MoE + speculative tree verify.
+    const mtp_window_costs = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 9.28 },
+        .{ .width = 2, .ms = 10.45 },
+        .{ .width = 3, .ms = 11.13 },
+        .{ .width = 4, .ms = 11.80 },
+        .{ .width = 5, .ms = 12.25 },
+        .{ .width = 6, .ms = 12.71 },
+        .{ .width = 8, .ms = 13.61 },
+        .{ .width = 12, .ms = 16.34 },
+        .{ .width = 16, .ms = 18.69 },
+    };
+    const flash_window_costs = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 30.41 },
+        .{ .width = 2, .ms = 34.51 },
+        .{ .width = 3, .ms = 37.10 },
+        .{ .width = 4, .ms = 39.61 },
+        .{ .width = 5, .ms = 41.80 },
+        .{ .width = 6, .ms = 44.00 },
+    };
+    const flash_lane_costs = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 30.41 },
+        .{ .width = 2, .ms = 34.51 },
+        .{ .width = 3, .ms = 37.10 },
+        .{ .width = 4, .ms = 39.61 },
+        .{ .width = 5, .ms = 41.80 },
+        .{ .width = 6, .ms = 44.00 },
+        .{ .width = 8, .ms = 48.35 },
+        .{ .width = 12, .ms = 62.14 },
+        .{ .width = 16, .ms = 85.36 },
+    };
+    const flash_exl3_window_costs = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 18.56 },
+        .{ .width = 2, .ms = 22.33 },
+        .{ .width = 3, .ms = 24.35 },
+        .{ .width = 4, .ms = 26.27 },
+        .{ .width = 5, .ms = 27.30 },
+        .{ .width = 6, .ms = 28.30 },
+    };
+    const flash_exl3_lane_costs = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 18.44 },
+        .{ .width = 2, .ms = 21.67 },
+        .{ .width = 3, .ms = 23.75 },
+        .{ .width = 4, .ms = 25.82 },
+        .{ .width = 5, .ms = 26.70 },
+        .{ .width = 6, .ms = 27.60 },
+        .{ .width = 8, .ms = 29.37 },
+        .{ .width = 12, .ms = 32.41 },
+        .{ .width = 16, .ms = 35.92 },
+        .{ .width = 17, .ms = 43.05 },
+        .{ .width = 20, .ms = 45.18 },
+        .{ .width = 24, .ms = 48.02 },
+        .{ .width = 28, .ms = 50.86 },
+        .{ .width = 32, .ms = 53.70 },
+    };
+    const mtp_lane_costs = mtp_window_costs;
+    const mtp_prior = [_]f64{ 0.72, 0.56, 0.42, 0.30, 0.22, 0.16 };
+
+    pub fn activeWindow(m: *const Metal) u32 {
+        // Keep active verify window at 16 (zero +7.1ms LBF11 LMHead/gateDown slice cliff at rows=17),
+        // while retaining full 32-node Metal/Zig capacity for deep narrow CB4 chains inside rows<=16.
+        _ = m;
+        return 16;
+    }
+
+    pub fn facts(m: *const Metal) lanes.Model {
+        const is_large = (m.graph.c.hidden >= 4096);
+        const is_flash_exl3 = is_large and m.graph.model.has_exl3;
+        const pf_rows = prefillRows(&m.graph.c);
+        const w_cap: u32 = m.activeWindow();
+        if (m.use_mtp) {
+            return .{
+                .exact_width = w_cap,
+                .hidden_rows = true,
+                .batch_rows = pf_rows,
+                .max_streams = @intCast(m.slots.len),
+                .streams_exact = true,
+                .copy_drafts = true,
+                .context_copies = true,
+                .copy_match = 6,
+                .mtp = true,
+                .speculate = true,
+                .speculate_early = false,
+                .plain_guard = false,
+                .head_trees = false,
+                .drafts = w_cap - 1,
+                .mtp_step_ms = if (is_flash_exl3) 1.28 else if (is_large) 1.05 else 0.58,
+                .window_costs = if (is_flash_exl3) &flash_exl3_window_costs else if (is_large) &flash_window_costs else &mtp_window_costs,
+                .lane_costs = if (is_flash_exl3) &flash_exl3_lane_costs else if (is_large) &flash_lane_costs else &mtp_lane_costs,
+                .draft_prior = &mtp_prior,
+            };
+        }
+        return .{
+            .exact_width = w_cap,
+            .hidden_rows = true,
+            .batch_rows = pf_rows,
+            .max_streams = @intCast(m.slots.len),
+            .streams_exact = true,
+            .copy_drafts = true,
+        };
+    }
+
+    const vtable: be.Backend.VTable = .{
+        .prefill = prefill_mod.prefill,
+        .prefill_step = prefill_mod.step,
+        .cancel_prefill = prefill_mod.cancelPrefill,
+        .prepare_features = backend_taps.prepareFeatures,
+        .features = backend_taps.features,
+        .prefill_features = backend_taps.prefillFeatures,
+        .prompt_held = backend_taps.promptHeld,
+        .reports_fill = true,
+        .first = first,
+        .first_masked = firstMasked,
+        .queue = queueOne,
+        .read = read,
+        .verify = verify,
+        .keep = keep,
+        .draft = tree_mod.draft,
+        .tree = tree_mod.treeFn,
+        .held = held,
+        .release = release,
+    };
+
+    pub fn backend(m: *Metal) be.Backend {
+        return .{
+            .ptr = m,
+            .chunk_invariant = true,
+            .keep_full_lone = true,
+            .vtable = &vtable,
+        };
+    }
+
+    pub fn tapCtx(m: *const Metal) ?taps_mod.TapCtx {
+        return if (m.taps) |*ts| ts.encodeCtx(m.k.lbf11.tap) else null;
+    }
+
+    pub fn fromPtr(ptr: *anyopaque) *Metal {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    pub fn find(m: *Metal, s: *lanes.Stream) !u32 {
+        for (m.slots, 0..) |slot, i| if (slot.stream == s) return @intCast(i);
+        return error.UnknownNemochonkStream;
+    }
+
+    pub fn logits(m: *Metal, slot: u32) []f32 {
+        const v = m.graph.c.vocab;
+        return m.last.slice(f32, m.slots.len * v)[@as(usize, slot) * v ..][0..v];
+    }
+
+    pub fn hLastBytes(m: *Metal, slot: u32) []u8 {
+        const row_bytes: usize = @as(usize, m.graph.c.hidden) * 2;
+        return m.slot_h_last.slice(u8, m.slots.len * row_bytes)[@as(usize, slot) * row_bytes ..][0..row_bytes];
+    }
+
+    fn resetSlot(slot: *Slot, stream: ?*lanes.Stream) void {
+        const ve = slot.vis_emb;
+        var vs = slot.vis_spans;
+        vs.clearRetainingCapacity();
+        slot.* = .{ .stream = stream, .vis_emb = ve, .vis_spans = vs };
+    }
+
+    pub fn acquire(m: *Metal, s: *lanes.Stream) !u32 {
+        if (!m.healthy.load(.acquire)) return error.NemochonkEngineFailed;
+        if (s.prompt_len > m.state.limits.max_ctx) return error.ContextFull;
+        for (m.slots, 0..) |*slot, i| {
+            if (slot.stream == null) {
+                const idx: u32 = @intCast(i);
+                m.state.reset(idx);
+                if (m.taps) |*ts| ts.clearSlot(idx);
+                resetSlot(slot, s);
+                errdefer resetSlot(slot, null);
+                if (s.reuse.saved) |ptr| {
+                    const snap: *const @import("snapshot.zig").Snap = @ptrCast(@alignCast(ptr));
+                    const df2_ok = if (m.on_restore) |cb| blk: {
+                        if (cb.func(cb.ctx, s, snap)) |_| break :blk true else |_| break :blk false;
+                    } else true;
+                    if (df2_ok) {
+                        if (@import("snapshot.zig").restore(&m.state, idx, snap, m.hLastBytes(idx), m.logits(idx))) {
+                            slot.last_argmax = snap.last_argmax;
+                            slot.mtp_pos = if (snap.at > 0) snap.at - 1 else 0;
+                            slot.held_count = 0;
+                        } else |_| {
+                            if (m.on_release) |cb| cb.func(cb.ctx, s);
+                            m.state.reset(idx);
+                            s.reuse_failed = true;
+                        }
+                    } else {
+                        s.reuse_failed = true;
+                    }
+                }
+                s.cached = m.state.streams[idx].pos;
+                s.fill_at.store(m.state.streams[idx].pos, .release);
+                return idx;
+            }
+        }
+        return error.NoFreeNemochonkSlot;
+    }
+
+    pub fn runTarget(m: *Metal, segments: []const round.Segment, ids: []const u32, logits_rows: u32) !void {
+        try m.finishPendingDraft();
+        try m.flushPendingCommit();
+        for (ids) |id| if (id >= m.graph.c.vocab) return error.NemochonkTokenOutOfRange;
+        try m.scratch.load(&m.state, segments, ids);
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = m.queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        forward.encodeTarget(&m.graph.model, m.k, &m.state, &m.scratch, enc, .{ .logits_rows = logits_rows, .taps = m.tapCtx() });
+        enc.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure() != null) {
+            m.healthy.store(false, .release);
+            return error.NemochonkGpuFailed;
+        }
+    }
+
+    pub fn storeLast(m: *Metal, slot: u32, row: usize) void {
+        const v = m.graph.c.vocab;
+        @memcpy(m.logits(slot), m.scratch.logits.slice(f32, (row + 1) * v)[row * v ..][0..v]);
+        m.slots[slot].last_argmax = m.scratch.tokens.slice(u32, row + 1)[row];
+    }
+
+    fn answer(m: *Metal, token: u32) !u64 {
+        m.next = try std.math.add(u64, m.next, 1);
+        m.answers[m.next % m.answers.len] = .{ .handle = m.next, .token = token };
+        return m.next;
+    }
+
+    fn first(ptr: *anyopaque, s: *lanes.Stream, pos: u64) !u64 {
+        return firstMasked(ptr, s, pos, &.{});
+    }
+
+    fn firstMasked(ptr: *anyopaque, s: *lanes.Stream, pos: u64, mask: []const u32) !u64 {
+        const m = fromPtr(ptr);
+        const slot = try m.find(s);
+        if (pos != m.state.streams[slot].pos) return error.NemochonkPosition;
+        return m.answer(try prefill_mod.draw(m, s, m.logits(slot), m.slots[slot].last_argmax, pos, mask));
+    }
+
+    fn queueOne(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, pos: u64) !u64 {
+        const m = fromPtr(ptr);
+        const slot = try m.find(s);
+        if (pos != @as(u64, m.state.streams[slot].pos) + 1) return error.NemochonkPosition;
+        const token = switch (feed) {
+            .value => |id| id,
+            .handle => |h| try read(ptr, h),
+        };
+        const prev_pos = m.state.streams[slot].pos;
+        const is_greedy = (s.sampling == null or s.sampling.?.temperature <= 0);
+        const gpu_minp = !is_greedy and m.graph.model.head.lm_head.lbf11 != null and blk_m: {
+            const sp = s.sampling.?;
+            break :blk_m (sp.top_p >= 1.0 and sp.top_k == 0 and sp.min_p > 0.0);
+        };
+        const gpu_gumbel = !is_greedy and m.graph.model.head.lm_head.lbf11 != null and blk_g: {
+            const sp = s.sampling.?;
+            break :blk_g (sp.top_p >= 1.0 and sp.top_k == 0 and sp.min_p <= 0.0);
+        };
+        if (is_greedy or gpu_minp or gpu_gumbel) {
+            try m.finishPendingDraft();
+            try m.flushPendingCommit();
+            if (token >= m.graph.c.vocab) return error.NemochonkTokenOutOfRange;
+            try m.scratch.load(&m.state, &.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token});
+            var sa = kernels.Lbf11SampleArgs{};
+            if (gpu_minp or gpu_gumbel) {
+                const sp = s.sampling.?;
+                sa.inv_t = @floatCast(1.0 / @max(sp.temperature, 1e-6));
+                sa.min_log = if (gpu_minp) @floatCast(sp.minLog()) else -std.math.inf(f32);
+                sa.key_base[0] = lanes.sampling.keyBase(sp.seed, pos);
+            }
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            const cb = m.queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            forward.encodeTarget(&m.graph.model, m.k, &m.state, &m.scratch, enc, .{
+                .logits_rows = 1,
+                .logits_only_argmax = true,
+                .sample_args = sa,
+                .taps = m.tapCtx(),
+            });
+            enc.end();
+            cb.commit();
+            cb.wait();
+            if (cb.failure() != null) {
+                m.healthy.store(false, .release);
+                return error.NemochonkGpuFailed;
+            }
+            const tok = m.scratch.tokens.slice(u32, 1)[0];
+            m.slots[slot].last_argmax = tok;
+            if (m.taps) |*ts| ts.recordOne(slot, prev_pos);
+            if (m.use_mtp) {
+                const H: usize = m.graph.c.hidden;
+                @memcpy(m.hLastBytes(slot), m.scratch.h_final.slice(u8, H * 2));
+            }
+            m.state.advance(slot, 1, true, 1);
+            return m.answer(tok);
+        }
+        try m.runTarget(&.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token}, 1);
+        m.storeLast(slot, 0);
+        if (m.taps) |*ts| ts.recordOne(slot, prev_pos);
+        if (m.use_mtp) {
+            const H: usize = m.graph.c.hidden;
+            @memcpy(m.hLastBytes(slot), m.scratch.h_final.slice(u8, H * 2));
+        }
+        m.state.advance(slot, 1, true, 1);
+        return m.answer(try prefill_mod.draw(m, s, m.logits(slot), m.slots[slot].last_argmax, pos, &.{}));
+    }
+
+    pub fn readHandle(m: *Metal, handle: u64) !u32 {
+        const value = m.answers[handle % m.answers.len];
+        if (handle == 0 or value.handle != handle) return error.NemochonkStaleDraw;
+        return value.token;
+    }
+
+    fn read(ptr: *anyopaque, handle: u64) !u32 {
+        const m = fromPtr(ptr);
+        const value = m.answers[handle % m.answers.len];
+        if (handle == 0 or value.handle != handle) return error.NemochonkStaleDraw;
+        return value.token;
+    }
+
+    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
+        const m = fromPtr(ptr);
+        if (windows.len != out.len or windows.len > m.slots.len) return error.NemochonkWindow;
+        if (windows.len == 1 and windows[0].rows() <= m.activeWindow()) return tree_mod.verifyTree(m, windows[0], out[0]);
+        var segments: [8]round.Segment = undefined;
+        var ids: [gpu_rows]u32 = undefined;
+        var total: usize = 0;
+        const pipelined = blk: {
+            const pd = m.pending_draft orelse break :blk false;
+            if (windows.len != 1 or windows[0].tokens.len != 0 or windows[0].held != pd.depth or pd.depth == 0) break :blk false;
+            const sl = m.find(windows[0].stream) catch break :blk false;
+            break :blk sl == pd.slot;
+        };
+        if (!pipelined) try m.finishPendingDraft();
+        for (windows, out, 0..) |w, o, i| {
+            const n = w.rows();
+            if (n > window or total + n > gpu_rows or total + n > m.scratch.logits_rows_max or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n)
+                return error.NemochonkWindow;
+            if (w.parents) |parents| {
+                if (parents.len != n) return error.NemochonkWindow;
+                for (parents, 0..) |p, row_i| if (p != @as(i32, @intCast(row_i)) - 1) return error.NemochonkWindow;
+            }
+            const slot = try m.find(w.stream);
+            if (w.held > m.slots[slot].held_count) return error.NemochonkWindow;
+            for (segments[0..i]) |s| if (s.slot == slot) return error.NemochonkWindow;
+            for (w.positions, 0..) |p, row| if (p != @as(u64, m.state.streams[slot].pos) + row + 1) return error.NemochonkPosition;
+            segments[i] = .{ .slot = slot, .rows = @intCast(n), .commit = false };
+            ids[total] = w.pending;
+            if (!pipelined and w.held > 0) @memcpy(ids[total + 1 ..][0..w.held], m.slots[slot].held[0..w.held]);
+            if (w.tokens.len > 0) @memcpy(ids[total + 1 + w.held ..][0..w.tokens.len], w.tokens);
+            m.slots[slot].start = m.state.streams[slot].pos;
+            m.slots[slot].first = total;
+            m.slots[slot].verified = n;
+            total += n;
+        }
+        if (pipelined) {
+            const pd = m.pending_draft.?;
+            m.pending_draft = null;
+            defer if (pd.retained) mtl.objc.release(pd.cb.id);
+            if (ids[0] >= m.graph.c.vocab) return error.NemochonkTokenOutOfRange;
+            m.scratch.ids.slice(u32, 1)[0] = ids[0];
+            _ = try m.scratch.loadMeta(&m.state, segments[0..1]);
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            const cb = m.queue.commandBufferUnretained();
+            cb.waitForEvent(m.draft_ev, pd.seq);
+            const enc = cb.compute(.concurrent);
+            const is_greedy = (windows[0].stream.sampling == null or windows[0].stream.sampling.?.temperature <= 0);
+            const argmax_only = is_greedy and windows[0].masks.len == 0 and out[0].rows.len == 0;
+            forward.encodeTarget(&m.graph.model, m.k, &m.state, &m.scratch, enc, .{ .logits_rows = @intCast(total), .logits_only_argmax = argmax_only });
+            enc.end();
+            cb.commit();
+            cb.wait();
+            if (pd.cb.failure() != null or cb.failure() != null) {
+                m.healthy.store(false, .release);
+                return error.NemochonkGpuFailed;
+            }
+            const drafted = m.scratch.ids.slice(u32, pd.depth + 1)[1 .. pd.depth + 1];
+            @memcpy(m.slots[pd.slot].held[0..pd.depth], drafted);
+        } else try m.runTarget(segments[0..windows.len], ids[0..total], @intCast(total));
+
+        const vocab = m.graph.c.vocab;
+        const H: usize = m.graph.c.hidden;
+        const all_logits = m.scratch.logits.slice(f32, total * vocab);
+        const all_toks = m.scratch.tokens.slice(u32, total);
+        const all_hf = m.scratch.h_final.slice(u8, total * H * 2);
+        const words = (vocab + 31) / 32;
+
+        for (windows, out, segments[0..windows.len]) |w, o, segment| {
+            const sl = segment.slot;
+            const rec = &m.slots[sl];
+            if (w.held > 0) @memcpy(o.drafts[0..w.held], rec.held[0..w.held]);
+            if (w.tokens.len > 0) @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+            for (o.sampled, 0..) |*sampled, r| {
+                const row = rec.first + r;
+                const mask = if (w.masks.len >= (r + 1) * words) w.masks[r * words ..][0..words] else &.{};
+                sampled.* = try prefill_mod.draw(m, w.stream, all_logits[row * vocab ..][0..vocab], all_toks[row], w.positions[r], mask);
+            }
+            if (m.taps) |*ts| ts.recordVerify(sl, rec.first, rec.start, @intCast(o.sampled.len));
+            // Save verify h_final rows for MTP sync in `draft()`!
+            if (m.use_mtp) {
+                const n = o.sampled.len;
+                const dst_base = @as(usize, sl) * window * H * 2;
+                const dst = m.slot_verify_h.slice(u8, m.slots.len * window * H * 2)[dst_base .. dst_base + n * H * 2];
+                @memcpy(dst, all_hf[rec.first * H * 2 .. (rec.first + n) * H * 2]);
+            }
+            prefill_mod.windowPosition(&m.state, sl, rec.*, @intCast(o.sampled.len));
+        }
+    }
+
+    fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) !void {
+        const m = fromPtr(ptr);
+        if (windows.len != paths.len) return error.NemochonkWindow;
+        if (windows.len == 1) {
+            const slot = try m.find(windows[0].stream);
+            if (m.slots[slot].tree_verified) return tree_mod.keepTree(m, slot, paths[0]);
+        }
+        for (windows, paths) |w, path| {
+            const slot = try m.find(w.stream);
+            if (path.len == 0 or path.len > w.rows() or m.slots[slot].verified != w.rows()) return error.NemochonkWindow;
+            for (path, 0..) |p, i| if (p != i) return error.NemochonkTreeUnsupported;
+        }
+        for (windows, paths) |w, path| {
+            const slot = try m.find(w.stream);
+            prefill_mod.windowPosition(&m.state, slot, m.slots[slot], @intCast(path.len));
+            m.slots[slot].verified = 0;
+        }
+    }
+
+    fn held(ptr: *anyopaque, s: *lanes.Stream, out: []u32) !void {
+        const m = fromPtr(ptr);
+        try m.finishPendingDraft();
+        const slot = try m.find(s);
+        if (out.len > m.slots[slot].held_count) return error.TooFewDrafts;
+        @memcpy(out, m.slots[slot].held[0..out.len]);
+    }
+
+    fn release(ptr: *anyopaque, s: *lanes.Stream) void {
+        const m = fromPtr(ptr);
+        defer if (m.on_release) |cb| cb.func(cb.ctx, s);
+        m.finishPendingDraft() catch {};
+        m.flushPendingCommit() catch {};
+        const slot = m.find(s) catch return;
+        if (m.taps) |*ts| ts.clearSlot(slot);
+        m.state.reset(slot);
+        resetSlot(&m.slots[slot], null);
+    }
+};

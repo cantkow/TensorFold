@@ -48,7 +48,6 @@ pub const Out = struct {
         progress: ?*const fn (ctx: *anyopaque, p: @import("engine_api").Progress) error{Closed}!void = null,
     };
 };
-
 /// POST /v1/chat/completions or /v1/completions, read from the client and answered to it.
 pub fn post(srv: *Server, conn: *Conn, a: Allocator, is_chat: bool) void {
     const startup_at = @import("core").startup_receipt.offset();
@@ -74,6 +73,7 @@ pub fn errorBody(a: Allocator, cx: *const Cx, param: ?[]const u8) Allocator.Erro
     if (cx.kind == .context_length) try o.put(a, "param", if (param) |p| .{ .string = p } else .null);
     const code: ?[]const u8 = cx.code orelse if (cx.kind == .context_length) "context_length_exceeded" else null;
     if (code) |c| try o.put(a, "code", .{ .string = c });
+    if (cx.retry_after_s) |seconds| try o.put(a, "retry_after", try json.intValue(a, seconds));
     return .{ .object = o };
 }
 
@@ -162,8 +162,10 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     const sampling = try copiedFields(cx, body);
     try grammar.refusal(cx, body);
     try @import("wsp_fields.zig").refusal(srv, cx, body);
+    const named_choice = input.tools.len > 0 and try tool_specs.choiceNamesFunction(cx.a, body.get("tool_choice"));
     if (input.tools.len > 0 and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice"))) try sampling.put(cx.a, "tool_call_required", .{ .bool = true });
-    if (body.field("parallel_tool_calls")) |p| if (p == .bool and !p.bool) try sampling.put(cx.a, "tool_call_single", .{ .bool = true });
+    const parallel_explicit = if (body.field("parallel_tool_calls")) |p| (if (p == .bool) p.bool else null) else null;
+    if (if (parallel_explicit) |par| !par else named_choice) try sampling.put(cx.a, "tool_call_single", .{ .bool = true });
     // a choice's rows or required call would be its own: these alone do not split over n choices
     if (n > 1 and (logprobs != null or sampling.contains("tool_call_required"))) return cx.refuse("n above 1 cannot be served with logprobs or a required tool call");
     if (n > 1 and cortheon.engages(srv, cx.a, raw, is_chat, &input)) return cx.refuse("n above 1 is not served by --cortheon's turn loop: send \"cortheon\": false");
@@ -187,6 +189,8 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     if (body.field("parallel_tool_calls")) |p| {
         if (p != .bool) return cx.refuse("parallel_tool_calls must be a boolean");
         policy.single = !p.bool;
+    } else if (named_choice) {
+        policy.single = true;
     }
     const options = body.get("stream_options");
     return .{

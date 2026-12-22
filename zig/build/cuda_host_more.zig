@@ -139,11 +139,28 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     b.step("test-cli-dispatch-host", "CLI subcommand dispatch for doctor, update, cluster wizard, and run").dependOn(&dispatch_run.step);
     cli_step.dependOn(&dispatch_run.step);
     step.dependOn(&dispatch_run.step);
+    const ux_cli = checkpointCli(b, host, .debug, false, native_modules.engines, mods.core);
+    ux_cli.root_source_file = b.path("zig/src/cli/cli_wiring_ux_test.zig");
+    const ux_run = b.addRunArtifact(b.addTest(.{ .root_module = ux_cli }));
+    b.step("test-cli-wiring-ux-host", "Interactive picker, refusal hints, fit recommend, and auto serve defaults CLI wiring").dependOn(&ux_run.step);
+    cli_step.dependOn(&ux_run.step);
+    step.dependOn(&ux_run.step);
     const loop_cli = b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"--loop-cd-"} }));
     b.step("test-flashnext-loop-cli-host", "LoopCD flag parsing and request forwarding without devices").dependOn(&loop_cli.step);
     cli_step.dependOn(&loop_cli.step);
     step.dependOn(&cli_run.step);
     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = memory_cli, .filters = &.{"plan"} })).step); // plan's verdict tests in the plain `zig build test` gate
+    const day0_cuda_step = b.step("test-myelin-day0-cuda-host", "Day-0 CUDA Myelin codegen, admission, 0-ULP gate, cache transfer and fallback dispatch (Debug & ReleaseSafe)");
+    const day0_dbg = b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"day0 cuda:"} }));
+    const day0_rs_cuda = @import("cuda_runtime.zig").runtime(b, host, .ReleaseSafe, &.{});
+    const day0_rs = b.addRunArtifact(b.addTest(.{ .root_module = day0_rs_cuda, .filters = &.{"day0 cuda:"} }));
+    day0_cuda_step.dependOn(&day0_dbg.step);
+    day0_cuda_step.dependOn(&day0_rs.step);
+    if (host.result.os.tag != .windows) {
+        const day0_fb = b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"day0 cuda fallback:"} }));
+        day0_cuda_step.dependOn(&day0_fb.step);
+    }
+    step.dependOn(day0_cuda_step);
     @import("jacobian_lens_record_host.zig").steps(b, host, cuda, mods, native, server_tests, test_optimize);
 }
 

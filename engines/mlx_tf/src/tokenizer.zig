@@ -13,7 +13,7 @@ pub const SpecialToken = struct {
     id: u32,
 };
 
-pub const ChatStyle = enum { qwen, llama3, mistral, gemma, gemma4, deepseek, glm, lfm2 };
+pub const ChatStyle = @import("tool_mistral.zig").ChatStyle;
 
 pub const Tokenizer = struct {
     pub const max_vocab_entries: usize = 4_194_304;
@@ -44,10 +44,13 @@ pub const Tokenizer = struct {
     cp_to_byte: [512]u8 = @splat(0),
     cp_valid: [512]bool = @splat(false),
 
+    pub const loadTekkenJson = @import("tokenizer_tekken.zig").loadTekkenJson;
+    pub const specialId = @import("tokenizer_tekken.zig").specialId;
+
     pub fn load(a: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
         const path = try std.fs.path.join(a, &.{ model_dir, "tokenizer.json" });
         defer a.free(path);
-        const raw = try st.mapFile(a, path);
+        const raw = st.mapFile(a, path) catch |err| return @import("tokenizer_tekken.zig").loadFallback(a, model_dir, err);
         defer st.unmapFile(raw);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
@@ -247,30 +250,36 @@ pub const Tokenizer = struct {
         }
     }
 
+    fn byteLevelStep(piece: []const u8, i: usize) struct { seq: usize, cp: ?u21 } {
+        const seq = std.unicode.utf8ByteSequenceLength(piece[i]) catch return .{ .seq = 1, .cp = null };
+        if (i + seq > piece.len) return .{ .seq = 1, .cp = null };
+        const cp = std.unicode.utf8Decode(piece[i .. i + seq]) catch return .{ .seq = 1, .cp = null };
+        return .{ .seq = seq, .cp = cp };
+    }
+
     pub fn decodeByteLevel(self: *const Tokenizer, piece: []const u8) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.a);
+        var total: usize = 0;
         var i: usize = 0;
         while (i < piece.len) {
-            const seq_len = std.unicode.utf8ByteSequenceLength(piece[i]) catch {
-                try out.append(self.a, piece[i]);
-                i += 1;
-                continue;
-            };
-            if (i + seq_len > piece.len) break;
-            const cp = std.unicode.utf8Decode(piece[i .. i + seq_len]) catch {
-                try out.append(self.a, piece[i]);
-                i += 1;
-                continue;
-            };
-            if (cp < 512 and self.cp_valid[cp]) {
-                try out.append(self.a, self.cp_to_byte[cp]);
-            } else {
-                try out.appendSlice(self.a, piece[i .. i + seq_len]);
-            }
-            i += seq_len;
+            const stp = byteLevelStep(piece, i);
+            total += if (stp.cp != null and stp.cp.? < 512 and self.cp_valid[stp.cp.?]) 1 else stp.seq;
+            i += stp.seq;
         }
-        return out.toOwnedSlice(self.a);
+        const out = try self.a.alloc(u8, total);
+        var w: usize = 0;
+        i = 0;
+        while (i < piece.len) {
+            const stp = byteLevelStep(piece, i);
+            if (stp.cp != null and stp.cp.? < 512 and self.cp_valid[stp.cp.?]) {
+                out[w] = self.cp_to_byte[stp.cp.?];
+                w += 1;
+            } else {
+                @memcpy(out[w..][0..stp.seq], piece[i .. i + stp.seq]);
+                w += stp.seq;
+            }
+            i += stp.seq;
+        }
+        return out;
     }
 
     pub fn decodeMetaspace(self: *const Tokenizer, piece: []const u8) ![]u8 {
@@ -281,19 +290,27 @@ pub const Tokenizer = struct {
                 return out;
             } else |_| {}
         }
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.a);
+        var total: usize = 0;
         var i: usize = 0;
         while (i < piece.len) {
+            const is_ms = i + 3 <= piece.len and piece[i] == 0xE2 and piece[i + 1] == 0x96 and piece[i + 2] == 0x81;
+            total += 1;
+            i += if (is_ms) 3 else 1;
+        }
+        const out = try self.a.alloc(u8, total);
+        var w: usize = 0;
+        i = 0;
+        while (i < piece.len) {
             if (i + 3 <= piece.len and piece[i] == 0xE2 and piece[i + 1] == 0x96 and piece[i + 2] == 0x81) {
-                try out.append(self.a, ' ');
+                out[w] = ' ';
                 i += 3;
             } else {
-                try out.append(self.a, piece[i]);
+                out[w] = piece[i];
                 i += 1;
             }
+            w += 1;
         }
-        return out.toOwnedSlice(self.a);
+        return out;
     }
 
     /// O(1) decode of one token ID to raw UTF-8 bytes.
@@ -308,7 +325,7 @@ pub const Tokenizer = struct {
             .llama3 => "<|eot_id|>",
             .gemma => "<end_of_turn>",
             .gemma4 => "<turn|>",
-            .mistral => "[/INST]",
+            .mistral, .mistral5 => "[/INST]",
             .deepseek => "<\xEF\xBD\x9Cend\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>",
             .glm => "<|user|>",
             .qwen, .lfm2 => "<|im_end|>",
@@ -338,6 +355,7 @@ pub const Tokenizer = struct {
     pub const ChatMessage = struct {
         role: []const u8,
         content: []const u8,
+        tool_call_id: []const u8 = "",
     };
 
     /// Render a multi-turn chat message list using this model's auto-detected native template
@@ -571,28 +589,10 @@ pub fn nextPreToken(s: []const u8, start: usize, max_digit_run: u8) usize {
     return start + @max(ws_end, 1);
 }
 
-pub fn jsonObj(v: ?std.json.Value) ?std.json.ObjectMap {
-    const x = v orelse return null;
-    return if (x == .object) x.object else null;
-}
-
-pub fn jsonStr(v: ?std.json.Value) ?[]const u8 {
-    const x = v orelse return null;
-    return if (x == .string) x.string else null;
-}
-
-pub fn jsonArr(v: ?std.json.Value) ?[]const std.json.Value {
-    const x = v orelse return null;
-    return if (x == .array) x.array.items else null;
-}
-
-pub fn jsonUint(v: ?std.json.Value, comptime T: type) ?T {
-    const x = v orelse return null;
-    return switch (x) {
-        .integer => |i| std.math.cast(T, i),
-        else => null,
-    };
-}
+pub const jsonObj = @import("tokenizer_tekken.zig").jsonObj;
+pub const jsonStr = @import("tokenizer_tekken.zig").jsonStr;
+pub const jsonArr = @import("tokenizer_tekken.zig").jsonArr;
+pub const jsonUint = @import("tokenizer_tekken.zig").jsonUint;
 
 test {
     _ = @import("tokenizer_test.zig");

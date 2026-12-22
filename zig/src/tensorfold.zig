@@ -3,12 +3,17 @@ const std = @import("std");
 pub const graph_tp = @import("core/graph_tp/root.zig");
 pub const gumbel_verify = @import("core/gumbel_verify/root.zig");
 
+pub const zero_trust = @import("core/zero_trust/root.zig");
+
 pub const startup_receipt = @import("profile").startup_receipt;
 pub const bf16_round = @import("bf16_round");
 pub const tokenizer = struct {
     pub const eos = @import("checkpoint_eos");
 };
 pub const benchmark_group = @import("core/benchmark_group.zig");
+pub const mode_sampling = @import("core/mode_sampling/root.zig");
+pub const kv_exponent_pack = @import("core/kv_exponent_pack/root.zig");
+pub const boot_manifest = @import("core/boot_manifest/root.zig");
 pub const metal_vm = @import("core/metal_vm/root.zig");
 pub const ue8m0_codec = @import("core/ue8m0_codec/root.zig");
 pub const chunked_write = @import("core/chunked_write.zig");
@@ -18,6 +23,7 @@ pub const torch_pth = @import("core/torch_pth.zig");
 pub const wav = @import("core/wav.zig");
 pub const y4m = @import("core/y4m.zig");
 pub const gguf = @import("core/gguf.zig");
+pub const glp_steer = @import("core/glp_steer/root.zig");
 pub const fitq = @import("core/fitq.zig");
 pub const Checkpoint = checkpoint_host.Checkpoint;
 pub const checkpoint_host = @import("core/checkpoint.zig");
@@ -36,6 +42,7 @@ pub const fit_domains = @import("core/fit_domains.zig");
 pub const fit_receipt = @import("core/fit_receipt.zig");
 pub const fit_contract = @import("core/fit_contract.zig");
 pub const fit_checkpoint = @import("core/fit_checkpoint.zig");
+pub const tier_residency = @import("core/tier_residency/root.zig");
 pub const checkpoint_metal = checkpoint;
 pub const qwen27 = @import("families/qwen27/qwen27.zig");
 pub const fabric = @import("fabric"); // #1594 step 2b: the hand-off for native families
@@ -232,6 +239,7 @@ pub const shared_kv = @import("core/shared_kv.zig");
 
 pub const kv_pool = @import("core/kv_pool.zig");
 pub const kv_prompts = @import("core/kv_prompts.zig");
+pub const cow_prefix_tree = @import("core/cow_prefix_tree/root.zig");
 
 pub const rope_freq = @import("rope_freq");
 

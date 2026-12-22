@@ -95,6 +95,11 @@ const linux_deepseek = [_][]const u8{
 };
 
 const linux_fast = [_][]const u8{
+    "test-mode-sampling-host",
+    "test-kv-exponent-pack-host",
+    "test-boot-manifest-host",
+    "test-edit-copy-drafter-host",
+    "test-zero-trust-host",
     "test-cow-prefix-host",
     "test-bos-sink-guard-host",
     "test-inflight-prefix-host",
@@ -102,14 +107,20 @@ const linux_fast = [_][]const u8{
     "test-draft-tree-budget-host",
     "test-slot-compactor-host",
     "test-prefill-sched-host",
+    "test-fair-scheduler-host",
     "test-moe-hetero-host",
     "test-weight-readout-host",
     "test-kv-compress-lossless-host",
+    "test-kv-offload-tier-host",
     "test-kv-ring-window-host",
+    "test-warm-pool-host",
+    "test-moe-grouped-fc1-host",
     "test-spec-grammar-tree-host",
     "test-tier-hud-host",
     "test-kv-defrag-host",
     "test-prefix-index-host",
+    "test-roofline-banner-host",
+    "test-session-affinity-host",
     "test-kv-transfer-host",
     "test-kv-brain-store-host",
     "test-verify-seal-host",
@@ -121,6 +132,7 @@ const linux_fast = [_][]const u8{
     "test-cold-start-host",
     "test-spec-horizon-host",
     "test-adaptive-effort-host",
+    "test-swarm-router-host",
     "compile-checkpoint-identity",
     "compile-cluster-header-host",
     "compile-digest-cache",
@@ -144,9 +156,12 @@ const linux_fast = [_][]const u8{
     "test-qwen4-metal-sf-plan-host",
     "test-metal-vm-host",
     "test-metal-fitq-host",
+    "test-qwen4-metal-fitq-host",
     "test-tokenizer-host",
     "test-workspace-draft-host",
     "test-moe-expert-prefetch-host",
+    "test-espa-expert-stream-host",
+    "test-turn-branch-ledger-host",
 };
 
 const linux_hip = [_][]const u8{
@@ -186,12 +201,14 @@ const linux_hip = [_][]const u8{
 };
 
 const linux_host = [_][]const u8{
+    "test-qwen4-cuda-fitq-host",
     "test-autotune-governor-host",
     "test-bolt-load-host",
     "test-cache-fit-host",
     "test-checkpoint-io-fast",
     "test-checkpoint-io-host",
     "test-cli-memory-host",
+    "test-cow-prefix-tree-host",
     "test-cuda-copy-source",
     "test-dense-constructors-host",
     "test-dist-package",
@@ -400,17 +417,27 @@ const macos_deepseek = [_][]const u8{
 };
 
 const macos_fast = [_][]const u8{
+    "test-mode-sampling-host",
+    "test-kv-exponent-pack-host",
+    "test-boot-manifest-host",
+    "test-edit-copy-drafter-host",
+    "test-zero-trust-host",
     "test-cow-prefix-host",
+    "test-cow-prefix-tree-host",
     "test-bos-sink-guard-host",
     "test-inflight-prefix-host",
     "test-hetero-tp-plan-host",
     "test-draft-tree-budget-host",
     "test-slot-compactor-host",
     "test-prefill-sched-host",
+    "test-fair-scheduler-host",
     "test-moe-hetero-host",
     "test-weight-readout-host",
     "test-kv-compress-lossless-host",
+    "test-kv-offload-tier-host",
     "test-kv-ring-window-host",
+    "test-warm-pool-host",
+    "test-moe-grouped-fc1-host",
     "test-spec-grammar-tree-host",
     "test-kv-brain-store-host",
     "test-proxy-lm-head-host",
@@ -419,6 +446,9 @@ const macos_fast = [_][]const u8{
     "test-prefix-index-host",
     "test-spec-horizon-host",
     "test-adaptive-effort-host",
+    "test-swarm-router-host",
+    "test-roofline-banner-host",
+    "test-session-affinity-host",
     "test-flashnext-load-admission",
     "test-flashnext-ssd-budget-host",
     "test-flashnext-ssd-review-host",
@@ -444,8 +474,11 @@ const macos_fast = [_][]const u8{
     "test-qwen4-metal-sf-plan-host",
     "test-metal-vm-host",
     "test-metal-fitq-host",
+    "test-qwen4-metal-fitq-host",
     "test-tokenizer-host",
     "test-moe-expert-prefetch-host",
+    "test-espa-expert-stream-host",
+    "test-turn-branch-ledger-host",
 };
 
 const macos_lanes = [_][]const u8{

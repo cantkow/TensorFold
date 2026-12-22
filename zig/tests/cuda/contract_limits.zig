@@ -31,6 +31,10 @@ const h3_image_prompt = struct {
     pub const bytes align(16) = @embedFile("fatbin_h3_image_prompt").*;
 };
 
+const thor_union_image = struct {
+    pub const bytes align(16) = @embedFile("fatbin_thor_union").*;
+};
+
 /// The named embedded image; only contract_controls may select the planted controls.
 pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
     if (std.mem.eql(u8, name, "flashnext_gdn_vsplit")) return kk.flashnext_gdn_vsplit;
@@ -50,6 +54,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
     if (std.mem.eql(u8, name, "flashnext_hcn")) return kk.flashnext_hcn;
     if (std.mem.eql(u8, name, "h3_image_decoder")) return &h3_image_decoder.bytes;
     if (std.mem.eql(u8, name, "h3_image_prompt")) return &h3_image_prompt.bytes;
+    if (std.mem.eql(u8, name, "thor_union")) return &thor_union_image.bytes;
     inline for (.{ "exlr8", "exlr8_dense", "affine8" }) |n|
         if (std.mem.eql(u8, name, n)) return @field(kk, n);
     inline for (.{ "qwen4_projection", "qwen4_hc", "qwen4_gdn", "qwen4_ple", "qwen4_paged_attn", "gemma4_ple" }) |n|
@@ -71,7 +76,7 @@ pub fn image(name: []const u8) error{UnknownContractImage}![]const u8 {
     if (std.mem.eql(u8, name, "tfq3_moe")) return kk.tfq3_moe;
     if (std.mem.eql(u8, name, "tfq3_grouped")) return kk.tfq3_grouped;
     if (std.mem.eql(u8, name, "tfq4")) return kk.tfq4;
-    if (std.mem.eql(u8, name, "tfq5")) return kk.tfq5;
+    inline for (.{ "tfq5", "tfq6" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
     if (std.mem.eql(u8, name, "ergo")) return kk.ergo;
     inline for (.{ "hy4_route", "hy4_rows", "hy4_dfly2_glue" }) |n| if (std.mem.eql(u8, name, n)) return @field(kk, n);
     if (std.mem.eql(u8, name, "fn_int4")) return kk.fn_int4;

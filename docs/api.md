@@ -625,7 +625,7 @@ delete runs gets 503, an id that is not a number 400, and an id the graph does n
 | `messages` | Text messages, including system, developer, assistant tool calls and tool results | Both |
 | `tools` | OpenAI function tools | Both |
 | `tool_choice` | `none` hides tools from the template; `required` or a named function makes the reply call a tool | Both |
-| `parallel_tool_calls` | False returns at most one completed call | Both |
+| `parallel_tool_calls` | False returns at most one completed call; on the native server, omitting it with a named function `tool_choice` also defaults to one call unless `parallel_tool_calls: true` is sent (matches `function` only, not `custom`; `/v1/responses` still echoes `parallel_tool_calls: true` when omitted) | Both |
 | `max_tokens`, `max_completion_tokens` | Explicit reply limit; rejected if prompt plus reply exceeds the window | Both |
 | `temperature`, `top_p`, `top_k`, `min_p` | Sampling overrides; zero temperature is greedy | Both |
 | `presence_penalty`, `frequency_penalty` | OpenAI's, from -2 to 2: before each draw, greedy or sampled, a token the reply already holds loses `presence_penalty` from its logit and `frequency_penalty` once for each time it holds it; the prompt's tokens do not count. Drafted replies equal undrafted ones with them. Applied by Qwen3.8-27B and Qwen3.5-MoE on CUDA, and Qwen3.8-27B and Qwen3.8-Flash-Next on Metal; other engines refuse nonzero values with 400; zero, null and omitted values keep working | Native |
@@ -645,6 +645,7 @@ delete runs gets 503, an id that is not a number 400, and an id the graph does n
 | `ignore_eos` | Disable model end-of-sequence stopping; the reply limit still applies | Both |
 | `stop` | Stop at a string or any string in a list; omit the matched text from the response | Both |
 | `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; on the native server also `auto`, which names no effort: the request is served as one without the field, so `--reasoning-effort` or the template's default applies | Both |
+| `reasoning` | OpenRouter/Hermes-style object `{"enabled": bool, "effort": ...}` on native chat and token-counting routes: `reasoning.enabled` applies when `chat_template_kwargs` and top-level `thinking` are absent (enabling it also clears `reasoning_effort` of `none`); `reasoning.effort` applies when top-level and `chat_template_kwargs.reasoning_effort` are absent or `auto`, with the same values as `reasoning_effort` (invalid values return HTTP 400). Non-object `reasoning` and non-boolean `reasoning.enabled` are ignored; `/v1/responses` validates `reasoning` as an object and forwards only `reasoning.effort` | Native |
 | `thinking_budget` | Token-count limit inside reasoning | Both |
 | `priority` | `background` yields to foreground requests | Both |
 | `deadline_s` | Seconds, more than 0 and at most 1,000,000, on chat and legacy completions: at that time the server cancels the engine itself and the reply ends with `finish_reason: "deadline"`, keeping every token the engine gave, usage and token ids. A reply that ends first, or a [cancel](#cancel-a-request) that came first, keeps its own ending; without the field nothing changes | Native |
@@ -1103,7 +1104,7 @@ parameter schema. GLM uses `<arg_key>` and `<arg_value>` tags after the function
 Qwen XML and JSON call templates keep their envelopes. Gemma 4 uses
 `<|tool_call>call:NAME{...}<tool_call|>` with JSON arguments, which the tool parser accepts. An unrecognized template
 uses the canonical `<tool_call>{"name":"NAME","arguments":{...}}</tool_call>` form. The native grammar limits
-whitespace between calls; `parallel_tool_calls: false` allows exactly one. With thinking enabled, the constraint
+whitespace between calls; `parallel_tool_calls: false` allows exactly one, and a named function `tool_choice` also defaults to one call when `parallel_tool_calls` is omitted (pass `parallel_tool_calls: true` to allow multiple calls; `tool_choice: "required"` is unchanged). With thinking enabled, the constraint
 starts after the think-end token. A reply cut short by `max_tokens` can remain incomplete and ends as `length`.
 With `--tool-think-close` (off by default), a required or named call on an engine that takes `thinking_budget` gets a
 think budget of `max_tokens - max(256, max_tokens / 4)`, or the request's own `thinking_budget` when that is smaller,
@@ -1215,7 +1216,7 @@ On both backends, `reasoning_effort: none` asks the chat template to disable thi
 returns HTTP 400 when the template cannot honor it. Only an off field the client sends is explicit: `--no-thinking`,
 the template's own default and the Messages route's default off never are. Other effort values enable thinking
 and reach the chat template. The server also reads it from `chat_template_kwargs.reasoning_effort`, where vLLM's
-clients send it; the top-level field wins. An unnamed level maps to the nearest level the template names, and a tie takes
+clients send it, and on the native server from `reasoning.effort` as a final fallback (with `reasoning.enabled` as a fallback thinking switch after `chat_template_kwargs` and top-level `thinking`); the top-level field wins. An unnamed level maps to the nearest level the template names, and a tie takes
 the higher one. GLM-5.3 lists `low`, `high` and `max`, so `max` stays `max`, `medium` is heard as `high`
 and `minimal` as `low`. Qwen3.8 lists `low`, `medium` and `xhigh`, so `high` and `max` are heard as `xhigh`.
 `xhigh` stays `xhigh`. GLM-5.3 renders `xhigh` and `max` as Max. A template that names no level hears `max` as
@@ -1230,9 +1231,9 @@ token budget. With thinking off, native passes the template only an effort the r
 effort it passes none, as before. So a GLM-5.3 request can send `reasoning_effort: "high"` beside
 `chat_template_kwargs.enable_thinking: false` (or `thinking: false`) to render `Reasoning Effort: High` instead of the
 template's Max head; Qwen3.8's template reads the effort only while thinking, so its thinking-off prompt is unchanged.
-On the native server `auto` as `reasoning_effort`, as `chat_template_kwargs.reasoning_effort` or as a Responses
-request's `reasoning.effort` names no effort: the request is served exactly as one without it, so a top-level `auto` lets the
-kwargs' effort apply and otherwise `--reasoning-effort` or the template's default does.
+On the native server `auto` as `reasoning_effort`, as `chat_template_kwargs.reasoning_effort` or as `reasoning.effort`
+(on chat or Responses requests) names no effort: the request is served exactly as one without it, so a top-level `auto` lets the
+kwargs' effort (and then `reasoning.effort`) apply and otherwise `--reasoning-effort` or the template's default does.
 The reply's `tensorfold.reasoning_effort` names the effort the template heard (`none` when it heard none).
 If the template's generation prefix ends
 in a single `<think>` token, native appends the single `</think>` token, leaving an empty think block. This handles
@@ -2146,7 +2147,8 @@ snapshot never mixes two engines. The snapshot alone does not qualify a response
 
 The supported paths so far are `qwen3_5-2b/cuda/tp1/mlx-q4g64/text`, `qwen3_5-2b/metal/tp1/mlx-q4g64/text`,
 `qwen3_5-9b/metal/tp1/mlx-q4g64/text`, `qwen3_5-27b/metal/tp1/mlx-q4g64/text`,
-`qwen3_5-27b/metal/tp1/mlx-q4g64/text+dflash2` and `glm5_3-flash/cuda/tp{2,4,8}/exl3-4bpw/text`. An engine at more
+`qwen3_5-122b-moe/metal/tp1/mlx-q4g64/text`, `qwen3_5-27b/metal/tp1/mlx-q4g64/text+dflash2` and
+`glm5_3-flash/cuda/tp{2,4,8}/exl3-4bpw/text`. An engine at more
 than one rank reads `unsupported_path` unless its path names its world. The first is native Qwen3.5-2B
 on a CUDA build at one rank,
 every module MLX affine 4-bit, text only, with none of the excluded flags. Any other checkpoint, format, backend or
@@ -2169,19 +2171,21 @@ and the chip as kept Metal states key them (the OS's compiler builds the GPU cod
 resolved profile values, then the context window, the stream count, the prompt step, the lane rows the load's exactness
 check left and whether the streams' caches are paged.
 
-The 9B and 27B paths are the Qwen3.8-27B-class engine on a Mac (dense `qwen3_5` with its own output head), every
+The 9B, 27B and 122B MoE paths are the Qwen3.8-27B-class engine on a Mac (dense `qwen3_5` with its own output head, and
+122B `qwen3_5_moe` with 256 routed experts of 1,024 and top-8 routing), every
 module MLX affine 4-bit in groups of 64 including the embedding and head, text only, under the same conditions,
-stamps, read and reasons as the 2B. A SenseNova-Loop checkpoint, a tied head, another geometry such as `qwen3_5_moe`
-(Qwen3.5-122B-A10B, Qwen3.6-35B-A3B), the Neural Engine prompt share (`TF_ANE_COLUMNS`) or idle weight release
-(`TF_Q27_IDLE_RELEASE`) reads `unsupported_path`. This engine builds its
+stamps, read and reasons as the 2B. A SenseNova-Loop checkpoint, a tied head, EXL3 or mixed-width weights, another
+routed geometry such as `Qwen3.6-35B-A3B`, a drafted MoE load, the Neural Engine prompt share (`TF_ANE_COLUMNS`) or idle
+weight release (`TF_Q27_IDLE_RELEASE`) reads `unsupported_path`. This engine builds its
 Metal libraries from source text it specializes at load, so its `components.engine` binds the SHA-256 of every library
 the load builds, each with its compile options, as one digest that does not depend on build order. Only the loading
 thread's builds count: a build on another thread during the load, a metallib read from a file, or a second load
 watched at the same time takes the engine off the path. A specialization
 built later on demand is made from source text in the binary (`components.binary`). It also binds the OS build, the
 chip, whether it has tensor units and the resolved profile values, then the context window, the stream count, a
-pass's prompt rows, the verify window, whether K/V is paged, the K/V growth step, whether lane copies are on and
-whether the lone path serves a single request, plus every compiled pipeline selection (`name` and indirect flag).
+pass's prompt rows, the verify window, whether K/V is paged, the K/V growth step, whether lane copies are on,
+whether the lone path serves a single request and the routing geometry (`experts`, `top_k`, `moe_intermediate`), plus
+every compiled pipeline selection (`name` and indirect flag).
 
 The drafted `qwen3_5-27b/metal/tp1/mlx-q4g64/text+dflash2` path admits Qwen3.8-27B on Metal with an attached stock
 `DFlash2` `--drafter` (`--drafter-bits 0` BF16 or `--drafter-bits 4` Q4), while `--drafter` remains `feature_excluded`

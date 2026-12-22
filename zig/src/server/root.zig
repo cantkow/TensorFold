@@ -19,6 +19,7 @@ pub const Config = server.Config;
 
 test {
     _ = @import("imprint_forget_test.zig");
+    _ = @import("draft_hint_test.zig");
     _ = @import("cache_flush.zig");
     _ = @import("qwen4_release_assets_test.zig");
     _ = @import("qwen4_release_assets.zig");
@@ -107,6 +108,7 @@ test {
     _ = @import("tool_parse_bounds_test.zig");
     _ = @import("tool_json_close.zig");
     _ = @import("tool_lfm2.zig");
+    _ = @import("tool_mistral.zig");
     _ = @import("tool_lfm2_stream_test.zig");
     _ = @import("tool_minimax.zig");
     _ = @import("tool_stream.zig");
@@ -548,4 +550,7 @@ test {
     _ = @import("stream_tool_wire_test.zig");
     _ = @import("stream_tool_order_test.zig");
     _ = @import("stream_tool_capability_test.zig");
+    _ = @import("speech_edit.zig");
+    _ = @import("responses_translate.zig");
+    _ = @import("tool_schema.zig");
 }

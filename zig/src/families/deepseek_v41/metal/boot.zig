@@ -132,7 +132,7 @@ pub const Boot = struct {
         const row_split_k = try environment.read(u32, "TF_EXL3_ROW_SPLIT_K", 0);
         const prefill_tensorops = try environment.read(bool, "TF_EXL3_PREFILL_TENSOROPS", false);
         const exl3_reglean = try environment.read(bool, "TF_DSV41_EXL3_REGLEAN", false);
-        const fast_decode_on = try environment.read(bool, "TF_EXL3_FAST_DECODE", false);
+        const fast_decode_on = try environment.read(bool, "TF_EXL3_FAST_DECODE", true);
         b.p = try pipelines.Pipelines.loadWith(a, b.device, c, .{ .exl3_fast = exl3_fast_on, .exl3_moe128 = exl3_moe128, .split_k = row_split_k, .prefill_tensorops = prefill_tensorops, .exl3_reglean = exl3_reglean, .fast_decode = fast_decode_on });
         errdefer b.p.deinit();
         var pack = if (o.bound) |bn| try host.pack.Pack.openBound(a, io, bn) else try host.pack.Pack.open(a, io, dir);
@@ -146,7 +146,7 @@ pub const Boot = struct {
         errdefer if (b.ds) |*w| w.deinit();
         if (!tail) try b.loadVision(io, dir, &pack, o);
         errdefer b.closeVision();
-        b.tables = try rope.Tables.init(b.device, c, limit);
+        b.tables = try rope.Tables.init(b.device, c, rope.tablePositions(limit, c));
         errdefer b.tables.deinit();
         b.s = try scratch.Scratch.init(b.device, c, limit);
         errdefer b.s.deinit();
@@ -165,11 +165,12 @@ pub const Boot = struct {
         var seat_buf: [256]u8 = undefined;
         const seats = pool.seatWords(&seat_buf, slots, limit, ps, pool_bufs.bytesPerBlock(c));
         std.log.info("dsv41 metal: layers {d}..{d} ({d} shards, {d} MiB mapped, {d} MiB copied), {s}, DSpark {s}", .{ first_layer, c.layers - 1, r.shards, r.shard_bytes >> 20, r.arena_bytes >> 20, seats, if (b.ds != null) "on" else "off" });
+        const replay = try @import("prefill_mode.zig").read();
         const env: target_.Env = .{ .device = b.device, .queue = b.queue, .c = c, .p = &b.p, .tables = &b.tables, .s = &b.s, .model = b.w.view(), .lookup = lookup, .vision = if (b.vw) |*w| .{ .kit = &b.kit.?, .w = w } else null };
         const markov_topk = try environment.read(u32, "TF_DSV41_MARKOV_TOPK", 64);
         const front_timing = try environment.read(bool, "TF_DSV41_3NODE_TIMING", false);
         if (o.bound) |bn| try bn.referenced();
-        const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = if (tail) 0 else o.cache_bytes, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .markov_topk = markov_topk, .identity = try identity(a, io, dir, b.device, b.ds != null, o.bound) });
+        const served = try serve.Metal.open(a, .{ .env = env, .top = &b.w.top, .dspark = if (b.ds) |*w| w else null, .owner = .{ .ctx = b, .close = close }, .resident = if (b.w.resident) |*wr| wr else null, .images = if (b.vw != null) .{ .io = io, .tokens = o.image_tokens, .count = o.max_images } else null, .front = front }, .{ .slots = slots, .limit = limit, .drafts = o.drafts, .cache_bytes = if (tail) 0 else o.cache_bytes, .prompt = .{ .replay = replay }, .steps = if (tail) false else o.steps, .decode_share = o.decode_share, .gpu_chain = try environment.read(bool, "TF_DSV41_MARKOV_GPU", true), .narrow = blocks.narrow, .round_prof = o.round_prof, .front_timing = front_timing, .pool = ps, .markov_topk = markov_topk, .identity = try identity(a, io, dir, b.device, b.ds != null, o.bound) });
         front_owned = false;
         return served;
     }

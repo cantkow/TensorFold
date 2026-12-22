@@ -129,6 +129,7 @@ pub const Server = struct {
     switch_state: ?*@import("model_switch.zig").Switch = null,
     /// --allow-switch: `switch_state` is this process's own allocation, freed with the server (#4816).
     switch_owned: bool = false,
+    tier_residency_status: ?@import("tier_residency_health.zig").Provider = null,
     preparing: std.atomic.Value(i64) = .init(0),
     prompt_memo: @import("prompt_memo.zig").Memo = .{ .gpa = undefined, .enabled = false }, // init turns it on
     speech_inflight: std.atomic.Value(u32) = .init(0),
@@ -216,7 +217,8 @@ pub const Server = struct {
         srv.eos = try a.dupe(u32, text.eosIds());
         if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
         const minimax = text.tokenId(reply_text.mm_markers.close) != null;
-        if (minimax) srv.markers = reply_text.mm_markers else if (srv.info.reasoning_optional and std.mem.eql(u8, srv.markers.close, reply_text.think_markers.close)) srv.markers.optional = true;
+        const mistral_think = text.tokenId(reply_text.mistral_markers.close) != null;
+        if (minimax) srv.markers = reply_text.mm_markers else if (mistral_think) srv.markers = reply_text.mistral_markers else if (srv.info.reasoning_optional and std.mem.eql(u8, srv.markers.close, reply_text.think_markers.close)) srv.markers.optional = true;
         srv.close_id = text.tokenId(srv.markers.close);
         srv.recipients = recipient_reply.detect(text);
         const source = text.templateSource();
@@ -242,7 +244,7 @@ pub const Server = struct {
                 srv.think_close = try a.dupe(u32, &.{ end.?, message.?, content.? });
                 srv.think_close_end = end;
             } else srv.info.thinking_budget = false;
-        } else if (text.tokenId(if (minimax) reply_text.mm_markers.close else "</think>")) |end| {
+        } else if (text.tokenId(if (minimax) reply_text.mm_markers.close else if (mistral_think) reply_text.mistral_markers.close else "</think>")) |end| {
             const lead = try text.encode(a, "\n", false);
             const trail = try text.encode(a, "\n\n", false);
             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
@@ -384,12 +386,14 @@ pub const Server = struct {
             request.structure = st;
         }
         try budgetStructure(cx, f, request);
+        if (has_tools and request.structure == null and request.drafts) request.draft_hint = try tool_grammar.draftHint(srv, cx, tools, srv.grammarCompiler());
     }
 
     /// Give back a request's preparing count, and its grammar once the engine is done with it (or it was never sent).
     pub fn release(srv: *Server, preparing: bool, request: ?api.Request) void {
         if (preparing) _ = srv.preparing.fetchSub(1, .acq_rel);
         if (request) |r| if (r.structure) |st| st.free();
+        if (request) |r| if (r.draft_hint) |hint| hint.free();
     }
 
     /// A request's grammar, compiled once here and handed to the engine (a 400 with xgrammar's reason if it cannot be).
@@ -438,7 +442,9 @@ pub const Server = struct {
         const a = srv.arena.allocator();
         problem.* = blk: {
             const dir = std.Io.Dir.cwd();
-            const tok = srv.config.release_tokenizer_json orelse blk_tok: {
+            const custom_tok = srv.text.grammarTokenizerJson(srv.gpa) catch break :blk "out of memory";
+            defer if (custom_tok) |ct| srv.gpa.free(ct);
+            const tok = custom_tok orelse srv.config.release_tokenizer_json orelse blk_tok: {
                 for ([_][]const []const u8{
                     &.{ srv.config.model_dir, "tokenizer.json" },
                     &.{ srv.config.model_dir, "tokenizer-compat", "tokenizer.json" },
@@ -449,12 +455,8 @@ pub const Server = struct {
                 }
                 break :blk "the checkpoint has no tokenizer.json";
             };
-            const cfg_text = dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "config.json" }) catch break :blk "out of memory", a, .limited(16 << 20)) catch break :blk "the checkpoint has no config.json";
-            const cfg = switch (json.parse(a, cfg_text) catch break :blk "out of memory") {
-                .ok => |v| v,
-                .err => break :blk "config.json is not JSON",
-            };
-            const vocab = grammar.vocabSize(cfg) orelse break :blk "structured output needs the checkpoint's config.json vocab_size";
+            var vocab_err: []const u8 = "";
+            const vocab = if (custom_tok != null) srv.text.vocabSize() else grammar.configVocab(srv.io, a, srv.config.model_dir, &vocab_err) orelse break :blk vocab_err;
             var err: [512]u8 = undefined;
             const c = a.create(api.grammar.Compiler) catch break :blk "out of memory";
             const ends = if (calls) @import("chat_inkling2.zig").grammarEnds(srv, a, srv.eos) catch break :blk "out of memory" else srv.eos;

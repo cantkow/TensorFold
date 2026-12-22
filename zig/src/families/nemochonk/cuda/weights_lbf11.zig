@@ -1,0 +1,241 @@
+// GPU bit-exact LBF11 (11.3-bit lossless BF16) packer and ASCII_32K draft shortlist builder for NemoChonk CUDA.
+const std = @import("std");
+const cuda = @import("cuda");
+const kernels = @import("kernels.zig");
+const shards_mod = @import("shards.zig");
+const wt = @import("weight_types.zig");
+const ascii = @import("ascii_shortlist.zig");
+
+pub const draft_len: u32 = ascii.ascii_32k_len;
+
+const Driver = cuda.Driver;
+const Stream = cuda.Stream;
+const DeviceBuffer = cuda.DeviceBuffer;
+const HostBuffer = cuda.HostBuffer;
+const Shards = shards_mod.Shards;
+const TensorLoc = shards_mod.TensorLoc;
+const Ref = kernels.Ref;
+const Lbf11Weight = kernels.Lbf11Weight;
+const DenseWeight = kernels.DenseWeight;
+const Owned = wt.Owned;
+
+pub const PackStage = struct {
+    gpa: std.mem.Allocator,
+    d: *const Driver,
+    k: *const kernels.Kernels,
+    stream: Stream,
+    d_hist: DeviceBuffer,
+    d_cnts: DeviceBuffer,
+    h_cnts: []u32,
+
+    pub fn init(gpa: std.mem.Allocator, d: *const Driver, k: *const kernels.Kernels, stream: Stream, max_blks: usize) !PackStage {
+        var d_hist = try DeviceBuffer.alloc(d, 256 * 4);
+        errdefer d_hist.free();
+        var d_cnts = try DeviceBuffer.alloc(d, @max(max_blks, 256) * 4);
+        errdefer d_cnts.free();
+        const h_cnts = try gpa.alloc(u32, @max(max_blks, 256));
+        errdefer gpa.free(h_cnts);
+        return .{ .gpa = gpa, .d = d, .k = k, .stream = stream, .d_hist = d_hist, .d_cnts = d_cnts, .h_cnts = h_cnts };
+    }
+
+    pub fn deinit(ps: *PackStage) void {
+        ps.gpa.free(ps.h_cnts);
+        ps.d_cnts.free();
+        ps.d_hist.free();
+    }
+
+    fn pickBaseExp(hist: [256]u32) u32 {
+        var best_base: u32 = 116;
+        var best_sum: u64 = 0;
+        for (0..250) |b| {
+            var s: u64 = 0;
+            for (0..7) |i| s += hist[b + i];
+            if (s > best_sum) {
+                best_sum = s;
+                best_base = @intCast(b);
+            }
+        }
+        return best_base;
+    }
+
+    // Compress an already-resident BF16 matrix [N, K] (K % 256 == 0) in `src_bf16` into bit-exact LBF11 inside `owned`.
+    pub fn packFromDevice(ps: *PackStage, owned: *Owned, src_bf16: Ref, N: u32, K: u32) !Lbf11Weight {
+        std.debug.assert(K % 256 == 0);
+        const total_u32: u32 = N * K;
+        const num_blks: u32 = N * (K >> 8);
+        std.debug.assert(num_blks <= ps.h_cnts.len);
+
+        try ps.d.check(ps.d.api.cuMemsetD8Async(ps.d_hist.ptr, 0, 256 * 4, ps.stream.handle), "cuMemsetD8Async");
+        try ps.k.lbf11Hist(ps.stream, src_bf16, Ref.fromBuf(ps.d_hist), total_u32);
+        try ps.stream.synchronize();
+        var hist: [256]u32 = undefined;
+        try ps.d_hist.download(0, std.mem.sliceAsBytes(&hist));
+        const e_base = pickBaseExp(hist);
+
+        try ps.k.lbf11Count(ps.stream, src_bf16, Ref.fromBuf(ps.d_cnts), num_blks, e_base);
+        try ps.stream.synchronize();
+        const cnts = ps.h_cnts[0..num_blks];
+        try ps.d_cnts.download(0, std.mem.sliceAsBytes(cnts));
+
+        var total_esc: u32 = 0;
+        for (cnts) |*c| {
+            const cur = c.*;
+            c.* = total_esc;
+            total_esc += cur;
+        }
+
+        const sm_sl = try owned.allocSlice(@as(usize, N) * K);
+        const bp_sl = try owned.allocSlice(@as(usize, num_blks) * 96);
+        const eo_sl = try owned.allocSlice(@as(usize, num_blks) * 4);
+        const es_sl = try owned.allocSlice(@max(@as(usize, total_esc), 16));
+
+        try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(eo_sl.ptr, cnts.ptr, cnts.len * 4, ps.stream.handle), "cuMemcpyHtoDAsync");
+        try ps.k.lbf11Pack(
+            ps.stream,
+            src_bf16,
+            .{ .ptr = sm_sl.ptr },
+            .{ .ptr = bp_sl.ptr },
+            .{ .ptr = eo_sl.ptr },
+            .{ .ptr = es_sl.ptr },
+            num_blks,
+            e_base,
+        );
+        try ps.stream.synchronize();
+
+        return .{
+            .sm = .{ .ptr = sm_sl.ptr },
+            .bp = .{ .ptr = bp_sl.ptr },
+            .esc_off = .{ .ptr = eo_sl.ptr },
+            .esc = .{ .ptr = es_sl.ptr },
+            .e_base = e_base,
+            .N = N,
+            .K = K,
+        };
+    }
+
+    // Stream a single or fused BF16 dense matrix from shards into `d_tmp`, pack bit-exact LBF11 into `owned`.
+    pub fn packFromShards(
+        ps: *PackStage,
+        owned: *Owned,
+        shards: *const Shards,
+        items: []const TensorLoc,
+        N: u32,
+        K: u32,
+        h_stage: HostBuffer,
+        cpu_stage: []u8,
+        d_tmp: DeviceBuffer,
+    ) !Lbf11Weight {
+        const cap = @min(h_stage.bytes.len, cpu_stage.len);
+        var off: usize = 0;
+        for (items) |loc| {
+            var done: usize = 0;
+            while (done < loc.bytes) {
+                const ch = @min(cap, loc.bytes - done);
+                try shards.readRange(loc.shard, loc.offset + done, cpu_stage[0..ch]);
+                try ps.stream.synchronize();
+                @memcpy(h_stage.bytes[0..ch], cpu_stage[0..ch]);
+                try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(d_tmp.ptr + off + done, h_stage.bytes.ptr, ch, ps.stream.handle), "cuMemcpyHtoDAsync");
+                done += ch;
+            }
+            off += loc.bytes;
+        }
+        return ps.packFromDevice(owned, Ref.fromBuf(d_tmp), N, K);
+    }
+
+    // Stream a column-sliced BF16 dense matrix [N, K_full] -> [N, K] starting at column k_off, then pack bit-exact LBF11.
+    pub fn packFromShardsColSlice(
+        ps: *PackStage,
+        owned: *Owned,
+        shards: *const Shards,
+        loc: TensorLoc,
+        N: u32,
+        k_off: u32,
+        K: u32,
+        k_full: u32,
+        h_stage: HostBuffer,
+        cpu_stage: []u8,
+        d_tmp: DeviceBuffer,
+    ) !Lbf11Weight {
+        const full_row_bytes: usize = @as(usize, k_full) * 2;
+        const slice_row_bytes: usize = @as(usize, K) * 2;
+        const col_byte_off: usize = @as(usize, k_off) * 2;
+        const cap = @min(h_stage.bytes.len, cpu_stage.len);
+        const rows_per_batch = @max(@as(usize, 1), cap / full_row_bytes);
+        var r0: usize = 0;
+        while (r0 < N) {
+            const take = @min(rows_per_batch, @as(usize, N) - r0);
+            const raw_bytes = take * full_row_bytes;
+            try shards.readRange(loc.shard, loc.offset + r0 * full_row_bytes, cpu_stage[0..raw_bytes]);
+            try ps.stream.synchronize();
+            for (0..take) |i| {
+                const src = cpu_stage[i * full_row_bytes + col_byte_off ..][0..slice_row_bytes];
+                @memcpy(h_stage.bytes[i * slice_row_bytes ..][0..slice_row_bytes], src);
+            }
+            const dst_off = r0 * slice_row_bytes;
+            try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(d_tmp.ptr + dst_off, h_stage.bytes.ptr, take * slice_row_bytes, ps.stream.handle), "cuMemcpyHtoDAsync");
+            r0 += take;
+        }
+        return ps.packFromDevice(owned, Ref.fromBuf(d_tmp), N, K);
+    }
+
+    pub const DraftBuilt = struct { head: DenseWeight, lut: Ref };
+
+    // Build exact LBF11 ASCII_32K draft shortlist head + GPU LUT directly from split LBF11 output.weight halves.
+    pub fn buildAscii32kDraftHead(
+        ps: *PackStage,
+        io: std.Io,
+        owned: *Owned,
+        model_dir: []const u8,
+        vocab: u32,
+        lm_lo: Lbf11Weight,
+        lm_hi: Lbf11Weight,
+        d_tmp: DeviceBuffer,
+    ) !DraftBuilt {
+        const host_lut = try ascii.buildAscii32k(ps.gpa, io, model_dir, vocab);
+        defer ps.gpa.free(host_lut);
+        const lut_sl = try owned.allocSlice(host_lut.len * 4);
+        try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(lut_sl.ptr, host_lut.ptr, host_lut.len * 4, ps.stream.handle), "cuMemcpyHtoDAsync");
+        const lut_ref = Ref{ .ptr = lut_sl.ptr };
+        try ps.k.lbf11GatherLutBf16(ps.stream, lm_lo, lm_hi, lut_ref, Ref.fromBuf(d_tmp), ascii.ascii_32k_len, lm_lo.N);
+        try ps.stream.synchronize();
+        const packed_w = try ps.packFromDevice(owned, Ref.fromBuf(d_tmp), ascii.ascii_32k_len, lm_lo.K);
+        return .{ .head = .{ .lbf11 = packed_w }, .lut = lut_ref };
+    }
+
+    // Build exact LBF11 ASCII_32K draft shortlist head directly from `output.weight` on disk (works for TP=1 and TP=2!).
+    pub fn buildAscii32kDraftHeadFromShards(
+        ps: *PackStage,
+        io: std.Io,
+        owned: *Owned,
+        shards: *const Shards,
+        vocab: u32,
+        K: u32,
+        lm_loc: TensorLoc,
+        h_stage: HostBuffer,
+        d_tmp: DeviceBuffer,
+    ) !DraftBuilt {
+        const host_lut = try ascii.buildAscii32k(ps.gpa, io, shards.dir, vocab);
+        defer ps.gpa.free(host_lut);
+        const lut_sl = try owned.allocSlice(host_lut.len * 4);
+        try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(lut_sl.ptr, host_lut.ptr, host_lut.len * 4, ps.stream.handle), "cuMemcpyHtoDAsync");
+        const lut_ref = Ref{ .ptr = lut_sl.ptr };
+
+        const row_b: usize = @as(usize, K) * 2;
+        const rows_per_batch: usize = @max(1, h_stage.bytes.len / row_b);
+        var i: usize = 0;
+        while (i < host_lut.len) {
+            const take = @min(rows_per_batch, host_lut.len - i);
+            try ps.stream.synchronize();
+            for (0..take) |j| {
+                const tok = host_lut[i + j];
+                try shards.readRangeSingle(lm_loc.shard, lm_loc.offset + @as(u64, tok) * row_b, h_stage.bytes[j * row_b ..][0..row_b]);
+            }
+            try ps.d.check(ps.d.api.cuMemcpyHtoDAsync_v2(d_tmp.ptr + i * row_b, h_stage.bytes.ptr, take * row_b, ps.stream.handle), "cuMemcpyHtoDAsync");
+            i += take;
+        }
+        try ps.stream.synchronize();
+        shards.dropShardCache(lm_loc.shard);
+        const packed_w = try ps.packFromDevice(owned, Ref.fromBuf(d_tmp), ascii.ascii_32k_len, K);
+        return .{ .head = .{ .lbf11 = packed_w }, .lut = lut_ref };
+    }
+};

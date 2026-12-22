@@ -50,6 +50,7 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_DSV41_WIN_PROF` | tool, test | logs |
 | `TF_DSV41_X3LD_EPI` | tool, test | other |
 | `TF_EDIT_CACHE` | release, tool, test | other |
+| `TF_ERNIE55_CONFIDENCE` | release, tool, test | other |
 | `TF_ERNIE55_DRAFT_HALVES` | release, tool, test | other |
 | `TF_ERNIE55_HEAD_HALVES` | release, tool, test | other |
 | `TF_ERNIE55_PDL` | release, tool, test | other |
@@ -308,9 +309,11 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_LILICORR_DRAFTER` | release, tool, test | loads |
 | `TF_LILICORR_FIXTURE` | release, tool, test | loads |
 | `TF_LING_AVX2` | tool, test | other |
+| `TF_LING_SME2` | tool, test | other |
 | `TF_LOAD_DIRECT` | release, tool, test | other |
 | `TF_LOAD_PREFETCH` | release, tool, test | other |
 | `TF_LOOP_ADAPTER` | release, tool, test | loads |
+| `TF_LOOP_GUARD_STRICT` | release, tool, test | other |
 | `TF_LORA_CACHE_MIB` | release, tool, test | other |
 | `TF_LORA_DIR` | release, tool, test | loads |
 | `TF_LORA_ZERO_SKIP` | release, tool, test | other |
@@ -329,6 +332,12 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_MTP_PLAIN_GUARD` | release, tool, test | other |
 | `TF_MTP_TREES` | release, tool, test | other |
 | `TF_NCCL_LIB` | release, tool, test | loads |
+| `TF_NEMOCHONK_DFLASH2_LBF11_NAX` | release, tool, test | other |
+| `TF_NEMOCHONK_DFLASH2_SHORTLIST` | release, tool, test | other |
+| `TF_NEMOCHONK_GRAPHS` | test | other |
+| `TF_NEMOCHONK_MTP` | release, tool, test | other |
+| `TF_NEMOCHONK_PRIVATE_EXPERTS` | release, tool, test | other |
+| `TF_NEMOCHONK_SHORTLIST` | test | other |
 | `TF_NEMOTRON_HEAD_FP8` | release, tool, test | other |
 | `TF_NEMOTRON_METAL_KV_PAGES` | release, tool, test | other |
 | `TF_NEMOTRON_RANK` | release, tool, test | other |

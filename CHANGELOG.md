@@ -4,6 +4,175 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- tools: allow cache benchmark checks to load on Windows without POSIX file locking (Carries #10579) (#10674)
+- nemochonk(cuda): add 3.4K SM12.1 Tensor Core DSA/MoE prefill, split-K LBF11 decode, 64K shortlist, and native 5-layer Tree-DFlash2 drafter (#10647)
+
+- qwen4(cuda): add TFQ (FITQ 1.0) planner, SM 8.0-12.1 capability checks, discrete-VRAM vs host-RAM budgeter, and bit-exact host oracle (#10643)
+
+- server, inkling2: fix parser panics, combiner recursion DoS, WAV resampling amplification, and vision shard validation (#10628)
+
+- core(auto_serve_tuner): add closed-loop pure-integer zero-flag serving self-tuner with A-B-B-A hysteresis and OOM rails (#10584)
+
+- metal(lbf11): add shared bit-exact lossless LBF11 BF16 packing and GEMV library (#10611)
+
+- core: harden picture, tokenizer, and template parsers against panics and DoS (#10602)
+
+- core(boot_manifest): add cached-weight integrity manifest and coalesced shard read planner (#10568)
+
+- h3(cuda): guard empty Vision uploads and skip h3p_splice launch when image pad count is zero (#10598)
+
+- nemochonk(cuda): native bit-exact LBF11 BF16 + MXFP4 CUDA SM12.1 engine using shared common MMA primitives (#10488)
+
+- core: add bounded session affinity routing, 2Q/TinyLFU prefix pinning, and atomic hot-root promotion (#10143)
+
+- engines(mlx_tf,vulkan_tf): add Metal 4 NAX GDN WY, bit-exact LBF11 LM head (3.61x), residency drain, and UTF-8 shortlist/tree-pruner (#10633)
+
+- vulkan_tf: add bit-exact LBF11 BF16 weight codec and Higham-certified ASCII_32K shortlist (#10620)
+
+- vulkan_tf: add bit-exact NemoChonk Tree-DFlash2, multi-bucket WMMA/WY prefill, 64K shortlist, and exact BF16 DSA indexer (#10637)
+
+- tools: quote executable and script paths via shlex.join in the quality receipt test launcher (#10634, thanks @garvrao80)
+
+- tools: preserve CRLF bytes in the Prompt16 baseline hardening fixture (#10625, thanks @garvrao80)
+
+- mlx_tf: add Mistral 5 Flash-422B/24B/95B hybrid config, Tekken v15 bounds, [TOOL_CALLS] object-args serialization, and min_p=0.005 defaults (#10631)
+
+- mlx_tf: add fail-closed Muse-Glimmer-1.5 config parser, safetensors manifest validator, and 4-layer exact host reference (#10629)
+
+- cuda(myelin): own recorded NVRTC options in OptionRecorder instead of storing dangling stack slices (#10595)
+
+- server: fix speech-edit OOB crash, DoS amplifications, and grammar nesting bypasses (#10596)
+
+- vulkan_tf: add bit-exact Mistral 5 Flash-422B/24B support, dynamic SPIR-V kernels, sampling defaults, and VRAM guards (#10613)
+
+- core(contract): raise comptime branch quota in registry_union from 8M to 32M (#10527)
+
+- myelin(cuda): add universal Day-0 auto-onboarding and live 0-ULP NVRTC self-tuner (#10502)
+
+- feat(engines/vulkan_tf): add Linux POSIX_FADV_DONTNEED shard eviction, validated Mistral 5 Tekken v15, tool calls, and opt-in loop guard (#10601)
+
+- qwen4(metal): add isolated FITQ 1.0 contract validator, folder reader, unified-memory planner, buffer packer, and FP32/BF16 oracle (#10570)
+
+- bench: lower _MAX_RECEIPT_JSON_DEPTH below Python's recursion limit so benchmark-clients passes on Python 3.11 (#10590)
+
+- mlx_tf: eliminate tokenizer and tool-call hot-loop allocations and harden ReleaseFast bounds (#10587)
+- core(prefix_tree_cow): add tenant-isolated copy-on-write prefix KV page tree and content-addressed block dedup (#10562)
+
+- core(pack_integrity): local Ed25519 release attestation and recipe pack-pin verifier (#10561)
+
+- core(vocab_shortlist): add bit-exact adaptive multilingual shortlist and batched MTP spec-tree budget planner (#10556)
+
+- deepseek_v41(metal): add speculative decode-ahead RoPE table headroom past KV limit (#10554)
+
+- web,cli: strip reopened reasoning blocks from quality-suite answers and update `catalog.zig` current quality digest (#9481)
+
+- core(batch_invariance): add strict canonical batch-invariant reductions and SHA-256 cross-batch exactness auditor (#10551)
+
+- core(exact_lm_prune): add bit-exact two-stage Cauchy-Schwarz pruned LM-head foundation (#10550)
+
+- core(kv_exponent_pack): add lossless bit-exact BF16/FP16 exponent-plane KV page compression with random-access tiles (#10549)
+
+- core(spec_arbiter): add pure-integer zero-drift adaptive speculative strategy arbiter (#10548)
+
+- core(tool_prewarm): add speculative tool-call boilerplate compiler, multi-session LRU drafter, and exact verifier (#10546)
+
+- core(sparse_relu2_fc2): add bit-exact zero-skipping Clamped-ReLU2 MoE FC2, in-place w2_col transpose, and LJF dispatch planner (#10539)
+
+- qwen4(mtp): keep unpriced host-sync MTP in lone rounds when --mtp-drafts sets an explicit depth (#10490)
+
+- Mistral 5 Flash-422B (Metal 4): add bit-exact dynamic geometry, logit-space routing, non-shortcut Tree-MTP with Bayesian prefix selection, double-buffered NAX MXFP4 experts, and on-the-fly LBF11 prefill unpack (#10486)
+
+- core(moe_expert_prefetch): add multi-layer horizon prefetch queue, pressure-adaptive VRAM/RAM pinning budgets, and zero-touch routing guard (#10485)
+
+- core: add deterministic 3-state multi-model warm pool with SHA-256 identity checks and lease-safe sleep/wake transitions (#10149)
+
+- core: add silicon-ceiling roofline calculator, compute-aware cold-load telemetry, and exactness-sealed HUD formatting (#10140)
+
+- mlx_tf: add bit-exact LBF11 lossless BF16 weight codec with O(1) tile decode and pure-integer Tree-MTP KV-clamped budget planner (#10545)
+
+- vulkan_tf: add BF16/FP16 Day-0 Muse-Glimmer-1.5 support, SPIR-V kernels, sampling defaults, and 0-ULP parity tests (#10541)
+
+- Core: add preemption-triggered lossless KV spill planner and torn-file-proof eviction registry (#10483)
+
+- vulkan_tf: refresh validated Ergo and shared shader golden hashes (#10531)
+
+- mlx_tf: fix single-alloc chat ownership and host completion test wiring (#10530)
+
+- mlx_tf: guard pipeline ledger capacity and drafter backlog admission (#10523)
+
+- mlx_tf: harden vision work retention, C API LIFO teardown, atomic store conversion, and loader/tokenizer bounds (#10521)
+
+- vulkan_tf: harden DMA staging operand tracking, KV write accounting, and NemoChonk/drafter bounds checks (#10520)
+
+- Qwen4 CUDA: add opt-in `TF_QWEN4_AGG_PREFILL=1` cross-session aggregate prefill scheduling with streamed drafter taps, minimal LM-head windows, and solo byte-parity host tests (#10474).
+
+- tools: enforce pre-parse JSON depth, finite-float, unique-key, URL, and atomic-write guards in `bench_cache_agents.py` (#9891)
+
+- tools: enforce pre-parse JSON depth, finite-number, boolean, and drafter-counter guards in `cuda_prefill_ledger.py` (#9556)
+
+- web: send the relay's engine-unreachable answer as valid JSON (#9635)
+
+- tools: harden `recall_short` SSE stream, counter, overflow, and comparison validation while preserving token-evidence parity checks (#9503)
+
+- core(edit_copy_drafter): add bounded rolling suffix-copy index and pure-integer neural speculative arbiter (#10475)
+
+- core,server: add memory pressure governor with dynamic chunk shrink and bounded HTTP 429 admission (#10082)
+
+- vulkan_tf: add pure-Zig Vulkan 1.3 Myelin Day-0 auto-onboarding and 0-ULP SPIR-V self-tuner (#10481)
+
+- Metal Inkling 2 EXL3: share `runtime_conv` and collapse register epilogue helpers cleanly (#10454)
+
+- Image decoding: add native GIF, BMP, and TIFF decoders with WhiteIsZero, RGBA compositing, and EXIF orientation support (#10453)
+
+- Tier residency hardware probe: fix worker teardown UAF, allocator leak, and cancellation waiter hang under load (#10445)
+
+- DeepSeek-V4.1 CUDA: align router glue paired output indexing and launch sizing (#10437)
+
+- Tool parsing: recover malformed DSML invoke wrappers cleanly across streaming and final tool parses (#10446)
+
+- DeepSeek-V4.1 CUDA: add opt-in native CUDA Engram `fuse_dec` epilogue behind `TF_DSV41_CUDA_FUSE_DEC` (#10443)
+
+- pull,server: fix authenticated pull Body allocator mismatch, LFM2 escaped-DSML tool injection, and TFQ5 manifest/profile overflows (#10440)
+
+- Server API: accept OpenRouter/Hermes `reasoning.{enabled,effort}` chat request fields as fallback with precedence and validation tests (#10398)
+Add native 100% bit-exact Mistral 5 Nano BF16/MXFP4 inference support to the standalone Vulkan engine (`engines/vulkan_tf`).
+
+- Qwen4 CUDA: support opt-in GB10 DSpark-16 speculative drafting through `--drafter` with isolated lane state (#10451)
+
+- CUDA TFQ kernels: synchronize exact BF16 squared-norm accumulation in `x3seg` with verified FP64 helpers (#10435)
+
+- Server tool-choice defaults: apply default `tool_choice` cleanly when tools are supplied without an explicit override (#10430)
+
+## 1.4.6
+
+- Release build privacy check: allow exact non-executable `EM_CUDA` Mercury alias section pairs inside embedded CUDA cubins while keeping strict disjointness and full raw path scanning.
+
+- Mistral 5 NemoChonk (Metal 4): add native 100% bit-exact `nemochonk` family for `NemoChonk-Nano-95B-A7B-Preview` with Tekken v15 tokenization, 3-Householder Gated Delta Product, NoPE DSA sparse MQA with exact BF16 KV, native MXFP4 routed experts, lossless LBF11 dense weights, dynamic Tree-MTP speculative decoding, fused GPU Gumbel sampling, reasoning, `[TOOL_CALLS]` object-argument handling, and official `min_p = 0.005` defaults (#10335; closes #10292).
+
+- Server metrics: expose `requests_prefilling` and `requests_decoding` per-phase Prometheus gauges and `/status` telemetry (#10413; fixes #10159).
+
+- CUDA (`moe_glue`): unify MoE glue dispatch helper cleanly (#10378; carries #8992, thanks @ajensenwaud).
+
+- Wire exactness-sealed autotune profile receipt summaries (`tensorfold tune --summary`, `--show`, `--verify-profile`) and optional `/v1/status` live Silicon Ceiling % / Exactness Seal / Auto-Tuned Receipt telemetry into `tensorfold top` (#10389)
+
+- Desktop app: add hardware memory-fit and 100% Exact (FP16/BF16 KV) badges to the model picker, model cards, and inspector, and fix pre-existing app TypeScript and unit test regressions. (#10449)
+
+- feat(web): add live speculative acceptance, prefix-cache hit ratio, and per-phase queue HUD on Monitor (#10448)
+
+- Tools: add pure-stdlib `tools/release_changelog_audit.py` and `tools/verify_carry_credit.py` CLIs with unit tests to guard release changelogs and carried contributor commit credit (#10447).
+
+- Docs: add zero-chore recipes for Mistral 5 NemoChonk 95B-A7B (Vulkan and Metal), SoloSpec quickstart and `tensorfold verify` exactness seals, and 1–4× GB10 / RTX 5090 serving (#10438).
+
+- Standalone `engines/mlx_tf`: add Metal 4 staging, bounded QK4 pack-cache readback, Tekken BPE encoding init, and scoped Mistral tool handling (#10403)
+
+- feat(web): add Split-TTFT, 3-tier residency, and exactness seal live HUD on Monitor (#10399)
+
+- vulkan_tf: recover subsequent Mistral `[TOOL_CALLS]` blocks after unbalanced JSON containers in `nemochonk_text.zig` without splitting literal `[TOOL_CALLS]` inside JSON strings.
+
+- docs(dsv41): add three-GB10 TFQ and DSpark CUDA recipe and TP=3 upstreaming checklist (#10380)
+
+- Add native 100% bit-exact Mistral 5 Nano BF16/MXFP4 inference support to the standalone Vulkan engine (`engines/vulkan_tf`).
+
 - dsv41(metal): prune top-512 decode index keys past 16,384 via exact chunk bounds (#5110, thanks @BlivionIaG)
 
 - server(router): enforce witnessDenial for scoped keys on completions routes (#10221, thanks @Coinupbtc)
@@ -15,8 +184,6 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 - qwen4(metal): add opt-in zero-sync MTP chain and adaptive QSA split-K (#10062)
 
 - qwen4(cuda): fuse hyper-connection projections across decode and verify rows (#7816, thanks @aakaash9)
-
-
 
 - qwen,cuda: wire Jacobian lens recording with safe ring and media ownership (#10098, refs #3788)
 
@@ -48,25 +215,13 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 - core: add slow-disk diagnostic and revision-verified warm weight pool contract (#10079)
 
-
-
-
-
-
-
 - server(router): enforce strict HTTP/1.1 response and chunked framing in relay (carry #10216) (#10300).
 
-build(release): validate ELF section layouts and contain release-paths heuristic exemptions to validated executable/signature spans
+- build(release): validate ELF section layouts and contain release-paths heuristic exemptions to validated executable/signature spans
 
 - ernie5_5: split two-rank DSpark head and Markov picks across vocabulary halves (#8618, thanks @Bizuayeu)
 
-build(release): validate ELF section layouts and contain release-paths heuristic exemptions to validated executable/signature spans
-
-- ernie5_5: split two-rank DSpark head and Markov picks across vocabulary halves (#8618, thanks @Bizuayeu)
-
-
-
-metal(fitq): add native Metal 3.2 FITQ 1.0 dequant/Hadamard GEMV kernels, host oracle, and checked contracts
+- metal(fitq): add native Metal 3.2 FITQ 1.0 dequant/Hadamard GEMV kernels, host oracle, and checked contracts
 
 - Core: add bounded-memory 512K-context SHA-256 exact prefix-block radix index with collision-proof verification.
 
@@ -74,17 +229,13 @@ metal(fitq): add native Metal 3.2 FITQ 1.0 dequant/Hadamard GEMV kernels, host o
 
 - Added a deterministic cross-vendor swarm router with exactness-seal pinning, safe lease cleanup, and strict cache-bypass audit header parsing.
 
-
-
 - core: add tool-call boilerplate prewarm planner and bounded loop guard (#10056)
 
 - core(graph_tp): add CUDA-graph-safe fixed-order TP AllReduce protocol and C1 pipeline planner (#10001)
 
+- core(verify): add 262K-1M full-window exactness qualification matrix and canonical receipt contract
 
-
-core(verify): add 262K-1M full-window exactness qualification matrix and canonical receipt contract
-
-tools(release): add Hugging Face pack-pin integrity and release provenance metadata verifier
+- tools(release): add Hugging Face pack-pin integrity and release provenance metadata verifier
 
 - qwen4(cuda): add opt-in tiled prefill projections with bounded buffer reuse (#7612, thanks @aakaash9)
 
@@ -94,9 +245,7 @@ tools(release): add Hugging Face pack-pin integrity and release provenance metad
 
 - Core: add zero-loss deterministic KV-pool physical page compactor and defragmenter with active-lease safety.
 
-
-
-tools: validate draft and acceptance counts per reply in conformance checks
+- tools: validate draft and acceptance counts per reply in conformance checks
 
 - lanes: respect shared_heads before shared draft budgets and add Flash Next CUDA untimed MTP policy (#8072, thanks @jschmied)
 
@@ -120,8 +269,6 @@ tools: validate draft and acceptance counts per reply in conformance checks
 
 - qwen4(cuda): rank all 256 expert logits in parallel before ordered softmax (#7814, thanks @aakaash9)
 
-
-
 - Flash Next CUDA: add opt-in certified-lossless 4-bit shadow LM-head screening for batched greedy decoding (`>=17` rows) with exact BF16 rescore. Thanks @jayleaton!
 
 - Added a byte-split-invariant streamed tool-call parser and bounded JSON-Schema argument guard.
@@ -130,11 +277,7 @@ tools: validate draft and acceptance counts per reply in conformance checks
 
 - Added a deterministic SoloSpec forge planner and strict fail-closed bit-exact logit/token receipt verifier under core/solospec_forge.
 
-- ernie5_5(cuda): skip zero-fill of unowned rank slots in MoE combine while preserving exact FMA order (#7860, thanks @Bizuayeu)
-
-
-
-app(settings): add opt-in Day-0 Hugging Face Transformers fallback toggle under Advanced Engine Settings
+- app(settings): add opt-in Day-0 Hugging Face Transformers fallback toggle under Advanced Engine Settings
 
 - core(metal_vm): add macOS NSProcessInfo latency-critical guard and page-aligned tail VM eviction (#10011)
 
@@ -142,11 +285,7 @@ app(settings): add opt-in Day-0 Hugging Face Transformers fallback toggle under 
 
 - core: add split TTFT telemetry and 3-tier residency HUD formatter (#10107)
 
-
-
 - core: add canonical stored-form KV and sparse-indexer read invariant (#10061)
-
-
 
 - Prompt cache: retain and reuse an earlier affordable message-start state when recent candidates exceed budget. Thanks @Haki0x!
 
@@ -157,11 +296,10 @@ app(settings): add opt-in Day-0 Hugging Face Transformers fallback toggle under 
 - Lanes: strip consecutive tool line-number prefixes in the lazy JSON copy shadow index while keeping full target verification. Thanks @npushkarev!
 
 - **JSON shadow copy-drafter numbered-line stripping:** Strips consecutive tool line-number prefixes (`\t`, `→`, `: `, `|`) inside lazy `JsonCopy` shadow indexing so multi-line JSON file edits copy across line boundaries.
+
 - core(inflight_prefix): add non-identical in-flight prefix prefill coalescing and audit bypass (#10093)
 
 - core(bos_sink_guard): add opt-in digest-keyed BOS-sink MoE router guard (#10092)
-
-
 
 - qwen4(metal): add Metal 4 NAX uint8 dense, SwiGLU, HC up-mix, and TFQ MoE shaders and contracts (#9947)
 
@@ -170,8 +308,6 @@ app(settings): add opt-in Day-0 Hugging Face Transformers fallback toggle under 
 - dsv41(metal): enable native DSpark speculative decode on EXL3 packs (#10081, thanks @EugeneClaw)
 
 - ernie5_5(cuda): allocate rank-local attention and dense scratch for split half-weight runs (#7967, thanks @Bizuayeu)
-
-
 
 - contract: skip host sum of sparse pool blocks with no active rows (#8988, thanks @ajensenwaud)
 
@@ -185,7 +321,7 @@ app(settings): add opt-in Day-0 Hugging Face Transformers fallback toggle under 
 
 - DeepSeek-V4.1 TP (RoCE): synchronize ranks before boot collectives and propagate sticky RoCE transport failures. Thanks @npushkarev!
 
-- HIP (gfx1151): reuse TFQ6 WMMA weights across prompt panels without altering arithmetic order. Thanks @AbrahamCete!
+- HIP (gfx1151): reuse TFQ WMMA weights across prompt panels without altering arithmetic order. Thanks @AbrahamCete!
 
 - HIP (Flash Next): match serial reciprocal-first GDN rounding across split-ring, fused anchor, and one-row paths. Thanks @AbrahamCete!
 

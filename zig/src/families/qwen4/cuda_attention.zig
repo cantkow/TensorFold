@@ -28,6 +28,9 @@ pub const Geometry = struct {
     pub fn projectionWidth(g: Geometry) usize {
         return 2 * (g.heads + g.kv) * 256 + (g.index_heads + 1) * g.index_dim;
     }
+    fn inputWidth(g: Geometry, cache_only: bool) usize {
+        return if (cache_only) g.projectionWidth() - 512 * g.heads else g.projectionWidth();
+    }
     pub fn ids(g: Geometry) !usize {
         return std.math.add(usize, try std.math.mul(usize, g.top, g.ratio), g.ratio);
     }
@@ -38,6 +41,7 @@ pub const Call = struct {
     capacity: usize,
     eps: f32,
     gate: bool = true,
+    cache_only: bool = false,
     phase_scratch: bool = false,
     retain_scratch: bool = false,
 };
@@ -71,10 +75,10 @@ fn sized(g: Geometry, p: Call, live_context: bool) !Sizes {
     const key = try mul(&.{ p.capacity, g.kv, 256, 2 });
     const part = try mul(&.{ p.rows, g.heads, chunks, 4 });
     return .{ .score_stride = stride, .chunks = chunks, .sparse = sparse, .bytes = .{
-        try mul(&.{ p.rows, g.projectionWidth(), 2 }),    4,                                    1024,                          1024,                                                 g.index_dim * 4,                           g.index_dim * 4,                                                          @max(@as(usize, 4), g.rotary * 2),
-        query,                                            key,                                  key,                           try mul(&.{ p.rows, g.index_heads, g.index_dim, 2 }), try mul(&.{ p.capacity, g.index_dim, 2 }), @max(@as(usize, 2), try mul(&.{ p.capacity / g.ratio, g.index_dim, 2 })), if (sparse) try mul(&.{ p.rows, stride, 4 }) else 4,
-        if (sparse) try mul(&.{ p.rows, idw, 4 }) else 4, if (sparse) p.rows * 4 else 4,        if (sparse) p.rows * 4 else 4, try std.math.mul(usize, part, 256),                   part,                                      part,                                                                     query,
-        query,                                            try mul(&.{ p.rows, g.heads, 8, 4 }),
+        try mul(&.{ p.rows, g.inputWidth(p.cache_only), 2 }), 4,                                    1024,                          1024,                                                 g.index_dim * 4,                           g.index_dim * 4,                                                          @max(@as(usize, 4), g.rotary * 2),
+        query,                                                key,                                  key,                           try mul(&.{ p.rows, g.index_heads, g.index_dim, 2 }), try mul(&.{ p.capacity, g.index_dim, 2 }), @max(@as(usize, 2), try mul(&.{ p.capacity / g.ratio, g.index_dim, 2 })), if (sparse) try mul(&.{ p.rows, stride, 4 }) else 4,
+        if (sparse) try mul(&.{ p.rows, idw, 4 }) else 4,     if (sparse) p.rows * 4 else 4,        if (sparse) p.rows * 4 else 4, try std.math.mul(usize, part, 256),                   part,                                      part,                                                                     query,
+        query,                                                try mul(&.{ p.rows, g.heads, 8, 4 }),
     } };
 }
 pub fn Kernels(comptime cuda: type) type {
@@ -151,13 +155,16 @@ pub fn Kernels(comptime cuda: type) type {
             var a: cuda.Args = .{};
             ptrs(&a, &.{ pointers[0], pointers[1], pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[8], pointers[9], pointers[10], pointers[11] });
             a.add(p.eps);
-            ints(&a, &.{ g.projectionWidth(), g.heads, g.kv, g.index_heads, g.index_dim, g.rotary / 2 });
-            try k.go(s, 0, .{ p.rows, g.heads + g.kv + g.index_heads + 1, 1 }, 256, &a);
+            // With zero query heads, fn_attn_prep reads [K, V, index] and writes the same cache rows.
+            const heads = if (p.cache_only) 0 else g.heads;
+            ints(&a, &.{ g.inputWidth(p.cache_only), heads, g.kv, g.index_heads, g.index_dim, g.rotary / 2 });
+            try k.go(s, 0, .{ p.rows, heads + g.kv + g.index_heads + 1, 1 }, 256, &a);
             a = .{};
             ptrs(&a, &.{ pointers[11], pointers[12], pointers[1], pointers[5], pointers[6] });
             a.add(p.eps);
             ints(&a, &.{ p.rows, g.index_dim, g.rotary / 2, g.ratio });
             try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
+            if (p.cache_only) return;
             if (z.sparse) {
                 a = .{};
                 ptrs(&a, &.{ pointers[10], pointers[12], pointers[1], pointers[13] });
@@ -185,4 +192,32 @@ pub fn Kernels(comptime cuda: type) type {
             try k.go(s, 6, .{ p.rows, (g.heads * 256 + 255) / 256, 1 }, 256, &a);
         }
     };
+}
+
+pub fn traceIndexed(g: anytype, layer: usize, geometry: Geometry, p: Call, z: Sizes, base_pos: usize, rows: usize, out_width: usize, views: anytype) !void {
+    try g.note(layer, "self_attn", "rotary_frequencies", views[6], 1, @max(@as(usize, 1), g.c.rotary / 2), .f32, 0);
+    try g.note(layer, "self_attn", "position_base", views[1], 1, 1, .i32, 0);
+    try g.note(layer, "self_attn", "query", views[7], rows, g.c.heads * 256, .bf16, 0);
+    var key = views[8];
+    key.offset += base_pos * g.c.kv_heads * 256 * 2;
+    try g.note(layer, "self_attn", "key", key, rows, g.c.kv_heads * 256, .bf16, 0);
+    var value = views[9];
+    value.offset += base_pos * g.c.kv_heads * 256 * 2;
+    try g.note(layer, "self_attn", "value", value, rows, g.c.kv_heads * 256, .bf16, 0);
+    try g.note(layer, "self_attn", "index_query", views[10], rows, g.c.index_heads * g.c.index_dim, .bf16, 0);
+    const plan = try @import("attention_plan.zig").Plan.init(geometry, p);
+    for (0..plan.pool_count) |i| {
+        var pooled = views[12];
+        pooled.offset += (plan.first_pool + i) * g.c.index_dim * 2;
+        try g.note(layer, "self_attn", "pooled", pooled, 1, g.c.index_dim, .bf16, (plan.first_pool + i + 1) * g.c.index_ratio - 1);
+    }
+    for (0..rows) |r| if (plan.needs_scores and plan.sparse[r] != 0) {
+        var scores = views[13];
+        scores.offset += r * z.score_stride * 4;
+        try g.note(layer, "self_attn", "scores", scores, 1, @intCast(plan.complete[r]), .f32, r);
+    };
+    try g.note(layer, "self_attn", "parts_output", views[17], rows, g.c.heads * z.chunks * 256, .f32, 0);
+    try g.note(layer, "self_attn", "parts_max", views[18], rows, g.c.heads * z.chunks, .f32, 0);
+    try g.note(layer, "self_attn", "parts_denominator", views[19], rows, g.c.heads * z.chunks, .f32, 0);
+    try g.note(layer, "self_attn", "attention", views[20], rows, out_width, .bf16, 0);
 }

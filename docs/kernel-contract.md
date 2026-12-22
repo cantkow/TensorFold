@@ -1332,6 +1332,16 @@ A served single-rank path has to keep both splits: VHA's z as two 32-head halves
 and `wo_b`'s two fp32 halves added once. Otherwise one rank stops matching two; `ernie5_5-layer-hca` checks the whole
 HCA block on one rank and on two.
 
+For split prompts, `tf_ernie55_vha_gathered` must give the bytes of the fp32 rank sum followed by
+`tf_ernie55_vha_out_part`. It starts each of the 16 components at rank 0's value, adds rank 1's and scales by one.
+`tf_ernie55_vha_gathered_back` must match that chain followed by `tf_ernie55_inv_rope_heads`, with VHA rounded
+to bf16 before turning the last 64 dimensions and rounding again. The contract tests 32 heads at 9, 1,024 and
+2,048 rows, 512 dimensions for both kernels and 256 for the sum alone. Gate 1 plants NaN and positive infinity
+in the two parts and negative infinity in the residual. Gate 4 adds 2^20 and -2^20 + 24 with V set to 1/16,
+a residual of 1/4 and zero rotation. The exact result is 24.25, where bf16 loses the 24 and fp16 overflows.
+The two controls in `ernie5_5-vha` must fail the byte comparison on ordinary inputs, one reading rank 0 alone
+and the other turning the unrounded VHA output.
+
 CUDA also checks ERNIE 5.5's inverse rope on the attention output (`ernie5_5/hca.cu`, `tf_ernie55_inv_rope`): each of a
 token's 64 heads with its rope dims 448..511 turned back as GPT-J's pairs at the row's position (the HCA rope's YaRN
 frequencies, the angle their fp32 product with the position), x_e c + x_o s and x_o c - x_e s with each step rounded,
@@ -1409,6 +1419,14 @@ expand_v forms reading the next head's weights, the chunks the next head's queri
 page z as chunk z, the per-rank merge one chunk short, and the sink merge with every sink left out). The sink merge's
 body is Hy4-flash's (`tf_hy4_attend_merge`, which now instantiates it from `common/mla.cuh` in its own image), and
 `tf-cuda-test mla-sink` checks the two give the same bytes at Hy4-flash's shapes.
+
+The mla image's 16-key stages (`common/mla_occ.cuh`, `tf_mla_chunks_k16w` and `tf_mla_merge_k16w`) give the chunk
+tiles' partials with two blocks an SM, and a deep row takes wider chunks, the widest that leave it 2^lg of them.
+`tf-cuda-test mla-k16w` runs gates 1-4 against the same float64 reference at lg 6 (512-key chunks) and at lg 0 (rows
+from 1,024 keys on 1,024-key chunks), with two controls: the chunks reading the next head's queries, and the merge
+counting a row's chunks under a smaller lg. It also checks that each row of two windows equals its own one-row launch
+byte for byte. Their stages add a key's four query quarters in another order than the tiles, so the two forms agree
+within the float64 bound, not bit for bit.
 
 ## CUDA records per nvcc release
 
@@ -1500,3 +1518,15 @@ per-block FP32 FMA order. `hip_records_tfq6.zig` records Gate 5 usage across all
 
 `TF_GLM_INDEX_NAN=1` selects NaN-preserving GLM-Flash score kernels and removes that known
 nonfinite finding for the Flash score contract. Full GLM keeps its separate finding.
+
+TFQ6's A16 decode rows (`tfq6_rows.cuh`, `tf_tfq6_decode_a16_rows_r3` to `_r12`) read a matrix once for 2-8 rows.
+Each row must equal its own one-row `tf_tfq6_decode_a16` launch byte for byte: `tf-cuda-test tfq6-rows-contract` runs
+gates 1-4 at rates 8 and 10, with main's row-count split as the planted control, red at `shapes`.
+`tfq6_rows_records.zig` holds nvcc 13.0's usage on all five SMs; nvcc 13.3 compiles the same registers and shared bytes.
+
+Group-limited routing for a few rows (`moe_glue.cu`, `tf_moe_topk_sigmoid_score_groups_row`) gives each row a block,
+an expert a thread, where the warp form gives a row one warp. `cuda.moe_glue` keeps the warp form as default and takes
+the row form only when `Route.groups_row` opts in up to 8 rows with whole-warp groups and at most 512 experts.
+`tf-cuda-test` checks it in the moe contract at 512 experts, 4 of 8 groups kept, at 1 and 8 rows against
+`tf_moe_topk_sigmoid_score_groups` byte for byte (16 and 300 rows take the warp form), with its own planted control
+that keeps the highest of equal groups.

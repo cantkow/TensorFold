@@ -11,6 +11,7 @@ pub fn Gpu(comptime C: type) type {
     const Tfp6 = if (@hasDecl(C, "tfq6")) @import("cuda_tfq6_experts.zig").Experts(C) else void;
     const Exlr8 = if (@hasDecl(C, "exlr8")) @import("cuda_exlr8.zig").Experts(C) else void;
     const Exl3 = if (@hasDecl(C, "exl3_experts")) @import("cuda_exl3.zig").Weights(C) else void;
+    const Fitq = if (@hasDecl(C, "fitq")) @import("cuda_fitq_weights.zig").Weights(C) else void;
     const SafetensorsMoe = if (@hasDecl(C, "experts") and @hasDecl(C, "grouped") and @hasDecl(C, "modelopt")) @import("cuda_safetensors_experts.zig").Experts(C) else void;
     const Norms = if (@hasDecl(C, "norms")) C.norms.Norms else void;
     const Projection = core.weight_only_cuda_adapter(core.weight_only, C);
@@ -34,6 +35,7 @@ pub fn Gpu(comptime C: type) type {
         tfp6: ?Tfp6 = null,
         exlr8: ?Exlr8 = null,
         exl3: ?Exl3 = null,
+        fitq: ?Fitq = null,
         safetensors_moe: ?SafetensorsMoe = null,
         backend: *B,
         c: *const cfg.Config,
@@ -49,6 +51,7 @@ pub fn Gpu(comptime C: type) type {
         last_state_only: bool = false,
         gdn_save: ?C.Function = null,
         gdn: ?Gdn = null,
+        verify_projection: bool = false,
         attention: ?Attention = null,
         lexical: ?Ple = null,
         /// TF_PLE_READAHEAD: advise PLE row pages before reading them (0 turns it off; default on).
@@ -79,21 +82,7 @@ pub fn Gpu(comptime C: type) type {
             _ = try @import("native_admission.zig").check(c, .cuda, p);
             var out: Self = .{ .backend = b, .c = c, .rounding = rounding, .regrouped_a = a };
             errdefer out.drop();
-            out.projection_memory = b.projection orelse .{ .fast = try core.weight_only.fastProjEnabled() };
-            out.projection = try Projection.Kernels.loadWithOptions(b.driver, images.projection, false, .{
-                .fast = out.projection_memory.fast,
-                .fused_argmax = try core.weight_only.fusedArgmaxEnabled(),
-            });
-            if (out.projection.?.hasWide() and out.projection_memory.wide_x > 0)
-                out.wide_x = try C.DeviceBuffer.alloc(b.driver, out.projection_memory.wide_x);
-            if (out.projection.?.hasSplit() and out.projection_memory.split_sums > 0)
-                out.split_sums = try C.DeviceBuffer.alloc(b.driver, out.projection_memory.split_sums);
-            if (out.projection.?.fast_enabled) {
-                out.pack_columns = try out.projection.?.optionalFunction("tf_qwen4_pack_columns");
-                if (out.pack_columns) |f| if (try f.attribute(.max_threads_per_block) < 256) {
-                    out.pack_columns = null;
-                };
-            }
+            try @import("cuda_fast_projection.zig").loadKernels(C, Projection, b, &out, images.projection);
             out.activation = try Activation.Kernels.load(b.driver, images.hc_scalar, false);
             if (out.activation.?.module.function("tf_qwen4_gdn_save_conv") catch null) |f| {
                 if ((f.attribute(.max_threads_per_block) catch 0) >= 1024) out.gdn_save = f;
@@ -128,6 +117,17 @@ pub fn Gpu(comptime C: type) type {
         pub fn tfq5ScratchBytes(c: *const cfg.Config, rows: usize) !usize {
             return Routed.scratchBytes(c, rows);
         }
+        pub fn openReader(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, shared: @import("weights.zig").SharedExpert, p: *cfg.Problem) !@import("reader.zig").Reader {
+            return @import("cuda_fitq_reader.zig").openOrLayout(Fitq != void, a, io, dir, c, shared, p);
+        }
+        pub fn fitqBytes(b: *B, a: std.mem.Allocator, r: *@import("reader.zig").Reader, c: *const cfg.Config, rows: usize, p: *cfg.Problem) !usize {
+            if (Fitq == void) return error.MissingFitq;
+            return Fitq.bytes(b, a, r, c, rows, p);
+        }
+        pub fn loadFitq(g: *Self, a: std.mem.Allocator, r: *@import("reader.zig").Reader, rows: usize, p: *cfg.Problem) !void {
+            if (Fitq == void) return error.MissingFitq;
+            g.fitq = try Fitq.load(a, r, g, rows, p);
+        }
         pub fn loadExperts(g: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, rows: usize, p: *cfg.Problem) !void {
             if (Routed == void) return error.Qwen4RoutedLayer;
             g.experts = try Routed.load(a, io, dir, g, rows, p);
@@ -145,7 +145,7 @@ pub fn Gpu(comptime C: type) type {
             g.exl3 = try Exl3.load(a, reader, g, matrices, rows, p);
         }
         pub fn usesSafetensorsMoe(reader: *const @import("reader.zig").Reader, c: *const cfg.Config) bool {
-            return SafetensorsMoe != void and SafetensorsMoe.matches(reader, c);
+            return reader.checkpoint.fitq == null and SafetensorsMoe != void and SafetensorsMoe.matches(reader, c);
         }
         pub fn safetensorsMoeBytes(reader: *const @import("reader.zig").Reader, c: *const cfg.Config, rows: usize, p: *cfg.Problem) !usize {
             if (SafetensorsMoe == void) return error.Qwen4RoutedLayer;
@@ -154,6 +154,10 @@ pub fn Gpu(comptime C: type) type {
         pub fn loadSafetensorsMoe(g: *Self, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, rows: usize, p: *cfg.Problem) !void {
             if (SafetensorsMoe == void) return error.Qwen4RoutedLayer;
             g.safetensors_moe = try SafetensorsMoe.load(a, reader, g, rows, p);
+            try @import("cuda_fast_projection.zig").prepareAuto(g, reader);
+        }
+        pub fn setVerifyProjection(g: *@This(), enabled: bool) void {
+            g.verify_projection = enabled;
         }
         pub fn usesTfp6(_: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
             return Tfp6 != void and @import("cuda_tfq6_pack.zig").marked(io, dir);
@@ -172,6 +176,8 @@ pub fn Gpu(comptime C: type) type {
             try packed_experts.shared(g, layer, x, acts, out);
         }
         pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
+            if (Fitq != void) if (g.fitq) |*v|
+                return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, expert_out, y);
             if (Exl3 != void) if (g.exl3) |*v|
                 return v.forward(g.backend.stream, layer, x, logits, shared_gate, shared, picks, weights, y);
             if (SafetensorsMoe != void) if (g.safetensors_moe) |*v|
@@ -190,6 +196,7 @@ pub fn Gpu(comptime C: type) type {
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
             if (SafetensorsMoe != void) if (g.safetensors_moe) |*e| e.deinit();
             if (Exl3 != void) if (g.exl3) |*e| e.deinit();
+            if (Fitq != void) if (g.fitq) |*e| e.deinit();
             if (Norms != void) if (g.norms) |*n| n.unload();
             inline for (.{ "lexical", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.module.unload();
             if (g.attention) |*k| {
@@ -246,6 +253,15 @@ pub fn Gpu(comptime C: type) type {
         fn raw(comptime V: type, b: *const C.DeviceBuffer) V {
             return .{ .buffer = b, .len = b.len };
         }
+        /// Place a contiguous projection in a strided column range with one device copy.
+        pub fn copyPacked(g: *Self, out: Tensor, col: usize, y: Tensor) !void {
+            const b = g.backend;
+            try b.enter();
+            if (out.buffer.d != b.driver or y.buffer.d != b.driver) return error.Qwen4DeviceContext;
+            const copy = try @import("cuda_packed_copy.zig").packedCopy(C.abi.Memcpy2D, out, col, y);
+            if (g.copy_cols != null) return g.copyCols(out, col, y);
+            try b.driver.check(b.driver.api.cuMemcpy2DAsync_v2(&copy, b.stream.handle), "qwen4 projection pack");
+        }
         /// Group two compatible EXL3 projections. A refusal queues no work.
         pub fn pairedExperts(g: *Self, arena: *Scratch, layer: usize, l: *const Model.Layer, x: Tensor, logits: Tensor) !?Tensor {
             try g.backend.checkHealthy();
@@ -284,19 +300,27 @@ pub fn Gpu(comptime C: type) type {
             var p = w.params;
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+            if (Fitq != void and w.isFitq()) return (if (g.fitq) |*v| v else return error.MissingFitq).project(g.backend.stream, w, x, y);
             if (Exl3 != void and w.exl3_halves != 0) {
                 const exl3 = if (g.exl3) |*v| v else return error.Qwen4RoutedLayer;
                 return exl3.project(g.backend.stream, w, x, y);
             }
             if (x.rows > projection_rows) return error.Qwen4ProjectionShape;
+            const input = try view(Projection.View, &x);
+            const weight = raw(Projection.View, &w.weight);
+            const scales = raw(Projection.View, &w.scales);
+            const biases = raw(Projection.View, &w.biases);
+            const out = try view(Projection.View, &y);
+            const proj = &g.projection.?;
             if (g.wide_x) |*scratch| {
                 if (g.split_sums) |*sums| {
-                    if (try g.projection.?.encodeSplit(g.backend.stream, p, try view(Projection.View, &x), raw(Projection.View, &w.weight), raw(Projection.View, &w.scales), raw(Projection.View, &w.biases), try view(Projection.View, &y), raw(Projection.View, scratch), raw(Projection.View, sums))) return;
+                    if (try proj.encodeSplit(g.backend.stream, p, input, weight, scales, biases, out, raw(Projection.View, scratch), raw(Projection.View, sums))) return;
                 }
                 const copy = try g.regroupedFor(&w, p);
-                if (try g.projection.?.encodeWide(g.backend.stream, p, try view(Projection.View, &x), raw(Projection.View, &w.weight), raw(Projection.View, &w.scales), raw(Projection.View, &w.biases), try view(Projection.View, &y), raw(Projection.View, scratch), if (copy) |v| raw(Projection.View, v) else null)) return;
+                if (try proj.encodeWide(g.backend.stream, p, input, weight, scales, biases, out, raw(Projection.View, scratch), if (copy) |v| raw(Projection.View, v) else null)) return;
             }
-            try g.projection.?.encode(g.backend.stream, p, try view(Projection.View, &x), raw(Projection.View, &w.weight), raw(Projection.View, &w.scales), raw(Projection.View, &w.biases), try view(Projection.View, &y));
+            if (g.verify_projection) return proj.encodeVerify(g.backend.stream, p, input, weight, scales, biases, out);
+            return proj.encode(g.backend.stream, p, input, weight, scales, biases, out);
         }
         /// Copy all projected columns in one launch or fall back to row copies.
         pub fn packColumns(g: *Self, y: Tensor, out: Tensor, col: usize) !bool {
@@ -339,6 +363,7 @@ pub fn Gpu(comptime C: type) type {
             return HcnRows.launchUpMix(C, g.hcn_k256.?, g.backend.stream, w, low, normed, mixed);
         }
         pub fn supportsFusedArgmax(g: *const Self, w: Model.Matrix) bool {
+            if (w.isFitq()) return false;
             const proj = g.projection orelse return false;
             return proj.supportsFusedArgmax(w.params);
         }
@@ -437,7 +462,7 @@ pub fn Gpu(comptime C: type) type {
             if (offset > b.len or len > b.len - offset) return error.Qwen4StateRange;
             return .{ .address = try std.math.add(usize, @intCast(b.ptr), offset), .len = len };
         }
-        fn note(g: *Self, layer: usize, scope: []const u8, node: []const u8, v: anytype, rows: usize, width: usize, element: @import("node_trace.zig").Kind, first: usize) !void {
+        pub fn note(g: *Self, layer: usize, scope: []const u8, node: []const u8, v: anytype, rows: usize, width: usize, element: @import("node_trace.zig").Kind, first: usize) !void {
             const sink = g.trace orelse return;
             var key: [192]u8 = undefined;
             const buffer = if (@TypeOf(v.buffer) == C.DeviceBuffer) v.buffer else v.buffer.*;
@@ -491,9 +516,15 @@ pub fn Gpu(comptime C: type) type {
             return .{ .buffer = v.buffer, .offset = v.offset, .rows = 1, .width = (v.len + 3) / 4, .kind = .f32 };
         }
         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
+            return g.indexedImpl(scratch, w, state, layer, x, y);
+        }
+        pub fn cacheIndexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, x: Tensor) !void {
+            return g.indexedImpl(scratch, w, state, 0, x, null);
+        }
+        fn indexedImpl(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, output: ?Tensor) !void {
             var problem: cfg.Problem = .{};
             const geometry = try @import("cuda_attention.zig").Geometry.of(g.c, &problem);
-            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps, .gate = false, .phase_scratch = true, .retain_scratch = g.trace != null };
+            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps, .gate = false, .cache_only = output == null, .phase_scratch = true, .retain_scratch = g.trace != null };
             const z = try @import("cuda_attention.zig").sizes(geometry, p);
             const l = state.layout.layers[layer];
             const mark = scratch.used;
@@ -522,33 +553,8 @@ pub fn Gpu(comptime C: type) type {
             const start: i32 = @intCast(state.base_pos);
             try g.backend.write(buffers[1], views[1].offset, std.mem.asBytes(&start));
             try g.attention.?.encode(g.backend.stream, geometry, p, views);
-            if (g.trace != null) {
-                try g.note(layer, "self_attn", "rotary_frequencies", views[6], 1, @max(@as(usize, 1), g.c.rotary / 2), .f32, 0);
-                try g.note(layer, "self_attn", "position_base", views[1], 1, 1, .i32, 0);
-                try g.note(layer, "self_attn", "query", views[7], x.rows, g.c.heads * 256, .bf16, 0);
-                var key = views[8];
-                key.offset += state.base_pos * g.c.kv_heads * 256 * 2;
-                try g.note(layer, "self_attn", "key", key, x.rows, g.c.kv_heads * 256, .bf16, 0);
-                var value = views[9];
-                value.offset += state.base_pos * g.c.kv_heads * 256 * 2;
-                try g.note(layer, "self_attn", "value", value, x.rows, g.c.kv_heads * 256, .bf16, 0);
-                try g.note(layer, "self_attn", "index_query", views[10], x.rows, g.c.index_heads * g.c.index_dim, .bf16, 0);
-                const plan = try @import("attention_plan.zig").Plan.init(geometry, p);
-                for (0..plan.pool_count) |i| {
-                    var pooled = views[12];
-                    pooled.offset += (plan.first_pool + i) * g.c.index_dim * 2;
-                    try g.note(layer, "self_attn", "pooled", pooled, 1, g.c.index_dim, .bf16, (plan.first_pool + i + 1) * g.c.index_ratio - 1);
-                }
-                for (0..x.rows) |r| if (plan.needs_scores and plan.sparse[r] != 0) {
-                    var scores = views[13];
-                    scores.offset += r * z.score_stride * 4;
-                    try g.note(layer, "self_attn", "scores", scores, 1, @intCast(plan.complete[r]), .f32, r);
-                };
-                try g.note(layer, "self_attn", "parts_output", views[17], x.rows, g.c.heads * z.chunks * 256, .f32, 0);
-                try g.note(layer, "self_attn", "parts_max", views[18], x.rows, g.c.heads * z.chunks, .f32, 0);
-                try g.note(layer, "self_attn", "parts_denominator", views[19], x.rows, g.c.heads * z.chunks, .f32, 0);
-                try g.note(layer, "self_attn", "attention", views[20], x.rows, y.width, .bf16, 0);
-            }
+            const y = output orelse return;
+            if (g.trace != null) try @import("cuda_attention.zig").traceIndexed(g, layer, geometry, p, z, state.base_pos, x.rows, y.width, views);
             const attn_out: Tensor = .{ .buffer = views[20].buffer.*, .offset = views[20].offset, .rows = x.rows, .width = y.width, .kind = .bf16 };
             var from: usize = 0;
             while (from < x.rows) : (from += 128) {
