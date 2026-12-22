@@ -346,6 +346,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             return sc.estimate(admission.streamRoom(e.plan, e.o), costs, admission.max_streams);
         }
         fn policyOf(c: *const cfg.Config, e: anytype) []const u8 {
+            if (c.quant.mode == .fitq2) return "Qwen4 FITQ 2.0 projections and routed experts with bf16 activations";
             if (e.reader.checkpoint.fitq != null) return "Qwen4 FITQ 1.0 projections and routed experts with A8 activations";
             if (c.quant.mode == .exl3) return "Qwen4 MoE, EXL3 projections and experts with disk-mapped n-gram rows";
             if (e.reader.stats.shared_expert == .tfp6) return "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8";

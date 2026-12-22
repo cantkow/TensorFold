@@ -12,6 +12,7 @@ pub fn Gpu(comptime M: type) type {
     const Tfp6 = if (@hasDecl(core, "tfq5_store") and @hasDecl(core, "tfq6_format")) packed_moe.Experts(M) else void;
     const Exlr8 = if (@hasDecl(M, "Pipeline")) @import("metal_exlr8.zig").Experts(M) else void;
     const Exl3 = if (@hasDecl(core, "exl3_projection")) @import("metal_exl3.zig").Weights(M, core.exl3_projection) else void;
+    const Fitq2 = if (@hasDecl(M, "fitq2_plan")) @import("metal_fitq2.zig").Weights(M) else void;
     const bf16_moe = @import("metal_bf16_moe.zig");
     const Bf16Moe = if (@hasDecl(M, "Pipeline")) bf16_moe.Experts(M) else void;
     const Bf16 = if (@hasDecl(M, "Pipeline")) @import("metal_bf16.zig").Kernels(M) else void;
@@ -46,6 +47,7 @@ pub fn Gpu(comptime M: type) type {
         tfp6: ?Tfp6 = null,
         exlr8: ?Exlr8 = null,
         exl3: ?Exl3 = null,
+        fitq2: ?Fitq2 = null,
         bf16_moe: ?Bf16Moe = null,
         backend: *B,
         c: *const cfg.Config,
@@ -142,6 +144,21 @@ pub fn Gpu(comptime M: type) type {
             if (Exlr8 == void) return error.Qwen4RoutedLayer;
             g.exlr8 = try Exlr8.load(a, g, source);
         }
+        pub fn openReader(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, shared: @import("weights.zig").SharedExpert, p: *cfg.Problem) !@import("reader.zig").Reader {
+            if (try core.checkpoint.fitq_model.format.v2.isDir(io, dir)) {
+                if (Fitq2 == void) return error.MissingFitq;
+                return @import("metal_fitq2.zig").openReader(a, io, dir, c, p);
+            }
+            return @import("reader.zig").Reader.openLayout(a, io, dir, c, shared, p);
+        }
+        pub fn fitqBytes(_: *B, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, c: *const cfg.Config, rows: usize, _: *cfg.Problem) !usize {
+            if (Fitq2 == void) return error.MissingFitq;
+            return Fitq2.bytes(a, reader, c, rows);
+        }
+        pub fn loadFitq(g: *Self, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, rows: usize, p: *cfg.Problem) !void {
+            if (Fitq2 == void) return error.MissingFitq;
+            g.fitq2 = try Fitq2.load(a, reader, g, rows, p);
+        }
         pub fn exl3Bytes(reader: *@import("reader.zig").Reader, c: *const cfg.Config, rows: usize) !usize {
             if (Exl3 == void) return error.Qwen4RoutedLayer;
             return Exl3.bytes(reader, c, rows);
@@ -188,6 +205,8 @@ pub fn Gpu(comptime M: type) type {
             try packed_experts.shared(g, layer, x, acts, out);
         }
         pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
+            if (Fitq2 != void) if (g.fitq2) |*v|
+                return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, y);
             if (Exl3 != void) if (g.exl3) |*v|
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, y);
             if (Bf16Moe != void) if (g.bf16_moe) |*v|
@@ -206,6 +225,7 @@ pub fn Gpu(comptime M: type) type {
             if (Exlr8 != void) if (g.exlr8) |*e| e.deinit();
             if (Routed != void) if (g.experts) |*e| e.deinit();
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
+            if (Fitq2 != void) if (g.fitq2) |*e| e.deinit();
             if (Exl3 != void) if (g.exl3) |*e| e.deinit(g.backend);
             if (Bf16Moe != void) if (g.bf16_moe) |*e| e.deinit(g.backend);
             if (Q8 != void) if (g.q8) |*k| k.deinit();
@@ -269,6 +289,10 @@ pub fn Gpu(comptime M: type) type {
             var p = w.params;
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+            if (Fitq2 != void and w.isFitq()) {
+                const f2 = if (g.fitq2) |*v| v else return error.MissingFitq;
+                return f2.project(g, w, x, y);
+            }
             if (Exl3 != void and w.exl3_halves != 0) {
                 const exl3 = if (g.exl3) |*v| v else return error.Qwen4RoutedLayer;
                 return exl3.project(try g.encoder(), w, x, y);
@@ -310,6 +334,7 @@ pub fn Gpu(comptime M: type) type {
             return if (comptime Bf16 != void) fast_ops.routedFused(g, layer, router_w, shared_router_w, dense, x, logits, shared_gate, shared_act, shared, picks, weights, y) else false;
         }
         pub fn supportsFusedArgmax(g: *const Self, w: Model.Matrix) bool {
+            if (w.isFitq()) return false;
             const proj = g.projection orelse return false;
             return proj.supportsFusedArgmax(w.params);
         }
