@@ -89,6 +89,69 @@ pub fn dirClose(_: ?*anyopaque, dirs: []const Dir) void {
     for (dirs) |d| _ = c.close(d.handle);
 }
 
+pub fn dirRead(_: ?*anyopaque, dr: *Dir.Reader, buffer: []Dir.Entry) Dir.Reader.Error!usize {
+    const posix = std.posix;
+    const Header = extern struct { seek: i64 };
+    const header: *Header = @ptrCast(dr.buffer.ptr);
+    const header_end: usize = @sizeOf(Header);
+    if (dr.index < header_end) {
+        dr.index = header_end;
+        dr.end = header_end;
+        header.* = .{ .seek = 0 };
+    }
+    var buffer_index: usize = 0;
+    while (buffer.len - buffer_index != 0) {
+        if (dr.end - dr.index == 0) {
+            if (buffer_index != 0) break;
+            if (dr.state == .reset) {
+                if (lseek(dr.dir.handle, 0, c.SEEK.SET) < 0) return error.Unexpected;
+                header.seek = 0;
+                dr.state = .reading;
+            }
+            const dents_buffer = dr.buffer[header_end..];
+            const n: usize = while (true) {
+                const rc = posix.system.getdirentries(dr.dir.handle, dents_buffer.ptr, dents_buffer.len, &header.seek);
+                switch (posix.errno(rc)) {
+                    .SUCCESS => break @intCast(rc),
+                    .INTR => continue,
+                    .ACCES => return error.AccessDenied,
+                    .PERM => return error.PermissionDenied,
+                    .NOMEM, .MFILE, .NFILE => return error.SystemResources,
+                    else => return error.Unexpected,
+                }
+            };
+            if (n == 0) {
+                dr.state = .finished;
+                return 0;
+            }
+            dr.index = header_end;
+            dr.end = header_end + n;
+        }
+        const darwin_entry = @as(*align(1) posix.system.dirent, @ptrCast(&dr.buffer[dr.index]));
+        dr.index += darwin_entry.reclen;
+        const name = @as([*]u8, @ptrCast(&darwin_entry.name))[0..darwin_entry.namlen];
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or darwin_entry.ino == 0) continue;
+        const entry_kind: File.Kind = switch (darwin_entry.type) {
+            posix.DT.BLK => .block_device,
+            posix.DT.CHR => .character_device,
+            posix.DT.DIR => .directory,
+            posix.DT.FIFO => .named_pipe,
+            posix.DT.LNK => .sym_link,
+            posix.DT.REG => .file,
+            posix.DT.SOCK => .unix_domain_socket,
+            posix.DT.WHT => .whiteout,
+            else => .unknown,
+        };
+        buffer[buffer_index] = .{
+            .name = name,
+            .kind = entry_kind,
+            .inode = darwin_entry.ino,
+        };
+        buffer_index += 1;
+    }
+    return buffer_index;
+}
+
 pub fn dirStat(_: ?*anyopaque, dir: Dir) Dir.StatError!Dir.Stat {
     var st: c.Stat = undefined;
     if (fstat(dir.handle, &st) != 0) return error.Unexpected;

@@ -78,11 +78,7 @@ pub const vtable: Io.VTable = .{
     }.f,
     .dirOpenFile = ops.dirOpenFile,
     .dirClose = ops.dirClose,
-    .dirRead = struct {
-        fn f(_: ?*anyopaque, _: *Dir.Reader, _: []Dir.Entry) Dir.Reader.Error!usize {
-            return 0;
-        }
-    }.f,
+    .dirRead = ops.dirRead,
     .dirRealPath = struct {
         fn f(_: ?*anyopaque, _: Dir, _: []u8) Dir.RealPathError!usize {
             return error.Unexpected;

@@ -429,6 +429,15 @@ pub fn Weights(comptime M: type) type {
             errdefer for (layers[0..l_ready]) |l| dropLayer(l);
 
             const use_streaming = (comptime has_gpu_addr) and c.experts > 0 and fast != null and lay.all_fast_128 and cache_bytes > 0 and cache_bytes < lay.weight_bytes;
+            if (c.experts > 0 and cache_bytes > 0 and cache_bytes < lay.weight_bytes and !use_streaming) {
+                std.log.warn("fitq2: streaming LRU requested ({d} MiB < {d} MiB experts) but fast_pipes={any} all_fast_128={any}", .{
+                    cache_bytes >> 20,
+                    lay.weight_bytes >> 20,
+                    fast != null,
+                    lay.all_fast_128,
+                });
+                return error.Qwen4MemoryBudget;
+            }
             var lru: ?LruCache = null;
             errdefer if (lru) |*lc| lc.deinit(a, g.backend);
             if (use_streaming) {
