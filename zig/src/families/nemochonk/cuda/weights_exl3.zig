@@ -57,14 +57,14 @@ pub fn tryLoadDenseSlice(
     std.debug.assert(k_off % 128 == 0 and k_len % 128 == 0);
     var b: [192]u8 = undefined;
     const tr_name = try fmt(&b, "{s}.trellis", .{stem});
-    var bits: u8 = 4;
-    var tile_b: usize = 128;
-    const tr_loc = (try shards.getOptional(tr_name, .i16, &.{ full_K / 16, full_N / 16, 64 })) orelse blk: {
-        const loc3 = (try shards.getOptional(tr_name, .i16, &.{ full_K / 16, full_N / 16, 48 })) orelse return null;
-        bits = 3;
-        tile_b = 96;
-        break :blk loc3;
+    const tr_loc = (try shards.getOptional(tr_name, .i16, &.{})) orelse return null;
+    if (tr_loc.rank != 3 or tr_loc.shape[0] != full_K / 16 or tr_loc.shape[1] != full_N / 16) return error.TensorShape;
+    const bits: u8 = switch (tr_loc.shape[2]) {
+        64 => 4,
+        48 => 3,
+        else => return error.TensorShape,
     };
+    const tile_b: usize = @as(usize, tr_loc.shape[2]) * 2;
     const su_loc = try shards.get(try fmt(&b, "{s}.suh", .{stem}), .f16, &.{full_K});
     const sv_loc = try shards.get(try fmt(&b, "{s}.svh", .{stem}), .f16, &.{full_N});
     const full_nt: usize = full_N / 16;
@@ -135,16 +135,15 @@ pub fn tryLoadFusedDenseSlices(
 ) !?kernels.Exl3DenseWeight {
     var b: [192]u8 = undefined;
     const tr0_name = try fmt(&b, "{s}.trellis", .{stems[0]});
-    var bits: u8 = 4;
-    var tile_i16: u32 = 64;
-    var tile_b: usize = 128;
-    const tr0 = (try shards.getOptional(tr0_name, .i16, &.{ K / 16, full_ns[0] / 16, 64 })) orelse blk: {
-        const loc3 = (try shards.getOptional(tr0_name, .i16, &.{ K / 16, full_ns[0] / 16, 48 })) orelse return null;
-        bits = 3;
-        tile_i16 = 48;
-        tile_b = 96;
-        break :blk loc3;
+    const tr0 = (try shards.getOptional(tr0_name, .i16, &.{})) orelse return null;
+    if (tr0.rank != 3 or tr0.shape[0] != K / 16 or tr0.shape[1] != full_ns[0] / 16) return error.TensorShape;
+    const tile_i16: u32 = tr0.shape[2];
+    const bits: u8 = switch (tile_i16) {
+        64 => 4,
+        48 => 3,
+        else => return error.TensorShape,
     };
+    const tile_b: usize = @as(usize, tile_i16) * 2;
     const su0 = try shards.get(try fmt(&b, "{s}.suh", .{stems[0]}), .f16, &.{K});
 
     var sum_n: u32 = 0;
@@ -246,16 +245,16 @@ pub fn tryLoadMoeEp(
     // Probe expert 0 to detect 4.0 bpw (64 i16/tile = 128B) vs 3.0 bpw (48 i16/tile = 96B).
     const e0_act = std.mem.readInt(u32, act_raw[@as(usize, e_lo) * 4 ..][0..4], .little);
     const e0_pad: u32 = @max(@as(u32, 128), ((e0_act + 127) / 128) * 128);
-    var bits: u8 = 4;
-    var tile_i16: u32 = 64;
-    var tile_b: usize = 128;
     const probe_name = try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ prefix, e_lo });
-    if ((try shards.getOptional(probe_name, .i16, &.{ c.latent / 16, e0_pad / 16, 64 })) == null) {
-        _ = (try shards.getOptional(probe_name, .i16, &.{ c.latent / 16, e0_pad / 16, 48 })) orelse return null;
-        bits = 3;
-        tile_i16 = 48;
-        tile_b = 96;
-    }
+    const probe_loc = (try shards.getOptional(probe_name, .i16, &.{})) orelse return null;
+    if (probe_loc.rank != 3 or probe_loc.shape[0] != c.latent / 16 or probe_loc.shape[1] != e0_pad / 16) return error.TensorShape;
+    const tile_i16: u32 = probe_loc.shape[2];
+    const bits: u8 = switch (tile_i16) {
+        64 => 4,
+        48 => 3,
+        else => return error.TensorShape,
+    };
+    const tile_b: usize = @as(usize, tile_i16) * 2;
     const pair_b: usize = tile_b * 2;
 
     var max_padded: u32 = 128;

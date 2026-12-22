@@ -160,6 +160,44 @@ struct NcExl3Raw1 {
   uint2 a12;
 };
 
+struct NcExl3Raw2K3 {
+  uint a0, a1, a2;
+  uint b0, b1, b2;
+};
+
+inline void nc_exl3_k3_idx(uint hx, uint hy, thread uint& s0, thread uint& s1, thread uint& s2, thread uint& rs) {
+  const uint p0 = (4u * hy + ((hx & 4u) >> 1)) * 8u + 2u * (hx >> 3);
+  const uint start0 = ((p0 >> 1) * 6u + 755u) % 768u;
+  s0 = start0 >> 5;
+  rs = 32u - (start0 & 31u);
+  s1 = (s0 + 1u == 24u) ? 0u : (s0 + 1u);
+  s2 = (s1 + 1u == 24u) ? 0u : (s1 + 1u);
+}
+
+inline void nc_exl3_pref2_k3(const device uint* t0, uint s0, uint s1, uint s2, thread NcExl3Raw2K3& r) {
+  const device uint* t1 = t0 + 24u;
+  r.a0 = t0[s0]; r.a1 = t0[s1]; r.a2 = t0[s2];
+  r.b0 = t1[s0]; r.b1 = t1[s1]; r.b2 = t1[s2];
+}
+
+template <typename R>
+inline void nc_exl3_unpack2_k3(NcExl3Raw2K3 r, uint rs, thread R& right) {
+  const uint w0a = uint(as_type<ulong>(uint2(r.a1, r.a0)) >> rs);
+  const uint w1a = uint(as_type<ulong>(uint2(r.a2, r.a1)) >> rs);
+  const uint ua  = uint(as_type<ulong>(uint2(w1a, w0a)) >> 21u);
+  const uint w0b = uint(as_type<ulong>(uint2(r.b1, r.b0)) >> rs);
+  const uint w1b = uint(as_type<ulong>(uint2(r.b2, r.b1)) >> rs);
+  const uint ub  = uint(as_type<ulong>(uint2(w1b, w0b)) >> 21u);
+  right[0]  = nc_exl3_mcg(ushort(w0a >> 16u)); right[1]  = nc_exl3_mcg(ushort(w0a >> 13u));
+  right[2]  = nc_exl3_mcg(ushort(ua >> 3u));   right[3]  = nc_exl3_mcg(ushort(ua));
+  right[4]  = nc_exl3_mcg(ushort(w0a >> 4u));  right[5]  = nc_exl3_mcg(ushort(w0a >> 1u));
+  right[6]  = nc_exl3_mcg(ushort(w1a >> 12u)); right[7]  = nc_exl3_mcg(ushort(w1a >> 9u));
+  right[8]  = nc_exl3_mcg(ushort(w0b >> 16u)); right[9]  = nc_exl3_mcg(ushort(w0b >> 13u));
+  right[10] = nc_exl3_mcg(ushort(ub >> 3u));   right[11] = nc_exl3_mcg(ushort(ub));
+  right[12] = nc_exl3_mcg(ushort(w0b >> 4u));  right[13] = nc_exl3_mcg(ushort(w0b >> 1u));
+  right[14] = nc_exl3_mcg(ushort(w1b >> 12u)); right[15] = nc_exl3_mcg(ushort(w1b >> 9u));
+}
+
 inline void nc_exl3_pref2(const device uint* t0, uint s0, uint s1, thread NcExl3Raw2& r) {
   const device uint* t1 = t0 + 32u;
   r.a0 = t0[s0];
@@ -203,9 +241,9 @@ inline void nc_exl3_unpack1(NcExl3Raw1 r, uint sl, thread half (&w)[8]) {
   w[6] = nc_exl3_mcg(ushort(a2 >> sh_e)); w[7] = nc_exl3_mcg(ushort(a2 >> sh_f));
 }
 
-// Decode / verify EXL3 dense matmul on pair-repacked [N/32, K/16, 256B] trellises with 1-step software prefetch.
-template <uint MAX_M, bool SK4>
-inline void nc_exl3_k4_small_impl(
+// Decode / verify EXL3 dense matmul on pair-repacked [N/32, K/16, PAIR_B] trellises with 1-step software prefetch.
+template <bool IS_K3, uint MAX_M, bool SK4>
+inline void nc_exl3_small_impl(
     const device half* X,
     const device uchar* trellis,
     device float* sums,
@@ -218,6 +256,7 @@ inline void nc_exl3_k4_small_impl(
     uint sg,
     uint lane,
     threadgroup float* part) {
+  constexpr ulong PAIR_B = IS_K3 ? 192ul : 256ul;
   const uint w0 = 32u * tg_x;
   if (w0 >= n) return;
   const uint k_tiles = K >> 4;
@@ -228,10 +267,12 @@ inline void nc_exl3_k4_small_impl(
   const uint steps = kt1 - kt0;
   const short2 home = tfp::frag_home(ushort(lane));
   const uint hx = uint(home.x), hy = uint(home.y);
-  const uint s0 = (4u * hy + 2u * (lane & 1u) + 31u) & 31u;
-  const uint s1 = (s0 + 1u) & 31u;
+  uint s0 = (4u * hy + 2u * (lane & 1u) + 31u) & 31u;
+  uint s1 = (s0 + 1u) & 31u;
+  uint s2 = 0u, rs = 0u;
   const uint sl = lane & 8u;
-  const device uchar* r0 = trellis + ulong(tg_x) * ns + ulong(kt0) * 256ul;
+  if constexpr (IS_K3) nc_exl3_k3_idx(hx, hy, s0, s1, s2, rs);
+  const device uchar* r0 = trellis + ulong(tg_x) * ns + ulong(kt0) * PAIR_B;
 
   using namespace mpp::tensor_ops;
   constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false,
@@ -262,22 +303,27 @@ inline void nc_exl3_k4_small_impl(
   }
 
   NcExl3Raw2 cur_raw;
+  NcExl3Raw2K3 cur_raw3;
   if (steps > 0u) {
-    nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, cur_raw);
-    r0 += 256u;
+    if constexpr (IS_K3) nc_exl3_pref2_k3(reinterpret_cast<const device uint*>(r0), s0, s1, s2, cur_raw3);
+    else nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, cur_raw);
+    r0 += PAIR_B;
   }
   for (uint step = 0u; step < steps; ++step) {
     NcExl3Raw2 nxt_raw;
+    NcExl3Raw2K3 nxt_raw3;
     if (step + 1u < steps) {
-      nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, nxt_raw);
-      r0 += 256u;
+      if constexpr (IS_K3) nc_exl3_pref2_k3(reinterpret_cast<const device uint*>(r0), s0, s1, s2, nxt_raw3);
+      else nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, nxt_raw);
+      r0 += PAIR_B;
     }
     const half4 lx0 = live0 ? *(const device half4*)x0 : half4(half(0.0));
     if constexpr (HAS_HI) {
       const half4 lx1 = live1 ? *(const device half4*)(x0 + k8) : half4(half(0.0));
       left[4] = lx1[0]; left[5] = lx1[1]; left[6] = lx1[2]; left[7] = lx1[3];
     }
-    nc_exl3_unpack2(cur_raw, sl, right);
+    if constexpr (IS_K3) nc_exl3_unpack2_k3(cur_raw3, rs, right);
+    else nc_exl3_unpack2(cur_raw, sl, right);
     left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
     op.run(left, right, acc);
     if constexpr (HAS_32) {
@@ -290,7 +336,8 @@ inline void nc_exl3_k4_small_impl(
       }
     }
     x0 += 16u;
-    cur_raw = nxt_raw;
+    if constexpr (IS_K3) cur_raw3 = nxt_raw3;
+    else cur_raw = nxt_raw;
   }
 
   constexpr uint PM = HAS_HI ? 8u : MAX_M;
@@ -373,7 +420,7 @@ inline void nc_exl3_k4_small_impl(
   }
 }
 
-#define NC_EXL3_K4_KERNEL(NAME, MAX_M, NP)                                                \
+#define NC_EXL3_KERNEL(NAME, IS_K3, MAX_M, NP)                                            \
   [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                           \
       const device half* X [[buffer(0)]],                                                 \
       const device uchar* trellis [[buffer(1)]],                                          \
@@ -383,11 +430,11 @@ inline void nc_exl3_k4_small_impl(
       uint sg [[simdgroup_index_in_threadgroup]],                                         \
       uint lane [[thread_index_in_simdgroup]]) {                                          \
     threadgroup float part[NP];                                                           \
-    nc_exl3_k4_small_impl<MAX_M, false>(X, trellis, sums, a.rows, a.n, a.k, a.ns,         \
-                                        tg.x, 0u, sg, lane, part);                        \
+    nc_exl3_small_impl<IS_K3, MAX_M, false>(X, trellis, sums, a.rows, a.n, a.k, a.ns,     \
+                                            tg.x, 0u, sg, lane, part);                    \
   }
 
-#define NC_EXL3_K4_SK4_KERNEL(NAME, MAX_M, NP)                                            \
+#define NC_EXL3_SK4_KERNEL(NAME, IS_K3, MAX_M, NP)                                        \
   [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                           \
       const device half* X [[buffer(0)]],                                                 \
       const device uchar* trellis [[buffer(1)]],                                          \
@@ -397,25 +444,77 @@ inline void nc_exl3_k4_small_impl(
       uint sg [[simdgroup_index_in_threadgroup]],                                         \
       uint lane [[thread_index_in_simdgroup]]) {                                          \
     threadgroup float part[NP];                                                           \
-    nc_exl3_k4_small_impl<MAX_M, true>(X, trellis, sums, a.rows, a.n, a.k, a.ns,          \
-                                       tg.x, tg.z, sg, lane, part);                       \
+    nc_exl3_small_impl<IS_K3, MAX_M, true>(X, trellis, sums, a.rows, a.n, a.k, a.ns,      \
+                                           tg.x, tg.z, sg, lane, part);                   \
   }
 
-NC_EXL3_K4_KERNEL(nc_exl3_k4_m1, 1u, 256)
-NC_EXL3_K4_KERNEL(nc_exl3_k4_m2, 2u, 512)
-NC_EXL3_K4_KERNEL(nc_exl3_k4_m4, 4u, 1024)
-NC_EXL3_K4_KERNEL(nc_exl3_k4_m8, 8u, 2048)
-NC_EXL3_K4_KERNEL(nc_exl3_k4_m16, 16u, 2048)
-NC_EXL3_K4_KERNEL(nc_exl3_k4_m32, 32u, 2048)
+NC_EXL3_KERNEL(nc_exl3_k4_m1, false, 1u, 256)
+NC_EXL3_KERNEL(nc_exl3_k4_m2, false, 2u, 512)
+NC_EXL3_KERNEL(nc_exl3_k4_m4, false, 4u, 1024)
+NC_EXL3_KERNEL(nc_exl3_k4_m8, false, 8u, 2048)
+NC_EXL3_KERNEL(nc_exl3_k4_m16, false, 16u, 2048)
+NC_EXL3_KERNEL(nc_exl3_k4_m32, false, 32u, 2048)
 
-NC_EXL3_K4_SK4_KERNEL(nc_exl3_k4_sk4_m1, 1u, 256)
-NC_EXL3_K4_SK4_KERNEL(nc_exl3_k4_sk4_m2, 2u, 512)
-NC_EXL3_K4_SK4_KERNEL(nc_exl3_k4_sk4_m4, 4u, 1024)
-NC_EXL3_K4_SK4_KERNEL(nc_exl3_k4_sk4_m8, 8u, 2048)
-NC_EXL3_K4_SK4_KERNEL(nc_exl3_k4_sk4_m16, 16u, 2048)
-NC_EXL3_K4_SK4_KERNEL(nc_exl3_k4_sk4_m32, 32u, 2048)
+NC_EXL3_SK4_KERNEL(nc_exl3_k4_sk4_m1, false, 1u, 256)
+NC_EXL3_SK4_KERNEL(nc_exl3_k4_sk4_m2, false, 2u, 512)
+NC_EXL3_SK4_KERNEL(nc_exl3_k4_sk4_m4, false, 4u, 1024)
+NC_EXL3_SK4_KERNEL(nc_exl3_k4_sk4_m8, false, 8u, 2048)
+NC_EXL3_SK4_KERNEL(nc_exl3_k4_sk4_m16, false, 16u, 2048)
+NC_EXL3_SK4_KERNEL(nc_exl3_k4_sk4_m32, false, 32u, 2048)
 
-// Dequantize pair-repacked 4.0 bpw mcg trellis [N/32, K/16, 256B] -> FP16 W [N, K] (overlaps with rot_in!).
+NC_EXL3_KERNEL(nc_exl3_k3_m1, true, 1u, 256)
+NC_EXL3_KERNEL(nc_exl3_k3_m2, true, 2u, 512)
+NC_EXL3_KERNEL(nc_exl3_k3_m4, true, 4u, 1024)
+NC_EXL3_KERNEL(nc_exl3_k3_m8, true, 8u, 2048)
+NC_EXL3_KERNEL(nc_exl3_k3_m16, true, 16u, 2048)
+NC_EXL3_KERNEL(nc_exl3_k3_m32, true, 32u, 2048)
+
+NC_EXL3_SK4_KERNEL(nc_exl3_k3_sk4_m1, true, 1u, 256)
+NC_EXL3_SK4_KERNEL(nc_exl3_k3_sk4_m2, true, 2u, 512)
+NC_EXL3_SK4_KERNEL(nc_exl3_k3_sk4_m4, true, 4u, 1024)
+NC_EXL3_SK4_KERNEL(nc_exl3_k3_sk4_m8, true, 8u, 2048)
+NC_EXL3_SK4_KERNEL(nc_exl3_k3_sk4_m16, true, 16u, 2048)
+NC_EXL3_SK4_KERNEL(nc_exl3_k3_sk4_m32, true, 32u, 2048)
+
+// Dequantize pair-repacked 4.0 / 3.0 bpw mcg trellis [N/32, K/16, PAIR_B] -> FP16 W [N, K] (overlaps with rot_in!).
+template <bool IS_K3>
+inline void nc_exl3_deq_f16_impl(
+    const device uchar* trellis,
+    device half* W,
+    constant NcExl3DenseArgs& a,
+    uint2 tg,
+    uint sg,
+    uint lane) {
+  constexpr ulong PAIR_B = IS_K3 ? 192ul : 256ul;
+  const uint pair_n = tg.x;
+  const uint w0 = 32u * pair_n;
+  const uint kt = 4u * tg.y + sg;
+  if (w0 >= a.n || kt * 16u >= a.k) return;
+  const short2 home = tfp::frag_home(ushort(lane));
+  const uint hx = uint(home.x), hy = uint(home.y);
+  const device uchar* r0 = trellis + ulong(pair_n) * a.ns + ulong(kt) * PAIR_B;
+  half w[16];
+  if constexpr (IS_K3) {
+    uint s0, s1, s2, rs;
+    nc_exl3_k3_idx(hx, hy, s0, s1, s2, rs);
+    NcExl3Raw2K3 raw;
+    nc_exl3_pref2_k3(reinterpret_cast<const device uint*>(r0), s0, s1, s2, raw);
+    nc_exl3_unpack2_k3(raw, rs, w);
+  } else {
+    const uint s0 = (4u * hy + 2u * (lane & 1u) + 31u) & 31u;
+    const uint s1 = (s0 + 1u) & 31u;
+    const uint sl = lane & 8u;
+    NcExl3Raw2 raw;
+    nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, raw);
+    nc_exl3_unpack2(raw, sl, w);
+  }
+  const uint k0 = kt * 16u + hx;
+  *reinterpret_cast<device half4*>(W + ulong(w0 + hy) * a.k + k0) = half4(w[0], w[1], w[2], w[3]);
+  *reinterpret_cast<device half4*>(W + ulong(w0 + 8u + hy) * a.k + k0) = half4(w[4], w[5], w[6], w[7]);
+  *reinterpret_cast<device half4*>(W + ulong(w0 + 16u + hy) * a.k + k0) = half4(w[8], w[9], w[10], w[11]);
+  *reinterpret_cast<device half4*>(W + ulong(w0 + 24u + hy) * a.k + k0) = half4(w[12], w[13], w[14], w[15]);
+}
+
 [[kernel, max_total_threads_per_threadgroup(128)]] void nc_exl3_k4_deq_f16(
     const device uchar* trellis [[buffer(0)]],
     device half* W [[buffer(1)]],
@@ -423,25 +522,17 @@ NC_EXL3_K4_SK4_KERNEL(nc_exl3_k4_sk4_m32, 32u, 2048)
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const uint pair_n = tg.x;
-  const uint w0 = 32u * pair_n;
-  const uint kt = 4u * tg.y + sg;
-  if (w0 >= a.n || kt * 16u >= a.k) return;
-  const short2 home = tfp::frag_home(ushort(lane));
-  const uint hx = uint(home.x), hy = uint(home.y);
-  const uint s0 = (4u * hy + 2u * (lane & 1u) + 31u) & 31u;
-  const uint s1 = (s0 + 1u) & 31u;
-  const uint sl = lane & 8u;
-  const device uchar* r0 = trellis + ulong(pair_n) * a.ns + ulong(kt) * 256ul;
-  NcExl3Raw2 raw;
-  nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, raw);
-  half w[16];
-  nc_exl3_unpack2(raw, sl, w);
-  const uint k0 = kt * 16u + hx;
-  *reinterpret_cast<device half4*>(W + ulong(w0 + hy) * a.k + k0) = half4(w[0], w[1], w[2], w[3]);
-  *reinterpret_cast<device half4*>(W + ulong(w0 + 8u + hy) * a.k + k0) = half4(w[4], w[5], w[6], w[7]);
-  *reinterpret_cast<device half4*>(W + ulong(w0 + 16u + hy) * a.k + k0) = half4(w[8], w[9], w[10], w[11]);
-  *reinterpret_cast<device half4*>(W + ulong(w0 + 24u + hy) * a.k + k0) = half4(w[12], w[13], w[14], w[15]);
+  nc_exl3_deq_f16_impl<false>(trellis, W, a, tg, sg, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void nc_exl3_k3_deq_f16(
+    const device uchar* trellis [[buffer(0)]],
+    device half* W [[buffer(1)]],
+    constant NcExl3DenseArgs& a [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  nc_exl3_deq_f16_impl<true>(trellis, W, a, tg, sg, lane);
 }
 
 // Pure FP16xFP16->FP32 (64x128 or 128x128)x128 2D-L2-blocked NAX GEMM (zero TG-SRAM in K-loop!) + FUSED FWHT128 epilogue!

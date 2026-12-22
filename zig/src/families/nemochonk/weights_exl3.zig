@@ -34,8 +34,8 @@ fn copyHostToPrivate(device: mtl.Device, queue: mtl.Queue, owned: *pack.Owned, d
     return dst;
 }
 
-/// Try to load a single 4.0 bpw mcg EXL3 dense projection `{stem}.{trellis,suh,svh}` and pair-repack
-/// `[K/16, N/16, 128B]` -> `[N/32, K/16, 256B]` for contiguous linear streaming along K.
+/// Try to load a single 4.0 / 3.0 bpw mcg EXL3 dense projection `{stem}.{trellis,suh,svh}` and pair-repack
+/// `[K/16, N/16, tile_b]` -> `[N/32, K/16, pair_b]` for contiguous linear streaming along K.
 pub fn tryLoadDense(
     gpa: std.mem.Allocator,
     device: mtl.Device,
@@ -47,14 +47,20 @@ pub fn tryLoadDense(
     K: u32,
 ) !?exl3.DenseWeight {
     var b: [192]u8 = undefined;
-    const tr = (try src.getOptional(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{ K / 16, N / 16, 64 })) orelse return null;
+    const tr = (try src.getOptional(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{})) orelse return null;
+    if (tr.rank != 3 or tr.shape[0] != K / 16 or tr.shape[1] != N / 16) return error.TensorShape;
+    const bits: u8 = switch (tr.shape[2]) {
+        64 => 4,
+        48 => 3,
+        else => return error.TensorShape,
+    };
     const su = try src.get(try fmt(&b, "{s}.suh", .{stem}), .f16, &.{K});
     const sv = try src.get(try fmt(&b, "{s}.svh", .{stem}), .f16, &.{N});
     const k_tiles: usize = K / 16;
     const n_tiles: usize = N / 16;
     const n_pairs: usize = n_tiles / 2;
-    const tile_b: usize = 128;
-    const pair_b: usize = 256;
+    const tile_b: usize = @as(usize, tr.shape[2]) * 2;
+    const pair_b: usize = tile_b * 2;
 
     const repacked = try gpa.alloc(u8, n_pairs * k_tiles * pair_b);
     defer gpa.free(repacked);
@@ -74,11 +80,12 @@ pub fn tryLoadDense(
         .K = K,
         .ks = pair_b,
         .ns = @intCast(dst_ns),
+        .bits = bits,
     };
 }
 
 /// Try to load and fuse multiple EXL3 dense projections sharing identical `suh` along the N axis,
-/// pair-repacked directly into `[sum_N/32, K/16, 256B]` for contiguous linear streaming along K.
+/// pair-repacked directly into `[sum_N/32, K/16, pair_b]` for contiguous linear streaming along K.
 pub fn tryLoadFusedDense(
     gpa: std.mem.Allocator,
     device: mtl.Device,
@@ -90,7 +97,14 @@ pub fn tryLoadFusedDense(
     K: u32,
 ) !?exl3.DenseWeight {
     var b: [192]u8 = undefined;
-    const tr0 = (try src.getOptional(try fmt(&b, "{s}.trellis", .{stems[0]}), .i16, &.{ K / 16, ns[0] / 16, 64 })) orelse return null;
+    const tr0 = (try src.getOptional(try fmt(&b, "{s}.trellis", .{stems[0]}), .i16, &.{})) orelse return null;
+    if (tr0.rank != 3 or tr0.shape[0] != K / 16 or tr0.shape[1] != ns[0] / 16) return error.TensorShape;
+    const tile_i16: u32 = tr0.shape[2];
+    const bits: u8 = switch (tile_i16) {
+        64 => 4,
+        48 => 3,
+        else => return error.TensorShape,
+    };
     const su0 = try src.get(try fmt(&b, "{s}.suh", .{stems[0]}), .f16, &.{K});
 
     var sum_n: u32 = 0;
@@ -98,8 +112,8 @@ pub fn tryLoadFusedDense(
     const k_tiles: usize = K / 16;
     const total_n_tiles: usize = sum_n / 16;
     const total_n_pairs: usize = total_n_tiles / 2;
-    const tile_b: usize = 128;
-    const pair_b: usize = 256;
+    const tile_b: usize = @as(usize, tile_i16) * 2;
+    const pair_b: usize = tile_b * 2;
     const dst_ns: usize = k_tiles * pair_b;
 
     const cat_tr = try gpa.alloc(u8, total_n_pairs * dst_ns);
@@ -109,7 +123,7 @@ pub fn tryLoadFusedDense(
 
     var n_off: usize = 0;
     for (stems, ns, 0..) |stem, n_i, idx| {
-        const tr = if (idx == 0) tr0 else try src.get(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{ K / 16, n_i / 16, 64 });
+        const tr = if (idx == 0) tr0 else try src.get(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{ K / 16, n_i / 16, tile_i16 });
         const sv = try src.get(try fmt(&b, "{s}.svh", .{stem}), .f16, &.{n_i});
         const src_tr = tr.ref.buf.contents()[tr.ref.off..][0..tr.bytes()];
         const nt_i: usize = n_i / 16;
@@ -142,10 +156,11 @@ pub fn tryLoadFusedDense(
         .K = K,
         .ks = pair_b,
         .ns = @intCast(dst_ns),
+        .bits = bits,
     };
 }
 
-/// Try to load a dead-neuron-pruned variable-active_i 4.0 bpw EXL3 MoE layer into one contiguous Private slab.
+/// Try to load a dead-neuron-pruned variable-active_i 4.0 / 3.0 bpw EXL3 MoE layer into one contiguous Private slab.
 pub fn tryLoadMoe(
     gpa: std.mem.Allocator,
     device: mtl.Device,
@@ -166,6 +181,19 @@ pub fn tryLoadMoe(
     const padded_arr = try gpa.alloc(u32, E);
     defer gpa.free(padded_arr);
 
+    const e0_act = std.mem.readInt(u32, act_bytes[0..4], .little);
+    const e0_pad: u32 = @max(@as(u32, 128), ((e0_act + 127) / 128) * 128);
+    const probe = (try src.getOptional(try fmt(&b, "{s}.experts.0.w1.trellis", .{prefix}), .i16, &.{})) orelse return null;
+    if (probe.rank != 3 or probe.shape[0] != c.latent / 16 or probe.shape[1] != e0_pad / 16) return error.TensorShape;
+    const tile_i16: u32 = probe.shape[2];
+    const bits: u8 = switch (tile_i16) {
+        64 => 4,
+        48 => 3,
+        else => return error.TensorShape,
+    };
+    const tile_b: usize = @as(usize, tile_i16) * 2;
+    const pair_b: usize = tile_b * 2;
+
     var max_padded: u32 = 128;
     var slab_bytes: usize = 0;
     for (0..E) |ei| {
@@ -174,8 +202,8 @@ pub fn tryLoadMoe(
         active_arr[ei] = act;
         padded_arr[ei] = pad;
         if (pad > max_padded) max_padded = pad;
-        const w1_tr_b = (L / 16) * (@as(usize, pad) / 16) * 128;
-        const w2_tr_b = (@as(usize, pad) / 16) * (L / 16) * 128;
+        const w1_tr_b = (L / 16) * (@as(usize, pad) / 16) * tile_b;
+        const w2_tr_b = (@as(usize, pad) / 16) * (L / 16) * tile_b;
         slab_bytes += align16(w1_tr_b) + align16(w2_tr_b) + align16(@as(usize, pad) * 2) + align16(@as(usize, pad) * 2) + align16(L * 2);
     }
 
@@ -190,8 +218,6 @@ pub fn tryLoadMoe(
     const descs = try gpa.alloc(exl3.ExpertDesc, E);
     defer gpa.free(descs);
 
-    const tile_b: usize = 128;
-    const pair_b: usize = 256;
     const l_tiles: usize = L / 16;
     const l_pairs: usize = l_tiles / 2;
 
@@ -203,8 +229,8 @@ pub fn tryLoadMoe(
         const p_tiles: usize = pad / 16;
         const p_pairs: usize = p_tiles / 2;
 
-        // 1. Pair-repack w1.trellis [L/16, pad/16, 128B] -> [pad/32, L/16, 256B]
-        const w1_tr = try src.get(try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ prefix, e_u32 }), .i16, &.{ c.latent / 16, @intCast(p_tiles), 64 });
+        // 1. Pair-repack w1.trellis [L/16, pad/16, tile_b] -> [pad/32, L/16, pair_b]
+        const w1_tr = try src.get(try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ prefix, e_u32 }), .i16, &.{ c.latent / 16, @intCast(p_tiles), tile_i16 });
         const w1_src = w1_tr.ref.buf.contents()[w1_tr.ref.off..][0..w1_tr.bytes()];
         const o_w1_tr = off;
         const w1_src_ks = p_tiles * tile_b;
@@ -214,8 +240,8 @@ pub fn tryLoadMoe(
         };
         off = align16(o_w1_tr + w1_tr.bytes());
 
-        // 2. Pair-repack w2.trellis [pad/16, L/16, 128B] -> [L/32, pad/16, 256B]
-        const w2_tr = try src.get(try fmt(&b, "{s}.experts.{d}.w2.trellis", .{ prefix, e_u32 }), .i16, &.{ @intCast(p_tiles), c.latent / 16, 64 });
+        // 2. Pair-repack w2.trellis [pad/16, L/16, tile_b] -> [L/32, pad/16, pair_b]
+        const w2_tr = try src.get(try fmt(&b, "{s}.experts.{d}.w2.trellis", .{ prefix, e_u32 }), .i16, &.{ @intCast(p_tiles), c.latent / 16, tile_i16 });
         const w2_src = w2_tr.ref.buf.contents()[w2_tr.ref.off..][0..w2_tr.bytes()];
         const o_w2_tr = off;
         const w2_src_ks = l_tiles * tile_b;
@@ -270,5 +296,6 @@ pub fn tryLoadMoe(
         .table = table_buf,
         .w1_suh = w1_suh_ref,
         .max_padded_i = max_padded,
+        .bits = bits,
     };
 }
