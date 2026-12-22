@@ -352,9 +352,9 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     core_checks.kvPages(b, target, optimize, metal, sources, test_step);
     core_checks.w4a8Nax(b, target, optimize, metal, sources, test_step);
     exl3_build.targets(b, target, optimize, metal, test_step);
+    @import("fitq2_quant.zig").metalTargets(b, target, optimize, metal);
     exlr8_build.metalTargets(b, target, optimize, metal, mods.sources, test_step);
     exlr8_build.glmTargets(b, target, optimize, metal, mods.engine);
-
     // The checkpoint CLI: models, info and pull, against a synthetic cache and a fake hub, at ReleaseSafe as it ships.
     const cli_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/cli/tests.zig"),
