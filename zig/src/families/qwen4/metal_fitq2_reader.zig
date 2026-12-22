@@ -33,6 +33,40 @@ pub fn rawPayload(r: *const fq.Record) []const u8 {
     return if (r.kind == .plain8) r.parts.u8 else r.parts.streams;
 }
 
+pub fn payloadLogical(r: *const fq.Record) []const u8 {
+    return if (r.kind == .plain8) "u8" else "streams";
+}
+
+pub fn partRef(r: *const fq.Record, logical: []const u8) ?fq.PartRef {
+    for (r.refs) |ref| if (std.mem.eql(u8, ref.name, logical)) return ref;
+    return null;
+}
+
+pub fn partBytesLen(r: *const fq.Record, logical: []const u8, mapped: []const u8) usize {
+    if (mapped.len > 0) return mapped.len;
+    if (partRef(r, logical)) |ref| return @intCast(ref.nbytes);
+    return 0;
+}
+
+pub fn locatePart(reader: *const Reader, rec: *const fq.Record, logical: []const u8) !st.Location {
+    const ref = partRef(rec, logical) orelse return error.FitqMissingPart;
+    if (ref.shard >= reader.checkpoint.files.items.len) return error.FitqMissingPart;
+    const f = &reader.checkpoint.files.items[ref.shard];
+    if (f.snapshot != null) return error.BadSafetensors;
+    return .{ .file = f.file, .offset = f.data + ref.offset, .len = @intCast(ref.nbytes) };
+}
+
+pub fn readPartInto(reader: *const Reader, rec: *const fq.Record, logical: []const u8, mapped: []const u8, dst: []u8) !void {
+    if (mapped.len > 0) {
+        if (mapped.len != dst.len) return error.FitqMissingPart;
+        @memcpy(dst, mapped);
+        return;
+    }
+    const loc = try locatePart(reader, rec, logical);
+    if (loc.len != dst.len) return error.FitqMissingPart;
+    try loc.readInto(0, dst);
+}
+
 pub fn sameOptStr(a: ?[]const u8, b: ?[]const u8) bool {
     if (a) |x| return if (b) |y| std.mem.eql(u8, x, y) else false;
     return b == null;
@@ -68,19 +102,19 @@ pub fn validateRecordV2(index: fq.Index, r: *const fq.Record, expect_n: ?usize, 
     if (n == 0 or k == 0 or n % 16 != 0 or k % 16 != 0) return error.FitqShape;
     if (n > std.math.maxInt(u32) or k > std.math.maxInt(u32)) return error.FitqShape;
     if (!validRotation(r.rot_in, k) or !validRotation(r.rot_out, n)) return error.FitqShape;
-    if (r.parts.s_row.len != try std.math.mul(usize, n, 4)) return error.FitqMissingPart;
+    if (partBytesLen(r, "s_row", r.parts.s_row) != try std.math.mul(usize, n, 4)) return error.FitqMissingPart;
     const expect_pay: usize = if (r.kind == .plain8)
         try std.math.mul(usize, n, k)
     else
         try std.math.mul(usize, try std.math.mul(usize, n / 16, k / 16), @as(usize, r.code2.?.spec().W) * 4);
-    if (rawPayload(r).len != expect_pay) return error.FitqMissingPart;
+    if (partBytesLen(r, payloadLogical(r), rawPayload(r)) != expect_pay) return error.FitqMissingPart;
     if (r.rot_out > 1) {
-        if (r.parts.out_signs.len != ((n + 31) / 32) * 4) return error.FitqMissingPart;
-    } else if (r.parts.out_signs.len != 0) return error.FitqShape;
+        if (partBytesLen(r, "out_signs", r.parts.out_signs) != ((n + 31) / 32) * 4) return error.FitqMissingPart;
+    } else if (partBytesLen(r, "out_signs", r.parts.out_signs) != 0) return error.FitqShape;
     if (r.rot_in > 1) {
         const sname = r.sign_in orelse return error.FitqMissingPart;
         const sr = index.find(sname) orelse return error.FitqMissingPart;
-        if (sr.kind != .signs or sr.n != k or sr.block != r.rot_in or sr.parts.bits.len != ((k + 31) / 32) * 4)
+        if (sr.kind != .signs or sr.n != k or sr.block != r.rot_in or partBytesLen(sr, "bits", sr.parts.bits) != ((k + 31) / 32) * 4)
             return error.FitqMissingPart;
     } else if (r.sign_in != null) return error.FitqShape;
 }
@@ -97,14 +131,14 @@ pub fn findExpert(index: fq.Index, pre: []const u8, layer: usize, id: usize, par
 }
 
 pub fn addRecordBytes(index: fq.Index, a: std.mem.Allocator, seen: *std.StringHashMapUnmanaged(void), pos: *usize, r: *const fq.Record) !void {
-    pos.* = try std.math.add(usize, try alignUp(pos.*), rawPayload(r).len);
-    pos.* = try std.math.add(usize, try alignUp(pos.*), r.parts.s_row.len);
-    if (r.rot_out > 1) pos.* = try std.math.add(usize, try alignUp(pos.*), r.parts.out_signs.len);
+    pos.* = try std.math.add(usize, try alignUp(pos.*), partBytesLen(r, payloadLogical(r), rawPayload(r)));
+    pos.* = try std.math.add(usize, try alignUp(pos.*), partBytesLen(r, "s_row", r.parts.s_row));
+    if (r.rot_out > 1) pos.* = try std.math.add(usize, try alignUp(pos.*), partBytesLen(r, "out_signs", r.parts.out_signs));
     if (r.rot_in > 1) {
         const sname = r.sign_in.?;
         if (!(try seen.getOrPut(a, sname)).found_existing) {
             const sr = index.find(sname) orelse return error.FitqMissingPart;
-            pos.* = try std.math.add(usize, try alignUp(pos.*), sr.parts.bits.len);
+            pos.* = try std.math.add(usize, try alignUp(pos.*), partBytesLen(sr, "bits", sr.parts.bits));
         }
     }
 }
@@ -473,7 +507,8 @@ pub fn openReader(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const c
     if (!std.mem.eql(u8, info.model_type, "qwen4") and !std.mem.eql(u8, info.model_type, "qwen4_text") and
         !std.mem.eql(u8, info.model_type, "qwen4_moe") and !std.mem.eql(u8, info.model_type, "qwen4_moe_text"))
         return p.reject("FITQ 2.0 model_type");
-    var ck = try core.checkpoint.fitq_model.open(a, io, dir);
+    const lazy = try Reader.lazyMaps();
+    var ck = if (lazy) try core.checkpoint.fitq_model.openLazy(a, io, dir) else try core.checkpoint.fitq_model.open(a, io, dir);
     var transferred = false;
     errdefer if (!transferred) ck.close();
     var header: st.Header = .empty;
@@ -498,9 +533,11 @@ pub fn openReader(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const c
         .header = header,
         .namespace = ns,
         .stats = .{ .packed_ple = ple, .shared_expert = .safetensors, .routed = .none },
+        .lazy = lazy,
     };
     transferred = true;
     errdefer out.close();
     try out.constants(c, p);
+    if (lazy) out.checkpoint.unmapLazy(0);
     return out;
 }

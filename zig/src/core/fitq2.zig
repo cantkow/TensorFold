@@ -19,7 +19,7 @@ pub const max_manifest_bytes: usize = 128 << 20;
 const config_max_bytes: usize = 64 << 20;
 
 pub const Refusal = check.Refusal || error{ BadTileOrder, BadShards, ShardHashMismatch, BadQuantConfig, UnsupportedFeature, AmbiguousFolder, NotRegularFile, MissingManifest };
-pub const Options = struct { threads: ?usize = null, why: ?*check.Why = null, every: bool = false, check_config: bool = true, verify_payload: bool = true };
+pub const Options = struct { threads: ?usize = null, why: ?*check.Why = null, every: bool = false, check_config: bool = true, verify_payload: bool = true, lazy: bool = false };
 pub const ShardMeta = struct { file: []const u8, bytes: u64, data_offset: u64, sha256: [32]u8, group: []const u8 };
 
 /// Checked FITQ 2.0 manifest parts shared between `Header` and `Container`.
@@ -552,9 +552,11 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
     for (probe.head.shards, 0..) |sh, si| {
         const sp = try std.fs.path.join(gpa, &.{ dir, sh.file });
         defer gpa.free(sp);
-        files[si] = st.File.open(gpa, io, sp) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else refuse(why, error.BadShards, "meta.shards[{d}] '{s}': failed to open shard", .{ si, sh.file });
+        files[si] = (if (options.lazy) st.File.openLazy(gpa, io, sp) else st.File.open(gpa, io, sp)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else refuse(why, error.BadShards, "meta.shards[{d}] '{s}': failed to open shard", .{ si, sh.file });
         opened += 1;
-        if (files[si].map.memory.len != sh.bytes or files[si].data != sh.data_offset)
+        if (options.lazy) files[si].lazy.?.clock = files[0].lazy.?.clock;
+        const fbytes: u64 = if (options.lazy) (files[si].file.length(io) catch return refuse(why, error.BadShards, "meta.shards[{d}] '{s}': stat failed", .{ si, sh.file })) else files[si].map.memory.len;
+        if (fbytes != sh.bytes or files[si].data != sh.data_offset)
             return refuse(why, error.BadShards, "meta.shards[{d}] '{s}': bytes/data_offset mismatch", .{ si, sh.file });
     }
     const ck_a = files[0].arena.allocator();
@@ -568,13 +570,15 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
             const loc = try findPartInHeaders(hdrs, ent.shard, pb.st_name, ent.name, why);
             if (ent.record) |r| try checkPartEntry(r, pb.logical, loc.entry, why);
             const f = &files[loc.si];
-            const bytes = f.map.memory[f.data + loc.entry.begin .. f.data + loc.entry.end];
+            const bytes: []const u8 = if (options.lazy) &.{} else f.map.memory[f.data + loc.entry.begin .. f.data + loc.entry.end];
             ent.part_slices[pi] = bytes;
-            ref.* = .{ .name = pb.logical, .offset = loc.entry.begin, .nbytes = loc.entry.end - loc.entry.begin };
+            ref.* = .{ .name = pb.logical, .offset = loc.entry.begin, .nbytes = loc.entry.end - loc.entry.begin, .st_name = pb.st_name, .shard = @intCast(loc.si) };
             if (ent.record) |r| {
-                inline for (.{ "streams", "s_row", "out_signs", "u8", "scale", "data", "bits" }) |fnm| if (std.mem.eql(u8, pb.logical, fnm)) {
-                    @field(r.parts, fnm) = bytes;
-                };
+                if (!options.lazy) {
+                    inline for (.{ "streams", "s_row", "out_signs", "u8", "scale", "data", "bits" }) |fnm| if (std.mem.eql(u8, pb.logical, fnm)) {
+                        @field(r.parts, fnm) = bytes;
+                    };
+                }
                 if (r.kind == .exact and !std.mem.eql(u8, pb.st_name, r.name)) {
                     try f.names.put(f.arena.allocator(), try f.arena.allocator().dupe(u8, r.name), loc.entry);
                     hdrs[loc.si] = f.names;
@@ -583,7 +587,7 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
         }
         if (ent.record) |r| r.refs = refs;
     }
-    if (options.verify_payload) try verifyShardsAndEntries(gpa, files, pm.head.shards, pm.entries, options.threads orelse payload.default_threads, why);
+    if (options.verify_payload and !options.lazy) try verifyShardsAndEntries(gpa, files, pm.head.shards, pm.entries, options.threads orelse payload.default_threads, why);
     return .{ .gpa = gpa, .files = files, .head = pm.head };
 }
 

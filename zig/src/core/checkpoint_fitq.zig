@@ -6,9 +6,22 @@ const Checkpoint = @import("checkpoint.zig").Checkpoint;
 
 /// Opens a FITQ 2.0 (`fitq_manifest.json` + shards) or FITQ 1.0 (`model.fitq`) folder with full checks.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Checkpoint {
+    return openMode(gpa, io, dir, false);
+}
+
+/// Opens a FITQ 2.0 folder with zero-VA lazy shard descriptors (no whole-shard mmap or full-file hash).
+pub fn openLazy(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Checkpoint {
+    return openMode(gpa, io, dir, true);
+}
+
+fn openMode(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, lazy: bool) !Checkpoint {
     var why: fitq.Why = .{};
     if (try fitq.v2.isDir(io, dir)) {
-        return fitq.v2.openCheckpoint(Checkpoint, gpa, io, dir, .{ .why = &why }) catch |e| {
+        return fitq.v2.openCheckpoint(Checkpoint, gpa, io, dir, .{
+            .why = &why,
+            .lazy = lazy,
+            .verify_payload = !lazy,
+        }) catch |e| {
             std.log.warn("{s}/{s}: {s}", .{ dir, fitq.v2.manifest_filename, why.text() });
             return e;
         };

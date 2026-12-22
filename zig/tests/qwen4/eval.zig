@@ -88,12 +88,16 @@ pub const Session = struct {
         const ceiling = s.device.maxWorkingSet();
         const budget = if (ceiling > 0) ceiling -| s.device.allocated() else std.math.maxInt(u64);
         var p: F.Problem = .{};
+        const cache_mb: u64 = if (std.c.getenv("TF_EVAL_CACHE_MB")) |raw| std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 0 else 0;
+        const m4_on = if (std.c.getenv("TF_METAL4")) |raw| std.mem.eql(u8, std.mem.span(raw), "1") else false;
+        s.storage.metal4_kernels = m4_on and s.device.tensorUnits();
         s.engine = E.open(a, io, dir, &s.storage, .{
             .capacity = capacity,
             .window = window,
             .prefill_window = prefill_window,
             .streams = streams,
             .budget = budget,
+            .expert_cache_bytes = cache_mb * 1024 * 1024,
         }, &p, Loader{}) catch |err| {
             std.debug.print("qwen4 open failed ({s}): {s}\n", .{ p.name(), @errorName(err) });
             return err;

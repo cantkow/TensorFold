@@ -151,13 +151,24 @@ pub fn Gpu(comptime M: type) type {
             }
             return @import("reader.zig").Reader.openLayout(a, io, dir, c, shared, p);
         }
+        pub fn fitqNonExpertBytes(a: std.mem.Allocator, reader: *@import("reader.zig").Reader, c: *const cfg.Config, rows: usize) !usize {
+            if (Fitq2 == void) return error.MissingFitq;
+            return Fitq2.nonExpertBytes(a, reader, c, rows);
+        }
         pub fn fitqBytes(_: *B, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, c: *const cfg.Config, rows: usize, _: *cfg.Problem) !usize {
             if (Fitq2 == void) return error.MissingFitq;
             return Fitq2.bytes(a, reader, c, rows);
         }
-        pub fn loadFitq(g: *Self, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, rows: usize, p: *cfg.Problem) !void {
+        pub fn fitqBytesBudgeted(_: *B, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, c: *const cfg.Config, rows: usize, cache_bytes: u64, _: *cfg.Problem) !usize {
             if (Fitq2 == void) return error.MissingFitq;
-            g.fitq2 = try Fitq2.load(a, reader, g, rows, p);
+            return Fitq2.bytesBudgeted(a, reader, c, rows, cache_bytes);
+        }
+        pub fn loadFitq(g: *Self, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, rows: usize, p: *cfg.Problem) !void {
+            return g.loadFitqBudgeted(a, reader, rows, 0, p);
+        }
+        pub fn loadFitqBudgeted(g: *Self, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, rows: usize, cache_bytes: u64, p: *cfg.Problem) !void {
+            if (Fitq2 == void) return error.MissingFitq;
+            g.fitq2 = try Fitq2.loadBudgeted(a, reader, g, rows, cache_bytes, p);
         }
         pub fn exl3Bytes(reader: *@import("reader.zig").Reader, c: *const cfg.Config, rows: usize) !usize {
             return exl3BytesBudgeted(reader, c, rows, 0);
@@ -172,15 +183,19 @@ pub fn Gpu(comptime M: type) type {
             g.exl3 = if (Exl3 == void) return error.Qwen4RoutedLayer else try Exl3.loadBudgeted(a, reader, g, rows, cache_bytes, p);
         }
         pub fn exl3Stats(g: *const Self) @import("metal_exl3_lru.zig").LruStats {
+            if (Fitq2 != void) if (g.fitq2) |*v| return v.stats();
             return if (Exl3 != void) (if (g.exl3) |*v| v.stats() else .{}) else .{};
         }
         pub fn isStreamingExl3(g: *const Self) bool {
+            if (Fitq2 != void) if (g.fitq2) |*v| return v.isStreaming();
             return if (Exl3 != void) (if (g.exl3) |*v| v.isStreaming() else false) else false;
         }
         pub fn suspendExl3Lru(g: *Self) void {
+            if (Fitq2 != void) if (g.fitq2) |*v| v.suspendCache(g.backend);
             if (Exl3 != void) if (g.exl3) |*v| v.suspendCache(g.backend);
         }
         pub fn resumeExl3Lru(g: *Self) !void {
+            if (Fitq2 != void) if (g.fitq2) |*v| try v.resumeCache(g.backend.device, g.backend);
             if (Exl3 != void) if (g.exl3) |*v| try v.resumeCache(g.backend.device, g.backend);
         }
         pub fn usesBf16Moe(reader: *const @import("reader.zig").Reader, c: *const cfg.Config) bool {
@@ -230,7 +245,7 @@ pub fn Gpu(comptime M: type) type {
             if (Exlr8 != void) if (g.exlr8) |*e| e.deinit();
             if (Routed != void) if (g.experts) |*e| e.deinit();
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
-            if (Fitq2 != void) if (g.fitq2) |*e| e.deinit();
+            if (Fitq2 != void) if (g.fitq2) |*e| e.deinit(g.backend);
             if (Exl3 != void) if (g.exl3) |*e| e.deinit(g.backend);
             if (Bf16Moe != void) if (g.bf16_moe) |*e| e.deinit(g.backend);
             if (Q8 != void) if (g.q8) |*k| k.deinit();

@@ -34,8 +34,9 @@ pub const Inventory = struct {
             if (c.experts > 0) {
                 const slots = try std.math.mul(usize, use_rows, c.top_k);
                 const acts = std.mem.alignForward(usize, try std.math.mul(usize, try std.math.mul(usize, slots, c.intermediate), 2), 256);
+                const acts_rot = std.mem.alignForward(usize, try std.math.mul(usize, try std.math.mul(usize, slots, c.intermediate), 4), 256);
                 const dn = std.mem.alignForward(usize, try std.math.mul(usize, try std.math.mul(usize, slots, c.hidden), 2), 256);
-                sc = try std.math.add(usize, sc, try std.math.add(usize, acts, dn));
+                sc = try std.math.add(usize, sc, try std.math.add(usize, try std.math.add(usize, acts, acts_rot), dn));
                 if (i.fitq2_unfused) sc = try std.math.add(usize, sc, try std.math.mul(usize, acts, 2));
             }
             break :blk sc;
@@ -70,9 +71,10 @@ pub fn inventory(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cf
     var fitq2_unfused = false;
     const experts = if (uses_fitq2) blk: {
         const sz = try @import("metal_fitq2.zig").measureSizing(a, &reader, c, 1);
+        const lay = try @import("metal_fitq2_lru.zig").measureExpertLayout(&reader, c);
         fitq2_max_k = sz.max_k;
         fitq2_unfused = sz.any_unfused;
-        break :blk sz.total - sz.scratch_bytes;
+        break :blk sz.total - sz.scratch_bytes + lay.desc_bytes + lay.signs_bytes;
     } else if (uses_tfp6)
         try @import("metal_tfq6_layout.zig").bytes(a, io, dir, c, p)
     else if (uses_exl3)
@@ -112,9 +114,11 @@ pub fn fit(c: *const cfg.Config, i: Inventory, o: Options, available: u64, p: *c
         }
         const all_pw = [_]usize{ 8192, 4096, 2048, 1024, 512, 256, 16 };
         const tfp6_override = o.metal4 and i.tfp6 and o.tfp6_prefill_rows > 0;
-        const wide_prefill = o.metal4 and (i.exl3 or (i.tfp6 and !tfp6_override));
+        const wide_prefill = o.metal4 and (i.exl3 or i.fitq2 or (i.tfp6 and !tfp6_override));
         const pw_start: usize = if (!wide_prefill)
             6
+        else if (i.fitq2)
+            (if (available >= @as(u64, 16) << 30) @as(usize, 2) else @as(usize, 6))
         else if (available >= @as(u64, 64) << 30)
             0
         else if (available >= @as(u64, 32) << 30)

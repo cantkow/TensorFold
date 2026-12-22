@@ -99,6 +99,8 @@ pub const PartRef = struct {
     name: []const u8,
     offset: u64,
     nbytes: u64,
+    st_name: []const u8 = "",
+    shard: u32 = 0,
 };
 
 /// A record's parts as slices of the mapped file; a part the kind does not have is empty.

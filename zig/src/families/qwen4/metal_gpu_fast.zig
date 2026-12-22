@@ -39,8 +39,11 @@ pub fn tryFastMlx4(g: anytype, w: anytype, x: anytype, y: anytype) !bool {
 }
 
 pub fn projectPair(g: anytype, w0: anytype, w1: anytype, x: anytype, y0: anytype, y1: anytype) !bool {
-    if (!enabled(g) or w0.isFitq() or w1.isFitq()) return false;
     const G = @TypeOf(g.*);
+    if (comptime @hasField(G, "fitq2") and @TypeOf(g.fitq2) != ?void) if (g.fitq2) |*f2| {
+        if (w0.isFitq() and w1.isFitq()) return f2.projectPair(g, w0, w1, x, y0, y1);
+    };
+    if (!enabled(g) or w0.isFitq() or w1.isFitq()) return false;
     if (x.rows == 0 or x.rows > G.projection_rows) return false;
     const Bf16 = Bf16Mod.Kernels(G.Metal);
     const Proj = G.ProjectionKernels;
@@ -72,9 +75,12 @@ pub fn projectPair(g: anytype, w0: anytype, w1: anytype, x: anytype, y0: anytype
 }
 
 pub fn projectPacked(g: anytype, matrices: anytype, x: anytype, out: anytype) !bool {
-    if (!enabled(g)) return false;
     const G = @TypeOf(g.*);
     const Bf16 = Bf16Mod.Kernels(G.Metal);
+    if (comptime @hasField(G, "fitq2") and @TypeOf(g.fitq2) != ?void) if (g.fitq2) |*f2| {
+        if (try f2.projectPackedMixed(g, Bf16, matrices, x, out)) return true;
+    };
+    if (!enabled(g)) return false;
     const Proj = G.ProjectionKernels;
     if (x.rows == 0 or x.rows > G.projection_rows) return false;
     const xv = try tview(Proj.View, x);
@@ -109,8 +115,11 @@ pub fn projectPacked(g: anytype, matrices: anytype, x: anytype, out: anytype) !b
 }
 
 pub fn sharedGuSwiglu(g: anytype, gate_m: anytype, up_m: anytype, x: anytype, act: anytype) !bool {
-    if (!enabled(g) or g.c.quant.mode != .exl3 or g.c.quant.default.format == .bf16) return false;
     const G = @TypeOf(g.*);
+    if (comptime @hasField(G, "fitq2") and @TypeOf(g.fitq2) != ?void) if (g.fitq2) |*f2| {
+        if (gate_m.isFitq() and up_m.isFitq()) return f2.sharedGuSwiglu(g, gate_m, up_m, x, act);
+    };
+    if (!enabled(g) or g.c.quant.mode != .exl3 or g.c.quant.default.format == .bf16) return false;
     const Bf16 = Bf16Mod.Kernels(G.Metal);
     const Proj = G.ProjectionKernels;
     if (x.rows == 0 or gate_m.exl3_halves != 0 or up_m.exl3_halves != 0 or gate_m.params.n != up_m.params.n or gate_m.params.k != up_m.params.k) return false;
@@ -300,7 +309,38 @@ pub fn routedFused(
 ) !bool {
     if (!enabled(g)) return false;
     const G = @TypeOf(g.*);
-    if (comptime @hasField(G, "fitq2") and @TypeOf(g.fitq2) != ?void) if (g.fitq2 != null) return false;
+    if (comptime @hasField(G, "fitq2") and @TypeOf(g.fitq2) != ?void) if (g.fitq2) |*f2| {
+        if (!f2.isStreaming() or !f2.canFastMoe(layer, x.rows) or x.rows > G.projection_rows) return false;
+        const cmd = g.backend.commands orelse return false;
+        // CB #1 (open): router + shared_router + route.
+        if (!(try g.projectPair(router_w, shared_router_w, x, logits, shared_gate))) {
+            try g.project(router_w, x, logits);
+            try g.project(shared_router_w, x, shared_gate);
+        }
+        const enc0 = try cmd.encoder();
+        try f2.encodeRoute(enc0, g, x.rows, logits, picks, weights);
+        const route_cb = (cmd.active orelse return false).retain();
+        defer route_cb.release();
+        try g.flush();
+        // CB #2: shared_expert runs on GPU while CPU waits for CB #1 and streams missed FITQ2 experts.
+        if (!(try g.sharedGuSwiglu(dense.gate, dense.up, x, shared_act))) {
+            const sg = shared_g orelse return error.Qwen4RoutedLayer;
+            const su = shared_u orelse return error.Qwen4RoutedLayer;
+            if (!(try g.projectPair(dense.gate, dense.up, x, sg, su))) {
+                try g.project(dense.gate, x, sg);
+                try g.project(dense.up, x, su);
+            }
+            try g.swiglu(sg, su, shared_act);
+        }
+        try g.project(dense.down, shared_act, shared);
+        try g.flush();
+        try cmd.waitOnly(route_cb);
+        try f2.ensureActive(layer, picks.buffer, picks.offset, x.rows * g.c.top_k, g.c.experts);
+        // CB #3 (open): fast FITQ2 MoE matmuls + combine run after CB #2 in queue order.
+        const enc2 = try cmd.encoder();
+        try f2.encodeFastMoe(enc2, g, layer, x, shared_gate, shared, picks, weights, y);
+        return true;
+    };
     if (comptime !@hasDecl(core, "exl3_projection")) return false;
     const exw = if (g.exl3) |*v| v else return false;
     if (comptime !@hasField(@TypeOf(exw.*), "nax_moe")) return false;

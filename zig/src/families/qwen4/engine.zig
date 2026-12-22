@@ -147,8 +147,16 @@ pub fn Engine(comptime G: type) type {
             if (o.variant != null and !exlr8) return p.reject("--variant requires a Qwen4 EXLR8 release folder");
             const use_safetensors_moe = !use_fitq and !use_exl3 and packed_expert_bytes == null and units == null and (if (@hasDecl(G, "usesSafetensorsMoe")) G.usesSafetensorsMoe(&e.reader, &e.c) else false);
             const use_bf16_moe = !use_fitq and !use_exl3 and packed_expert_bytes == null and units == null and !use_safetensors_moe and (if (@hasDecl(G, "usesBf16Moe")) G.usesBf16Moe(&e.reader, &e.c) else false);
-            const effective_cache_bytes: u64 = if (!use_fitq and use_exl3) try @import("metal_exl3_lru.zig").resolveCacheBytes(&e.c, G.kind, bytes, o, placement.embedding, p) else 0;
-            const expert_bytes = if (use_fitq and @hasDecl(G, "fitqBytes")) try G.fitqBytes(b, a, &e.reader, &e.c, try admission.maxBatchRows(o), p) else if (use_exl3) blk: {
+            const effective_cache_bytes: u64 = if (use_fitq and G.kind == .metal and @hasDecl(G, "fitqNonExpertBytes")) blk_fc: {
+                const fne = try G.fitqNonExpertBytes(a, &e.reader, &e.c, try admission.maxBatchRows(o));
+                break :blk_fc try @import("metal_exl3_lru.zig").resolveCacheBytes(&e.c, G.kind, try std.math.add(u64, bytes, fne), o, placement.embedding, p);
+            } else if (!use_fitq and use_exl3)
+                try @import("metal_exl3_lru.zig").resolveCacheBytes(&e.c, G.kind, bytes, o, placement.embedding, p)
+            else
+                0;
+            const expert_bytes = if (use_fitq and effective_cache_bytes > 0 and @hasDecl(G, "fitqBytesBudgeted"))
+                try G.fitqBytesBudgeted(b, a, &e.reader, &e.c, try admission.maxBatchRows(o), effective_cache_bytes, p)
+            else if (use_fitq and @hasDecl(G, "fitqBytes")) try G.fitqBytes(b, a, &e.reader, &e.c, try admission.maxBatchRows(o), p) else if (use_exl3) blk: {
                 const max_rows = try admission.maxBatchRows(o);
                 if (effective_cache_bytes > 0 and @hasDecl(G, "exl3BytesBudgeted")) break :blk try G.exl3BytesBudgeted(&e.reader, &e.c, max_rows, effective_cache_bytes);
                 break :blk if (@hasDecl(G, "exl3Bytes")) try G.exl3Bytes(&e.reader, &e.c, max_rows) else return error.Qwen4RoutedLayer;
@@ -201,7 +209,7 @@ pub fn Engine(comptime G: type) type {
             if (e.reader.lazy) e.reader.checkpoint.unmapLazy(0);
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
-            if (use_fitq and @hasDecl(G, "loadFitq")) try e.gpu.loadFitq(a, &e.reader, e.plan.rows, p) else if (use_exl3) {
+            if (use_fitq and effective_cache_bytes > 0 and @hasDecl(G, "loadFitqBudgeted")) try e.gpu.loadFitqBudgeted(a, &e.reader, e.plan.rows, effective_cache_bytes, p) else if (use_fitq and @hasDecl(G, "loadFitq")) try e.gpu.loadFitq(a, &e.reader, e.plan.rows, p) else if (use_exl3) {
                 if (effective_cache_bytes > 0 and @hasDecl(G, "loadExl3Budgeted")) try e.gpu.loadExl3Budgeted(a, &e.reader, &e.weights.matrices, e.plan.rows, effective_cache_bytes, p) else if (@hasDecl(G, "loadExl3")) try e.gpu.loadExl3(a, &e.reader, &e.weights.matrices, e.plan.rows, p) else return error.Qwen4RoutedLayer;
                 @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
             } else if (e.c.experts > 0) {
