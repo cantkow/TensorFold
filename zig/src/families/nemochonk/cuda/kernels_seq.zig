@@ -132,7 +132,7 @@ pub const Ops = struct {
         a3.add(gdp_u.ptr);
         a3.add(gst);
         a3.add(ca);
-        try launch(k.gdp_chunk_recur_mma, .{ .grid = .{ .x = 2, .y = ca.h_num }, .block = .{ .x = 128 } }, s, &a3);
+        try launch(k.gdp_chunk_recur_mma, .{ .grid = .{ .x = 4, .y = ca.h_num }, .block = .{ .x = 128 } }, s, &a3);
 
         var a4 = Args{};
         a4.add(gdp_u.ptr);
@@ -256,7 +256,8 @@ pub const Ops = struct {
         args.add(partial.ptr);
         args.add(da);
         const hg = (da.n_heads + 15) >> 4;
-        try launch(k.dsa_mqa_attend, .{ .grid = .{ .x = da.splits, .y = da.rows, .z = hg }, .block = .{ .x = 256 } }, s, &args);
+        const fn_k = if (da.splits >= 16) k.dsa_mqa_attend_mma else k.dsa_mqa_attend;
+        try launch(fn_k, .{ .grid = .{ .x = da.splits, .y = da.rows, .z = hg }, .block = .{ .x = 256 } }, s, &args);
     }
 
     pub fn dsaMqaMerge(k: anytype, s: Stream, partial: Ref, out: Ref, da: DsaArgs) !void {

@@ -1,14 +1,10 @@
 // Bit-exact LBF11 Split-K GEMV (SK=2,3,4), Direct MMA (r=9..16), Gate+Down, and Multi-Row LMHead+Argmax (r=2..16).
 #include "nc_dense_common.cuh"
 
-// Decode 8 exact BF16 weights into FP32 registers (0-ULP bit-identical to checkpoint BF16).
-__device__ __forceinline__ void nc_lbf11_sk_dec8_f(
-    const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
-    const uint32_t* __restrict__ esc_off, const uint8_t* __restrict__ esc,
-    uint64_t blk, uint32_t lane, uint32_t lane_mask, uint32_t e_base, float (&w)[8]) {
-  const uint2 sm2 = __ldg(reinterpret_cast<const uint2*>(sm + blk * 256u + lane * 8u));
-  const uint32_t my_bp = (lane < 24u) ? __ldg(bp + blk * 24u + lane) : 0u;
-  const uint8_t* ep = esc + __ldg(esc_off + blk);
+// Decode 8 exact BF16 weights from pre-fetched (sm2, my_bp, ep) for 1-stage software-pipelined MLP!
+__device__ __forceinline__ void nc_lbf11_sk_dec8_from(
+    uint2 sm2, uint32_t my_bp, const uint8_t* ep,
+    uint32_t lane, uint32_t lane_mask, uint32_t e_base, float (&w)[8]) {
 #pragma unroll
   for (uint32_t e = 0u; e < 8u; ++e) {
     const uint32_t b0 = __shfl_sync(0xFFFFFFFFu, my_bp, e * 3u + 0u);
@@ -22,6 +18,17 @@ __device__ __forceinline__ void nc_lbf11_sk_dec8_f(
     const uint32_t smb = (word >> ((e & 3u) * 8u)) & 0xFFu;
     w[e] = __uint_as_float(((smb & 0x80u) << 24) | (exp << 23) | ((smb & 0x7Fu) << 16));
   }
+}
+
+// Decode 8 exact BF16 weights into FP32 registers (0-ULP bit-identical to checkpoint BF16).
+__device__ __forceinline__ void nc_lbf11_sk_dec8_f(
+    const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+    const uint32_t* __restrict__ esc_off, const uint8_t* __restrict__ esc,
+    uint64_t blk, uint32_t lane, uint32_t lane_mask, uint32_t e_base, float (&w)[8]) {
+  const uint2 sm2 = __ldg(reinterpret_cast<const uint2*>(sm + blk * 256u + lane * 8u));
+  const uint32_t my_bp = (lane < 24u) ? __ldg(bp + blk * 24u + lane) : 0u;
+  const uint8_t* ep = esc + __ldg(esc_off + blk);
+  nc_lbf11_sk_dec8_from(sm2, my_bp, ep, lane, lane_mask, e_base, w);
 }
 
 // Decode 8 exact BF16 weights directly into packed uint4 (8x BF16, zero float ops, memcmp == 0!).
@@ -156,13 +163,27 @@ __device__ __forceinline__ void nc_lbf11_sk4_gd_impl(
 #pragma unroll
   for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
 
-  for (uint32_t g = g0; g < g1; ++g) {
-    float w[8];
-    nc_lbf11_sk_dec8_f(sm, bp, eo, esc, b_base + g, lane, lane_mask, e_base, w);
+  if (g0 < g1) {
+    uint2 c_sm = __ldg(reinterpret_cast<const uint2*>(sm + (b_base + g0) * 256u + lane * 8u));
+    uint32_t c_bp = (lane < 24u) ? __ldg(bp + (b_base + g0) * 24u + lane) : 0u;
+    uint32_t c_eo = __ldg(eo + (b_base + g0));
+    for (uint32_t g = g0; g < g1; ++g) {
+      uint2 n_sm = make_uint2(0u, 0u);
+      uint32_t n_bp = 0u, n_eo = 0u;
+      if (g + 1u < g1) {
+        const uint64_t nb = b_base + g + 1u;
+        n_sm = __ldg(reinterpret_cast<const uint2*>(sm + nb * 256u + lane * 8u));
+        n_bp = (lane < 24u) ? __ldg(bp + nb * 24u + lane) : 0u;
+        n_eo = __ldg(eo + nb);
+      }
+      float w[8];
+      nc_lbf11_sk_dec8_from(c_sm, c_bp, esc + c_eo, lane, lane_mask, e_base, w);
 #pragma unroll
-    for (int r = 0; r < RB; ++r) {
-      const uint4 xv = __ldg(xp[r] + g * 32u + lane);
-      acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
+      for (int r = 0; r < RB; ++r) {
+        const uint4 xv = __ldg(xp[r] + g * 32u + lane);
+        acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
+      }
+      c_sm = n_sm; c_bp = n_bp; c_eo = n_eo;
     }
   }
 #pragma unroll
@@ -503,13 +524,27 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
     float acc[RB];
 #pragma unroll
     for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
-    for (uint32_t g = 0u; g < G; ++g) {
-      float w[8];
-      nc_lbf11_sk_dec8_f(sm, bp, esc_off, esc, b_base + g, lane, lane_mask, e_base, w);
+    if (G > 0u) {
+      uint2 c_sm = __ldg(reinterpret_cast<const uint2*>(sm + b_base * 256u + lane * 8u));
+      uint32_t c_bp = (lane < 24u) ? __ldg(bp + b_base * 24u + lane) : 0u;
+      uint32_t c_eo = __ldg(esc_off + b_base);
+      for (uint32_t g = 0u; g < G; ++g) {
+        uint2 n_sm = make_uint2(0u, 0u);
+        uint32_t n_bp = 0u, n_eo = 0u;
+        if (g + 1u < G) {
+          const uint64_t nb = b_base + g + 1u;
+          n_sm = __ldg(reinterpret_cast<const uint2*>(sm + nb * 256u + lane * 8u));
+          n_bp = (lane < 24u) ? __ldg(bp + nb * 24u + lane) : 0u;
+          n_eo = __ldg(esc_off + nb);
+        }
+        float w[8];
+        nc_lbf11_sk_dec8_from(c_sm, c_bp, esc + c_eo, lane, lane_mask, e_base, w);
 #pragma unroll
-      for (int r = 0; r < RB; ++r) {
-        const uint4 xv = __ldg(xp[r] + g * 32u + lane);
-        acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
+        for (int r = 0; r < RB; ++r) {
+          const uint4 xv = __ldg(xp[r] + g * 32u + lane);
+          acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
+        }
+        c_sm = n_sm; c_bp = n_bp; c_eo = n_eo;
       }
     }
     const uint32_t id = (lane == 0u) ? ((row_lut != nullptr) ? __ldg(row_lut + n) : (row_off + n)) : 0u;

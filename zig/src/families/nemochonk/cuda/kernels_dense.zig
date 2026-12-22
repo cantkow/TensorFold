@@ -177,9 +177,10 @@ pub const Ops = struct {
                 }
                 const G = da.K >> 8;
                 // Intra-block Split-K LBF11 GEMV for r=1..16 (chunked by <=8): 0-ULP invariant with r=1 across r=1..16!
+                // nc_lbf11_sk_gemv_impl uses exact integer partition (G*sg)/SK for any G >= SK (e.g. G=22 for H=5632!).
                 const sk: u32 = if (!out_f32 and da.N <= 16384) blk: {
                     if (G == 3) break :blk 3;
-                    if (G >= 16 and G % 4 == 0 and da.N <= 4096) break :blk 4;
+                    if (G >= 16 and da.N <= 4096) break :blk 4;
                     if (G >= 6 and G % 2 == 0 and da.N <= 14336) break :blk 2;
                     break :blk 1;
                 } else 1;
@@ -261,8 +262,9 @@ pub const Ops = struct {
                         try lbf11UnpackBf16(k, s, p, tmp);
                         if (ga.rows >= 32) {
                             if (k.cublas) |cb| {
-                                const da_g = DenseArgs{ .K = ga.K, .N = ga.N_gate, .rows = ga.rows, .x_stride = ga.K, .y_stride = ga.N_gate };
-                                const da_d = DenseArgs{ .K = ga.K, .N = ga.N_down, .rows = ga.rows, .x_stride = ga.K, .y_stride = ga.N_down };
+                                const m_pad: u32 = (ga.rows + 7) & ~@as(u32, 7);
+                                const da_g = DenseArgs{ .K = ga.K, .N = ga.N_gate, .rows = m_pad, .x_stride = ga.K, .y_stride = ga.N_gate };
+                                const da_d = DenseArgs{ .K = ga.K, .N = ga.N_down, .rows = m_pad, .x_stride = ga.K, .y_stride = ga.N_down };
                                 const w_d = tmp.at(@as(usize, ga.N_gate) * ga.K * 2).ptr;
                                 if (cb.gemmBf16(s, x.ptr, tmp.ptr, y_gate.ptr, true, da_g) and
                                     cb.gemmBf16(s, x.ptr, w_d, y_down.ptr, false, da_d)) return;
@@ -278,7 +280,7 @@ pub const Ops = struct {
                         return;
                     }
                 }
-                if ((ga.K >> 8) >= 4 and ((ga.K >> 8) % 4) == 0) {
+                if ((ga.K >> 8) >= 4) {
                     var r0: u32 = 0;
                     while (r0 < ga.rows) {
                         const chunk = @min(@as(u32, 8), ga.rows - r0);

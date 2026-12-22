@@ -121,6 +121,7 @@ pub const Kernels = struct {
     dsa_ix_topk_f16: Function,
     dsa_mqa_prefill_mma: Function,
     dsa_mqa_prefill_sparse: Function,
+    dsa_mqa_attend_mma: Function,
     dsa_mqa_direct: Function,
     dsa_mqa_attend: Function,
     dsa_mqa_merge: Function,
@@ -155,7 +156,7 @@ pub const Kernels = struct {
     argmax_pairs_reduce: Function,
     deinterleave_logits: Function,
 
-    // EXL3 4.0 bpw (mcg) dense + EP=2 pruned MoE
+    // EXL3 3.0 & 4.0 bpw (mcg) dense + EP=2 pruned MoE
     exl3_rot_in: Function,
     exl3_rot_out: Function,
     exl3_rot_out_f16: Function,
@@ -165,18 +166,32 @@ pub const Kernels = struct {
     exl3_k4_small_m8: Function,
     exl3_k4_small: Function,
     exl3_k4_deq_f16: Function,
+    exl3_k3_small_m4: Function,
+    exl3_k3_small_m8: Function,
+    exl3_k3_small: Function,
+    exl3_k3_deq_f16: Function,
     xp_exl3_bucket: Function,
     xp_exl3_gather_x: Function,
     xp_exl3_act_rot_in: Function,
     xp_exl3_w2_out: Function,
     xp_exl3_combine_local: Function,
     xp_exl3_w1_m4: Function,
+    xp_exl3_w1_m8: Function,
     xp_exl3_w1_m16: Function,
     xp_exl3_w2_m4: Function,
+    xp_exl3_w2_m8: Function,
     xp_exl3_w2_m16: Function,
+    xp_exl3_k3_w1_m4: Function,
+    xp_exl3_k3_w1_m8: Function,
+    xp_exl3_k3_w1_m16: Function,
+    xp_exl3_k3_w2_m4: Function,
+    xp_exl3_k3_w2_m8: Function,
+    xp_exl3_k3_w2_m16: Function,
     xp_exl3_w2_out_combine: Function,
     xp_exl3_w1_p64: Function,
     xp_exl3_w2_p64: Function,
+    xp_exl3_k3_w1_p64: Function,
+    xp_exl3_k3_w2_p64: Function,
 
     // Pixtral Vision Encoder + wide scatter
     scatter_vis_wide: Function,
@@ -382,6 +397,7 @@ pub const Kernels = struct {
             .dsa_ix_topk_f16 = try m_dm.function("nc_dsa_ix_topk_f16"),
             .dsa_mqa_prefill_mma = try m_dsa.function("nc_dsa_mqa_prefill_mma"),
             .dsa_mqa_prefill_sparse = try m_dm.function("nc_dsa_mqa_prefill_sparse"),
+            .dsa_mqa_attend_mma = try m_dm.function("nc_dsa_mqa_attend_mma"),
             .dsa_mqa_direct = try m_dsa.function("nc_dsa_mqa_direct"),
             .dsa_mqa_attend = try m_dsa.function("nc_dsa_mqa_attend"),
             .dsa_mqa_merge = try m_dsa.function("nc_dsa_mqa_merge"),
@@ -421,18 +437,32 @@ pub const Kernels = struct {
             .exl3_k4_small_m8 = try m_exd.function("nc_exl3_k4_small_m8"),
             .exl3_k4_small = try m_exd.function("nc_exl3_k4_small"),
             .exl3_k4_deq_f16 = try m_exd.function("nc_exl3_k4_deq_f16"),
+            .exl3_k3_small_m4 = try m_exd.function("nc_exl3_k3_small_m4"),
+            .exl3_k3_small_m8 = try m_exd.function("nc_exl3_k3_small_m8"),
+            .exl3_k3_small = try m_exd.function("nc_exl3_k3_small"),
+            .exl3_k3_deq_f16 = try m_exd.function("nc_exl3_k3_deq_f16"),
             .xp_exl3_bucket = try m_exm.function("nc_xp_exl3_bucket"),
             .xp_exl3_gather_x = try m_exm.function("nc_xp_exl3_gather_x"),
             .xp_exl3_act_rot_in = try m_exm.function("nc_xp_exl3_act_rot_in"),
             .xp_exl3_w2_out = try m_exm.function("nc_xp_exl3_w2_out"),
             .xp_exl3_combine_local = try m_exm.function("nc_xp_exl3_combine_local"),
             .xp_exl3_w1_m4 = try m_exm.function("nc_xp_exl3_w1_m4"),
+            .xp_exl3_w1_m8 = try m_exm.function("nc_xp_exl3_w1_m8"),
             .xp_exl3_w1_m16 = try m_exm.function("nc_xp_exl3_w1_m16"),
             .xp_exl3_w2_m4 = try m_exm.function("nc_xp_exl3_w2_m4"),
+            .xp_exl3_w2_m8 = try m_exm.function("nc_xp_exl3_w2_m8"),
             .xp_exl3_w2_m16 = try m_exm.function("nc_xp_exl3_w2_m16"),
+            .xp_exl3_k3_w1_m4 = try m_exm.function("nc_xp_exl3_k3_w1_m4"),
+            .xp_exl3_k3_w1_m8 = try m_exm.function("nc_xp_exl3_k3_w1_m8"),
+            .xp_exl3_k3_w1_m16 = try m_exm.function("nc_xp_exl3_k3_w1_m16"),
+            .xp_exl3_k3_w2_m4 = try m_exm.function("nc_xp_exl3_k3_w2_m4"),
+            .xp_exl3_k3_w2_m8 = try m_exm.function("nc_xp_exl3_k3_w2_m8"),
+            .xp_exl3_k3_w2_m16 = try m_exm.function("nc_xp_exl3_k3_w2_m16"),
             .xp_exl3_w2_out_combine = try m_exm.function("nc_xp_exl3_w2_out_combine"),
             .xp_exl3_w1_p64 = try m_exm.function("nc_xp_exl3_w1_p64"),
             .xp_exl3_w2_p64 = try m_exm.function("nc_xp_exl3_w2_p64"),
+            .xp_exl3_k3_w1_p64 = try m_exm.function("nc_xp_exl3_k3_w1_p64"),
+            .xp_exl3_k3_w2_p64 = try m_exm.function("nc_xp_exl3_k3_w2_p64"),
             .scatter_vis_wide = try m_vis.function("nc_scatter_vis_wide"),
             .vis_rmsnorm = try m_vis.function("nc_vis_rmsnorm"),
             .vis_add_rmsnorm = try m_vis.function("nc_vis_add_rmsnorm"),
@@ -541,15 +571,26 @@ pub const Kernels = struct {
         const total = (na >> 1) + nb;
         try launch(k.unpack_reduce_bf16_f32, .{ .grid = .{ .x = (total + 255) / 256 }, .block = .{ .x = 256 } }, s, &args);
     }
-    pub fn rmsNormF32ToBf16(k: *const Kernels, s: Stream, x: Ref, w: Ref, y: Ref, rows: u32, D: u32, eps: f32) !void {
+    pub fn rmsNormF32ToBf16(k: *const Kernels, s: Stream, x: Ref, w: Ref, y: Ref, rows: u32, D: u32, out_off: u32, out_len: u32, eps: f32) !void {
         var args = Args{};
         args.add(x.ptr);
         args.add(w.ptr);
         args.add(y.ptr);
         args.add(rows);
         args.add(D);
+        args.add(out_off);
+        args.add(out_len);
         args.add(eps);
         try launch(k.rms_norm_f32_to_bf16, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &args);
+    }
+    pub fn addBf16Inplace(k: *const Kernels, s: Stream, dst: Ref, upd: Ref, rows: u32, D: u32) !void {
+        const AddArgs = extern struct { rows: u32, D: u32 };
+        var args = Args{};
+        args.add(dst.ptr);
+        args.add(upd.ptr);
+        args.add(AddArgs{ .rows = rows, .D = D });
+        const d4 = D >> 2;
+        try launch(k.vis_add_inplace, .{ .grid = .{ .x = (d4 + 255) / 256, .y = rows }, .block = .{ .x = 256 } }, s, &args);
     }
     pub fn argmaxPairsReduce(k: *const Kernels, s: Stream, gathered: Ref, out_tok: Ref, rows: u32, pair_stride: u32, world: u32) !void {
         var args = Args{};

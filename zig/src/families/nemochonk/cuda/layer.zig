@@ -14,6 +14,47 @@ const Kernels = kernels.Kernels;
 const Stream = cuda.Stream;
 const Ref = kernels.Ref;
 
+pub const SubProf = struct {
+    ev0: cuda.Event,
+    ev1: cuda.Event,
+    gdp_qkvg: f64 = 0,
+    gdp_body: f64 = 0,
+    gdp_wo: f64 = 0,
+    dsa_qkv: f64 = 0,
+    dsa_kvw: f64 = 0,
+    dsa_ixp: f64 = 0,
+    dsa_ixs: f64 = 0,
+    dsa_ixt: f64 = 0,
+    dsa_mqa: f64 = 0,
+    dsa_wo: f64 = 0,
+    moe_gd: f64 = 0,
+    moe_rt: f64 = 0,
+    moe_xp: f64 = 0,
+
+    pub fn init(d: *const cuda.Driver) !SubProf {
+        return .{
+            .ev0 = try cuda.Event.init(d, true),
+            .ev1 = try cuda.Event.init(d, true),
+        };
+    }
+
+    pub fn deinit(p: *SubProf) void {
+        p.ev0.deinit();
+        p.ev1.deinit();
+    }
+
+    pub fn start(p: *SubProf, s: Stream) !void {
+        try p.ev0.record(s);
+    }
+
+    pub fn lap(p: *SubProf, s: Stream, acc: *f64) !void {
+        try p.ev1.record(s);
+        try p.ev1.synchronize();
+        acc.* += @as(f64, @floatCast(try cuda.Event.elapsedMs(p.ev0, p.ev1)));
+        try p.ev0.record(s);
+    }
+};
+
 pub const Ctx = struct {
     c: *const Config,
     m: *const weights.Model,
@@ -21,6 +62,7 @@ pub const Ctx = struct {
     st: *const State,
     sc: *const Scratch,
     tp: tp_mod.TpGroup = .{},
+    sp: ?*SubProf = null,
 };
 
 pub fn runGdp(x: Ctx, s: Stream, gdp_idx: u32, g: *const weights.Gdp) !void {
@@ -34,13 +76,15 @@ pub fn runGdp(x: Ctx, s: Stream, gdp_idx: u32, g: *const weights.Gdp) !void {
     const db_loc = x.m.localGdpDbDim();
     const stride = x.m.localGdpQkvgDbDim();
 
+    if (x.sp) |sp| try sp.start(s);
     switch (g.qkvg_fused) {
         .exl3 => |ew| {
             try k.exl3Dense(s, sc.ref("x_mixer"), ew, sc.ref("qkvg"), sc.exl3Refs(), sc.rows, H, stride);
+            const db_rows: u32 = if (sc.rows >= 32) ((sc.rows + 7) & ~@as(u32, 7)) else sc.rows;
             try k.denseMat(s, sc.ref("x_mixer"), g.db_bf16.?, sc.ref("qkvg").at(@as(usize, qkvg_loc) * 2), sc.ref("lbf11_tmp_a"), false, .{
                 .K = H,
                 .N = db_loc,
-                .rows = sc.rows,
+                .rows = db_rows,
                 .x_stride = H,
                 .y_stride = stride,
             });
@@ -53,6 +97,7 @@ pub fn runGdp(x: Ctx, s: Stream, gdp_idx: u32, g: *const weights.Gdp) !void {
             .y_stride = stride,
         }),
     }
+    if (x.sp) |sp| try sp.lap(s, &sp.gdp_qkvg);
 
     const gw = kernels.GdpWeights{
         .conv_q = g.conv_q.ptr,
@@ -80,6 +125,7 @@ pub fn runGdp(x: Ctx, s: Stream, gdp_idx: u32, g: *const weights.Gdp) !void {
     } else {
         try k.gdpRound(s, sc.ref("qkvg"), sc.ref("gdp_gb"), sc.ref("gdp_u"), g.o_norm, sc.ref("gdp_y"), sc.ref("gseg"), sc.nseg, sc.rows, gst, gw, ga);
     }
+    if (x.sp) |sp| try sp.lap(s, &sp.gdp_body);
 
     switch (g.wo) {
         .exl3 => |ew| try k.exl3Dense(s, sc.ref("gdp_y"), ew, sc.ref("m_out"), sc.exl3Refs(), sc.rows, out_loc, H),
@@ -91,6 +137,7 @@ pub fn runGdp(x: Ctx, s: Stream, gdp_idx: u32, g: *const weights.Gdp) !void {
             .y_stride = H,
         }),
     }
+    if (x.sp) |sp| try sp.lap(s, &sp.gdp_wo);
 }
 
 pub fn runDsa(
@@ -114,14 +161,16 @@ pub fn runDsa(
     const qkv_dim_loc = x.m.localDsaQkvDim();
     const stride = if (has_ix) x.m.localDsaQkvIxDim() else qkv_dim_loc;
 
+    if (x.sp) |sp| try sp.start(s);
     switch (d.qkv_fused) {
         .exl3 => |ew| {
             try k.exl3Dense(s, sc.ref("x_mixer"), ew, sc.ref("dsa_qkv"), sc.exl3Refs(), rows, H, stride);
             if (d.ix_wk_bf16) |ixw| {
+                const ix_rows: u32 = if (rows >= 32) ((rows + 7) & ~@as(u32, 7)) else rows;
                 try k.denseMat(s, sc.ref("x_mixer"), ixw, sc.ref("dsa_qkv").at(@as(usize, qkv_dim_loc) * 2), sc.ref("lbf11_tmp_a"), false, .{
                     .K = H,
                     .N = c.ix_dim,
-                    .rows = rows,
+                    .rows = ix_rows,
                     .x_stride = H,
                     .y_stride = stride,
                 });
@@ -135,6 +184,7 @@ pub fn runDsa(
             .y_stride = stride,
         }),
     }
+    if (x.sp) |sp| try sp.lap(s, &sp.dsa_qkv);
 
     const active_len = if (sc.graph_mode and sc.graph_sparse_len > 0) sc.graph_sparse_len else (max_pos + 1);
     const sparse_active = use_sparse and (if (sc.graph_mode) (sc.graph_sparse_len > c.dsa_topk) else (active_len > c.dsa_topk));
@@ -142,11 +192,13 @@ pub fn runDsa(
     const splits: u32 = if (use_prefill_mma)
         1
     else if (sc.graph_mode)
-        (if (sparse_active) @as(u32, 16) else @as(u32, 4))
+        (if (sparse_active) @as(u32, 64) else @as(u32, 4))
     else if (rows >= 64 or active_len <= 64)
         1
     else if (active_len <= 256)
         4
+    else if (rows <= 16)
+        64
     else
         16;
 
@@ -181,6 +233,7 @@ pub fn runDsa(
     const ln_w = if (d.indexer) |*ix| ix.k_norm_w else sc.ref("dsa_qkv");
     const ln_b = if (d.indexer) |*ix| ix.k_norm_b else sc.ref("dsa_qkv");
     try k.dsaKvIxWrite(s, sc.ref("dsa_qkv"), Ref.fromBuf(kv_cache), ln_w, ln_b, Ref.fromBuf(ix_cache), mrows, dsa_args);
+    if (x.sp) |sp| try sp.lap(s, &sp.dsa_kvw);
 
     if (d.indexer) |*ix| if (sparse_active) {
         try k.layerNorm(s, sc.ref("x_mixer"), ix.q_input_norm_w, ix.q_input_norm_b, sc.ref("ix_qn"), rows, .{
@@ -203,6 +256,7 @@ pub fn runDsa(
             .x_stride = H,
             .y_stride = c.ix_heads,
         });
+        if (x.sp) |sp| try sp.lap(s, &sp.dsa_ixp);
         var rb: u32 = 0;
         while (rb < rows) {
             const sub_r = @min(dyn_ix_rows, rows - rb);
@@ -215,18 +269,32 @@ pub fn runDsa(
                 const bm_bytes = (@as(usize, sub_r) * (s_stride >> 6) * 2 + 255) & ~@as(usize, 255);
                 const bm_ref = sc_ref.at(sc_bytes);
                 if (sub_r <= 16) {
-                    const hist_ref = sc_ref.at(sc_bytes + bm_bytes);
-                    try sc.d.check(sc.d.api.cuMemsetD32Async(hist_ref.ptr, 0, @as(usize, sub_r) * 2048, s.handle), "cuMemsetD32Async");
-                    try k.dsaIxScoresDecF16(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc_ref, bm_ref, hist_ref, active_len, sub_a);
-                    try k.dsaIxTopkF16(s, sc_ref, bm_ref, hist_ref, mrows, sc.ref("topk_idx"), sub_a);
+                    if (active_len <= 32768) {
+                        const null_ref = Ref{ .ptr = 0 };
+                        try k.dsaIxScoresDecF16(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc_ref, bm_ref, null_ref, active_len, sub_a);
+                        if (x.sp) |sp| try sp.lap(s, &sp.dsa_ixs);
+                        try k.dsaIxTopkF16(s, sc_ref, bm_ref, null_ref, mrows, sc.ref("topk_idx"), sub_a);
+                        if (x.sp) |sp| try sp.lap(s, &sp.dsa_ixt);
+                    } else {
+                        const hist_ref = sc_ref.at(sc_bytes + bm_bytes);
+                        try sc.d.check(sc.d.api.cuMemsetD32Async(hist_ref.ptr, 0, @as(usize, sub_r) * 2048, s.handle), "cuMemsetD32Async");
+                        try k.dsaIxScoresDecF16(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc_ref, bm_ref, hist_ref, active_len, sub_a);
+                        if (x.sp) |sp| try sp.lap(s, &sp.dsa_ixs);
+                        try k.dsaIxTopkF16(s, sc_ref, bm_ref, hist_ref, mrows, sc.ref("topk_idx"), sub_a);
+                        if (x.sp) |sp| try sp.lap(s, &sp.dsa_ixt);
+                    }
                 } else {
                     const null_ref = Ref{ .ptr = 0 };
                     try k.dsaIxScoresMmaF16(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc_ref, bm_ref, null_ref, active_len, sub_a);
+                    if (x.sp) |sp| try sp.lap(s, &sp.dsa_ixs);
                     try k.dsaIxTopkF16(s, sc_ref, bm_ref, null_ref, mrows, sc.ref("topk_idx"), sub_a);
+                    if (x.sp) |sp| try sp.lap(s, &sp.dsa_ixt);
                 }
             } else {
                 try k.dsaIxScores(s, sc.ref("ix_q"), sc.ref("ix_w"), Ref.fromBuf(ix_cache), mrows, sc.ref("ix_scores"), active_len, sub_a);
+                if (x.sp) |sp| try sp.lap(s, &sp.dsa_ixs);
                 try k.dsaIxTopk(s, sc.ref("ix_scores"), mrows, sc.ref("topk_idx"), sub_a);
+                if (x.sp) |sp| try sp.lap(s, &sp.dsa_ixt);
             }
             rb += sub_r;
         }
@@ -240,6 +308,7 @@ pub fn runDsa(
         try k.dsaMqaAttend(s, sc.ref("dsa_qkv"), Ref.fromBuf(kv_cache), mrows, sc.ref("topk_idx"), sc.ref("dsa_partial"), dsa_args);
         try k.dsaMqaMerge(s, sc.ref("dsa_partial"), sc.ref("dsa_y"), dsa_args);
     }
+    if (x.sp) |sp| try sp.lap(s, &sp.dsa_mqa);
 
     switch (d.wo) {
         .exl3 => |ew| try k.exl3Dense(s, sc.ref("dsa_y"), ew, sc.ref("m_out"), sc.exl3Refs(), rows, q_dim_loc, H),
@@ -251,6 +320,7 @@ pub fn runDsa(
             .y_stride = H,
         }),
     }
+    if (x.sp) |sp| try sp.lap(s, &sp.dsa_wo);
 }
 
 pub fn runDenseFfn(x: Ctx, s: Stream, df: *const weights.DenseFfn, rows: u32) !void {
@@ -288,12 +358,14 @@ pub fn runMoeRoutedExl3Local(x: Ctx, s: Stream, m: *const weights.Moe, x_in: Ref
     const H = c.hidden;
     const L = c.latent;
 
+    if (x.sp) |sp| try sp.start(s);
     try k.gateDown(s, x_in, m.gate_down_fused, sc.ref("rlogits"), sc.ref("lat_in"), sc.ref("lbf11_tmp_b"), .{
         .K = H,
         .N_gate = c.experts,
         .N_down = L,
         .rows = rows,
     });
+    if (x.sp) |sp| try sp.lap(s, &sp.moe_gd);
 
     try k.routeTopk(s, sc.ref("rlogits"), m.router_biases, sc.ref("tids"), sc.ref("tw"), rows, .{
         .experts = c.experts,
@@ -301,24 +373,28 @@ pub fn runMoeRoutedExl3Local(x: Ctx, s: Stream, m: *const weights.Moe, x_in: Ref
         .routed_scale = c.routed_scale,
         .bias_on_logits = @intFromBool(c.router_bias_on_logits),
     });
+    if (x.sp) |sp| try sp.lap(s, &sp.moe_rt);
 
     try k.exl3MoeLocal(s, sc.ref("lat_in"), sc.ref("tids"), sc.ref("tw"), &m.exl3_moe.?, sc.exl3MoeRefs(), rows, L, c.experts, c.topk, c.clamp_scale);
+    if (x.sp) |sp| try sp.lap(s, &sp.moe_xp);
 }
 
-/// Phase 2 of EXL3 routed MoE (after EP reduction on `sc.lat_sum`): RMSNorm(lat_sum) -> up_proj -> `sc.f_out[rows, H]`.
+/// Phase 2 of EXL3 routed MoE (after EP reduction on `sc.lat_sum`): RMSNorm(lat_sum) -> up_proj (TP K-sharded when world>1) -> `sc.f_out[rows, H]`.
 pub fn runMoeRoutedExl3Finish(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
     const c = x.c;
     const k = x.k;
     const sc = x.sc;
     const H = c.hidden;
     const L = c.latent;
+    const L_loc: u32 = if (m.up_proj_sharded) (L / x.tp.world) else L;
+    const L_off: u32 = if (m.up_proj_sharded) (x.tp.rank * L_loc) else 0;
 
-    try k.rmsNormF32ToBf16(s, sc.ref("lat_sum"), m.expert_norm, sc.ref("lat_norm"), rows, L, c.norm_eps);
+    try k.rmsNormF32ToBf16(s, sc.ref("lat_sum"), m.expert_norm, sc.ref("lat_norm"), rows, L, L_off, L_loc, c.norm_eps);
     try k.denseMat(s, sc.ref("lat_norm"), m.up_proj, sc.ref("f_out"), sc.ref("lbf11_tmp_b"), false, .{
-        .K = L,
+        .K = L_loc,
         .N = H,
         .rows = rows,
-        .x_stride = L,
+        .x_stride = L_loc,
         .y_stride = H,
     });
 }

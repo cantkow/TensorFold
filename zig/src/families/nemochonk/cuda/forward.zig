@@ -75,7 +75,11 @@ pub fn encodeTarget(
 
     const tr = tp_mod.traceOn();
     const prof = tp_mod.profileOn() and tp.rank == 0 and !sc.graph_mode;
-    const tp_ov = tp_mod.tpOverlapOn() and sc.concurrent_moe and !prof;
+    const subprof = tp_mod.subProfileOn() and tp.rank == 0 and !sc.graph_mode;
+    const tp_ov = tp_mod.tpOverlapOn() and sc.concurrent_moe and !prof and !subprof;
+    var sp_buf: ?layer.SubProf = if (subprof) try layer.SubProf.init(sc.d) else null;
+    defer if (sp_buf) |*p| p.deinit();
+    const x_run = layer.Ctx{ .c = c, .m = m, .k = k, .st = st, .sc = sc, .tp = tp, .sp = if (sp_buf) |*p| p else null };
     if (tr) std.log.info("[nc-trace] r{d} encodeTarget start rows={d} lr={d} argmax={}", .{ tp.rank, rows, opts.logits_rows, opts.argmax_only });
 
     var t_gdp: f64 = 0;
@@ -113,8 +117,9 @@ pub fn encodeTarget(
         const is_exl3_sc_moe = (blk.ffn == .moe and blk.ffn.moe.exl3_moe != null and blk.ffn.moe.shortcut_norm != null);
         // When TP=2 + EXL3 shortcut MoE: run Mixer and local EP routed experts BEFORE the single fused RoCE gather!
         const fuse_tp_pair = tp.active() and is_exl3_sc_moe;
-        // Overlap dual streams on prefill (rows >= 17) where compute hides latency; keep decode single-stream so roce.Gather never starves s_moe!
-        const overlap_pair = fuse_tp_pair and tp_ov and (rows >= 17);
+        // Wave 1 (gdp || moe_r) regresses large prefill due to L2 thrashing; Wave 2 (moe_fin || moe_sh) is opt-in via TF_NEMOCHONK_TP_OVERLAP=1.
+        const overlap_pair = fuse_tp_pair and tp_ov and (rows >= 17) and (rows < 512);
+        const overlap_wave2 = fuse_tp_pair and tp_ov and (rows >= 17);
         const overlap_moe = sc.concurrent_moe and (rows >= 17) and (blk.ffn == .moe) and !fuse_tp_pair;
         if (overlap_moe or overlap_pair) {
             try sc.ev_fork.record(s);
@@ -123,17 +128,17 @@ pub fn encodeTarget(
 
         if (overlap_pair) {
             // Wave 1: launch EP=2 routed MoE on s_moe in parallel with Mixer (GDP/DSA) on s!
-            try layer.runMoeRoutedExl3Local(x, sc.s_moe, &blk.ffn.moe, sc.ref("x_shortcut"), rows);
+            try layer.runMoeRoutedExl3Local(x_run, sc.s_moe, &blk.ffn.moe, sc.ref("x_shortcut"), rows);
         }
 
         switch (blk.mixer) {
             .gdp => |*g| {
-                try layer.runGdp(x, s, blk.spec.gdp_idx, g);
+                try layer.runGdp(x_run, s, blk.spec.gdp_idx, g);
                 if (prof) try markMs(s, &ev0.?, &ev1.?, &t_gdp);
             },
             .dsa => |*d| {
                 const arena = st.dsa[blk.spec.dsa_idx];
-                try layer.runDsa(x, s, d, arena.kv, arena.ix, sc.ref("mrows"), rows, sc.max_pos, blk.spec.use_sparse);
+                try layer.runDsa(x_run, s, d, arena.kv, arena.ix, sc.ref("mrows"), rows, sc.max_pos, blk.spec.use_sparse);
                 if (prof) try markMs(s, &ev0.?, &ev1.?, &t_dsa);
             },
         }
@@ -143,7 +148,7 @@ pub fn encodeTarget(
                 try sc.ev_join.record(sc.s_moe);
                 try s.wait(sc.ev_join);
             } else {
-                try layer.runMoeRoutedExl3Local(x, s, &blk.ffn.moe, sc.ref("x_shortcut"), rows);
+                try layer.runMoeRoutedExl3Local(x_run, s, &blk.ffn.moe, sc.ref("x_shortcut"), rows);
                 if (prof) try markMs(s, &ev0.?, &ev1.?, &t_moe_r);
             }
             // ONE fused RoCE allGather reduces BOTH m_out (TP=2) + lat_sum (EP=2)!
@@ -175,7 +180,7 @@ pub fn encodeTarget(
         if (blk.ffn != .none) {
             const fc = blk.ffn_conn.?;
             const fn_w = blk.ffn_norm.?;
-            if (overlap_pair) {
+            if (overlap_wave2) {
                 // Wave 2: hide routed MoE finish (RMSNorm + up_proj -> f_out) on s_moe behind wideWriteReadFast + Shared + RoCE on s!
                 try sc.ev_fork.record(s);
                 try sc.s_moe.wait(sc.ev_fork);
@@ -202,29 +207,45 @@ pub fn encodeTarget(
                 },
                 .moe => |*moe| {
                     if (fuse_tp_pair) {
-                        if (!overlap_pair) {
+                        if (!overlap_wave2) {
                             try layer.runMoeRoutedExl3Finish(x, s, moe, rows);
                             if (prof) try markMs(s, &ev0.?, &ev1.?, &t_moe_fin);
                         }
                         try layer.runMoeShared(x, s, moe, rows);
                         if (prof) try markMs(s, &ev0.?, &ev1.?, &t_moe_sh);
-                        try tp.allReduceBf16(k, s, sc.ref("s_out"), sc.ref("tp_recv"), sc.tp_recv_bytes, rows * H);
-                        if (prof) try markMs(s, &ev0.?, &ev1.?, &t_comm);
-                        if (overlap_pair) {
-                            try sc.ev_join.record(sc.s_moe);
-                            try s.wait(sc.ev_join);
+                        if (moe.up_proj_sharded) {
+                            if (overlap_wave2) {
+                                try sc.ev_join.record(sc.s_moe);
+                                try s.wait(sc.ev_join);
+                            }
+                            try k.addBf16Inplace(s, sc.ref("s_out"), sc.ref("f_out"), rows, H);
+                            try tp.allReduceBf16(k, s, sc.ref("s_out"), sc.ref("tp_recv"), sc.tp_recv_bytes, rows * H);
+                            if (prof) try markMs(s, &ev0.?, &ev1.?, &t_comm);
+                            last_upd = sc.ref("s_out");
+                            last_extra = null;
+                        } else {
+                            try tp.allReduceBf16(k, s, sc.ref("s_out"), sc.ref("tp_recv"), sc.tp_recv_bytes, rows * H);
+                            if (prof) try markMs(s, &ev0.?, &ev1.?, &t_comm);
+                            if (overlap_wave2) {
+                                try sc.ev_join.record(sc.s_moe);
+                                try s.wait(sc.ev_join);
+                            }
+                            last_upd = sc.ref("f_out");
+                            last_extra = sc.ref("s_out");
                         }
                     } else if (overlap_moe) {
                         try layer.runMoeShared(x, s, moe, rows);
                         try tp.allReduceBf16(k, s, sc.ref("s_out"), sc.ref("tp_recv"), sc.tp_recv_bytes, rows * H);
                         try sc.ev_join.record(sc.s_moe);
                         try s.wait(sc.ev_join);
+                        last_upd = sc.ref("f_out");
+                        last_extra = sc.ref("s_out");
                     } else {
                         const moe_x = if (moe.shortcut_norm != null) sc.ref("x_shortcut") else sc.ref("x_ffn");
                         try layer.runMoe(x, s, moe, moe_x, rows);
+                        last_upd = sc.ref("f_out");
+                        last_extra = sc.ref("s_out");
                     }
-                    last_upd = sc.ref("f_out");
-                    last_extra = sc.ref("s_out");
                 },
                 .none => unreachable,
             }
@@ -290,6 +311,9 @@ pub fn encodeTarget(
                         const tot = t_gdp + t_dsa + t_dense + t_moe_r + t_moe_fin + t_moe_sh + t_comm + t_wide + t_lmh;
                         std.log.info("[nc-prof] rows={d} tot={d:.2}ms | gdp={d:.2} dsa={d:.2} dense={d:.2} moe_r={d:.2} moe_fin={d:.2} moe_sh={d:.2} comm={d:.2} wide={d:.2} lmh={d:.2}", .{ rows, tot, t_gdp, t_dsa, t_dense, t_moe_r, t_moe_fin, t_moe_sh, t_comm, t_wide, t_lmh });
                     }
+                    if (sp_buf) |*p| {
+                        std.log.info("[nc-sub] rows={d} pos={d} | gdp(qkvg={d:.2} body={d:.2} wo={d:.2}) | dsa(qkv={d:.2} kvw={d:.2} ixp={d:.2} ixs={d:.2} ixt={d:.2} mqa={d:.2} wo={d:.2}) | moe(gd={d:.2} rt={d:.2} xp={d:.2})", .{ rows, sc.max_pos, p.gdp_qkvg, p.gdp_body, p.gdp_wo, p.dsa_qkv, p.dsa_kvw, p.dsa_ixp, p.dsa_ixs, p.dsa_ixt, p.dsa_mqa, p.dsa_wo, p.moe_gd, p.moe_rt, p.moe_xp });
+                    }
                     return;
                 }
             }
@@ -320,6 +344,9 @@ pub fn encodeTarget(
     if (prof) {
         const tot = t_gdp + t_dsa + t_dense + t_moe_r + t_moe_fin + t_moe_sh + t_comm + t_wide + t_lmh;
         std.log.info("[nc-prof] rows={d} tot={d:.2}ms | gdp={d:.2} dsa={d:.2} dense={d:.2} moe_r={d:.2} moe_fin={d:.2} moe_sh={d:.2} comm={d:.2} wide={d:.2} lmh={d:.2}", .{ rows, tot, t_gdp, t_dsa, t_dense, t_moe_r, t_moe_fin, t_moe_sh, t_comm, t_wide, t_lmh });
+    }
+    if (sp_buf) |*p| {
+        std.log.info("[nc-sub] rows={d} pos={d} | gdp(qkvg={d:.2} body={d:.2} wo={d:.2}) | dsa(qkv={d:.2} kvw={d:.2} ixp={d:.2} ixs={d:.2} ixt={d:.2} mqa={d:.2} wo={d:.2}) | moe(gd={d:.2} rt={d:.2} xp={d:.2})", .{ rows, sc.max_pos, p.gdp_qkvg, p.gdp_body, p.gdp_wo, p.dsa_qkv, p.dsa_kvw, p.dsa_ixp, p.dsa_ixs, p.dsa_ixt, p.dsa_mqa, p.dsa_wo, p.moe_gd, p.moe_rt, p.moe_xp });
     }
 }
 

@@ -65,6 +65,7 @@ pub const Exl3DenseWeight = struct {
     K: u32,
     ks: u64,
     ns: u64,
+    bits: u8 = 4,
 };
 
 pub const Exl3ExpertDesc = extern struct {
@@ -86,6 +87,7 @@ pub const Exl3MoeWeight = struct {
     max_padded_i: u32,
     e_lo: u32,
     e_count: u32,
+    bits: u8 = 4,
 };
 
 pub const DenseWeight = union(enum) {
@@ -136,6 +138,7 @@ pub const DenseWeight = union(enum) {
                 .K = w.K,
                 .ks = w.ks,
                 .ns = w.ns,
+                .bits = w.bits,
             } },
         };
     }

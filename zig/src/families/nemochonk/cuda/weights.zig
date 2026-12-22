@@ -443,7 +443,14 @@ fn queueMoe(
     };
 
     try bld.queueLbf11(&.{ gate, dp }, H, &dst.gate_down_fused);
-    try bld.queueLbf11(&.{up}, L, &dst.up_proj);
+    if (world > 1 and exl3_moe != null and has_shortcut and (L % world) == 0) {
+        const L_loc = L / world;
+        const L_off = rank * L_loc;
+        try bld.queueLbf11ColSlice(up, L_off, L_loc, L, &dst.up_proj);
+        dst.up_proj_sharded = true;
+    } else {
+        try bld.queueLbf11(&.{up}, L, &dst.up_proj);
+    }
 
     if (sw1_exl3) |ew| {
         dst.shared_w1 = .{ .exl3 = ew };

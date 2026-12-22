@@ -232,8 +232,8 @@ pub const Scratch = struct {
         const exl3_deq_w_b: usize = if (has_exl3) @max(max_exl3_w_elems * 2, lbf11_tmp_a_need) else 16;
         const exl3_xp_x_rot_b: usize = if (has_exl3) R * c.latent * 2 else 16;
         const exl3_xp_x_sorted_b: usize = if (has_exl3) P * c.latent * 2 else 16;
-        // Fused W1/W2 prefill uses zero sums; decode W2 only needs 16*topk*latent*4 (~768 KiB vs 151 MiB!).
-        const exl3_xp_sums_b: usize = if (has_exl3) @as(usize, 16) * c.topk * c.latent * 4 else 16;
+        // Fused W1/W2 prefill uses zero sums; high-CTA SK=8 decode W1 & W2 share L2-resident 16*topk*max(latent, moe_inter)*4 (~1.5 MiB!).
+        const exl3_xp_sums_b: usize = if (has_exl3) @as(usize, 16) * c.topk * @max(c.latent, c.moe_inter) * 4 else 16;
         const exl3_buckets_b: usize = if (has_exl3) (@as(usize, c.experts) + P / 8 + 64) * 16 else 16;
         const exl3_bpairs_b: usize = if (has_exl3) P * 4 else 16;
         const lat_sum_b: usize = if (has_exl3 or world > 1) R * c.latent * 4 else 16;
@@ -291,7 +291,7 @@ pub const Scratch = struct {
             .{ "ix_w", R * c.ix_heads * 2 },
             .{ "ix_scores", 16 },
             .{ "topk_idx", R * c.dsa_topk * 4 },
-            .{ "dsa_partial", partial_rows * local_attn_h * 16 * (c.head_dim + 2) * 4 },
+            .{ "dsa_partial", @max(partial_rows * 16, @as(usize, 16) * 64) * local_attn_h * (c.head_dim + 2) * 4 },
             .{ "dense_act", 16 },
             .{ "rlogits", R * c.experts * 4 },
             .{ "tids", P * 4 },

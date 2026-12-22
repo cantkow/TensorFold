@@ -191,11 +191,11 @@ extern "C" __global__ void __launch_bounds__(128) nc_exl3_rot_out_relu2_rot_in_f
       make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
 }
 
-// 4.0 bpw mcg dense Tensor Core MMA matmul for 1..16 rows on pair-repacked [N/32, K/16, 256B] trellises.
-// Fixed K-split across MAX_R=4 (2 KiB smem, 2x occupancy) and MAX_R=16 => 0-ULP parity across M=1..16!
+// 3.0/4.0 bpw mcg dense Tensor Core MMA matmul for 1..16 rows on [K/16, N/16, tile_b] trellises.
+// Fixed K-split across MAX_R=4 (2 KiB smem, 2x occupancy), MAX_R=8, and MAX_R=16 => 0-ULP parity across M=1..16!
 // Grid: (N / 32, 1, splits), Block: (128, 1, 1).
-template <uint32_t MAX_R>
-__device__ __forceinline__ void nc_exl3_k4_small_impl(
+template <int K2, uint32_t MAX_R>
+__device__ __forceinline__ void nc_exl3_small_impl(
     const half* __restrict__ X,
     const uint8_t* __restrict__ trellis,
     float* __restrict__ sums,
@@ -229,9 +229,9 @@ __device__ __forceinline__ void nc_exl3_k4_small_impl(
 
   // 1-stage software-pipelined trellis prefetch hides DRAM latency behind decode_lane + mma16816!
   if (kt0 < kt1) {
-    uint32_t w_lo[lane_words<8>()], w_hi[lane_words<8>()];
-    ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), w_lo);
-    ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0 + a.ns), static_cast<int>(lane), w_hi);
+    uint32_t w_lo[lane_words<K2>()], w_hi[lane_words<K2>()];
+    ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), w_lo);
+    ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(r0 + a.ns), static_cast<int>(lane), w_hi);
     r0 += a.ks;
 
     for (uint32_t kt = kt0; kt < kt1; ++kt) {
@@ -243,16 +243,16 @@ __device__ __forceinline__ void nc_exl3_k4_small_impl(
       x0 += 16u;
       x1 += 16u;
 
-      uint32_t nw_lo[lane_words<8>()], nw_hi[lane_words<8>()];
+      uint32_t nw_lo[lane_words<K2>()], nw_hi[lane_words<K2>()];
       if (kt + 1u < kt1) {
-        ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), nw_lo);
-        ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0 + a.ns), static_cast<int>(lane), nw_hi);
+        ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), nw_lo);
+        ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(r0 + a.ns), static_cast<int>(lane), nw_hi);
         r0 += a.ks;
       }
 
       uint32_t b0[2], b1[2], b2[2], b3[2];
-      decode_lane<8, CB_MCG>(w_lo, static_cast<int>(lane), b0, b1);
-      decode_lane<8, CB_MCG>(w_hi, static_cast<int>(lane), b2, b3);
+      decode_lane<K2, CB_MCG>(w_lo, static_cast<int>(lane), b0, b1);
+      decode_lane<K2, CB_MCG>(w_hi, static_cast<int>(lane), b2, b3);
       mma16816(d0, af, b0);
       mma16816(d1, af, b1);
       mma16816(d2, af, b2);
@@ -260,7 +260,7 @@ __device__ __forceinline__ void nc_exl3_k4_small_impl(
 
       if (kt + 1u < kt1) {
 #pragma unroll
-        for (int i = 0; i < lane_words<8>(); ++i) { w_lo[i] = nw_lo[i]; w_hi[i] = nw_hi[i]; }
+        for (int i = 0; i < lane_words<K2>(); ++i) { w_lo[i] = nw_lo[i]; w_hi[i] = nw_hi[i]; }
       }
     }
   }
@@ -286,34 +286,24 @@ __device__ __forceinline__ void nc_exl3_k4_small_impl(
   }
 }
 
-extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_small_m4(
-    const half* __restrict__ X,
-    const uint8_t* __restrict__ trellis,
-    float* __restrict__ sums,
-    NcExl3DenseArgs a) {
-  nc_exl3_k4_small_impl<4u>(X, trellis, sums, a);
-}
+#define NC_EXL3_SMALL_DEF(SYM, K2, MR) \
+  extern "C" __global__ void __launch_bounds__(128) SYM( \
+      const half* __restrict__ X, const uint8_t* __restrict__ trellis, float* __restrict__ sums, NcExl3DenseArgs a) { \
+    nc_exl3_small_impl<K2, MR>(X, trellis, sums, a); \
+  }
 
-extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_small_m8(
-    const half* __restrict__ X,
-    const uint8_t* __restrict__ trellis,
-    float* __restrict__ sums,
-    NcExl3DenseArgs a) {
-  nc_exl3_k4_small_impl<8u>(X, trellis, sums, a);
-}
+NC_EXL3_SMALL_DEF(nc_exl3_k4_small_m4, 8, 4u)
+NC_EXL3_SMALL_DEF(nc_exl3_k4_small_m8, 8, 8u)
+NC_EXL3_SMALL_DEF(nc_exl3_k4_small, 8, 16u)
+NC_EXL3_SMALL_DEF(nc_exl3_k3_small_m4, 6, 4u)
+NC_EXL3_SMALL_DEF(nc_exl3_k3_small_m8, 6, 8u)
+NC_EXL3_SMALL_DEF(nc_exl3_k3_small, 6, 16u)
 
-extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_small(
-    const half* __restrict__ X,
-    const uint8_t* __restrict__ trellis,
-    float* __restrict__ sums,
-    NcExl3DenseArgs a) {
-  nc_exl3_k4_small_impl<16u>(X, trellis, sums, a);
-}
-
-// Dequantize pair-repacked 4.0 bpw mcg trellis [N/32, K/16, 256B] -> FP16 row-major W [N, K] for cuBLAS prefill GEMM.
+// Dequantize 3.0/4.0 bpw mcg trellis -> FP16 row-major W [N, K] for cuBLAS prefill GEMM.
 // Stages each 16x16 tile in 512B warp-private smem and emits 100% coalesced 16B (uint4) DRAM writes!
 // Grid: (N / 16, (K / 16 + 3) / 4, 1), Block: (128, 1, 1).
-extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_deq_f16(
+template <int K2>
+__device__ __forceinline__ void nc_exl3_deq_f16_impl(
     const uint8_t* __restrict__ trellis,
     half* __restrict__ W,
     NcExl3DenseArgs a) {
@@ -329,10 +319,10 @@ extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_deq_f16(
   const uint32_t g = lane >> 2;
   const uint32_t t = lane & 3u;
   const uint8_t* tile = trellis + static_cast<uint64_t>(kt) * a.ks + static_cast<uint64_t>(nt) * a.ns;
-  uint32_t w[lane_words<8>()];
-  ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(tile), static_cast<int>(lane), w);
+  uint32_t w[lane_words<K2>()];
+  ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(tile), static_cast<int>(lane), w);
   uint32_t b0[2], b1[2];
-  decode_lane<8, CB_MCG>(w, static_cast<int>(lane), b0, b1);
+  decode_lane<K2, CB_MCG>(w, static_cast<int>(lane), b0, b1);
 
   sm[warp][g][t] = b0[0];
   sm[warp][g][t + 4u] = b0[1];
@@ -348,4 +338,18 @@ extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_deq_f16(
       sm[warp][wr][wc + 2u],
       sm[warp][wr][wc + 3u]);
   *reinterpret_cast<uint4*>(W + static_cast<uint64_t>(n0 + wr) * a.k + k0 + (wc << 1)) = out;
+}
+
+extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_deq_f16(
+    const uint8_t* __restrict__ trellis,
+    half* __restrict__ W,
+    NcExl3DenseArgs a) {
+  nc_exl3_deq_f16_impl<8>(trellis, W, a);
+}
+
+extern "C" __global__ void __launch_bounds__(128) nc_exl3_k3_deq_f16(
+    const uint8_t* __restrict__ trellis,
+    half* __restrict__ W,
+    NcExl3DenseArgs a) {
+  nc_exl3_deq_f16_impl<6>(trellis, W, a);
 }

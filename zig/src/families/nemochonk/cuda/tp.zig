@@ -19,8 +19,14 @@ pub fn profileOn() bool {
     return s.len > 0 and !std.mem.eql(u8, s, "0");
 }
 
+pub fn subProfileOn() bool {
+    const raw = std.c.getenv("TF_NEMOCHONK_SUBPROF") orelse return false;
+    const s = std.mem.span(raw);
+    return s.len > 0 and !std.mem.eql(u8, s, "0");
+}
+
 pub fn tpOverlapOn() bool {
-    const raw = std.c.getenv("TF_NEMOCHONK_TP_OVERLAP") orelse return true;
+    const raw = std.c.getenv("TF_NEMOCHONK_TP_OVERLAP") orelse return false;
     const s = std.mem.span(raw);
     return s.len > 0 and !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "false");
 }

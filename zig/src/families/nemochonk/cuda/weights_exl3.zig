@@ -56,11 +56,17 @@ pub fn tryLoadDenseSlice(
     std.debug.assert(n_off % 128 == 0 and n_len % 128 == 0);
     std.debug.assert(k_off % 128 == 0 and k_len % 128 == 0);
     var b: [192]u8 = undefined;
-    const tr_loc = (try shards.getOptional(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{ full_K / 16, full_N / 16, 64 })) orelse return null;
+    const tr_name = try fmt(&b, "{s}.trellis", .{stem});
+    var bits: u8 = 4;
+    var tile_b: usize = 128;
+    const tr_loc = (try shards.getOptional(tr_name, .i16, &.{ full_K / 16, full_N / 16, 64 })) orelse blk: {
+        const loc3 = (try shards.getOptional(tr_name, .i16, &.{ full_K / 16, full_N / 16, 48 })) orelse return null;
+        bits = 3;
+        tile_b = 96;
+        break :blk loc3;
+    };
     const su_loc = try shards.get(try fmt(&b, "{s}.suh", .{stem}), .f16, &.{full_K});
     const sv_loc = try shards.get(try fmt(&b, "{s}.svh", .{stem}), .f16, &.{full_N});
-
-    const tile_b: usize = 128;
     const full_nt: usize = full_N / 16;
     const kt0: usize = k_off / 16;
     const kt_len: usize = k_len / 16;
@@ -109,6 +115,7 @@ pub fn tryLoadDenseSlice(
         .K = k_len,
         .ks = @as(u64, nt_len) * tile_b,
         .ns = tile_b,
+        .bits = bits,
     };
 }
 
@@ -127,7 +134,17 @@ pub fn tryLoadFusedDenseSlices(
     K: u32,
 ) !?kernels.Exl3DenseWeight {
     var b: [192]u8 = undefined;
-    const tr0 = (try shards.getOptional(try fmt(&b, "{s}.trellis", .{stems[0]}), .i16, &.{ K / 16, full_ns[0] / 16, 64 })) orelse return null;
+    const tr0_name = try fmt(&b, "{s}.trellis", .{stems[0]});
+    var bits: u8 = 4;
+    var tile_i16: u32 = 64;
+    var tile_b: usize = 128;
+    const tr0 = (try shards.getOptional(tr0_name, .i16, &.{ K / 16, full_ns[0] / 16, 64 })) orelse blk: {
+        const loc3 = (try shards.getOptional(tr0_name, .i16, &.{ K / 16, full_ns[0] / 16, 48 })) orelse return null;
+        bits = 3;
+        tile_i16 = 48;
+        tile_b = 96;
+        break :blk loc3;
+    };
     const su0 = try shards.get(try fmt(&b, "{s}.suh", .{stems[0]}), .f16, &.{K});
 
     var sum_n: u32 = 0;
@@ -135,7 +152,6 @@ pub fn tryLoadFusedDenseSlices(
         std.debug.assert(n % 128 == 0);
         sum_n += n;
     }
-    const tile_b: usize = 128;
     const k_tiles: usize = K / 16;
     const total_nt: usize = sum_n / 16;
     const cat_tr = try gpa.alloc(u8, k_tiles * total_nt * tile_b);
@@ -146,7 +162,7 @@ pub fn tryLoadFusedDenseSlices(
     var n_cur: usize = 0;
     for (stems, full_ns, n_offs, n_lens, 0..) |stem, full_n, n_off, n_len, idx| {
         std.debug.assert(n_off % 128 == 0);
-        const tr = if (idx == 0) tr0 else try shards.get(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{ K / 16, full_n / 16, 64 });
+        const tr = if (idx == 0) tr0 else try shards.get(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{ K / 16, full_n / 16, tile_i16 });
         const sv = try shards.get(try fmt(&b, "{s}.svh", .{stem}), .f16, &.{full_n});
 
         const full_nt: usize = full_n / 16;
@@ -189,6 +205,7 @@ pub fn tryLoadFusedDenseSlices(
         .K = K,
         .ks = @as(u64, total_nt) * tile_b,
         .ns = tile_b,
+        .bits = bits,
     };
 }
 
@@ -211,15 +228,11 @@ pub fn tryLoadMoeEp(
     const L: usize = c.latent;
     const act_loc = (try shards.getOptional(try fmt(&b, "{s}.experts.active_i", .{prefix}), .i32, &.{E})) orelse return null;
 
-    // When Rank 0 hosts 3.08 GiB Pixtral Vision weights on TP=2, shift 8 experts (~1.4 GiB) to Rank 1 so both Sparks stay balanced (~108 GiB each) & swap-free!
-    const e_lo: u32, const e_count: u32 = if (world == 2 and vision_balance and E >= 64) blk: {
-        const split: u32 = E / 2 - 8;
-        break :blk if (rank == 0) .{ 0, split } else .{ split, E - split };
-    } else blk: {
-        const e_per = E / world;
-        const lo: u32 = rank * e_per;
-        break :blk .{ lo, if (rank + 1 == world) (E - lo) else e_per };
-    };
+    // Balanced 50/50 EP=2 expert split (with MXFP8 KV + aliased VisScratch, both Sparks have ~8+ GiB free & zero compute skew!).
+    _ = vision_balance;
+    const e_per = E / world;
+    const e_lo: u32 = rank * e_per;
+    const e_count: u32 = if (rank + 1 == world) (E - e_lo) else e_per;
 
     const act_raw = try gpa.alloc(u8, @as(usize, E) * 4);
     defer gpa.free(act_raw);
@@ -230,6 +243,21 @@ pub fn tryLoadMoeEp(
     const padded_arr = try gpa.alloc(u32, e_count);
     defer gpa.free(padded_arr);
 
+    // Probe expert 0 to detect 4.0 bpw (64 i16/tile = 128B) vs 3.0 bpw (48 i16/tile = 96B).
+    const e0_act = std.mem.readInt(u32, act_raw[@as(usize, e_lo) * 4 ..][0..4], .little);
+    const e0_pad: u32 = @max(@as(u32, 128), ((e0_act + 127) / 128) * 128);
+    var bits: u8 = 4;
+    var tile_i16: u32 = 64;
+    var tile_b: usize = 128;
+    const probe_name = try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ prefix, e_lo });
+    if ((try shards.getOptional(probe_name, .i16, &.{ c.latent / 16, e0_pad / 16, 64 })) == null) {
+        _ = (try shards.getOptional(probe_name, .i16, &.{ c.latent / 16, e0_pad / 16, 48 })) orelse return null;
+        bits = 3;
+        tile_i16 = 48;
+        tile_b = 96;
+    }
+    const pair_b: usize = tile_b * 2;
+
     var max_padded: u32 = 128;
     var slab_bytes: usize = 0;
     for (0..e_count) |li| {
@@ -239,8 +267,8 @@ pub fn tryLoadMoeEp(
         active_arr[li] = act;
         padded_arr[li] = pad;
         if (pad > max_padded) max_padded = pad;
-        const w1_tr_b = (L / 16) * (@as(usize, pad) / 16) * 128;
-        const w2_tr_b = (@as(usize, pad) / 16) * (L / 16) * 128;
+        const w1_tr_b = (L / 16) * (@as(usize, pad) / 16) * tile_b;
+        const w2_tr_b = (@as(usize, pad) / 16) * (L / 16) * tile_b;
         slab_bytes += align256(w1_tr_b) + align256(w2_tr_b) + align256(@as(usize, pad) * 2) + align256(@as(usize, pad) * 2) + align256(L * 2);
     }
 
@@ -258,8 +286,6 @@ pub fn tryLoadMoeEp(
     const descs = try gpa.alloc(kernels.Exl3ExpertDesc, e_count);
     defer gpa.free(descs);
 
-    const tile_b: usize = 128;
-    const pair_b: usize = 256;
     const l_tiles: usize = L / 16;
     const l_pairs: usize = l_tiles / 2;
 
@@ -281,8 +307,8 @@ pub fn tryLoadMoeEp(
         const p_tiles: usize = pad / 16;
         const p_pairs: usize = p_tiles / 2;
 
-        // 1. Pair-repack w1.trellis [L/16, pad/16, 128B] -> [pad/32, L/16, 256B]
-        const w1_tr = try shards.get(try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ prefix, e_u32 }), .i16, &.{ c.latent / 16, @intCast(p_tiles), 64 });
+        // 1. Pair-repack w1.trellis [L/16, pad/16, tile_b] -> [pad/32, L/16, pair_b]
+        const w1_tr = try shards.get(try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ prefix, e_u32 }), .i16, &.{ c.latent / 16, @intCast(p_tiles), tile_i16 });
         if (last_shard) |prev| if (prev != w1_tr.shard) shards.dropShardCache(prev);
         last_shard = w1_tr.shard;
         try shards.readRange(w1_tr.shard, w1_tr.offset, raw_buf[0..w1_tr.bytes]);
@@ -295,8 +321,8 @@ pub fn tryLoadMoeEp(
         try uploadBytes(d, stream, slab.ptr + o_w1_tr, rep_buf[0..w1_tr.bytes], h_stage);
         off = align256(o_w1_tr + w1_tr.bytes);
 
-        // 2. Pair-repack w2.trellis [pad/16, L/16, 128B] -> [L/32, pad/16, 256B]
-        const w2_tr = try shards.get(try fmt(&b, "{s}.experts.{d}.w2.trellis", .{ prefix, e_u32 }), .i16, &.{ @intCast(p_tiles), c.latent / 16, 64 });
+        // 2. Pair-repack w2.trellis [pad/16, L/16, tile_b] -> [L/32, pad/16, pair_b]
+        const w2_tr = try shards.get(try fmt(&b, "{s}.experts.{d}.w2.trellis", .{ prefix, e_u32 }), .i16, &.{ @intCast(p_tiles), c.latent / 16, tile_i16 });
         try shards.readRange(w2_tr.shard, w2_tr.offset, raw_buf[0..w2_tr.bytes]);
         const o_w2_tr = off;
         const w2_src_ks = l_tiles * tile_b;
@@ -352,5 +378,6 @@ pub fn tryLoadMoeEp(
         .max_padded_i = max_padded,
         .e_lo = e_lo,
         .e_count = e_count,
+        .bits = bits,
     };
 }

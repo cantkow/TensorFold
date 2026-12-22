@@ -25,12 +25,11 @@ const windowPosition = helpers.windowPosition;
 threadlocal var bound_ctx: cuda.abi.Context = null;
 
 pub fn prefillRows(c: *const config.Config) u32 {
-    _ = c;
     if (std.c.getenv("TF_NEMOCHONK_PREFILL_ROWS")) |raw| {
         const v = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
         if (v >= 256 and v <= 4096 and (v % 64) == 0) return v;
     }
-    return 2048;
+    return if (c.hidden >= 4096) 4096 else 2048;
 }
 
 pub const CudaBackend = struct {
@@ -357,6 +356,14 @@ pub const CudaBackend = struct {
         const l = m.link orelse return;
         l.send(m.k.put_words, .{ .kind = @intFromEnum(tp_mod.StepKind.end) }, &.{}) catch {};
         m.stream.synchronize() catch {};
+    }
+
+    pub fn sendIdle(m: *CudaBackend) void {
+        const l = m.link orelse return;
+        if (l.asleep or !cuda.tp_watch.open()) return;
+        l.send(m.k.put_words, .{ .kind = @intFromEnum(tp_mod.StepKind.idle) }, &.{}) catch return;
+        m.stream.synchronize() catch {};
+        l.asleep = true;
     }
 
     pub fn tapCtx(m: *const CudaBackend) ?taps_mod.TapCtx {
@@ -1012,6 +1019,12 @@ pub const CudaBackend = struct {
             m.vis_spans[slot].clearRetainingCapacity();
         }
         m.slots[slot] = .{};
+        var any_active = false;
+        for (m.slots) |sl| if (sl.stream != null) {
+            any_active = true;
+            break;
+        };
+        if (!any_active) m.sendIdle();
     }
 
     /// Rank 1 follower loop: executes every collective step broadcast by Rank 0 until `.end`.

@@ -86,7 +86,10 @@ pub const Ops = struct {
         args.add(w.trellis.ptr);
         args.add(sums.ptr);
         args.add(kt.Exl3DenseArgs{ .rows = rows, .n = w.N, .k = w.K, .splits = splits, .ks = w.ks, .ns = w.ns });
-        const fn_k = if (rows <= 4) k.exl3_k4_small_m4 else if (rows <= 8) k.exl3_k4_small_m8 else k.exl3_k4_small;
+        const fn_k = if (w.bits == 3)
+            (if (rows <= 4) k.exl3_k3_small_m4 else if (rows <= 8) k.exl3_k3_small_m8 else k.exl3_k3_small)
+        else
+            (if (rows <= 4) k.exl3_k4_small_m4 else if (rows <= 8) k.exl3_k4_small_m8 else k.exl3_k4_small);
         try launch(fn_k, .{ .grid = .{ .x = w.N >> 5, .y = 1, .z = splits }, .block = .{ .x = 128 } }, s, &args);
     }
 
@@ -95,7 +98,8 @@ pub const Ops = struct {
         args.add(w.trellis.ptr);
         args.add(deq_w.ptr);
         args.add(kt.Exl3DenseArgs{ .rows = 0, .n = w.N, .k = w.K, .splits = 1, .ks = w.ks, .ns = w.ns });
-        try launch(k.exl3_k4_deq_f16, .{ .grid = .{ .x = w.N >> 4, .y = ((w.K >> 4) + 3) / 4 }, .block = .{ .x = 128 } }, s, &args);
+        const fn_k = if (w.bits == 3) k.exl3_k3_deq_f16 else k.exl3_k4_deq_f16;
+        try launch(fn_k, .{ .grid = .{ .x = w.N >> 4, .y = ((w.K >> 4) + 3) / 4 }, .block = .{ .x = 128 } }, s, &args);
     }
 
     /// Dense EXL3 projection: BF16 X[rows, x_stride] -> BF16 Y[rows, y_stride].
@@ -109,10 +113,12 @@ pub const Ops = struct {
             return;
         }
         // For rows <= 48, chunked EXL3 MMA avoids dequantizing 200+ MiB of FP16 weights to DRAM (5x faster short TTFT!).
+        // Pad M to multiple of 8 so cuBLAS always hits the 16B-aligned SM12.1 FP16 Tensor Core path (e.g. rows=4094 -> 4096!).
         if (rows > 48) {
             if (k.cublas) |cb| {
+                const m_pad: u32 = (rows + 7) & ~@as(u32, 7);
                 try runDequantF16(k, s, w, scr.deq_w);
-                if (cb.gemmF16ToF16(s, scr.x_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, rows, w.N, w.K)) {
+                if (cb.gemmF16ToF16(s, scr.x_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, m_pad, w.N, w.K)) {
                     try rotOutF16(k, s, scr.sums, w.svh, y, rows, w.N, y_stride);
                     return;
                 }
@@ -155,11 +161,12 @@ pub const Ops = struct {
         }
         if (rows > 48) {
             if (k.cublas) |cb| {
+                const m_pad: u32 = (rows + 7) & ~@as(u32, 7);
                 try runDequantF16(k, s, w1, scr.deq_w);
-                if (cb.gemmF16ToF16(s, scr.x_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, rows, w1.N, w1.K)) {
+                if (cb.gemmF16ToF16(s, scr.x_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, m_pad, w1.N, w1.K)) {
                     try rotOutRelu2RotInF16(k, s, scr.sums, w1.svh, w2.suh, act_rot, rows, w1.N, clamp_scale);
                     try runDequantF16(k, s, w2, scr.deq_w);
-                    if (cb.gemmF16ToF16(s, act_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, rows, w2.N, w2.K)) {
+                    if (cb.gemmF16ToF16(s, act_rot.ptr, scr.deq_w.ptr, scr.sums.ptr, m_pad, w2.N, w2.K)) {
                         try rotOutF16(k, s, scr.sums, w2.svh, y, rows, w2.N, w2.N);
                         return;
                     }
@@ -224,8 +231,10 @@ pub const Ops = struct {
             try launch(k.xp_exl3_bucket, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, s, &args);
         }
 
-        // 3. Gather bucket-sorted FP16 x_sorted [local_pairs, L].
-        {
+        const is_prefill = (rows > 16);
+
+        // 3. Gather bucket-sorted FP16 x_sorted [local_pairs, L] on prefill only (decode W1 reads X_rot directly via bucket_pairs!).
+        if (is_prefill) {
             var args = Args{};
             args.add(scr.x_rot.ptr);
             args.add(scr.bpairs.ptr);
@@ -235,14 +244,16 @@ pub const Ops = struct {
             try launch(k.xp_exl3_gather_x, .{ .grid = .{ .x = (pairs + 3) / 4 }, .block = .{ .x = 128 } }, s, &args);
         }
 
-        const is_prefill = (rows > 16);
         const max_bkt: u32 = if (is_prefill)
-            @min(mw.e_count + pairs / 32 + 16, pairs)
+            @min(mw.e_count + pairs / 64 + 16, pairs)
         else
             @min(mw.e_count, pairs);
+        const is_k3 = (mw.bits == 3);
 
-        // 4. Fused W1 grouped Tensor Core MMA + FWHT128 -> zero-mask -> clamped_relu2 -> W2 rot_in -> FP16 act_rot.
-        {
+        // 4. W1 grouped Tensor Core MMA + FWHT128 -> zero-mask -> clamped_relu2 -> W2 rot_in -> FP16 act_rot:
+        //    - Prefill (rows > 16): fused 128-col p64 (bmax=64, 256 threads, 0 duplicate loads, 64 regs = 4 CTAs/SM!).
+        //    - Decode (rows <= 16): high-CTA 32-col SK=8 (w1_m4/m8/m16, 240 CTAs = 5 waves!) -> L2-resident act_rot_in!
+        if (is_prefill) {
             var args = Args{};
             args.add(scr.x_sorted.ptr);
             args.add(tbl.ptr);
@@ -250,17 +261,40 @@ pub const Ops = struct {
             args.add(scr.bcount.ptr);
             args.add(scr.act_rot.ptr);
             args.add(ma);
-            if (is_prefill) {
-                try launch(k.xp_exl3_w1_p64, .{ .grid = .{ .x = (max_i + 127) >> 7, .y = max_bkt }, .block = .{ .x = 128 } }, s, &args);
-            } else {
-                const w1_fn = if (rows <= 4) k.xp_exl3_w1_m4 else k.xp_exl3_w1_m16;
-                try launch(w1_fn, .{ .grid = .{ .x = (max_i + 127) >> 7, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
+            const fn_w1 = if (is_k3) k.xp_exl3_k3_w1_p64 else k.xp_exl3_w1_p64;
+            try launch(fn_w1, .{ .grid = .{ .x = (max_i + 127) >> 7, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
+        } else {
+            {
+                var args = Args{};
+                args.add(scr.x_rot.ptr);
+                args.add(tbl.ptr);
+                args.add(scr.buckets.ptr);
+                args.add(scr.bpairs.ptr);
+                args.add(scr.bcount.ptr);
+                args.add(scr.sums.ptr);
+                args.add(ma);
+                const w1_fn = if (is_k3)
+                    (if (rows <= 4) k.xp_exl3_k3_w1_m4 else if (rows <= 8) k.xp_exl3_k3_w1_m8 else k.xp_exl3_k3_w1_m16)
+                else
+                    (if (rows <= 4) k.xp_exl3_w1_m4 else if (rows <= 8) k.xp_exl3_w1_m8 else k.xp_exl3_w1_m16);
+                try launch(w1_fn, .{ .grid = .{ .x = max_i >> 5, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
+            }
+            {
+                var args = Args{};
+                args.add(scr.sums.ptr);
+                args.add(tbl.ptr);
+                args.add(tids.ptr);
+                args.add(scr.bpairs.ptr);
+                args.add(scr.bcount.ptr);
+                args.add(scr.act_rot.ptr);
+                args.add(ma);
+                try launch(k.xp_exl3_act_rot_in, .{ .grid = .{ .x = ((max_i >> 7) + 3) / 4, .y = pairs }, .block = .{ .x = 128 } }, s, &args);
             }
         }
 
         // 5. W2 grouped Tensor Core MMA + combine:
-        //    - Prefill (rows > 16): fused 128-col p32 -> xp_out -> vectorized combine_local.
-        //    - Decode (rows <= 16): high-CTA 32-col SK=8 (w2_m4 / w2_m16) -> L2-resident fused w2_out_combine -> lat_sum!
+        //    - Prefill (rows > 16): fused 128-col p64 (bmax=64, 256 threads) -> xp_out -> vectorized combine_local.
+        //    - Decode (rows <= 16): high-CTA 32-col SK=8 (w2_m4 / w2_m8 / w2_m16) -> L2-resident fused w2_out_combine -> lat_sum!
         if (is_prefill) {
             {
                 var args = Args{};
@@ -270,7 +304,8 @@ pub const Ops = struct {
                 args.add(scr.bcount.ptr);
                 args.add(scr.xp_out.ptr);
                 args.add(ma);
-                try launch(k.xp_exl3_w2_p64, .{ .grid = .{ .x = (latent + 127) >> 7, .y = max_bkt }, .block = .{ .x = 128 } }, s, &args);
+                const fn_w2 = if (is_k3) k.xp_exl3_k3_w2_p64 else k.xp_exl3_w2_p64;
+                try launch(fn_w2, .{ .grid = .{ .x = (latent + 127) >> 7, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
             }
             {
                 var args = Args{};
@@ -292,7 +327,10 @@ pub const Ops = struct {
                 args.add(scr.bcount.ptr);
                 args.add(scr.sums.ptr);
                 args.add(ma);
-                const w2_fn = if (rows <= 4) k.xp_exl3_w2_m4 else k.xp_exl3_w2_m16;
+                const w2_fn = if (is_k3)
+                    (if (rows <= 4) k.xp_exl3_k3_w2_m4 else if (rows <= 8) k.xp_exl3_k3_w2_m8 else k.xp_exl3_k3_w2_m16)
+                else
+                    (if (rows <= 4) k.xp_exl3_w2_m4 else if (rows <= 8) k.xp_exl3_w2_m8 else k.xp_exl3_w2_m16);
                 try launch(w2_fn, .{ .grid = .{ .x = latent >> 5, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
             }
             {

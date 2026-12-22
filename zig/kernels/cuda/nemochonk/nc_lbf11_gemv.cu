@@ -1,20 +1,15 @@
 // Bit-exact LBF11 (11.3-bit lossless BF16) roofline GEMV (r=1,2,3,4,5,8), fused Gate+Down, and fused LM-head argmax.
 #include "nc_dense_common.cuh"
 
-// Decode 8 bit-exact BF16 weights for this lane inside a 256-weight LBF11 block directly into FP32 registers.
-__device__ __forceinline__ void nc_lbf11_decode8(
-    const uint8_t* __restrict__ sm,
-    const uint32_t* __restrict__ bp,
-    const uint32_t* __restrict__ esc_off,
-    const uint8_t* __restrict__ esc,
-    uint64_t blk,
+// Decode 8 bit-exact BF16 weights from pre-fetched (sm2, my_bp, esc_off) for software-pipelined MLP!
+__device__ __forceinline__ void nc_lbf11_decode8_from(
+    uint2 sm2,
+    uint32_t my_bp,
+    const uint8_t* ep,
     uint32_t lane,
     uint32_t lane_mask,
     uint32_t e_base,
     float (&w)[8]) {
-  const uint2 sm2 = __ldg(reinterpret_cast<const uint2*>(sm + blk * 256u + lane * 8u));
-  const uint32_t my_bp = (lane < 24u) ? __ldg(bp + blk * 24u + lane) : 0u;
-  const uint8_t* ep = esc + __ldg(esc_off + blk);
 #pragma unroll
   for (uint32_t e = 0u; e < 8u; ++e) {
     const uint32_t b0 = __shfl_sync(0xFFFFFFFFu, my_bp, e * 3u + 0u);
@@ -31,6 +26,23 @@ __device__ __forceinline__ void nc_lbf11_decode8(
     const uint32_t f_bits = ((smb & 0x80u) << 24) | (exp << 23) | ((smb & 0x7Fu) << 16);
     w[e] = __uint_as_float(f_bits);
   }
+}
+
+// Decode 8 bit-exact BF16 weights for this lane inside a 256-weight LBF11 block directly into FP32 registers.
+__device__ __forceinline__ void nc_lbf11_decode8(
+    const uint8_t* __restrict__ sm,
+    const uint32_t* __restrict__ bp,
+    const uint32_t* __restrict__ esc_off,
+    const uint8_t* __restrict__ esc,
+    uint64_t blk,
+    uint32_t lane,
+    uint32_t lane_mask,
+    uint32_t e_base,
+    float (&w)[8]) {
+  const uint2 sm2 = __ldg(reinterpret_cast<const uint2*>(sm + blk * 256u + lane * 8u));
+  const uint32_t my_bp = (lane < 24u) ? __ldg(bp + blk * 24u + lane) : 0u;
+  const uint8_t* ep = esc + __ldg(esc_off + blk);
+  nc_lbf11_decode8_from(sm2, my_bp, ep, lane, lane_mask, e_base, w);
 }
 
 __device__ __forceinline__ float nc_lbf11_dot8_f(float4 x0, float4 x1, const float (&w)[8], float acc) {
@@ -364,18 +376,41 @@ extern "C" __global__ void __launch_bounds__(128) nc_lbf11_lmhead_argmax_r1(
     const uint64_t b0_base = static_cast<uint64_t>(n0) * G;
     const uint64_t b1_base = static_cast<uint64_t>(h1 ? n1 : n0) * G;
     float acc0 = 0.0f, acc1 = 0.0f;
+    // Interleaved dual-row + 1-stage prefetch overlaps (sm, bp, esc_off) DRAM fetches across BOTH rows & next g!
+    uint2 sm0 = __ldg(reinterpret_cast<const uint2*>(sm + b0_base * 256u + lane * 8u));
+    uint32_t bp0 = (lane < 24u) ? __ldg(bp + b0_base * 24u + lane) : 0u;
+    uint32_t eo0 = __ldg(esc_off + b0_base);
+    uint2 sm1 = h1 ? __ldg(reinterpret_cast<const uint2*>(sm + b1_base * 256u + lane * 8u)) : make_uint2(0u, 0u);
+    uint32_t bp1 = (h1 && lane < 24u) ? __ldg(bp + b1_base * 24u + lane) : 0u;
+    uint32_t eo1 = h1 ? __ldg(esc_off + b1_base) : 0u;
     for (uint32_t g = 0u; g < G; ++g) {
       const uint4 xv = __ldg(xq + g * 32u + lane);
       const float4 x0 = nc_bf16x4(make_uint2(xv.x, xv.y));
       const float4 x1 = nc_bf16x4(make_uint2(xv.z, xv.w));
+      uint2 nsm0 = make_uint2(0u, 0u), nsm1 = make_uint2(0u, 0u);
+      uint32_t nbp0 = 0u, neo0 = 0u, nbp1 = 0u, neo1 = 0u;
+      if (g + 1u < G) {
+        const uint64_t nb0 = b0_base + g + 1u;
+        nsm0 = __ldg(reinterpret_cast<const uint2*>(sm + nb0 * 256u + lane * 8u));
+        nbp0 = (lane < 24u) ? __ldg(bp + nb0 * 24u + lane) : 0u;
+        neo0 = __ldg(esc_off + nb0);
+        if (h1) {
+          const uint64_t nb1 = b1_base + g + 1u;
+          nsm1 = __ldg(reinterpret_cast<const uint2*>(sm + nb1 * 256u + lane * 8u));
+          nbp1 = (lane < 24u) ? __ldg(bp + nb1 * 24u + lane) : 0u;
+          neo1 = __ldg(esc_off + nb1);
+        }
+      }
       float w0[8];
-      nc_lbf11_decode8(sm, bp, esc_off, esc, b0_base + g, lane, lane_mask, e_base, w0);
+      nc_lbf11_decode8_from(sm0, bp0, esc + eo0, lane, lane_mask, e_base, w0);
       acc0 = nc_lbf11_dot8_f(x0, x1, w0, acc0);
       if (h1) {
         float w1[8];
-        nc_lbf11_decode8(sm, bp, esc_off, esc, b1_base + g, lane, lane_mask, e_base, w1);
+        nc_lbf11_decode8_from(sm1, bp1, esc + eo1, lane, lane_mask, e_base, w1);
         acc1 = nc_lbf11_dot8_f(x0, x1, w1, acc1);
       }
+      sm0 = nsm0; bp0 = nbp0; eo0 = neo0;
+      sm1 = nsm1; bp1 = nbp1; eo1 = neo1;
     }
     const float v0 = nc_warp_sum(acc0);
     const float v1 = h1 ? nc_warp_sum(acc1) : -INFINITY;

@@ -538,13 +538,15 @@ extern "C" __global__ void __launch_bounds__(256) nc_unpack_reduce_bf16_f32(
   }
 }
 
-// RMSNorm FP32 [rows, D] -> BF16 [rows, D] with BF16 weight [D]. Grid: (rows, 1, 1), Block: (256, 1, 1).
+// RMSNorm FP32 [rows, D] -> BF16 [rows, out_len] slice [out_off..out_off+out_len] with BF16 weight [D]. Grid: (rows, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void __launch_bounds__(256) nc_rms_norm_f32_to_bf16(
     const float* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
     __nv_bfloat16* __restrict__ y,
     uint32_t rows,
     uint32_t D,
+    uint32_t out_off,
+    uint32_t out_len,
     float eps) {
   __shared__ float sg_ss[8];
   const uint32_t r = blockIdx.x;
@@ -553,7 +555,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_rms_norm_f32_to_bf16(
   const uint32_t sg = tid >> 5;
   const uint32_t lane = tid & 31u;
   const float* xr = x + static_cast<uint64_t>(r) * D;
-  __nv_bfloat16* yr = y + static_cast<uint64_t>(r) * D;
+  __nv_bfloat16* yr = y + static_cast<uint64_t>(r) * out_len;
   float ss = 0.0f;
   for (uint32_t d = tid; d < D; d += 256u) {
     const float v = xr[d];
@@ -565,8 +567,9 @@ extern "C" __global__ void __launch_bounds__(256) nc_rms_norm_f32_to_bf16(
   float tot = 0.0f;
   for (uint32_t g = 0u; g < 8u; ++g) tot += sg_ss[g];
   const float rstd = rsqrtf(tot / static_cast<float>(D) + eps);
-  for (uint32_t d = tid; d < D; d += 256u) {
-    yr[d] = __float2bfloat16(xr[d] * rstd * __bfloat162float(w[d]));
+  for (uint32_t d = tid; d < out_len; d += 256u) {
+    const uint32_t s = out_off + d;
+    yr[d] = __float2bfloat16(xr[s] * rstd * __bfloat162float(w[s]));
   }
 }
 

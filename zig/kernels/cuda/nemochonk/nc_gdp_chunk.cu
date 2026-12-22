@@ -277,22 +277,23 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_wy(
   }
 }
 
-// Kernel 4C: Inter-chunk recurrence + gated output on Blackwell Tensor Cores + race-free conv tail update! Grid: (2
+// Kernel 4C: Inter-chunk recurrence + gated output on Blackwell Tensor Cores + race-free conv tail update!
+// Grid: (4, H_NUM) = 64 CTAs on TP=2 (fills all 48 GB10 SMs, half regs & half smem vs 2xH_NUM!).
 extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
     const __nv_bfloat16* __restrict__ qkvg,
     const uint8_t* __restrict__ SCR,
     float* __restrict__ gdp_u,
     GdpState base,
     GdpChunkArgs a) {
-  constexpr uint32_t C = C_STEP, LD = 36u;
+  constexpr uint32_t C = C_STEP, LD = 20u;
   const uint32_t sub = blockIdx.x, h = blockIdx.y;
-  if (h >= H_NUM || sub >= 2u) return;
+  if (h >= H_NUM || sub >= 4u) return;
   const uint32_t tid = threadIdx.x;
   const uint32_t sg = tid >> 5;
   const uint32_t lane = tid & 31u;
   const uint32_t gq = lane >> 2;
   const uint32_t tl = lane & 3u;
-  const uint32_t v0 = sub * 32u;
+  const uint32_t v0 = sub * 16u;
   const uint32_t q_pad = a.nc * C_QT;
   const uint32_t k_pad = a.nc * C;
 
@@ -303,18 +304,18 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
   const __nv_bfloat16* M_h = reinterpret_cast<const __nv_bfloat16*>(SCR + a.off_m) + static_cast<uint64_t>(h) * a.nc * C_QT * C;
   const float* Gend_h = reinterpret_cast<const float*>(SCR + a.off_gend) + static_cast<uint64_t>(h) * a.nc;
 
-  __shared__ __nv_bfloat16 Hb[DK * LD];  // 9.2 KB
-  __shared__ __nv_bfloat16 Unet[C * LD]; // 4.6 KB
+  __shared__ __nv_bfloat16 Hb[DK * LD];  // 5.1 KB
+  __shared__ __nv_bfloat16 Unet[C * LD]; // 2.5 KB
 
-  // Each warp owns 32 K-rows (dk0 = sg*32, 2 MMA M-tiles) x 32 V-cols (4 MMA N-tiles).
-  float h_reg[2][4][4];
+  // Each warp owns 32 K-rows (dk0 = sg*32, 2 MMA M-tiles) x 16 V-cols (2 MMA N-tiles).
+  float h_reg[2][2][4];
   const uint32_t dk0 = sg * 32u;
   float* S_head = base.S + (static_cast<uint64_t>(a.slot) * H_NUM + h) * (DV * DK);
 #pragma unroll
   for (uint32_t mt = 0u; mt < 2u; ++mt) {
     const uint32_t ka = dk0 + mt * 16u + gq, kb = ka + 8u;
 #pragma unroll
-    for (uint32_t nt = 0u; nt < 4u; ++nt) {
+    for (uint32_t nt = 0u; nt < 2u; ++nt) {
       const uint32_t va = v0 + nt * 8u + 2u * tl;
       h_reg[mt][nt][0] = S_head[static_cast<uint64_t>(va + 0u) * DK + ka];
       h_reg[mt][nt][1] = S_head[static_cast<uint64_t>(va + 1u) * DK + ka];
@@ -325,12 +326,12 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
 
   const uint32_t r_sg = sg * 16u;
   for (uint32_t ch = 0u; ch < a.nc; ++ch) {
-    // Stage H_sub[128, 32] into shared memory Hb.
+    // Stage H_sub[128, 16] into shared memory Hb.
 #pragma unroll
     for (uint32_t mt = 0u; mt < 2u; ++mt) {
       const uint32_t ka = dk0 + mt * 16u + gq, kb = ka + 8u;
 #pragma unroll
-      for (uint32_t nt = 0u; nt < 4u; ++nt) {
+      for (uint32_t nt = 0u; nt < 2u; ++nt) {
         const uint32_t va = nt * 8u + 2u * tl;
         Hb[ka * LD + va + 0u] = __float2bfloat16(h_reg[mt][nt][0]);
         Hb[ka * LD + va + 1u] = __float2bfloat16(h_reg[mt][nt][1]);
@@ -346,9 +347,9 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
     const __nv_bfloat16* KdT_c = KdT_h + static_cast<uint64_t>(ch) * DK * C;
     const __nv_bfloat16* M_c = M_h + static_cast<uint64_t>(ch) * C_QT * C;
 
-    float u_acc[4][4], o_acc[4][4];
+    float u_acc[2][4], o_acc[2][4];
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
+    for (int nt = 0; nt < 2; ++nt) {
       u_acc[nt][0] = u_acc[nt][1] = u_acc[nt][2] = u_acc[nt][3] = 0.0f;
       o_acc[nt][0] = o_acc[nt][1] = o_acc[nt][2] = o_acc[nt][3] = 0.0f;
     }
@@ -366,7 +367,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
         qa3 = *reinterpret_cast<const uint32_t*>(Qd_c + (r_sg + gq + 8u) * DK + k0 + 8u + 2u * tl);
       }
 #pragma unroll
-      for (uint32_t nt = 0u; nt < 4u; ++nt) {
+      for (uint32_t nt = 0u; nt < 2u; ++nt) {
         const uint32_t col = nt * 8u + gq;
         const uint32_t kr0 = k0 + 2u * tl;
         const uint32_t b0 = nc_pack_bf2_raw(Hb[kr0 * LD + col], Hb[(kr0 + 1u) * LD + col]);
@@ -380,7 +381,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
     {
       const uint32_t ra = r_sg + gq, rb = ra + 8u;
 #pragma unroll
-      for (uint32_t nt = 0u; nt < 4u; ++nt) {
+      for (uint32_t nt = 0u; nt < 2u; ++nt) {
         const uint32_t c0 = nt * 8u + 2u * tl;
         Unet[ra * LD + c0 + 0u] = __float2bfloat16(__bfloat162float(U_c[ra * DV + v0 + c0 + 0u]) - u_acc[nt][0]);
         Unet[ra * LD + c0 + 1u] = __float2bfloat16(__bfloat162float(U_c[ra * DV + v0 + c0 + 1u]) - u_acc[nt][1]);
@@ -399,7 +400,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
         const uint32_t ma2 = *reinterpret_cast<const uint32_t*>(M_c + (r_sg + gq) * C + t0 + 8u + 2u * tl);
         const uint32_t ma3 = *reinterpret_cast<const uint32_t*>(M_c + (r_sg + gq + 8u) * C + t0 + 8u + 2u * tl);
 #pragma unroll
-        for (uint32_t nt = 0u; nt < 4u; ++nt) {
+        for (uint32_t nt = 0u; nt < 2u; ++nt) {
           const uint32_t col = nt * 8u + gq;
           const uint32_t tr0 = t0 + 2u * tl;
           const uint32_t b0 = nc_pack_bf2_raw(Unet[tr0 * LD + col], Unet[(tr0 + 1u) * LD + col]);
@@ -414,7 +415,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
           const __nv_bfloat16* gp = qkvg + static_cast<uint64_t>(tok) * QKVG_STRIDE + G_OFF + h * DV;
           float* up = gdp_u + static_cast<uint64_t>(tok) * (H_NUM * DV) + h * DV;
 #pragma unroll
-          for (uint32_t nt = 0u; nt < 4u; ++nt) {
+          for (uint32_t nt = 0u; nt < 2u; ++nt) {
             const uint32_t c0 = v0 + nt * 8u + 2u * tl;
             up[c0 + 0u] = nc_bf16_round(o_acc[nt][0]) * nc_silu(__bfloat162float(gp[c0 + 0u]));
             up[c0 + 1u] = nc_bf16_round(o_acc[nt][1]) * nc_silu(__bfloat162float(gp[c0 + 1u]));
@@ -427,7 +428,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
           const __nv_bfloat16* gp = qkvg + static_cast<uint64_t>(tok) * QKVG_STRIDE + G_OFF + h * DV;
           float* up = gdp_u + static_cast<uint64_t>(tok) * (H_NUM * DV) + h * DV;
 #pragma unroll
-          for (uint32_t nt = 0u; nt < 4u; ++nt) {
+          for (uint32_t nt = 0u; nt < 2u; ++nt) {
             const uint32_t c0 = v0 + nt * 8u + 2u * tl;
             up[c0 + 0u] = nc_bf16_round(o_acc[nt][2]) * nc_silu(__bfloat162float(gp[c0 + 0u]));
             up[c0 + 1u] = nc_bf16_round(o_acc[nt][3]) * nc_silu(__bfloat162float(gp[c0 + 1u]));
@@ -436,12 +437,12 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
       }
     }
 
-    // H_sub = g_end * H_sub + KdT_c @ Unet ([128, 32] in FP32 registers).
+    // H_sub = g_end * H_sub + KdT_c @ Unet ([128, 16] in FP32 registers).
     const float g_end = Gend_h[ch];
 #pragma unroll
     for (uint32_t mt = 0u; mt < 2u; ++mt) {
 #pragma unroll
-      for (uint32_t nt = 0u; nt < 4u; ++nt) {
+      for (uint32_t nt = 0u; nt < 2u; ++nt) {
         h_reg[mt][nt][0] *= g_end; h_reg[mt][nt][1] *= g_end;
         h_reg[mt][nt][2] *= g_end; h_reg[mt][nt][3] *= g_end;
       }
@@ -456,7 +457,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
       uint32_t k1a2 = *reinterpret_cast<const uint32_t*>(KdT_c + (dk0 + 16u + gq) * C + t0 + 8u + 2u * tl);
       uint32_t k1a3 = *reinterpret_cast<const uint32_t*>(KdT_c + (dk0 + 16u + gq + 8u) * C + t0 + 8u + 2u * tl);
 #pragma unroll
-      for (uint32_t nt = 0u; nt < 4u; ++nt) {
+      for (uint32_t nt = 0u; nt < 2u; ++nt) {
         const uint32_t col = nt * 8u + gq;
         const uint32_t tr0 = t0 + 2u * tl;
         const uint32_t b0 = nc_pack_bf2_raw(Unet[tr0 * LD + col], Unet[(tr0 + 1u) * LD + col]);
@@ -473,7 +474,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_gdp_chunk_recur_mma(
   for (uint32_t mt = 0u; mt < 2u; ++mt) {
     const uint32_t ka = dk0 + mt * 16u + gq, kb = ka + 8u;
 #pragma unroll
-    for (uint32_t nt = 0u; nt < 4u; ++nt) {
+    for (uint32_t nt = 0u; nt < 2u; ++nt) {
       const uint32_t va = v0 + nt * 8u + 2u * tl;
       S_head[static_cast<uint64_t>(va + 0u) * DK + ka] = h_reg[mt][nt][0];
       S_head[static_cast<uint64_t>(va + 1u) * DK + ka] = h_reg[mt][nt][1];

@@ -75,8 +75,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_xp_exl3_bucket(
   const uint32_t c0 = (e0 < ne) ? counts[e0] : 0u;
   const uint32_t c1 = (e1 < ne) ? counts[e1] : 0u;
   const uint32_t c_sum = c0 + c1;
-  const uint32_t bmax = (a.rows > 16u) ? 32u : 16u;
-  const uint32_t bsh = (a.rows > 16u) ? 5u : 4u;
+  const uint32_t bmax = (a.rows > 16u) ? 64u : 16u;
+  const uint32_t bsh = (a.rows > 16u) ? 6u : 4u;
   const uint32_t nb0 = (c0 + bmax - 1u) >> bsh;
   const uint32_t nb1 = (c1 + bmax - 1u) >> bsh;
   const uint32_t nb_sum = nb0 + nb1;
@@ -350,169 +350,30 @@ __device__ __forceinline__ void nc_xp_exl3_fused_epilogue(
   }
 }
 
-// Fused Decode / Verify MoE EXL3 Tensor Core MMA + FWHT128 Epilogue (128 N-cols/CTA, fixed SK => 0-ULP parity M=1..16!).
-// MAX_R=4 uses 2.1 KiB smem (2x occupancy on GB10) with identical SK=2 K-splits to MAX_R=16!
-template <bool IS_W1, uint32_t SK, uint32_t MAX_R>
-__device__ __forceinline__ void nc_xp_exl3_m16_fused_impl(
+// High-CTA (32 N-cols/CTA, SK=8, 256 threads) software-pipelined W1 & W2 decode GEMM (0-ULP identical across MAX_R=4, 8, 16!).
+// Launches 4x more CTAs than 128-col (240 live CTAs = 5 full waves on 48 SMs for W1 at rows=1!), reads X_rot directly via bucket_pairs for W1!
+template <int K2, bool IS_W1, uint32_t MAX_R>
+__device__ __forceinline__ void nc_xp_exl3_sk8_impl(
     const half* __restrict__ X,
     const NcExl3Expert* __restrict__ desc,
     const NcExl3Bucket* __restrict__ buckets,
-    const uint32_t* __restrict__ bucket_count,
-    void* __restrict__ out_ptr,
-    uint32_t x_stride,
-    uint32_t out_stride,
-    uint32_t latent,
-    float clamp_scale) {
-  __shared__ float ep[MAX_R][132];
-
-  const uint32_t bi = blockIdx.y;
-  if (bi >= bucket_count[0]) return;
-  const NcExl3Bucket b = buckets[bi];
-  const NcExl3Expert* d = desc + b.local_e;
-  const uint32_t col0 = blockIdx.x * 128u;
-  const uint32_t n_limit = IS_W1 ? d->padded_i : latent;
-  if (col0 >= n_limit) return;
-
-  const uint32_t tid = threadIdx.x;
-  const uint32_t warp = tid >> 5;
-  const uint32_t lane = tid & 31u;
-  const uint32_t n_sub = warp & 3u;
-  const uint32_t sk = warp >> 2;
-  const uint32_t g = lane >> 2;
-  const uint32_t t = lane & 3u;
-
-  const uint32_t k_tiles = (IS_W1 ? latent : d->padded_i) >> 4;
-  const uint32_t kt0 = (k_tiles * sk) / SK;
-  const uint32_t kt1 = (k_tiles * (sk + 1u)) / SK;
-
-  const bool live0 = g < b.count;
-  const bool live1 = (MAX_R > 8u) && ((g + 8u) < b.count);
-  const half* x0 = X + static_cast<uint64_t>(b.offset + (live0 ? g : 0u)) * x_stride + kt0 * 16u + 2u * t;
-  const half* x1 = X + static_cast<uint64_t>(b.offset + (live1 ? (g + 8u) : 0u)) * x_stride + kt0 * 16u + 2u * t;
-
-  const uint32_t tile_n = blockIdx.x * 4u + n_sub;
-  const uint8_t* base_tr = IS_W1 ? d->w1_trellis : d->w2_trellis;
-  const uint64_t n_stride = IS_W1 ? d->w1_n_stride : d->w2_n_stride;
-  const uint8_t* r0 = base_tr + static_cast<uint64_t>(tile_n) * n_stride + static_cast<uint64_t>(kt0) * 256u;
-
-  float d0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-  float d1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-  float d2[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-  float d3[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-
-  if (kt0 < kt1) {
-    uint32_t w_lo[lane_words<8>()], w_hi[lane_words<8>()];
-    ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), w_lo);
-    ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0 + 128u), static_cast<int>(lane), w_hi);
-    r0 += 256u;
-
-    for (uint32_t kt = kt0; kt < kt1; ++kt) {
-      uint32_t af[4];
-      af[0] = live0 ? *reinterpret_cast<const uint32_t*>(x0) : 0u;
-      af[1] = live1 ? *reinterpret_cast<const uint32_t*>(x1) : 0u;
-      af[2] = live0 ? *reinterpret_cast<const uint32_t*>(x0 + 8u) : 0u;
-      af[3] = live1 ? *reinterpret_cast<const uint32_t*>(x1 + 8u) : 0u;
-      x0 += 16u;
-      x1 += 16u;
-
-      uint32_t nw_lo[lane_words<8>()], nw_hi[lane_words<8>()];
-      if (kt + 1u < kt1) {
-        ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), nw_lo);
-        ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0 + 128u), static_cast<int>(lane), nw_hi);
-        r0 += 256u;
-      }
-
-      uint32_t b0[2], b1[2], b2[2], b3[2];
-      decode_lane<8, CB_MCG>(w_lo, static_cast<int>(lane), b0, b1);
-      decode_lane<8, CB_MCG>(w_hi, static_cast<int>(lane), b2, b3);
-      mma16816(d0, af, b0);
-      mma16816(d1, af, b1);
-      mma16816(d2, af, b2);
-      mma16816(d3, af, b3);
-
-      if (kt + 1u < kt1) {
-#pragma unroll
-        for (int i = 0; i < lane_words<8>(); ++i) { w_lo[i] = nw_lo[i]; w_hi[i] = nw_hi[i]; }
-      }
-    }
-  }
-
-  // Deterministic fixed-order reduction across SK warps into ep[b.count][132] (only 8.4 KiB smem!).
-  const uint32_t c_sub = n_sub * 32u + 2u * t;
-#pragma unroll
-  for (uint32_t s = 0u; s < SK; ++s) {
-    if (sk == s) {
-      if (live0) {
-        if (s == 0u) {
-          ep[g][c_sub + 0u] = d0[0];  ep[g][c_sub + 1u] = d0[1];
-          ep[g][c_sub + 8u] = d1[0];  ep[g][c_sub + 9u] = d1[1];
-          ep[g][c_sub + 16u] = d2[0]; ep[g][c_sub + 17u] = d2[1];
-          ep[g][c_sub + 24u] = d3[0]; ep[g][c_sub + 25u] = d3[1];
-        } else {
-          ep[g][c_sub + 0u] += d0[0];  ep[g][c_sub + 1u] += d0[1];
-          ep[g][c_sub + 8u] += d1[0];  ep[g][c_sub + 9u] += d1[1];
-          ep[g][c_sub + 16u] += d2[0]; ep[g][c_sub + 17u] += d2[1];
-          ep[g][c_sub + 24u] += d3[0]; ep[g][c_sub + 25u] += d3[1];
-        }
-      }
-      if (live1) {
-        if (s == 0u) {
-          ep[g + 8u][c_sub + 0u] = d0[2];  ep[g + 8u][c_sub + 1u] = d0[3];
-          ep[g + 8u][c_sub + 8u] = d1[2];  ep[g + 8u][c_sub + 9u] = d1[3];
-          ep[g + 8u][c_sub + 16u] = d2[2]; ep[g + 8u][c_sub + 17u] = d2[3];
-          ep[g + 8u][c_sub + 24u] = d3[2]; ep[g + 8u][c_sub + 25u] = d3[3];
-        } else {
-          ep[g + 8u][c_sub + 0u] += d0[2];  ep[g + 8u][c_sub + 1u] += d0[3];
-          ep[g + 8u][c_sub + 8u] += d1[2];  ep[g + 8u][c_sub + 9u] += d1[3];
-          ep[g + 8u][c_sub + 16u] += d2[2]; ep[g + 8u][c_sub + 17u] += d2[3];
-          ep[g + 8u][c_sub + 24u] += d3[2]; ep[g + 8u][c_sub + 25u] += d3[3];
-        }
-      }
-    }
-    __syncthreads();
-  }
-
-  nc_xp_exl3_fused_epilogue<IS_W1, 4u * SK, MAX_R>(ep, d, out_ptr, col0, b.offset, b.count, out_stride, clamp_scale, warp, lane);
-}
-
-extern "C" __global__ void __launch_bounds__(256) nc_xp_exl3_w1_m4(
-    const half* __restrict__ X,
-    const NcExl3Expert* __restrict__ desc,
-    const NcExl3Bucket* __restrict__ buckets,
-    const uint32_t* __restrict__ bucket_count,
-    half* __restrict__ act_rot,
-    NcExl3MoeArgs a) {
-  nc_xp_exl3_m16_fused_impl<true, 2u, 4u>(X, desc, buckets, bucket_count, act_rot, a.latent, a.max_inter, a.latent, a.clamp_scale);
-}
-
-extern "C" __global__ void __launch_bounds__(256) nc_xp_exl3_w1_m16(
-    const half* __restrict__ X,
-    const NcExl3Expert* __restrict__ desc,
-    const NcExl3Bucket* __restrict__ buckets,
-    const uint32_t* __restrict__ bucket_count,
-    half* __restrict__ act_rot,
-    NcExl3MoeArgs a) {
-  nc_xp_exl3_m16_fused_impl<true, 2u, 16u>(X, desc, buckets, bucket_count, act_rot, a.latent, a.max_inter, a.latent, a.clamp_scale);
-}
-
-// High-CTA (32 N-cols/CTA, SK=8, 256 threads) software-pipelined W2 decode GEMM (0-ULP identical across MAX_R=4 and 16!).
-// Launches 4x more CTAs than 128-col W2 (192 vs 48 at rows=1) and halves tail latency on 3072-neuron pruned experts!
-template <uint32_t MAX_R>
-__device__ __forceinline__ void nc_xp_exl3_w2_sk8_impl(
-    const half* __restrict__ X,
-    const NcExl3Expert* __restrict__ desc,
-    const NcExl3Bucket* __restrict__ buckets,
+    const uint32_t* __restrict__ bucket_pairs,
     const uint32_t* __restrict__ bucket_count,
     float* __restrict__ sums,
     uint32_t x_stride,
-    uint32_t latent) {
+    uint32_t out_stride,
+    uint32_t latent,
+    uint32_t topk) {
+  constexpr uint32_t TILE_B = static_cast<uint32_t>(tile_words<K2>() * 4);
+  constexpr uint32_t PAIR_B = TILE_B * 2u;
   __shared__ float part[8][MAX_R][32];
   const uint32_t bi = blockIdx.y;
   if (bi >= bucket_count[0]) return;
   const NcExl3Bucket b = buckets[bi];
   const NcExl3Expert* d = desc + b.local_e;
   const uint32_t w0 = blockIdx.x * 32u;
-  if (w0 >= latent) return;
+  const uint32_t n_limit = IS_W1 ? d->padded_i : latent;
+  if (w0 >= n_limit) return;
 
   const uint32_t tid = threadIdx.x;
   const uint32_t warp = tid >> 5;
@@ -520,15 +381,19 @@ __device__ __forceinline__ void nc_xp_exl3_w2_sk8_impl(
   const uint32_t g = lane >> 2;
   const uint32_t t = lane & 3u;
 
-  const uint32_t k_tiles = d->padded_i >> 4;
+  const uint32_t k_tiles = (IS_W1 ? latent : d->padded_i) >> 4;
   const uint32_t kt0 = (k_tiles * warp) / 8u;
   const uint32_t kt1 = (k_tiles * (warp + 1u)) / 8u;
 
   const bool live0 = g < b.count;
   const bool live1 = (MAX_R > 8u) && ((g + 8u) < b.count);
-  const half* x0 = X + static_cast<uint64_t>(b.offset + (live0 ? g : 0u)) * x_stride + kt0 * 16u + 2u * t;
-  const half* x1 = X + static_cast<uint64_t>(b.offset + (live1 ? (g + 8u) : 0u)) * x_stride + kt0 * 16u + 2u * t;
-  const uint8_t* r0 = d->w2_trellis + static_cast<uint64_t>(blockIdx.x) * d->w2_n_stride + static_cast<uint64_t>(kt0) * 256u;
+  const uint32_t r0_idx = live0 ? (IS_W1 ? (bucket_pairs[b.offset + g] / topk) : (b.offset + g)) : 0u;
+  const uint32_t r1_idx = live1 ? (IS_W1 ? (bucket_pairs[b.offset + g + 8u] / topk) : (b.offset + g + 8u)) : 0u;
+  const half* x0 = X + static_cast<uint64_t>(r0_idx) * x_stride + kt0 * 16u + 2u * t;
+  const half* x1 = X + static_cast<uint64_t>(r1_idx) * x_stride + kt0 * 16u + 2u * t;
+  const uint8_t* base_tr = IS_W1 ? d->w1_trellis : d->w2_trellis;
+  const uint64_t n_stride = IS_W1 ? d->w1_n_stride : d->w2_n_stride;
+  const uint8_t* r0 = base_tr + static_cast<uint64_t>(blockIdx.x) * n_stride + static_cast<uint64_t>(kt0) * PAIR_B;
 
   float d0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
   float d1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -536,10 +401,10 @@ __device__ __forceinline__ void nc_xp_exl3_w2_sk8_impl(
   float d3[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
   if (kt0 < kt1) {
-    uint32_t w_lo[lane_words<8>()], w_hi[lane_words<8>()];
-    ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), w_lo);
-    ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0 + 128u), static_cast<int>(lane), w_hi);
-    r0 += 256u;
+    uint32_t w_lo[lane_words<K2>()], w_hi[lane_words<K2>()];
+    ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), w_lo);
+    ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(r0 + TILE_B), static_cast<int>(lane), w_hi);
+    r0 += PAIR_B;
 
     for (uint32_t kt = kt0; kt < kt1; ++kt) {
       uint32_t af[4];
@@ -550,16 +415,16 @@ __device__ __forceinline__ void nc_xp_exl3_w2_sk8_impl(
       x0 += 16u;
       x1 += 16u;
 
-      uint32_t nw_lo[lane_words<8>()], nw_hi[lane_words<8>()];
+      uint32_t nw_lo[lane_words<K2>()], nw_hi[lane_words<K2>()];
       if (kt + 1u < kt1) {
-        ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), nw_lo);
-        ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0 + 128u), static_cast<int>(lane), nw_hi);
-        r0 += 256u;
+        ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), nw_lo);
+        ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(r0 + TILE_B), static_cast<int>(lane), nw_hi);
+        r0 += PAIR_B;
       }
 
       uint32_t b0[2], b1[2], b2[2], b3[2];
-      decode_lane<8, CB_MCG>(w_lo, static_cast<int>(lane), b0, b1);
-      decode_lane<8, CB_MCG>(w_hi, static_cast<int>(lane), b2, b3);
+      decode_lane<K2, CB_MCG>(w_lo, static_cast<int>(lane), b0, b1);
+      decode_lane<K2, CB_MCG>(w_hi, static_cast<int>(lane), b2, b3);
       mma16816(d0, af, b0);
       mma16816(d1, af, b1);
       mma16816(d2, af, b2);
@@ -567,7 +432,7 @@ __device__ __forceinline__ void nc_xp_exl3_w2_sk8_impl(
 
       if (kt + 1u < kt1) {
 #pragma unroll
-        for (int i = 0; i < lane_words<8>(); ++i) { w_lo[i] = nw_lo[i]; w_hi[i] = nw_hi[i]; }
+        for (int i = 0; i < lane_words<K2>(); ++i) { w_lo[i] = nw_lo[i]; w_hi[i] = nw_hi[i]; }
       }
     }
   }
@@ -590,29 +455,38 @@ __device__ __forceinline__ void nc_xp_exl3_w2_sk8_impl(
     float v = part[0][r][lane];
 #pragma unroll
     for (uint32_t s = 1u; s < 8u; ++s) v += part[s][r][lane];
-    sums[static_cast<uint64_t>(b.offset + r) * latent + w0 + lane] = v;
+    sums[static_cast<uint64_t>(b.offset + r) * out_stride + w0 + lane] = v;
   }
 }
 
-extern "C" __global__ void __launch_bounds__(256) nc_xp_exl3_w2_m4(
-    const half* __restrict__ X,
-    const NcExl3Expert* __restrict__ desc,
-    const NcExl3Bucket* __restrict__ buckets,
-    const uint32_t* __restrict__ bucket_count,
-    float* __restrict__ sums,
-    NcExl3MoeArgs a) {
-  nc_xp_exl3_w2_sk8_impl<4u>(X, desc, buckets, bucket_count, sums, a.max_inter, a.latent);
-}
+#define NC_XP_EXL3_W1_DEF(SYM, K2, MR) \
+  extern "C" __global__ void __launch_bounds__(256) SYM( \
+      const half* __restrict__ X, const NcExl3Expert* __restrict__ desc, const NcExl3Bucket* __restrict__ buckets, \
+      const uint32_t* __restrict__ bucket_pairs, const uint32_t* __restrict__ bucket_count, float* __restrict__ sums, \
+      NcExl3MoeArgs a) { \
+    nc_xp_exl3_sk8_impl<K2, true, MR>(X, desc, buckets, bucket_pairs, bucket_count, sums, a.latent, a.max_inter, a.latent, a.topk); \
+  }
 
-extern "C" __global__ void __launch_bounds__(256) nc_xp_exl3_w2_m16(
-    const half* __restrict__ X,
-    const NcExl3Expert* __restrict__ desc,
-    const NcExl3Bucket* __restrict__ buckets,
-    const uint32_t* __restrict__ bucket_count,
-    float* __restrict__ sums,
-    NcExl3MoeArgs a) {
-  nc_xp_exl3_w2_sk8_impl<16u>(X, desc, buckets, bucket_count, sums, a.max_inter, a.latent);
-}
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_w1_m4, 8, 4u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_w1_m8, 8, 8u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_w1_m16, 8, 16u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3_w1_m4, 6, 4u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3_w1_m8, 6, 8u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3_w1_m16, 6, 16u)
+
+#define NC_XP_EXL3_W2_DEF(SYM, K2, MR) \
+  extern "C" __global__ void __launch_bounds__(256) SYM( \
+      const half* __restrict__ X, const NcExl3Expert* __restrict__ desc, const NcExl3Bucket* __restrict__ buckets, \
+      const uint32_t* __restrict__ bucket_count, float* __restrict__ sums, NcExl3MoeArgs a) { \
+    nc_xp_exl3_sk8_impl<K2, false, MR>(X, desc, buckets, nullptr, bucket_count, sums, a.max_inter, a.latent, a.latent, a.topk); \
+  }
+
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_w2_m4, 8, 4u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_w2_m8, 8, 8u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_w2_m16, 8, 16u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3_w2_m4, 6, 4u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3_w2_m8, 6, 8u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3_w2_m16, 6, 16u)
 
 // Fused L2-resident W2 FWHT128 + BF16 round + weighted EP-local combine -> FP32 lat_sum[rows, L] (eliminates xp_out!).
 // Grid: (rows, latent / 128, 1), Block: (32, 1, 1).
@@ -652,10 +526,11 @@ extern "C" __global__ void __launch_bounds__(32) nc_xp_exl3_w2_out_combine(
   *reinterpret_cast<float4*>(lat_sum + static_cast<uint64_t>(r) * a.latent + col) = acc;
 }
 
-// Fused Prefill grouped EXL3 Tensor Core MMA + FWHT128 Epilogue (bmax=32, 4 warps = 128 N-cols/CTA, k=32 double-buffered!).
-// Uses 32 accumulator regs (2x occupancy vs p64), half as many barriers, and eliminates 100% of sums_w1/sums_w2 DRAM traffic!
-template <bool IS_W1>
-__device__ __forceinline__ void nc_xp_exl3_p32_fused_impl(
+// Fused Prefill grouped EXL3 Tensor Core MMA + FWHT128 Epilogue (bmax=64, 8 warps x 16 N-cols/warp = 128 cols/CTA!).
+// Each warp decodes ONE unique 16x16 trellis sub-tile (ZERO duplicate trellis loads/decode ALU, 100% active warps for any b.count,
+// 63-64 regs/thread = 4 CTAs/SM occupancy, and double-buffered k=32 sm_x + 1-stage trellis prefetch!).
+template <int K2, bool IS_W1>
+__device__ __forceinline__ void nc_xp_exl3_p64_fused_impl(
     const half* __restrict__ X,
     const NcExl3Expert* __restrict__ desc,
     const NcExl3Bucket* __restrict__ buckets,
@@ -665,9 +540,11 @@ __device__ __forceinline__ void nc_xp_exl3_p32_fused_impl(
     uint32_t out_stride,
     uint32_t latent,
     float clamp_scale) {
-  constexpr uint32_t XLD = 40u; // 32 + 8 pad => 0 bank conflicts across 32 threads & 16B-aligned uint4 loads!
+  constexpr uint32_t TILE_B = static_cast<uint32_t>(tile_words<K2>() * 4);
+  constexpr uint32_t PAIR_B = TILE_B * 2u;
+  constexpr uint32_t XLD = 40u; // 32 + 8 pad => 0 bank conflicts & 16B-aligned uint4 loads!
   union SharedBuf {
-    half sm_x[2][32 * XLD];
+    half sm_x[2][64 * XLD];
     float ep[16][132];
   };
   __shared__ SharedBuf sm;
@@ -685,24 +562,27 @@ __device__ __forceinline__ void nc_xp_exl3_p32_fused_impl(
   const uint32_t lane = tid & 31u;
   const uint32_t g = lane >> 2;
   const uint32_t t = lane & 3u;
-  const uint32_t tile_n = blockIdx.x * 4u + warp;
+  const uint32_t tile_pair = blockIdx.x * 4u + (warp >> 1);
+  const uint32_t sub_off = (warp & 1u) * TILE_B;
 
   const uint32_t k_tiles = (IS_W1 ? latent : d->padded_i) >> 4;
   const uint8_t* base_tr = IS_W1 ? d->w1_trellis : d->w2_trellis;
   const uint64_t n_stride = IS_W1 ? d->w1_n_stride : d->w2_n_stride;
-  const uint8_t* r0 = base_tr + static_cast<uint64_t>(tile_n) * n_stride;
+  const uint8_t* r0 = base_tr + static_cast<uint64_t>(tile_pair) * n_stride + sub_off;
 
   const bool has_m1 = b.count > 16u;
-  float c0[4][4], c1[4][4];
+  const bool has_m2 = b.count > 32u;
+  const bool has_m3 = b.count > 48u;
+  float c0[2][4], c1[2][4], c2[2][4], c3[2][4];
 #pragma unroll
-  for (int q = 0; q < 4; ++q) {
+  for (int q = 0; q < 2; ++q) {
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-      c0[q][e] = 0.0f; c1[q][e] = 0.0f;
+      c0[q][e] = 0.0f; c1[q][e] = 0.0f; c2[q][e] = 0.0f; c3[q][e] = 0.0f;
     }
   }
 
-  // All 128 threads load 32 rows * 32 halves = 1024 halves = 128 uint4s (2 k-tiles per barrier!).
+  // All 256 threads load 64 rows * 32 halves = 2048 halves = 256 uint4s (1 uint4/thread, 2 k-tiles per barrier!).
   const uint32_t lr = tid >> 2;
   const uint32_t lc = (tid & 3u) << 3;
   const bool l_ok = lr < b.count;
@@ -713,82 +593,90 @@ __device__ __forceinline__ void nc_xp_exl3_p32_fused_impl(
         l_ok ? __ldg(reinterpret_cast<const uint4*>(x_src + kt2 * 16u)) : make_uint4(0u, 0u, 0u, 0u);
   };
 
-  if (k_tiles >= 2u) load_tile2(0u, 0u);
-  __syncthreads();
+  if (k_tiles >= 2u) {
+    load_tile2(0u, 0u);
+    uint32_t w[lane_words<K2>()];
+    ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), w);
+    r0 += PAIR_B;
+    __syncthreads();
 
-  for (uint32_t kt2 = 0u; kt2 < k_tiles; kt2 += 2u) {
-    const uint32_t cur = (kt2 >> 1) & 1u;
-    const uint32_t nxt = cur ^ 1u;
-    if (kt2 + 2u < k_tiles) load_tile2(nxt, kt2 + 2u);
+    for (uint32_t kt2 = 0u; kt2 < k_tiles; kt2 += 2u) {
+      const uint32_t cur = (kt2 >> 1) & 1u;
+      const uint32_t nxt = cur ^ 1u;
+      if (kt2 + 2u < k_tiles) load_tile2(nxt, kt2 + 2u);
 
 #pragma unroll
-    for (uint32_t sub = 0u; sub < 2u; ++sub) {
-      uint32_t w_lo[lane_words<8>()], w_hi[lane_words<8>()];
-      ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), w_lo);
-      ldg_lane_words<8>(reinterpret_cast<const uint32_t*>(r0 + 128u), static_cast<int>(lane), w_hi);
-      r0 += 256u;
+      for (uint32_t sub = 0u; sub < 2u; ++sub) {
+        uint32_t nw[lane_words<K2>()];
+        const bool has_next = (kt2 + sub + 1u < k_tiles);
+        if (has_next) {
+          ldg_lane_words<K2>(reinterpret_cast<const uint32_t*>(r0), static_cast<int>(lane), nw);
+          r0 += PAIR_B;
+        }
 
-      uint32_t b0[2], b1[2], b2[2], b3[2];
-      decode_lane<8, CB_MCG>(w_lo, static_cast<int>(lane), b0, b1);
-      decode_lane<8, CB_MCG>(w_hi, static_cast<int>(lane), b2, b3);
+        uint32_t b0[2], b1[2];
+        decode_lane<K2, CB_MCG>(w, static_cast<int>(lane), b0, b1);
 
-      const uint32_t k_off = sub * 16u;
-      auto run_m = [&](uint32_t mb, float (&cc)[4][4]) {
-        uint32_t af[4];
-        af[0] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g) * XLD + k_off + 2u * t);
-        af[1] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g + 8u) * XLD + k_off + 2u * t);
-        af[2] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g) * XLD + k_off + 8u + 2u * t);
-        af[3] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g + 8u) * XLD + k_off + 8u + 2u * t);
-        mma16816(cc[0], af, b0);
-        mma16816(cc[1], af, b1);
-        mma16816(cc[2], af, b2);
-        mma16816(cc[3], af, b3);
-      };
-      run_m(0u, c0);
-      if (has_m1) run_m(16u, c1);
+        const uint32_t k_off = sub * 16u;
+        auto run_m = [&](uint32_t mb, float (&cc)[2][4]) {
+          uint32_t af[4];
+          af[0] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g) * XLD + k_off + 2u * t);
+          af[1] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g + 8u) * XLD + k_off + 2u * t);
+          af[2] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g) * XLD + k_off + 8u + 2u * t);
+          af[3] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g + 8u) * XLD + k_off + 8u + 2u * t);
+          mma16816(cc[0], af, b0);
+          mma16816(cc[1], af, b1);
+        };
+        run_m(0u, c0);
+        if (has_m1) run_m(16u, c1);
+        if (has_m2) run_m(32u, c2);
+        if (has_m3) run_m(48u, c3);
+
+        if (has_next) {
+#pragma unroll
+          for (int i = 0; i < lane_words<K2>(); ++i) w[i] = nw[i];
+        }
+      }
+      if (kt2 + 2u < k_tiles) __syncthreads();
     }
-    if (kt2 + 2u < k_tiles) __syncthreads();
   }
 
-  const uint32_t c_sub = warp * 32u + 2u * t;
-  auto emit_strip = [&](uint32_t mb, uint32_t r_cnt, const float (&cc)[4][4]) {
+  const uint32_t c_sub = warp * 16u + 2u * t;
+  auto emit_strip = [&](uint32_t mb, uint32_t r_cnt, const float (&cc)[2][4]) {
     __syncthreads();
     if (g < r_cnt) {
       sm.ep[g][c_sub + 0u] = cc[0][0];  sm.ep[g][c_sub + 1u] = cc[0][1];
       sm.ep[g][c_sub + 8u] = cc[1][0];  sm.ep[g][c_sub + 9u] = cc[1][1];
-      sm.ep[g][c_sub + 16u] = cc[2][0]; sm.ep[g][c_sub + 17u] = cc[2][1];
-      sm.ep[g][c_sub + 24u] = cc[3][0]; sm.ep[g][c_sub + 25u] = cc[3][1];
     }
     if (g + 8u < r_cnt) {
       sm.ep[g + 8u][c_sub + 0u] = cc[0][2];  sm.ep[g + 8u][c_sub + 1u] = cc[0][3];
       sm.ep[g + 8u][c_sub + 8u] = cc[1][2];  sm.ep[g + 8u][c_sub + 9u] = cc[1][3];
-      sm.ep[g + 8u][c_sub + 16u] = cc[2][2]; sm.ep[g + 8u][c_sub + 17u] = cc[2][3];
-      sm.ep[g + 8u][c_sub + 24u] = cc[3][2]; sm.ep[g + 8u][c_sub + 25u] = cc[3][3];
     }
     __syncthreads();
-    nc_xp_exl3_fused_epilogue<IS_W1, 4u>(sm.ep, d, out_ptr, col0, b.offset + mb, r_cnt, out_stride, clamp_scale, warp, lane);
+    nc_xp_exl3_fused_epilogue<IS_W1, 8u, 16u>(sm.ep, d, out_ptr, col0, b.offset + mb, r_cnt, out_stride, clamp_scale, warp, lane);
   };
 
   emit_strip(0u, (b.count < 16u) ? b.count : 16u, c0);
-  if (has_m1) emit_strip(16u, b.count - 16u, c1);
+  if (b.count > 16u) emit_strip(16u, (b.count - 16u < 16u) ? (b.count - 16u) : 16u, c1);
+  if (b.count > 32u) emit_strip(32u, (b.count - 32u < 16u) ? (b.count - 32u) : 16u, c2);
+  if (b.count > 48u) emit_strip(48u, b.count - 48u, c3);
 }
 
-extern "C" __global__ void __launch_bounds__(128) nc_xp_exl3_w1_p64(
-    const half* __restrict__ X,
-    const NcExl3Expert* __restrict__ desc,
-    const NcExl3Bucket* __restrict__ buckets,
-    const uint32_t* __restrict__ bucket_count,
-    half* __restrict__ act_rot,
-    NcExl3MoeArgs a) {
-  nc_xp_exl3_p32_fused_impl<true>(X, desc, buckets, bucket_count, act_rot, a.latent, a.max_inter, a.latent, a.clamp_scale);
-}
+#define NC_XP_EXL3_P64_W1(SYM, K2) \
+  extern "C" __global__ void __launch_bounds__(256) SYM( \
+      const half* __restrict__ X, const NcExl3Expert* __restrict__ desc, const NcExl3Bucket* __restrict__ buckets, \
+      const uint32_t* __restrict__ bucket_count, half* __restrict__ act_rot, NcExl3MoeArgs a) { \
+    nc_xp_exl3_p64_fused_impl<K2, true>(X, desc, buckets, bucket_count, act_rot, a.latent, a.max_inter, a.latent, a.clamp_scale); \
+  }
 
-extern "C" __global__ void __launch_bounds__(128) nc_xp_exl3_w2_p64(
-    const half* __restrict__ X,
-    const NcExl3Expert* __restrict__ desc,
-    const NcExl3Bucket* __restrict__ buckets,
-    const uint32_t* __restrict__ bucket_count,
-    __nv_bfloat16* __restrict__ xp_out,
-    NcExl3MoeArgs a) {
-  nc_xp_exl3_p32_fused_impl<false>(X, desc, buckets, bucket_count, xp_out, a.max_inter, a.latent, a.latent, a.clamp_scale);
-}
+#define NC_XP_EXL3_P64_W2(SYM, K2) \
+  extern "C" __global__ void __launch_bounds__(256) SYM( \
+      const half* __restrict__ X, const NcExl3Expert* __restrict__ desc, const NcExl3Bucket* __restrict__ buckets, \
+      const uint32_t* __restrict__ bucket_count, __nv_bfloat16* __restrict__ xp_out, NcExl3MoeArgs a) { \
+    nc_xp_exl3_p64_fused_impl<K2, false>(X, desc, buckets, bucket_count, xp_out, a.max_inter, a.latent, a.latent, a.clamp_scale); \
+  }
+
+NC_XP_EXL3_P64_W1(nc_xp_exl3_w1_p64, 8)
+NC_XP_EXL3_P64_W2(nc_xp_exl3_w2_p64, 8)
+NC_XP_EXL3_P64_W1(nc_xp_exl3_k3_w1_p64, 6)
+NC_XP_EXL3_P64_W2(nc_xp_exl3_k3_w2_p64, 6)
