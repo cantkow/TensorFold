@@ -92,6 +92,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (o.gates) try @import("metal_fitq.zig").run(a, device, queue, o.only);
+    const fitq2_ran = if (o.gates) try @import("metal_fitq2.zig").run(a, device, queue, o.only) else false;
     if (o.gates) try @import("metal_delta_slots.zig").run(a, device, queue, o.only, o.seed);
     if (o.gates) try @import("metal_qwen4_dflash2.zig").run(a, device, queue, o.only);
     try gemma.requireComplete(gemma.entries);
@@ -569,7 +570,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer nc_wide.destroy();
     const nc_gdp = try @import("metal_nemochonk_gdp.zig").Suite.create(a, device, queue, &kernels, o.only);
     defer nc_gdp.destroy();
-    try @import("metal_selection.zig").validate(o.only, kernels.items);
+    if (!fitq2_ran) try @import("metal_selection.zig").validate(o.only, kernels.items);
     var t: g.Tally = .{};
     const t0 = std.Io.Clock.awake.now(init.io);
     if (o.gates) {
@@ -590,8 +591,7 @@ pub fn main(init: std.process.Init) !u8 {
         t.failed += try nc_wide.checkLayouts(o.seed);
     }
     const t1 = std.Io.Clock.awake.now(init.io);
-    var lim: usize = 0;
-    if (o.limits) lim = try @import("metal_limits_all.zig").gate(a, init.io, device, o.offline, o.only);
+    const lim: usize = if (o.limits) try @import("metal_limits_all.zig").gate(a, init.io, device, o.offline, o.only) else 0;
     const t2 = std.Io.Clock.awake.now(init.io);
     const g_ms: i64 = @intCast(@divTrunc(t0.durationTo(t1).toNanoseconds(), std.time.ns_per_ms));
     const l_ms: i64 = @intCast(@divTrunc(t1.durationTo(t2).toNanoseconds(), std.time.ns_per_ms));

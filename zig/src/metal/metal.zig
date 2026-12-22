@@ -40,6 +40,7 @@ pub const metal4 = @import("metal4.zig");
 pub const lbf11 = @import("lbf11.zig");
 pub const turbo_arena = @import("turbo_arena.zig");
 pub const lfm = @import("lfm.zig");
+pub const fitq2_plan = @import("fitq2_plan.zig");
 
 test {
     std.testing.refAllDecls(@This());
