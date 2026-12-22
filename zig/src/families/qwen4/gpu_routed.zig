@@ -44,8 +44,16 @@ pub fn Routed(comptime G: type, comptime Self: type) type {
             const shared_gate = try o.project(l.shared_router orelse return error.Qwen4RoutedLayer, x);
             try o.at(.shared_expert);
             const shared = if (l.dense) |dense| blk: {
-                const two = try o.projectTwo(dense.gate, dense.up, x);
-                const gu = try o.swiglu(two[0], two[1]);
+                const gu = act_blk: {
+                    if (comptime @hasDecl(G, "sharedGuSwiglu")) {
+                        const mark = o.scratch.used;
+                        const act_t = try o.take(x.rows, @intCast(dense.gate.params.n));
+                        if (try o.gpu.sharedGuSwiglu(dense.gate, dense.up, x, act_t)) break :act_blk act_t;
+                        try o.scratch.rewind(mark);
+                    }
+                    const two = try o.projectTwo(dense.gate, dense.up, x);
+                    break :act_blk try o.swiglu(two[0], two[1]);
+                };
                 break :blk try o.project(dense.down, gu);
             } else blk: {
                 if (!@hasDecl(G, "sharedExpertForward")) return error.Qwen4RoutedLayer;

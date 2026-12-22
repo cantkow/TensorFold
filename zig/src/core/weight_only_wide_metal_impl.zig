@@ -86,6 +86,30 @@ pub fn Adapter(comptime wo: type, comptime mtl: type) type {
             pub fn supportsFusedArgmax(k: *const Kernels, p: wo.Params) bool {
                 return k.scalar.supportsFusedArgmax(p);
             }
+            pub fn hasFastMlx4(k: *const Kernels) bool {
+                return k.scalar.hasFastMlx4();
+            }
+            pub fn hasMlx4GuSwiglu(k: *const Kernels) bool {
+                return k.scalar.mlx4_gu_swiglu_wide != null;
+            }
+            pub fn hasMlx4Nax16(k: *const Kernels) bool {
+                return k.scalar.mlx4_nax16 != null;
+            }
+            pub fn canFastMlx4(p: wo.Params, x: View, w: View, s: View, b: View) bool {
+                return Scalar.Kernels.canFastMlx4(p, x, w, s, b);
+            }
+            pub fn encodeOpt(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View, out_stride: u32, out_col: u32, allow_nax: bool, barrier: bool) !void {
+                return k.scalar.encodeOpt(enc, p, x, w, s, b, out, out_stride, out_col, allow_nax, barrier);
+            }
+            pub fn encodeActOpt(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, x: View, w: View, s: View, b: View, out: View, out_stride: u32, out_col: u32, act_mode: u32, streams: u32, allow_nax: bool, barrier: bool) !void {
+                return k.scalar.encodeActOpt(enc, p, x, w, s, b, out, out_stride, out_col, act_mode, streams, allow_nax, barrier);
+            }
+            pub fn encodeMlx4HcUpMix(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, low: View, w: View, s: View, b: View, normed: View, mixed: View, hidden: u32, streams: u32, barrier: bool) !void {
+                return k.scalar.encodeMlx4HcUpMix(enc, p, low, w, s, b, normed, mixed, hidden, streams, barrier);
+            }
+            pub fn encodeMlx4GuSwiglu(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, x: View, wg: View, sg: View, bg: View, wu: View, su: View, bu: View, act: View, barrier: bool) !void {
+                return k.scalar.encodeMlx4GuSwiglu(enc, p, x, wg, sg, bg, wu, su, bu, act, barrier);
+            }
             pub fn encodeArgmax(k: *const Kernels, enc: mtl.ComputeEncoder, p: wo.Params, x: View, w: View, parts: View, out: View) !void {
                 return k.scalar.encodeArgmax(enc, p, x, w, parts, out);
             }

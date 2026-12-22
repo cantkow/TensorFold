@@ -58,8 +58,9 @@ pub fn Ops(comptime G: type) type {
         pub fn projectTwo(o: *Self, a: Model.Matrix, b: Model.Matrix, x: Tensor) ![2]Tensor {
             if (comptime @hasDecl(G, "projectPair")) {
                 const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
-                const eligible = a.exl3_halves != 0 and b.exl3_halves != 0 and o.trace == null;
-                if (eligible and x.rows != 0 and x.rows <= most and x.rows <= 16 and x.kind == .bf16 and x.width == a.params.k and x.width == b.params.k) {
+                const exl3_ok = a.exl3_halves != 0 and b.exl3_halves != 0 and x.rows <= 16;
+                const fast_ok = a.exl3_halves == 0 and b.exl3_halves == 0;
+                if ((exl3_ok or fast_ok) and o.trace == null and x.rows != 0 and x.rows <= most and x.kind == .bf16 and x.width == a.params.k and x.width == b.params.k) {
                     const mark = o.scratch.used;
                     const ya = try o.take(x.rows, @intCast(a.params.n));
                     const yb = try o.take(x.rows, @intCast(b.params.n));
@@ -254,19 +255,16 @@ pub fn Ops(comptime G: type) type {
             o.trace_layer = if (b == .readout) null else layer;
             o.trace_scope = @import("node_trace.zig").hcScope(b);
             const mark = o.scratch.used;
-            const low = try o.take(h.rows, o.model.c.lowrank);
-            const mixed = try o.take(h.rows, o.model.c.hidden);
-            const inj: ?Tensor = if (inject) try o.take(h.rows, o.model.c.streams) else null;
+            const low, const mixed = .{ try o.take(h.rows, o.model.c.lowrank), try o.take(h.rows, o.model.c.hidden) };
+            const inj: ?Tensor, const hc_w = .{ if (inject) try o.take(h.rows, o.model.c.streams) else null, o.hc(layer, b) };
+            const up_t: ?Tensor = if (h.rows >= 32 and hc_w.up.params.format == .mlx4 and o.model.c.quant.mode == .exl3) try o.take(@min(h.rows, 128), o.model.c.wide()) else null;
             if (o.pre_normed) {
                 o.pre_normed = false;
-                if (comptime @hasDecl(G, "hcFusedPreNormed")) {
-                    if (try o.gpu.hcFusedPreNormed(o.hc(layer, b).*, h.rows, low, mixed, inj)) {
-                        return .{ .mixed = try o.finishMix(mixed), .injection = inj };
-                    }
-                }
+                if (comptime @hasDecl(G, "hcFusedPreNormed")) if (try o.gpu.hcFusedPreNormed(hc_w.*, h.rows, low, mixed, inj, up_t))
+                    return .{ .mixed = try o.finishMix(mixed), .injection = inj };
             }
             const normed = try o.take(h.rows, h.width);
-            if (!try o.gpu.hcFused(o.hc(layer, b).*, h, normed, low, mixed, inj, o.model.c.eps)) {
+            if (!try o.gpu.hcFused(hc_w.*, h, normed, low, mixed, inj, up_t, o.model.c.eps)) {
                 try o.scratch.rewind(mark);
                 return null;
             }
@@ -282,15 +280,13 @@ pub fn Ops(comptime G: type) type {
             return h;
         }
         pub fn writebackNext(o: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_layer: usize, next_b: graph.Boundary) !Tensor {
-            if (comptime @hasDecl(G, "hcWritebackNorm")) {
-                if (o.trace == null) {
-                    try o.at(o.part);
-                    if (try o.gpu.hcWritebackNorm(h, branch, injection, o.hc(next_layer, next_b).norm, o.model.c.eps)) {
-                        o.pre_normed = true;
-                        return h;
-                    }
+            if (comptime @hasDecl(G, "hcWritebackNorm")) if (o.trace == null) {
+                try o.at(o.part);
+                if (try o.gpu.hcWritebackNorm(h, branch, injection, o.hc(next_layer, next_b).norm, o.model.c.eps)) {
+                    o.pre_normed = true;
+                    return h;
                 }
-            }
+            };
             return o.writeback(h, branch, injection);
         }
         pub fn denseProject(o: *Self, layer: usize, p: graph.Projection, x: Tensor) !Tensor {
@@ -517,6 +513,7 @@ pub fn Ops(comptime G: type) type {
         pub const routedWithLogits = Routed.routedWithLogits;
         pub const routedMtp = Routed.routedMtp;
         pub const routedOnly = Routed.routedOnly;
+        /// Every boundary writes the persistent residual in place before temporary ranges can be reused.
         pub fn finishLayer(o: *Self, h: Tensor) !void {
             const live = o.hidden orelse return error.Qwen4ResidualMissing;
             if (h.offset != live.offset or h.width != live.width or h.rows != live.rows) return error.Qwen4ResidualMoved;
