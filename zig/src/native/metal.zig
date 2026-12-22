@@ -131,6 +131,23 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         return null;
     }
     if (@import("save_admission.zig").refused(io, o.dir, problem)) return null;
+    switch (tf.pipeline_registry.detect(a, io, o.dir)) {
+        .none => {},
+        .known => |p| if (tf.pipeline_registry.isIdeogram46(p)) {
+            return @import("ideogram46_host_metal.zig").open(a, gpa, io, o, problem);
+        } else {
+            problem.* = try tf.pipeline_registry.notServed(a, p);
+            return null;
+        },
+        .unknown => |name| {
+            problem.* = try tf.pipeline_registry.unknownClass(a, name);
+            return null;
+        },
+        .broken => |why| {
+            problem.* = why;
+            return null;
+        },
+    }
     if (tf.glm_dsa.config.unsupportedCheckpoint(io, o.model_type, o.dir)) |why| {
         problem.* = why;
         return null;

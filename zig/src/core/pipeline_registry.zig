@@ -50,7 +50,7 @@ pub const pipelines = [_]Pipeline{
         .class_name = ideogram46_class,
         .kind = .image,
         .backend_ready = true,
-        .backend_note = "served natively on CUDA",
+        .backend_note = "served natively on CUDA and Metal",
         .components = &.{
             .{ .name = "transformer", .markers = config },
             .{ .name = "text_encoder", .markers = config },
