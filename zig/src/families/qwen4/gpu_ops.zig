@@ -58,9 +58,10 @@ pub fn Ops(comptime G: type) type {
         pub fn projectTwo(o: *Self, a: Model.Matrix, b: Model.Matrix, x: Tensor) ![2]Tensor {
             if (comptime @hasDecl(G, "projectPair")) {
                 const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
-                const fitq_pair = a.isFitq() and b.isFitq();
-                const eligible = ((a.exl3_halves != 0 and b.exl3_halves != 0 and x.rows <= 16) or fitq_pair) and o.trace == null;
-                if (eligible and x.rows != 0 and x.rows <= most and x.kind == .bf16 and x.width == a.params.k and x.width == b.params.k) {
+                const exl3_ok = a.exl3_halves != 0 and b.exl3_halves != 0 and x.rows <= most and x.rows <= 16;
+                const fitq_ok = a.isFitq() and b.isFitq();
+                const full_ok = (comptime @hasDecl(G, "takesFullRows")) and o.gpu.takesFullRows(a) and o.gpu.takesFullRows(b) and x.rows <= 16;
+                if (o.trace == null and (exl3_ok or fitq_ok or full_ok) and x.rows != 0 and x.kind == .bf16 and x.width == a.params.k and x.width == b.params.k) {
                     const mark = o.scratch.used;
                     const ya = try o.take(x.rows, @intCast(a.params.n));
                     const yb = try o.take(x.rows, @intCast(b.params.n));
@@ -73,7 +74,7 @@ pub fn Ops(comptime G: type) type {
         pub fn project(o: *Self, matrix: Model.Matrix, x: Tensor) !Tensor {
             if (x.rows == 0 or x.width != matrix.params.k or x.kind != .bf16) return o.refuse(matrix, x);
             const y = try o.take(x.rows, @intCast(matrix.params.n));
-            const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
+            const most: usize = if (matrix.isFitq() or ((comptime @hasDecl(G, "takesFullRows")) and o.gpu.takesFullRows(matrix))) x.rows else if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
             if (x.rows <= most) {
                 try o.gpu.project(matrix, x, y);
                 return y;
@@ -100,6 +101,13 @@ pub fn Ops(comptime G: type) type {
                 for (tokens, 0..) |token, r| {
                     if (token >= o.model.c.vocab) return error.TokenOutOfRange;
                     for (0..streams) |s| try o.scratch.backend.copy(h.buffer, h.offset + (r * streams + s) * bytes, table, token * bytes, bytes);
+                }
+            } else if (comptime @hasDecl(G, "stageEmbed")) {
+                if (!try o.gpu.stageEmbed(o.model.weights, o.model.embedding, tokens, hidden, streams, h, o.problem)) {
+                    const rows = try o.host.alloc(u16, try std.math.mul(usize, tokens.len, try std.math.mul(usize, streams, hidden)));
+                    defer o.host.free(rows);
+                    try o.model.weights.lookupEmbedBatch(o.model.embedding, tokens, hidden, streams, rows, o.problem);
+                    try o.scratch.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(rows));
                 }
             } else if (comptime @hasDecl(B, "beginStage")) {
                 var done = false;
@@ -168,6 +176,14 @@ pub fn Ops(comptime G: type) type {
         pub fn hcNorm(o: *Self, layer: usize, b: graph.Boundary, h: Tensor, hidden: usize, eps: f32) !Tensor {
             if (hidden != o.model.c.hidden or h.width != o.model.c.wide()) return error.Qwen4HcGeometry;
             try o.beginHc(b);
+            if (o.pre_normed) {
+                o.pre_normed = false;
+                if (comptime @hasDecl(G, "takePreNormed")) {
+                    o.trace_layer = if (b == .readout) null else layer;
+                    o.trace_scope = @import("node_trace.zig").hcScope(b);
+                    return o.gpu.takePreNormed(h.rows);
+                }
+            }
             const sums = try o.scratch.take(h.rows, h.width / 256, .f32);
             const out = try o.take(h.rows, h.width);
             try o.gpu.hcNorm(o.hc(layer, b).norm, h, sums, out, eps);
@@ -284,10 +300,11 @@ pub fn Ops(comptime G: type) type {
         }
         pub fn writebackNext(o: *Self, h: Tensor, branch: Tensor, injection: Tensor, next_layer: usize, next_b: graph.Boundary) !Tensor {
             if (comptime @hasDecl(G, "hcWritebackNorm")) {
-                if (o.trace == null) {
+                if (o.trace == null and (o.taps == null or !o.taps.?.readout)) {
                     try o.at(o.part);
                     if (try o.gpu.hcWritebackNorm(h, branch, injection, o.hc(next_layer, next_b).norm, o.model.c.eps)) {
                         o.pre_normed = true;
+                        if (comptime G.kind == .cuda) try o.scratch.rewind(o.layer_mark);
                         return h;
                     }
                 }
@@ -344,10 +361,18 @@ pub fn Ops(comptime G: type) type {
             if (comptime @hasDecl(G, "projectPacked")) {
                 if (try o.gpu.projectPacked(matrices, x, out)) return out;
             }
+            var start_idx: usize = 0;
+            var start_col: usize = 0;
+            if (comptime @hasDecl(G, "projectPackedPrefix")) {
+                if (o.trace == null) {
+                    start_idx = try o.gpu.projectPackedPrefix(matrices, x, out);
+                    for (matrices[0..start_idx]) |m| start_col += @intCast(m.params.n);
+                }
+            }
             // One row's columns are contiguous, so on Metal and CUDA each product is written into its own slice.
             if (x.rows == 1 and G.kind != .vulkan) {
-                var col: usize = 0;
-                for (matrices) |m| {
+                var col: usize = start_col;
+                for (matrices[start_idx..]) |m| {
                     if (x.width != m.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
                     const n: usize = @intCast(m.params.n);
                     try o.gpu.project(m, x, .{ .buffer = out.buffer, .offset = out.offset + col * 2, .rows = 1, .width = n, .kind = .bf16 });
@@ -356,8 +381,8 @@ pub fn Ops(comptime G: type) type {
                 return out;
             }
             const mark = o.scratch.used;
-            var col: usize = 0;
-            for (matrices) |m| {
+            var col: usize = start_col;
+            for (matrices[start_idx..]) |m| {
                 const y = try o.project(m, x);
                 const placed = if (comptime @hasDecl(G, "packColumns")) try o.gpu.packColumns(y, out, col) else false;
                 if (!placed) if (@hasDecl(G, "copyPacked") and pitched and o.trace == null) try o.gpu.copyPacked(out, col, y) else if (comptime @hasDecl(G, "copyCols")) try o.gpu.copyCols(out, col, y) else for (0..x.rows) |r| try o.scratch.backend.copy(out.buffer, out.offset + (r * width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);

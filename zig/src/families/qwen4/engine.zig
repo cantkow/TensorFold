@@ -201,6 +201,7 @@ pub fn Engine(comptime G: type) type {
             e.stage = .gpu;
             if (use_fitq and @hasDecl(G, "loadFitq")) {
                 try e.gpu.loadFitq(a, &e.reader, e.plan.rows, p);
+                if (@hasDecl(G, "prepareFitqBf16")) try e.gpu.prepareFitqBf16(a, &e.weights.matrices, e.plan.rows);
             } else if (use_exl3) {
                 if (!@hasDecl(G, "loadExl3")) return error.Qwen4RoutedLayer;
                 try e.gpu.loadExl3(a, &e.reader, &e.weights.matrices, e.plan.rows, p);
@@ -352,6 +353,7 @@ pub fn Engine(comptime G: type) type {
         }
         fn forwardRowsFull(e: *Self, items: []const Segment, selection: @import("arena.zig").HeadRows, apply_bridges: bool, is_prefill: bool, skip_taps: bool, after: anytype, p: *cfg.Problem) !void {
             if (!e.healthy()) return error.Qwen4EngineFailed;
+            if (comptime G.kind == .cuda and @hasDecl(G, "has_decode_graph") and G.has_decode_graph) if (try @import("cuda_decode_graph.zig").tryForwardM1(e, items, selection, is_prefill, after, p)) return;
             const last_only = (selection == .none or selection == .last) and items.len == 1 and @import("prompt_rows.zig").lastOnly(e, is_prefill);
             var batch: Batch = .{ .items = items, .last_only = last_only };
             const count = try batch.count();
@@ -377,7 +379,7 @@ pub fn Engine(comptime G: type) type {
                 if (profile) |q| q.drop();
                 e.fail();
                 batch.poison();
-                for (items) |item| item.state.base_valid = false;
+                for (items) |item| item.state.clearBase();
                 e.gpu.discard();
             }
             try e.scratch.rewind(0);
@@ -548,7 +550,7 @@ pub fn Engine(comptime G: type) type {
             errdefer {
                 e.fail();
                 batch.poison();
-                for (items) |item| item.state.base_valid = false;
+                for (items) |item| item.state.clearBase();
                 e.gpu.discard();
             }
             try e.scratch.rewind(0);

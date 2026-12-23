@@ -7,10 +7,13 @@ pub fn State(comptime B: type) type {
         const Self = @This();
         pub const View = struct { buffer: B.Buffer, offset: usize, len: usize };
         pub const VisionSpan = struct { at: u32, n: u32, row: u32 };
+        const has_cuda_rope3 = @typeInfo(B.Buffer) == .@"struct" and @hasField(B.Buffer, "ptr") and @hasField(B.Buffer, "len");
+        const BaseFlags = packed struct(u8) { valid: bool = false, in_place: bool = false, parity: u1 = 0, _pad: u5 = 0 };
         pub const Vision = struct {
             rows: B.Buffer,
             spans: []const VisionSpan,
             pos3: []const i32,
+            rope3: if (has_cuda_rope3) ?B.Buffer else void = if (has_cuda_rope3) null else {},
             frame_end: u32,
             delta: i32,
             pub fn atPos(v: *const Vision, pos: usize) [3]i32 {
@@ -30,7 +33,7 @@ pub fn State(comptime B: type) type {
         base_pos: usize = 0,
         rows: usize = 0,
         phase: Phase = .empty,
-        base_valid: bool = false,
+        base_flags: BaseFlags = .{},
         last_only_run: bool = false,
         vision: ?Vision = null,
         recorded: [cfg.max_layers]bool = @splat(false),
@@ -65,7 +68,8 @@ pub fn State(comptime B: type) type {
             s.base_pos = 0;
             s.rows = 0;
             s.phase = .released;
-            s.base_valid = false;
+            s.base_flags = .{};
+            s.last_only_run = false;
             s.vision = null;
         }
         pub fn isReleased(s: *const Self) bool {
@@ -90,7 +94,7 @@ pub fn State(comptime B: type) type {
             s.pos = 0;
             s.base_pos = 0;
             s.rows = 0;
-            s.base_valid = false;
+            s.base_flags = .{};
             s.last_only_run = false;
             s.vision = null;
             s.phase = .ready;
@@ -105,14 +109,30 @@ pub fn State(comptime B: type) type {
             if (slot > s.window + 1 or range.offset > s.layout.state_bytes or range.bytes > s.layout.state_bytes - range.offset) return error.Qwen4StateRange;
             return .{ .buffer = s.buffer, .offset = s.layout.kv_bytes + slot * s.layout.state_bytes + range.offset, .len = range.bytes };
         }
+        pub fn clearBase(s: *Self) void {
+            s.base_flags.valid = false;
+        }
+        pub fn resetPingPong(s: *Self) void {
+            s.base_flags = .{};
+        }
+        pub fn parityBit(s: *const Self) u1 {
+            return s.base_flags.parity;
+        }
+        pub fn currentOffset(s: *const Self) usize {
+            return s.layout.kv_bytes + @as(usize, if (s.base_flags.parity == 1) 2 else 0) * s.layout.state_bytes;
+        }
         pub fn current(s: *const Self, range: layout_.Range) !View {
-            return s.frame(0, range);
+            return s.frame(if (s.base_flags.parity == 1) 2 else 0, range);
         }
         pub fn base(s: *const Self, range: layout_.Range) !View {
             return s.frame(1, range);
         }
         pub fn row(s: *const Self, index: usize, range: layout_.Range) !View {
             if ((s.phase != .working and s.phase != .verified) or index >= s.rows) return error.Qwen4StateRow;
+            if (s.base_flags.in_place) {
+                if (index != 0) return error.Qwen4StateRow;
+                return s.frame(if (s.base_flags.parity == 1) 0 else 2, range);
+            }
             return s.frame(if (s.last_only_run) 2 else index + 2, range);
         }
         /// One layer's outputs occupy the same range in each complete kept frame, separated by the frame stride.
@@ -141,14 +161,30 @@ pub fn State(comptime B: type) type {
         pub fn begin(s: *Self, rows: usize) !void {
             return s.beginMode(rows, false);
         }
+        /// Single-row ping-pong decode: leaves `current` untouched until keep(1) flips parity, with zero copies.
+        pub fn beginInPlace(s: *Self) !void {
+            try s.canBeginMode(1, false);
+            s.base_pos = s.pos;
+            s.rows = 1;
+            s.base_flags.valid = true;
+            s.base_flags.in_place = true;
+            s.last_only_run = false;
+            s.recorded = @splat(false);
+            s.phase = .working;
+        }
         pub fn beginMode(s: *Self, rows: usize, last_only: bool) !void {
             try s.canBeginMode(rows, last_only);
-            s.base_valid = false;
+            s.base_flags.valid = false;
             s.poison();
+            if (s.base_flags.parity == 1) {
+                try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + 2 * s.layout.state_bytes, s.layout.state_bytes);
+                s.base_flags.parity = 0;
+            }
             try s.backend.copy(s.buffer, s.layout.kv_bytes + s.layout.state_bytes, s.buffer, s.layout.kv_bytes, s.layout.state_bytes);
             s.base_pos = s.pos;
             s.rows = rows;
-            s.base_valid = true;
+            s.base_flags.valid = true;
+            s.base_flags.in_place = false;
             s.last_only_run = last_only;
             s.recorded = @splat(false);
             s.phase = .working;
@@ -174,24 +210,41 @@ pub fn State(comptime B: type) type {
         /// The shared lane verifier passes a prefix count; no discarded row's recurrent state is replayed or reused.
         pub fn keep(s: *Self, count: usize) !void {
             if (s.phase != .verified or count > s.rows) return error.Qwen4StatePhase;
+            if (s.base_flags.in_place) {
+                if (count == 1) s.base_flags.parity ^= 1 else if (count != 0) return error.Qwen4StatePhase;
+                s.pos = s.base_pos + count;
+                s.rows = 0;
+                s.base_flags.valid = false;
+                s.base_flags.in_place = false;
+                s.phase = .ready;
+                return;
+            }
             if (s.last_only_run and count != 0 and count != s.rows) return error.Qwen4StatePhase;
             const source = if (count == 0) @as(usize, 1) else if (s.last_only_run) @as(usize, 2) else count + 1;
             s.poison();
             try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + source * s.layout.state_bytes, s.layout.state_bytes);
             s.pos = s.base_pos + count;
             s.rows = 0;
-            s.base_valid = false;
+            s.base_flags.valid = false;
             s.last_only_run = false;
             s.phase = .ready;
         }
         /// An interrupted forward rolls back to its untouched base; a failed base copy requires reset instead.
         pub fn abort(s: *Self) !void {
-            if (!s.base_valid) return error.Qwen4StateMissingBase;
+            if (!s.base_flags.valid) return error.Qwen4StateMissingBase;
+            if (s.base_flags.in_place) {
+                s.pos = s.base_pos;
+                s.rows = 0;
+                s.base_flags.valid = false;
+                s.base_flags.in_place = false;
+                s.phase = .ready;
+                return;
+            }
             s.poison();
             try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + s.layout.state_bytes, s.layout.state_bytes);
             s.pos = s.base_pos;
             s.rows = 0;
-            s.base_valid = false;
+            s.base_flags.valid = false;
             s.last_only_run = false;
             s.phase = .ready;
         }

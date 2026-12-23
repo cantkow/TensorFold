@@ -84,6 +84,26 @@ pub fn saveConvCols(comptime C: type, copy_cols: ?C.Function, backend: anytype, 
         try C.launch.launch(f, .{ .grid = .{ .x = @as(u32, @intCast((width / 2 + 255) / 256)), .y = @as(u32, @intCast(count)) }, .block = .{ .x = @as(u32, 256) } }, backend.stream, &a);
     }
 }
+/// Fall back to saveConvCols/queued copies for older images, unaligned spans or overlapping state.
+pub fn saveConvFast(comptime C: type, g: anytype, p: Params, dest: anytype, projection: anytype, prior: anytype) !void {
+    const f = g.gdn_save orelse return saveConvCols(C, g.copy_cols, g.backend, p, dest, projection, prior);
+    const z = try sizes(p);
+    const bytes = try extent(p, z.conv_state);
+    if (dest.len < bytes or projection.len < z.projection or prior.len < z.conv_state) return error.Qwen4GdnBuffer;
+    const d = try g.range(dest.buffer, dest.offset, bytes);
+    const x = try g.range(projection.buffer, projection.offset, z.projection);
+    const c = try g.range(prior.buffer, prior.offset, z.conv_state);
+    const plan = savePlan(p, z, d, x, c) orelse return saveConvCols(C, g.copy_cols, g.backend, p, dest, projection, prior);
+    var args: C.Args = .{};
+    args.add(@as(u64, @intCast(d.address)));
+    args.add(@as(u64, @intCast(x.address)));
+    args.add(@as(u64, @intCast(c.address)));
+    args.add(plan.stride);
+    args.add(plan.input_stride);
+    args.add(plan.width);
+    try C.launch.launch(f, .{ .grid = .{ .x = @intCast(p.rows) }, .block = .{ .x = 1024 } }, g.backend.stream, &args);
+}
+
 pub const SavePlan = struct { stride: u64, input_stride: u64, width: u32 };
 /// Vector strides are in uint4 words. The kernel writes three taps per frame with 32-bit intra-frame indices.
 pub fn savePlan(p: Params, z: Sizes, d: wo.Range, x: wo.Range, c: wo.Range) ?SavePlan {
@@ -116,12 +136,41 @@ pub fn validateMode(p: Params, ranges: [10]wo.Range, last_only: bool) !void {
         if (overlaps(ranges[i], ranges[j])) return error.Qwen4GdnAlias;
     };
 }
+pub const WyScratch = struct { main: u64, main_len: usize, aux: u64, aux_len: usize };
+pub const WyLayout = struct { kn: usize, vu: usize, w: usize, ys: usize, main_bytes: usize, g: usize, aux_bytes: usize };
+pub const wy_recur_smem: u32 = 3 * 32 * 132 * 4 + 2 * 32 * 36 * 4 + 32 * 4;
+
+/// Byte offsets inside the WY GDN scratch buffers for `p`; fails closed on overflow or bad shape.
+pub fn wyLayout(p: Params) !WyLayout {
+    _ = try sizes(p);
+    const qn = try std.math.mul(usize, try std.math.mul(usize, p.rows, p.keys), 128 * 4);
+    const vu = try std.math.mul(usize, try std.math.mul(usize, p.rows, p.values), 128 * 4);
+    const kn_off = qn;
+    const vu_off = try std.math.add(usize, kn_off, qn);
+    const w_off = try std.math.add(usize, vu_off, vu);
+    const ys_off = try std.math.add(usize, w_off, vu);
+    const main_bytes = try std.math.add(usize, ys_off, vu);
+    const gb = try std.math.mul(usize, try std.math.mul(usize, p.rows, p.values), 8);
+    const g = try std.math.mul(usize, try std.math.mul(usize, p.rows, p.values), 4);
+    return .{ .kn = kn_off, .vu = vu_off, .w = w_off, .ys = ys_off, .main_bytes = main_bytes, .g = gb, .aux_bytes = try std.math.add(usize, gb, g) };
+}
+
+pub fn wyScratchFits(p: Params, sc: WyScratch) bool {
+    const lay = wyLayout(p) catch return false;
+    if (sc.main == 0 or sc.aux == 0 or sc.main % 16 != 0 or sc.aux % 16 != 0) return false;
+    return sc.main_len >= lay.main_bytes and sc.aux_len >= lay.aux_bytes;
+}
+
 pub fn Kernels(comptime cuda: type) type {
     return struct {
         const Self = @This();
+        const WyFns = struct { front: cuda.Function, prep: cuda.Function, recur: cuda.Function, back: cuda.Function };
+        const M1Fns = struct { step: cuda.Function, norm: cuda.Function };
         module: cuda.Module,
         function: cuda.Function,
         controls: ?[4]cuda.Function = null,
+        wy: ?WyFns = null,
+        m1: ?M1Fns = null,
         pub fn load(driver: *const cuda.Driver, image: []const u8) !Self {
             return loadControls(driver, image, false);
         }
@@ -131,6 +180,11 @@ pub fn Kernels(comptime cuda: type) type {
             const function = try module.function("qwen4_gdn_chain");
             if (try function.attribute(.max_threads_per_block) < 1024) return error.Qwen4GdnThreads;
             var out: Self = .{ .module = module, .function = function };
+            const cap = if (comptime @hasDecl(@TypeOf(driver.*), "currentCapability")) (driver.currentCapability() catch 0) else 0;
+            if (cap >= 80) {
+                if (loadWy(&module)) |wy| out.wy = wy;
+                if (loadM1(&module)) |m1| out.m1 = m1;
+            }
             if (controls) {
                 var fns: [4]cuda.Function = undefined;
                 for (&fns, @import("gdn_control_source.zig").cuda_names) |*f, name| {
@@ -140,6 +194,19 @@ pub fn Kernels(comptime cuda: type) type {
                 out.controls = fns;
             }
             return out;
+        }
+        fn loadWy(module: *const cuda.Module) ?WyFns {
+            const front = module.function("qwen4_gdn_wy_front") catch return null;
+            const prep = module.function("qwen4_gdn_wy_prep") catch return null;
+            const recur = module.function("qwen4_gdn_wy_recur") catch return null;
+            const back = module.function("qwen4_gdn_wy_back") catch return null;
+            recur.allowDynamicShared(wy_recur_smem) catch return null;
+            return .{ .front = front, .prep = prep, .recur = recur, .back = back };
+        }
+        fn loadM1(module: *const cuda.Module) ?M1Fns {
+            const step = module.function("qwen4_gdn_m1_step") catch return null;
+            const norm = module.function("qwen4_gdn_m1_norm") catch return null;
+            return .{ .step = step, .norm = norm };
         }
         pub fn close(self: *Self, stream: cuda.Stream) !void {
             if (stream.d != self.module.d) return error.Qwen4GdnContext;
@@ -152,6 +219,73 @@ pub fn Kernels(comptime cuda: type) type {
         }
         pub fn encodeLastOnly(self: *Self, stream: cuda.Stream, p: Params, ranges: [10]wo.Range, last_only: bool) !void {
             return self.testEncodeMode(stream, p, ranges, .production, 0, last_only);
+        }
+        /// Use chunkwise WY TF32 prefill (rows >= 32) or 256-block M=1 decode (rows == 1); else fall back.
+        pub fn encodeMode(self: *Self, stream: cuda.Stream, p: Params, ranges: [10]wo.Range, last_only: bool, wy_scratch: ?WyScratch) !void {
+            if (p.rows == 1 and self.m1 != null and (ranges[3].address & 15) == 0 and (ranges[9].address & 15) == 0) {
+                return self.encodeM1(stream, p, ranges);
+            }
+            if (last_only and p.rows >= 32 and self.wy != null) if (wy_scratch) |sc| {
+                if (wyScratchFits(p, sc)) return self.encodeWy(stream, p, ranges, sc);
+            };
+            return self.testEncodeMode(stream, p, ranges, .production, 0, last_only);
+        }
+        pub fn encodeM1(self: *Self, stream: cuda.Stream, p: Params, ranges: [10]wo.Range) !void {
+            if (stream.d != self.module.d) return error.Qwen4GdnContext;
+            const m1 = self.m1 orelse return error.Qwen4GdnControls;
+            try validateMode(p, ranges, false);
+            var sa: cuda.Args = .{};
+            inline for (.{ ranges[0].address, ranges[1].address, ranges[2].address, ranges[3].address, ranges[4].address, ranges[5].address, ranges[7].address, ranges[9].address }) |addr| sa.add(@as(u64, @intCast(addr)));
+            inline for (.{ p.keys, p.values, @as(usize, p.weight_flags) }) |v| sa.add(@as(c_int, @intCast(v)));
+            try cuda.launch.launch(m1.step, .{ .grid = .{ .x = @intCast(p.values), .y = 8 }, .block = .{ .x = 128 } }, stream, &sa);
+            var na: cuda.Args = .{};
+            inline for (.{ ranges[0].address, ranges[6].address }) |addr| na.add(@as(u64, @intCast(addr)));
+            na.add(p.eps);
+            inline for (.{ ranges[7].address, ranges[8].address }) |addr| na.add(@as(u64, @intCast(addr)));
+            na.add(@as(c_int, @intCast(p.keys)));
+            na.add(@as(c_int, @intCast(p.values)));
+            na.add(@as(c_int, @backingInt(p.gate)));
+            na.add(@as(c_int, p.weight_flags));
+            try cuda.launch.launch(m1.norm, .{ .grid = .{ .x = @intCast(p.values) }, .block = .{ .x = 128 } }, stream, &na);
+        }
+        pub fn encodeWy(self: *Self, stream: cuda.Stream, p: Params, ranges: [10]wo.Range, sc: WyScratch) !void {
+            if (stream.d != self.module.d) return error.Qwen4GdnContext;
+            const wy = self.wy orelse return error.Qwen4GdnControls;
+            try validateMode(p, ranges, true);
+            const lay = try wyLayout(p);
+            if (!wyScratchFits(p, sc)) return error.Qwen4GdnBuffer;
+            const qn = sc.main;
+            const kn = sc.main + lay.kn;
+            const vu = sc.main + lay.vu;
+            const w_buf = sc.main + lay.w;
+            const ys = sc.main + lay.ys;
+            const gb = sc.aux;
+            const g_buf = sc.aux + lay.g;
+            const rows_i: c_int = @intCast(p.rows);
+            const nk_i: c_int = @intCast(p.keys);
+            const nv_i: c_int = @intCast(p.values);
+            const wf_i: c_int = p.weight_flags;
+            var fa: cuda.Args = .{};
+            inline for (.{ ranges[0].address, ranges[1].address, ranges[2].address, ranges[4].address, ranges[5].address }) |addr| fa.add(@as(u64, @intCast(addr)));
+            inline for (.{ rows_i, nk_i, nv_i, wf_i }) |v| fa.add(v);
+            inline for (.{ qn, kn, vu, gb }) |addr| fa.add(addr);
+            try cuda.launch.launch(wy.front, .{ .grid = .{ .x = @intCast((2 * p.keys + p.values + 3) / 4), .y = @intCast(p.rows) }, .block = .{ .x = 128 } }, stream, &fa);
+            var pa: cuda.Args = .{};
+            inline for (.{ kn, vu, gb }) |addr| pa.add(addr);
+            inline for (.{ rows_i, nk_i, nv_i }) |v| pa.add(v);
+            inline for (.{ w_buf, g_buf }) |addr| pa.add(addr);
+            try cuda.launch.launch(wy.prep, .{ .grid = .{ .x = @intCast((p.rows + 31) / 32), .y = @intCast(p.values) }, .block = .{ .x = 256 } }, stream, &pa);
+            var ra: cuda.Args = .{};
+            inline for (.{ qn, kn, w_buf, vu, g_buf, @as(u64, @intCast(ranges[3].address)), @as(u64, @intCast(ranges[9].address)) }) |addr| ra.add(addr);
+            inline for (.{ rows_i, nk_i, nv_i }) |v| ra.add(v);
+            ra.add(ys);
+            try cuda.launch.launch(wy.recur, .{ .grid = .{ .x = @intCast(p.values), .y = 4 }, .block = .{ .x = 256 }, .shared = wy_recur_smem }, stream, &ra);
+            var ba: cuda.Args = .{};
+            inline for (.{ ys, @as(u64, @intCast(ranges[0].address)), @as(u64, @intCast(ranges[6].address)) }) |addr| ba.add(addr);
+            ba.add(p.eps);
+            inline for (.{ rows_i, nk_i, nv_i, @as(c_int, @backingInt(p.gate)), wf_i }) |v| ba.add(v);
+            inline for (.{ @as(u64, @intCast(ranges[7].address)), @as(u64, @intCast(ranges[8].address)) }) |addr| ba.add(addr);
+            try cuda.launch.launch(wy.back, .{ .grid = .{ .x = @intCast(p.values), .y = @intCast(p.rows) }, .block = .{ .x = 128 } }, stream, &ba);
         }
         pub fn testEncode(self: *Self, stream: cuda.Stream, p: Params, ranges: [10]wo.Range, control: Control, repeat: u32) !void {
             return self.testEncodeMode(stream, p, ranges, control, repeat, false);
