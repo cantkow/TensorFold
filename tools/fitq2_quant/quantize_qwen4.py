@@ -41,6 +41,7 @@ from tools.fitq2_quant.qwen4_plan import (  # noqa: E402
     load_gate_up_hessian,
     load_h_bin_path,
     shrink_moe_down_hessians,
+    trace_normalize_hessian,
 )
 
 
@@ -120,8 +121,8 @@ def quantize_qwen4_layer_experts(
     keep: int = 512,
     batch_experts: int = 16,
     swiglu_balance: bool = True,
-    adaptive_eb: bool = True,
-    moe_shrink_tau: float = 0.0,
+    adaptive_eb: bool = False,
+    moe_shrink_tau: float = 256.0,
     cache_dir: Optional[Path] = None,
 ) -> Tuple[Dict[str, LinearRecord], Dict[str, Dict[str, Any]], Dict[str, float]]:
     """Quantize all 256 routed experts of Qwen4 layer `layer` into FITQ 2.0 LinearRecords."""
@@ -146,13 +147,14 @@ def quantize_qwen4_layer_experts(
     assert dn_all.shape == (num_experts, hidden, inter)
 
     h_gu, _ = load_gate_up_hessian(hess_dir, layer, hidden)
+    h_gu = trace_normalize_hessian(h_gu)
     h_dn_all, dn_counts = load_down_hessians(hess_dir, layer, num_experts, inter)
 
     eb_stats: Dict[str, float] = {}
     if h_dn_all is not None:
         if moe_shrink_tau > 0.0:
             h_dn_all, eb_stats = shrink_moe_down_hessians(
-                h_dn_all, n_samples=dn_counts, tau=moe_shrink_tau, sigma_reg=sigma_reg
+                h_dn_all, n_samples=dn_counts, tau=moe_shrink_tau, sigma_reg=0.0
             )
         elif adaptive_eb:
             h_dn_all, eb_stats = adaptive_eb_shrink_hessians(h_dn_all, n_samples=dn_counts)
@@ -318,9 +320,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--batch-experts", type=int, default=16)
     ap.add_argument("--swiglu-balance", action="store_true", default=True)
     ap.add_argument("--no-swiglu-balance", dest="swiglu_balance", action="store_false")
-    ap.add_argument("--adaptive-eb", action="store_true", default=True)
+    ap.add_argument("--adaptive-eb", action="store_true", default=False)
     ap.add_argument("--no-adaptive-eb", dest="adaptive_eb", action="store_false")
-    ap.add_argument("--moe-shrink-tau", type=float, default=0.0)
+    ap.add_argument("--moe-shrink-tau", type=float, default=256.0)
     ap.add_argument("--max-layers", type=int, default=None, help="Limit layers for quick smoke tests.")
     ap.add_argument("--resume", action="store_true", help="Cache/resume per-layer encoded records.")
     ap.add_argument("--overwrite", action="store_true")

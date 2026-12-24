@@ -57,6 +57,12 @@ from tools.fitq2_quant import (  # noqa: E402
     weights_sha256,
 )
 from tools.fitq2_quant.quantize_qwen4 import allocate_expert_codes  # noqa: E402
+from tools.fitq2_quant.qwen4_plan import (  # noqa: E402
+    compute_swiglu_scales,
+    shrink_moe_down_hessians,
+    trace_normalize_hessian,
+)
+from tools.fitq2_quant.glm_loop_plan import build_glm_loop_code_plan  # noqa: E402
 
 
 # Exact tight ~1.5x measured Gaussian/Wishart relative MSE bounds from upstream test_exl3_fitq2.py.
@@ -390,9 +396,65 @@ def benchmark_m5_ultra(q: Fitq2MetalQuantizer, n_tiles: int = 2048, keep: int = 
         print(f"{code:8s} | {keep:5d} | {n_tiles:6d} | {dt * 1000.0:9.2f} | {tps:11.1f} | {mwps:11.2f}")
 
 
+def test_hessian_shrinkage_and_glm_loop_plan() -> None:
+    rng = np.random.default_rng(20261224)
+    # 1. Trace-normalized per-expert diagonal shrinkage preserves tiny traces and isolates experts.
+    d = 32
+    a0 = rng.standard_normal((64, d)) * 1e-4  # trace ~ 1e-8 (early GLM-5.4 layer scale)
+    a1 = rng.standard_normal((64, d)) * 1e-1  # trace ~ 1e-2 (late layer scale)
+    h_all = np.stack([(a0.T @ a0) / 64.0, (a1.T @ a1) / 64.0], axis=0)
+    h_sh, st = shrink_moe_down_hessians(h_all, n_samples=[256, 768], tau=256.0, sigma_reg=0.0)
+    for i in range(2):
+        assert abs(float(np.trace(h_sh[i])) / d - 1.0) < 1e-6
+    assert abs(st["moe_shrink_w_avg"] - 0.5 * (0.5 + 0.25)) < 1e-6
+
+    # Verify cross-expert isolation: scaling or permuting expert 1 must not alter expert 0.
+    h_all_mod = h_all.copy()
+    h_all_mod[1] = np.eye(d) * 50.0
+    h_sh2, _ = shrink_moe_down_hessians(h_all_mod, n_samples=[256, 768], tau=256.0, sigma_reg=0.0)
+    assert np.allclose(h_sh[0], h_sh2[0], atol=1e-12)
+
+    # Verify compute_swiglu_scales is scale-invariant on tiny-trace Hessians (no 1e-12 clamp).
+    w_dn = (rng.standard_normal((64, d)) * 0.02).astype(np.float32)
+    s_tiny = compute_swiglu_scales(w_dn, h_all[0])
+    s_unit = compute_swiglu_scales(w_dn, trace_normalize_hessian(h_all[0]))
+    assert np.allclose(s_tiny, s_unit, rtol=1e-5, atol=1e-5)
+
+    # 2. Per-layer normalized GLM-5.4 plan must not starve early low-variance layers.
+    with tempfile.TemporaryDirectory(prefix="glm_plan_test_") as td:
+        tp = Path(td)
+        summ = {"gate_up": {}, "down": {}}
+        for li in range(3, 21):
+            scale = 1e-8 * (10.0 ** ((li - 3) * 0.45))  # ~8 orders of magnitude depth drift
+            summ["gate_up"][str(li)] = {"mean_diag": scale * 100.0}
+            summ["down"][str(li)] = {str(e): [500 + 20 * e, scale * (1.0 + 0.1 * e)] for e in range(4)}
+        sp = tp / "hessian_summary.json"
+        sp.write_text(json.dumps(summ))
+        plan, ps = build_glm_loop_code_plan(
+            tp,
+            num_layers=21,
+            dense_layers=3,
+            loop_start=9,
+            loop_end=15,
+            num_experts=4,
+            hidden=128,
+            inter=128,
+            target_bpw=2.0,
+            allowed_codes=("fq1p75", "fq2", "fq3"),
+            mtp_layer=21,
+            mtp_code="fq3",
+            summary_json=sp,
+        )
+        assert ps["early_boundary_bpw"] > ps["non_loop_bpw"], f"early boundary not boosted: {ps}"
+        assert ps["loop_region_bpw"] >= ps["early_boundary_bpw"], f"loop region under-weighted: {ps}"
+        assert abs(ps["early_boundary_bpw"] - ps["late_boundary_bpw"]) < 0.05, f"depth drift bias: {ps}"
+    print("[PASS] per-expert diagonal shrinkage, SwiGLU scale invariance, and normalized GLM-5.4 plan")
+
+
 def main() -> int:
     test_normative_weights_sha256_vector()
     test_sign_packing_and_derivation()
+    test_hessian_shrinkage_and_glm_loop_plan()
     with Fitq2MetalQuantizer() as q:
         test_all_16_codes_mse_and_oracle(q)
         test_batched_parity_and_mixed(q)
