@@ -110,13 +110,31 @@ def load_dense_hessians(hess_dir: Optional[Path], layer: int) -> Dict[str, np.nd
     return {k: data[k].astype(np.float64) for k in data.files}
 
 
+def trace_normalize_hessian(h: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """Symmetrize and scale H so trace(H)/d == 1.0 (invariant for LDLQ, avoids tiny-trace underflow)."""
+    if h is None:
+        return None
+    h_sym = 0.5 * (h + h.T)
+    d = int(h_sym.shape[0])
+    tr = float(np.trace(h_sym)) / float(max(d, 1))
+    if not math.isfinite(tr) or tr <= 0.0:
+        return None
+    return np.ascontiguousarray(h_sym / tr, dtype=np.float64)
+
+
 def shrink_moe_down_hessians(
     h_all: np.ndarray,
     n_samples: Optional[Sequence[int]] = None,
-    tau: float = 8000.0,
-    sigma_reg: float = 0.025,
+    tau: float = 256.0,
+    sigma_reg: float = 0.0,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
-    """Diagonal Empirical Bayes shrinkage on [E, d, d] per-expert down_proj Hessians."""
+    """Trace-normalized per-expert diagonal shrinkage on [E, d, d] down_proj Hessians.
+
+    Shrinks each expert's off-diagonal covariance toward its own diag(H_e) rather than
+    cross-expert averages (independent SwiGLU neurons across experts have ~0 alignment).
+    Leaves diagonal damping to _prepare_ldlq_factor by default (sigma_reg=0.0) to avoid
+    double damping.
+    """
     n_exp, d, _ = h_all.shape
     out = np.empty_like(h_all, dtype=np.float64)
     weights = np.empty(n_exp, dtype=np.float64)
@@ -124,21 +142,22 @@ def shrink_moe_down_hessians(
         h_sym = 0.5 * (h_all[e] + h_all[e].T)
         tr_sum = float(np.trace(h_sym))
         tr = tr_sum / float(d)
-        if not math.isfinite(tr) or tr <= 1e-12:
+        if not math.isfinite(tr) or tr <= 0.0:
             out[e] = np.eye(d, dtype=np.float64)
-            weights[e] = 0.0
+            weights[e] = 1.0
             continue
+        h_norm = h_sym / tr
         toks = int(n_samples[e]) if n_samples is not None else 0
         if toks > 0:
             w_d = float(tau) / (float(toks) + float(tau))
         else:
-            frob2 = float(np.sum(h_sym * h_sym))
-            reff = (tr_sum * tr_sum) / max(frob2, 1e-30)
+            frob2 = float(np.sum(h_norm * h_norm))
+            reff = float(d * d) / max(frob2, 1e-30)
             w_d = float(np.clip(24.0 / (reff + 24.0), 0.10, 0.85))
-        diag_h = np.diag(np.maximum(np.diag(h_sym), 0.0))
-        h_blend = (1.0 - w_d) * h_sym + w_d * diag_h
-        tr_b = float(np.trace(h_blend)) / float(d)
-        h_blend[np.diag_indices(d)] += float(sigma_reg) * max(tr_b, 1e-12)
+        diag_h = np.diag(np.maximum(np.diag(h_norm), 0.0))
+        h_blend = (1.0 - w_d) * h_norm + w_d * diag_h
+        if sigma_reg > 0.0:
+            h_blend[np.diag_indices(d)] += float(sigma_reg)
         out[e] = h_blend
         weights[e] = w_d
     return out, {
@@ -200,9 +219,14 @@ def compute_swiglu_scales(
     crms = np.maximum(np.sqrt(np.mean(w_dn_nk.astype(np.float64) ** 2, axis=0)), 1e-8)
     med_r = float(np.median(crms))
     if h_dn is not None:
-        diag = np.maximum(np.diag(h_dn), 1e-12)
-        med_d = float(np.median(diag))
-        s = ((crms / med_r) ** alpha_w) * ((diag / med_d) ** alpha_h)
+        raw_diag = np.maximum(np.diag(h_dn).astype(np.float64), 0.0)
+        pos = raw_diag[raw_diag > 0.0]
+        if pos.size > 0:
+            med_d = float(np.median(pos))
+            diag = np.maximum(raw_diag, 1e-6 * med_d)
+            s = ((crms / med_r) ** alpha_w) * ((diag / med_d) ** alpha_h)
+        else:
+            s = (crms / med_r) ** alpha_w
     else:
         s = (crms / med_r) ** alpha_w
     s = np.clip(s, 0.1, 10.0)
@@ -302,16 +326,20 @@ def _score_layer_experts(
             float(np.median(dn_counts[dn_counts > 0])) if (dn_counts is not None and np.any(dn_counts > 0)) else 1.0,
             1.0,
         )
+        if h_dn_all is not None:
+            tr_dns = np.array([max(float(np.trace(h_dn_all[e])) / float(inter), 0.0) for e in range(num_experts)])
+            pos_trs = tr_dns[tr_dns > 0.0]
+            med_tr_dn = float(np.median(pos_trs)) if pos_trs.size > 0 else 1.0
+        else:
+            tr_dns = None
+            med_tr_dn = 1.0
 
         for e in range(num_experts):
             cnt_f = ((float(dn_counts[e]) + 1.0) / med_cnt) ** 0.25 if dn_counts is not None else 1.0
-            tr_dn = (
-                max(float(np.trace(h_dn_all[e])) / float(inter), 1e-6)
-                if h_dn_all is not None
-                else 1.0
-            )
-            s_gu = depth_w * cnt_f * (tr_gu ** 0.15) * ((float(gu_norms[e]) / med_gu) ** 0.30) * 0.90
-            s_dn = depth_w * cnt_f * (tr_dn ** 0.20) * ((float(dn_norms[e]) / med_dn) ** 0.30) * 1.25
+            rel_tr_dn = max(float(tr_dns[e]) / med_tr_dn, 1e-3) if tr_dns is not None else 1.0
+            # Normalize traces per layer so cross-layer variance drift does not starve early layers.
+            s_gu = depth_w * cnt_f * ((float(gu_norms[e]) / med_gu) ** 0.30) * 0.90
+            s_dn = depth_w * cnt_f * (rel_tr_dn ** 0.20) * ((float(dn_norms[e]) / med_dn) ** 0.30) * 1.25
             scores[(li, e, "gu")] = (s_gu, gu_params)
             scores[(li, e, "down")] = (s_dn, dn_params)
     return scores
