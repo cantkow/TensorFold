@@ -137,7 +137,7 @@ pub fn Walk(comptime Sink: type) type {
             };
         }
 
-        /// Loader.mlp under `prefix`: gate+up fused when possible, down by input columns at TP (or uncut on rank 0).
+        /// Loader.mlp under `prefix`: fused gate+up when possible, down split on input cols at TP (uncut rank 0).
         fn mlp(w: *W, prefix: []const u8, gate: Role, uncut: bool) !void {
             const nk = names.dims(w.c, gate).linear;
             const s: ?Span = if (uncut) null else w.share(nk[0]);

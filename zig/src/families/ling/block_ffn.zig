@@ -62,7 +62,7 @@ pub fn moe(o: Ops, b: *const state.Buffers, e: weights.Moe, g: *const graph.Grap
     try cuda.launch.launch(o.m.combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((D + 255) / 256) }, .block = .{ .x = 256 } }, o.s, &a);
 }
 
-/// Grouped experts on each row's top-k slots (shared/remote slots skipped): gate-up SwiGLU, then down to bf16 rows.
+/// Grouped experts on each row's top-k slots (shared/remote skipped): gate-up SwiGLU, then down to bf16 rows.
 fn grouped(o: Ops, b: *const state.Buffers, l: cuda.experts.Layer, pick: u64, rows: usize, slots: usize, count: usize) !void {
     const pairs = rows * slots;
     const prompt = o.prompt;
