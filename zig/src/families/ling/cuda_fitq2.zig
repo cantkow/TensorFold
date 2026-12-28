@@ -423,13 +423,17 @@ pub fn forward(o: graph.Ops, fq: Layer, sc: Scratch, x: u64, pick: u64, wts: u64
         try cuda.launch.launch(o.m.fq2_pack, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, o.s, &a);
     }
 
-    // 3A. Gate & Up Stage 1.
+    // 3A. Gate & Up Stage 1 (Tensor Core MMA on prompt chunks when pure code-7 and 64-aligned).
     {
         var a: cuda.Args = .{};
         inline for (.{ sc.xrot, sc.jobs, sc.pairs, sc.part_gu }) |v| a.add(v);
         inline for (.{ max_active, H, I }) |v| a.add(@as(c_int, @intCast(v)));
-        const f = if (fq.gu_pure_c7) o.m.fq2_gu_c7 else o.m.fq2_gu_any;
-        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(I / 32), .y = @intCast(max_active), .z = 2 }, .block = .{ .x = 256 } }, o.s, &a);
+        if (o.prompt and fq.gu_pure_c7 and I % 64 == 0) {
+            try cuda.launch.launch(o.m.fq2_gu_c7_mma, .{ .grid = .{ .x = @intCast(I / 64), .y = @intCast(max_active), .z = 2 }, .block = .{ .x = 128 } }, o.s, &a);
+        } else {
+            const f = if (fq.gu_pure_c7) o.m.fq2_gu_c7 else o.m.fq2_gu_any;
+            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(I / 32), .y = @intCast(max_active), .z = 2 }, .block = .{ .x = 256 } }, o.s, &a);
+        }
     }
 
     // 3B. Gate & Up epilogue: scale + rot_out + clamped SwiGLU + down rot_in -> FP32 act_rot.
@@ -441,13 +445,17 @@ pub fn forward(o: graph.Ops, fq: Layer, sc: Scratch, x: u64, pick: u64, wts: u64
         try cuda.launch.launch(o.m.fq2_gu_epi, .{ .grid = .{ .x = @intCast(I / ep_gu_blk), .y = @intCast(max_active) }, .block = .{ .x = 128 } }, o.s, &a);
     }
 
-    // 4A. Down Stage 1.
+    // 4A. Down Stage 1 (Tensor Core MMA on prompt chunks when pure code-7 and 64-aligned).
     {
         var a: cuda.Args = .{};
         inline for (.{ sc.act_rot, sc.jobs, sc.pairs, sc.part_dn }) |v| a.add(v);
         inline for (.{ max_active, H, I }) |v| a.add(@as(c_int, @intCast(v)));
-        const f = if (fq.dn_pure_c7) o.m.fq2_dn_c7 else o.m.fq2_dn_any;
-        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(H / 32), .y = @intCast(max_active) }, .block = .{ .x = 256 } }, o.s, &a);
+        if (o.prompt and fq.dn_pure_c7 and H % 64 == 0) {
+            try cuda.launch.launch(o.m.fq2_dn_c7_mma, .{ .grid = .{ .x = @intCast(H / 64), .y = @intCast(max_active) }, .block = .{ .x = 128 } }, o.s, &a);
+        } else {
+            const f = if (fq.dn_pure_c7) o.m.fq2_dn_c7 else o.m.fq2_dn_any;
+            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(H / 32), .y = @intCast(max_active) }, .block = .{ .x = 256 } }, o.s, &a);
+        }
     }
 
     // 4B. Down epilogue: scale + rot_out -> BF16 ey.

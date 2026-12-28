@@ -23,10 +23,14 @@ pub const Modules = struct {
     copy_rows: cuda.Function,
     add_i32: cuda.Function,
     add: cuda.Function,
+    reduce: cuda.Function,
+    reduce_add: cuda.Function,
+    ep_filter: cuda.Function,
     combine: cuda.Function,
     pattn: cuda.Function, // tf_ling_pattn: MLA prompt rows in the expanded form
     csa_update_keys: cuda.Function,
     csa_score: cuda.Function,
+    csa_score_mma: cuda.Function,
     csa_topk_expand: cuda.Function,
     dspark_kv_write: cuda.Function,
     dspark_mla_attn: cuda.Function,
@@ -39,9 +43,11 @@ pub const Modules = struct {
     fq2_rot_in: cuda.Function,
     fq2_pack: cuda.Function,
     fq2_gu_c7: cuda.Function,
+    fq2_gu_c7_mma: cuda.Function,
     fq2_gu_any: cuda.Function,
     fq2_gu_epi: cuda.Function,
     fq2_dn_c7: cuda.Function,
+    fq2_dn_c7_mma: cuda.Function,
     fq2_dn_any: cuda.Function,
     fq2_dn_epi: cuda.Function,
     fq2_combine: cuda.Function,
@@ -72,11 +78,15 @@ pub const Modules = struct {
         m.add_i32 = try m.mods[2].function("tf_glm_add_i32");
         m.router = try cuda.grouped.Router.resolve(m.mods[3]);
         m.add = try m.mods[4].function("tf_ling_add");
+        m.reduce = try m.mods[4].function("tf_ling_reduce");
+        m.reduce_add = try m.mods[4].function("tf_ling_reduce_add");
+        m.ep_filter = try m.mods[4].function("tf_ling_ep_filter");
         m.combine = try m.mods[4].function("tf_ling_combine");
         m.pattn = try m.mods[4].function("tf_ling_pattn");
         try m.pattn.allowDynamicShared(@import("block_mla_prompt.zig").smem);
         m.csa_update_keys = try m.mods[4].function("tf_ling_csa_update_keys");
         m.csa_score = try m.mods[4].function("tf_ling_csa_score");
+        m.csa_score_mma = try m.mods[4].function("tf_ling_csa_score_mma");
         m.csa_topk_expand = try m.mods[4].function("tf_ling_csa_topk_expand");
         m.dspark_kv_write = try m.mods[4].function("tf_ling_dspark_kv_ring_write");
         m.dspark_mla_attn = try m.mods[4].function("tf_ling_dspark_mla_attn");
@@ -89,9 +99,11 @@ pub const Modules = struct {
         m.fq2_rot_in = try m.mods[4].function("tf_ling_fitq2_rot_in");
         m.fq2_pack = try m.mods[4].function("tf_ling_fitq2_moe_pack");
         m.fq2_gu_c7 = try m.mods[4].function("tf_ling_fitq2_moe_gu_c7");
+        m.fq2_gu_c7_mma = try m.mods[4].function("tf_ling_fitq2_moe_gu_c7_mma");
         m.fq2_gu_any = try m.mods[4].function("tf_ling_fitq2_moe_gu_any");
         m.fq2_gu_epi = try m.mods[4].function("tf_ling_fitq2_moe_gu_epilogue");
         m.fq2_dn_c7 = try m.mods[4].function("tf_ling_fitq2_moe_dn_c7");
+        m.fq2_dn_c7_mma = try m.mods[4].function("tf_ling_fitq2_moe_dn_c7_mma");
         m.fq2_dn_any = try m.mods[4].function("tf_ling_fitq2_moe_dn_any");
         m.fq2_dn_epi = try m.mods[4].function("tf_ling_fitq2_moe_dn_epilogue");
         m.fq2_combine = try m.mods[4].function("tf_ling_fitq2_combine");
@@ -205,6 +217,30 @@ pub const Ops = struct {
         try cuda.launch.launch(o.m.add, .{ .grid = .{ .x = cdiv(n, 256) }, .block = .{ .x = 256 } }, o.s, &a);
     }
 
+    /// Multi-rank TP gather reduce: out[i] = bf16(sum_{r=0..world-1} bf(xg[r * n + i])).
+    pub fn reduce(o: Ops, xg: u64, out: u64, n: usize, world: usize) !void {
+        if (n == 0) return;
+        var a: cuda.Args = .{};
+        inline for (.{ xg, out, @as(i64, @intCast(n)), @as(c_int, @intCast(world)) }) |v| a.add(v);
+        try cuda.launch.launch(o.m.reduce, .{ .grid = .{ .x = cdiv(n, 256) }, .block = .{ .x = 256 } }, o.s, &a);
+    }
+
+    /// Fused multi-rank TP reduce + residual add: x[i] = bf16(bf(x[i]) + bf16(sum_r xg[r * n + i])).
+    pub fn reduceAdd(o: Ops, xg: u64, x: u64, n: usize, world: usize) !void {
+        if (n == 0) return;
+        var a: cuda.Args = .{};
+        inline for (.{ xg, x, @as(i64, @intCast(n)), @as(c_int, @intCast(world)) }) |v| a.add(v);
+        try cuda.launch.launch(o.m.reduce_add, .{ .grid = .{ .x = cdiv(n, 256) }, .block = .{ .x = 256 } }, o.s, &a);
+    }
+
+    /// Remap global expert picks into local EP [0, local_e) or skip sentinel local_e.
+    pub fn epFilter(o: Ops, pick: u64, out: u64, n: usize, e_lo: usize, local_e: usize) !void {
+        if (n == 0) return;
+        var a: cuda.Args = .{};
+        inline for (.{ pick, out, @as(c_int, @intCast(n)), @as(c_int, @intCast(e_lo)), @as(c_int, @intCast(local_e)) }) |v| a.add(v);
+        try cuda.launch.launch(o.m.ep_filter, .{ .grid = .{ .x = cdiv(n, 256) }, .block = .{ .x = 256 } }, o.s, &a);
+    }
+
     /// The head-wise gate: v [rows][heads][dv] times bf16 sigmoid of g [rows][g_stride] column h (cuda.mla).
     pub fn gate(o: Ops, v: u64, g: u64, g_stride: usize, rows: usize, heads: usize, dv: usize) !void {
         try o.m.ling.mla.gate(o.s, v, g, g_stride, rows, heads, dv);
@@ -272,6 +308,9 @@ pub const Ops = struct {
         var a: cuda.Args = .{};
         inline for (.{ q_idx, w_idx, k_cache, pos_dev, scores }) |v| a.add(v);
         inline for (.{ rows, @as(usize, idx_heads), @as(usize, ratio), @as(usize, budget), score_ld, max_blocks }) |v| a.add(@as(c_int, @intCast(v)));
+        if (idx_heads == 32) {
+            return cuda.launch.launch(o.m.csa_score_mma, .{ .grid = .{ .x = cdiv(scored_blocks, 64), .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, o.s, &a);
+        }
         try cuda.launch.launch(o.m.csa_score, .{ .grid = .{ .x = cdiv(scored_blocks, 4), .y = @intCast(rows) }, .block = .{ .x = 128 } }, o.s, &a);
     }
 

@@ -36,7 +36,10 @@ test {
     _ = @import("state.zig");
     _ = @import("engine.zig");
     _ = @import("weights_cut.zig");
+    _ = @import("weights_fuse.zig");
     _ = @import("weights_size.zig");
+    _ = @import("cuda_dspark_weights.zig");
+    _ = @import("cuda_dspark_graph.zig");
     _ = @import("weights_bias_test.zig");
     _ = @import("weights_marker_test.zig");
     _ = @import("names_test.zig");

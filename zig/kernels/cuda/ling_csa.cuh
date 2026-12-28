@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "common/qmm_frag.cuh"
 #include "common/reduce.cuh"
 
 namespace ling_csa {
@@ -121,7 +122,109 @@ extern "C" __global__ void __launch_bounds__(128)
   }
 }
 
-// Score complete blocks 0..n_complete-1 per row; grid (ceil(scored/4), rows), block (128).
+// Tensor Core tiled CSA block scoring for idx_heads == 32; grid (ceil(scored/64), ceil(rows/4)), block (128).
+extern "C" __global__ void __launch_bounds__(128)
+    tf_ling_csa_score_mma(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
+                          const __nv_bfloat16* __restrict__ k_cache, const int* __restrict__ pos_dev,
+                          float* __restrict__ scores, int rows, int idx_heads, int ratio, int budget, int score_ld,
+                          int max_blocks) {
+  using namespace ling_csa;
+  if (idx_heads != 32) return;
+  const int blk_base = blockIdx.x * 64;
+  const int row_base = blockIdx.y * 4;
+  if (row_base >= rows || blk_base >= max_blocks) return;
+
+  const int pos0 = pos_dev[0];
+  if (pos0 < 0) return;
+  const int last_row = min(row_base + 3, rows - 1);
+  const int max_comp = min((pos0 + last_row + 1) / ratio, max_blocks);
+  if (max_comp <= budget || blk_base >= max_comp) return;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int wb_base = warp * 16;
+
+  __shared__ __align__(16) __nv_bfloat16 sk[64][136];
+  __shared__ __align__(16) __nv_bfloat16 sq[32][136];
+  __shared__ float sw[32];
+
+  // Stage K[64][128] once for up to 4 query rows.
+  for (int i = tid; i < 64 * 16; i += 128) {
+    const int b = i >> 4;
+    const int c8 = (i & 15) << 3;
+    const int gb = blk_base + b;
+    const uint4 v = (gb < max_comp) ? *reinterpret_cast<const uint4*>(k_cache + (size_t)gb * 128 + c8)
+                                    : make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(&sk[b][c8]) = v;
+  }
+  __syncthreads();
+
+  for (int ri = 0; ri < 4; ++ri) {
+    const int row = row_base + ri;
+    if (row >= rows) break;
+    const int n_complete = min((pos0 + row + 1) / ratio, max_blocks);
+    if (n_complete <= budget || blk_base >= n_complete) continue;
+
+    const __nv_bfloat16* qr = q_idx + (size_t)row * 32 * 128;
+    for (int i = tid; i < 32 * 16; i += 128) {
+      const int h = i >> 4;
+      const int c8 = (i & 15) << 3;
+      *reinterpret_cast<uint4*>(&sq[h][c8]) = *reinterpret_cast<const uint4*>(qr + (size_t)h * 128 + c8);
+    }
+    if (tid < 32) sw[tid] = bf(w_idx[(size_t)row * 32 + tid]);
+    __syncthreads();
+
+    float acc[2][2][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+      for (int ni = 0; ni < 2; ++ni)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[mi][ni][e] = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < 128; k += 16) {
+      const uint32_t* sb0 = reinterpret_cast<const uint32_t*>(&sk[wb_base + g][k]);
+      const uint32_t* sb1 = reinterpret_cast<const uint32_t*>(&sk[wb_base + 8 + g][k]);
+      const uint32_t b0_0 = sb0[t], b0_1 = sb0[t + 4];
+      const uint32_t b1_0 = sb1[t], b1_1 = sb1[t + 4];
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        const uint32_t* sa0 = reinterpret_cast<const uint32_t*>(&sq[mi * 16 + g][k]);
+        const uint32_t* sa1 = reinterpret_cast<const uint32_t*>(&sq[mi * 16 + 8 + g][k]);
+        const uint32_t a[4] = {sa0[t], sa1[t], sa0[t + 4], sa1[t + 4]};
+        qmm_frag::mma(acc[mi][0], a, b0_0, b0_1);
+        qmm_frag::mma(acc[mi][1], a, b1_0, b1_1);
+      }
+    }
+
+    const float w0 = sw[g], w1 = sw[g + 8], w2 = sw[g + 16], w3 = sw[g + 24];
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        float s = 0.0f;
+        if (acc[0][ni][c] > 0.0f) s = fmaf(acc[0][ni][c], w0, s);
+        if (acc[0][ni][c + 2] > 0.0f) s = fmaf(acc[0][ni][c + 2], w1, s);
+        if (acc[1][ni][c] > 0.0f) s = fmaf(acc[1][ni][c], w2, s);
+        if (acc[1][ni][c + 2] > 0.0f) s = fmaf(acc[1][ni][c + 2], w3, s);
+        s += __shfl_xor_sync(0xffffffffu, s, 16);
+        s += __shfl_xor_sync(0xffffffffu, s, 8);
+        s += __shfl_xor_sync(0xffffffffu, s, 4);
+        if (g == 0) {
+          const int blk = blk_base + wb_base + ni * 8 + 2 * t + c;
+          if (blk < n_complete) scores[(size_t)row * score_ld + blk] = s;
+        }
+      }
+    }
+    if (ri + 1 < 4) __syncthreads();
+  }
+}
+
+// Score complete blocks 0..n_complete-1 per row (generic idx_heads); grid (ceil(scored/4), rows), block (128).
 extern "C" __global__ void __launch_bounds__(128)
     tf_ling_csa_score(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
                       const __nv_bfloat16* __restrict__ k_cache, const int* __restrict__ pos_dev,
