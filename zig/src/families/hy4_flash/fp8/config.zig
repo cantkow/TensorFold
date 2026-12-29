@@ -76,7 +76,11 @@ pub const Config = struct {
     image_newline_token: u32 = 120121,
     video_token: u32 = 120124,
     vision: bool, // the checkpoint carries an image tower (refused when asked for, v1)
-    dfly_layers: usize, // DFly2 draft layers in the checkpoint (not loaded, v1)
+    dfly_layers: usize, // DFly2 / DFly2.1 draft layers in the checkpoint
+    dfly_v21: bool = false, // Hy4.1 DFly2.1 (fuse012 + logit_correction + sample_from_anchor)
+    dfly_lc_rank: usize = 0,
+    dfly_lc_width: usize = 0,
+    dfly_lc_slots: usize = 0,
     eos: [max_eos]u32 = @splat(0),
     eos_count: usize = 0,
 
@@ -434,10 +438,17 @@ fn parseStored(allocator: std.mem.Allocator, json_text: []const u8, stored: Stor
         }
     }
     try engram(&c, text, why);
-    if (stored == .radix41 or ((stored == .bf16 or stored == .exl3 or stored == .fitq2) and string(top.get("dfly_mtp_fusion"), "fuse012"))) {
-        // DFly2.1 has logit correction and fuse012. Never feed it to DFly2.
+    const dfly_cfg = @import("dfly_config.zig");
+    if (stored == .radix41 and !dfly_cfg.isFullV21(top)) {
+        // Legacy partial radix41 metadata fixture without full DFly2.1 fields leaves drafter unloaded.
         c.dfly_layers = 0;
-    } else try @import("dfly_config.zig").check(top, c, why);
+    } else {
+        const dspec = try dfly_cfg.check(top, c, why);
+        c.dfly_v21 = dspec.v21;
+        c.dfly_lc_rank = dspec.lc_rank;
+        c.dfly_lc_width = dspec.lc_width;
+        c.dfly_lc_slots = dspec.lc_slots;
+    }
     const ids = try eos_ids.resolve(allocator, parsed.value, .null, c.vocab);
     defer allocator.free(ids);
     try setEos(&c, ids);
@@ -605,4 +616,26 @@ test "Hy4.1 requires matching experts-only metadata and leaves DFly2.1 unloaded"
     try std.testing.expectError(error.UnsupportedQuantization, parseStored(a, mixed, .nvfp4, &why));
     try std.testing.expectError(error.UnsupportedQuantization, parseStored(a, mixed, .fp8, &why));
     try std.testing.expectError(error.UnsupportedQuantization, parseStored(a, raw, .radix41, &why));
+}
+
+test "Hy4.1 full DFly2.1 metadata admits fuse012 logit-correction drafter" {
+    const a = std.testing.allocator;
+    const raw = @embedFile("fixtures/config.json");
+    var why: Why = .{};
+    const no_q = try std.mem.replaceOwned(u8, a, raw, "\"quant_method\": \"fp8\"", "\"quant_method\": \"exl3\"");
+    defer a.free(no_q);
+    const no_hc = try std.mem.replaceOwned(u8, a, no_q, "\"dfly_enable_hidden_correction\": true", "\"dfly_enable_hidden_correction\": false");
+    defer a.free(no_hc);
+    const v21 = try std.mem.replaceOwned(u8, a, no_hc, "\"dfly_mtp_fusion\": \"slot0\"",
+        \\"dfly_mtp_fusion":"fuse012","dfly_enable_logit_correction":true,"dfly_sample_from_anchor":true,
+        \\"dfly_logit_correction_rank":128,"dfly_logit_correction_intermediate_size":3072,
+        \\"dfly_logit_correction_num_slots":7
+    );
+    defer a.free(v21);
+    const c = try parseStored(a, v21, .exl3, &why);
+    try std.testing.expectEqual(@as(usize, 5), c.dfly_layers);
+    try std.testing.expect(c.dfly_v21);
+    try std.testing.expectEqual(@as(usize, 128), c.dfly_lc_rank);
+    try std.testing.expectEqual(@as(usize, 3072), c.dfly_lc_width);
+    try std.testing.expectEqual(@as(usize, 7), c.dfly_lc_slots);
 }
