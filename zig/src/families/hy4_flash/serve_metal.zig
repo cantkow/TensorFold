@@ -140,8 +140,10 @@ pub const Metal = struct {
         out.vocab = t.vocab_size;
         out.pad = t.engram_pad_id;
         out.mask_token = out.model.host.config.value.dfly_mask_token_id;
+        const draft_mark = out.model.host.checkpoint.lazyMark();
         out.draft = try dfly.Draft.open(gpa, device, &out.model.host);
         errdefer out.draft.deinit();
+        if (out.model.host.bits == 16) target.evictLazy(&out.model.host.checkpoint, draft_mark);
         if (out.draft.drafts() >= max_window) return error.Hy4DraftTooWide;
         out.chunk = if (out.model.host.experts == .exl3) prompt_rows else prompt_rows / 2;
         out.frame = try target.Frame.init(gpa, device, &out.model, out.chunk, index.keys_a_row);
@@ -343,7 +345,7 @@ pub const Metal = struct {
         if (c.pictures) |*p| if (p.placed.touches(start, n)) {
             const first = self.queue.commandBuffer();
             const embed = first.compute(.concurrent);
-            self.model.embedRows(embed, self.frame.ids, self.frame.streams[0], n * @import("ihc.zig").streams);
+            try self.model.embedRows(embed, self.frame.ids, self.frame.streams[0], n * @import("ihc.zig").streams);
             embed.end();
             first.commit();
             first.wait();

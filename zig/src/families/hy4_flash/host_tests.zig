@@ -62,13 +62,13 @@ test "Engram gathers the selected affine rows in token and head order" {
     const table: engram_rows.Table = .{
         .map = .{ .bytes = std.mem.asBytes(&lookup), .pad = 0 },
         .hash = .{ .multipliers = .{ 3, 5, 7 }, .primes = @splat(2), .offsets = offsets },
-        .affine = .{
+        .storage = .{ .affine = .{
             .words = tensor(.u32, n, 4, std.mem.asBytes(&words)),
             .scales = tensor(.bf16, n, 1, std.mem.asBytes(&scales)),
             .biases = tensor(.bf16, n, 1, std.mem.asBytes(&biases)),
             .bits = 4,
             .group = 32,
-        },
+        } },
         .width = 32,
     };
     const a = std.testing.allocator;
@@ -81,6 +81,33 @@ test "Engram gathers the selected affine rows in token and head order" {
         const from_first = i / 32 < engram.columns;
         const on = from_first == (head < engram.heads);
         try std.testing.expectEqual(@as(u16, if (on) 0x4150 else 0), word); // BF16 13.0 or 0.0
+    }
+    try std.testing.expectError(error.BadEngramOutput, table.gather(a, &.{window0}, out[1..]));
+}
+
+test "Engram gathers direct BF16 rows in token and head order" {
+    const n = engram.columns * 2;
+    var rows: [n][32]u16 = undefined;
+    var offsets: [engram.columns]u32 = undefined;
+    for (&rows, 0..) |*row, i| row.* = @splat(if (i % 2 == 0) 0x3f80 else 0x4150);
+    for (&offsets, 0..) |*offset, i| offset.* = @intCast(i * 2);
+    const lookup = [2]u32{ 0, 1 };
+    const table: engram_rows.Table = .{
+        .map = .{ .bytes = std.mem.asBytes(&lookup), .pad = 0 },
+        .hash = .{ .multipliers = .{ 3, 5, 7 }, .primes = @splat(2), .offsets = offsets },
+        .storage = .{ .bf16 = tensor(.bf16, n, 32, std.mem.asBytes(&rows)) },
+        .width = 32,
+    };
+    const a = std.testing.allocator;
+    const window0 = [3]u32{ 1, 0, 1 };
+    const window1 = [3]u32{ 0xffffffff, 0, 1 };
+    var out: [2 * engram.columns * 32]u16 = undefined;
+    try table.gather(a, &.{ window0, window1 }, &out);
+    for (out, 0..) |word, i| {
+        const head = (i / 32) % engram.columns;
+        const from_first = i / 32 < engram.columns;
+        const on = from_first == (head < engram.heads);
+        try std.testing.expectEqual(@as(u16, if (on) 0x4150 else 0x3f80), word);
     }
     try std.testing.expectError(error.BadEngramOutput, table.gather(a, &.{window0}, out[1..]));
 }
