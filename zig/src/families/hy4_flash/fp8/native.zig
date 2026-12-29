@@ -86,6 +86,61 @@ pub fn admit(sm: u32, world: usize, rank: usize) !void {
     if (rank >= world) return error.BadRank;
 }
 
+fn fitqCodeHalves(code: []const u8) ?usize {
+    if (std.mem.eql(u8, code, "fq2")) return 4;
+    if (std.mem.eql(u8, code, "fq2p5")) return 5;
+    if (std.mem.eql(u8, code, "fq3")) return 6;
+    if (std.mem.eql(u8, code, "fq3p5")) return 7;
+    if (std.mem.eql(u8, code, "fq4")) return 8;
+    if (std.mem.eql(u8, code, "fq5")) return 10;
+    if (std.mem.eql(u8, code, "fq6")) return 12;
+    if (std.mem.eql(u8, code, "fq8")) return 16;
+    return null;
+}
+
+fn readConfigHalves(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ?usize {
+    const cfg_path = std.fs.path.join(gpa, &.{ dir, "config.json" }) catch return null;
+    defer gpa.free(cfg_path);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(64 << 20)) catch return null;
+    defer gpa.free(text);
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, text, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const top = parsed.value.object;
+    const tv = top.get("text_config");
+    const qv = (if (tv) |v| (if (v == .object) v.object.get("quantization_config") else null) else null) orelse top.get("quantization_config");
+    if (qv == null or qv.? != .object) return null;
+    const bv = qv.?.object.get("bits") orelse return null;
+    const b: f64 = switch (bv) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => return null,
+    };
+    const h = @round(b * 2.0);
+    if (h < 2.0 or h > 16.0) return null;
+    return @intFromFloat(h);
+}
+
+fn readExpertHalves(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, stored: memory.Stored) usize {
+    if (stored != .exl3 and stored != .fitq2) return 6;
+    if (readConfigHalves(gpa, io, dir)) |h| return h;
+    if (stored == .fitq2) {
+        const mpath = std.fs.path.join(gpa, &.{ dir, "fitq_manifest.json" }) catch return 6;
+        defer gpa.free(mpath);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, mpath, gpa, .limited(64 << 20)) catch return 6;
+        defer gpa.free(bytes);
+        const needle = "\"code\":\"";
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, bytes, at, needle)) |pos| {
+            const start = pos + needle.len;
+            const end = std.mem.indexOfScalarPos(u8, bytes, start, '"') orelse break;
+            if (fitqCodeHalves(bytes[start..end])) |h| return h;
+            at = end + 1;
+        }
+    }
+    return 6;
+}
+
 /// Rank-sliced GPU weight bytes (W8A16: `74.80 GiB` @ TP=2, `38.40 GiB` @ TP=4; resident Engram adds `15.37 GiB`).
 pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize, _: bool) !u64 {
     if (world != 1 and world != 2 and world != 4) return error.Hy4UnsupportedWorld;
@@ -93,7 +148,8 @@ pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8,
     var c = config.Config.read(gpa, io, dir) catch return 0;
     c.layers = knobs.parseLayersLimit(c.layers) catch c.layers;
     const stored = memory.Stored.read(gpa, io, dir) catch return 0;
-    const w_bytes: u64 = memory.weightBytes(c, rank, world, .packed_, stored) catch return 0;
+    const halves = readExpertHalves(gpa, io, dir, stored);
+    const w_bytes: u64 = memory.weightBytesQuant(c, rank, world, .packed_, stored, halves) catch return 0;
     const mode = knobs.parseEngramMode() catch .nvme;
     const e_bytes: u64 = if (mode == .resident) blk: {
         if (engram_pack.locateAffineTable(gpa, io, dir, c.engram_ids[0] - 1)) |loc| {
