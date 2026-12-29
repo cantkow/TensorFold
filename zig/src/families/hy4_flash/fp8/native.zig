@@ -6,6 +6,7 @@ const lanes = @import("lanes");
 const api = @import("engine_api");
 const kv = core.kv_pool;
 const config = @import("config.zig");
+const engram_pack = @import("engram_pack.zig");
 const memory = @import("memory.zig");
 const fwd = @import("model.zig");
 const knobs = @import("knobs.zig");
@@ -94,7 +95,15 @@ pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8,
     const stored = memory.Stored.read(gpa, io, dir) catch return 0;
     const w_bytes: u64 = memory.weightBytes(c, rank, world, .packed_, stored) catch return 0;
     const mode = knobs.parseEngramMode() catch .nvme;
-    const e_bytes: u64 = if (mode == .resident) (memory.engramTableBytes(c, rank, world, if (c.engram_fp8_embedding) .packed_ else .stored) catch 0) else 0;
+    const e_bytes: u64 = if (mode == .resident) blk: {
+        if (engram_pack.locateAffineTable(gpa, io, dir, c.engram_ids[0] - 1)) |loc| {
+            var owned = loc;
+            defer owned.deinit(gpa);
+            const per_row: usize = c.engram_dim * @as(usize, owned.bits) / 8 + 12;
+            break :blk memory.engramTableRowBytes(c, rank, world, per_row) catch 0;
+        } else |_| {}
+        break :blk memory.engramTableBytes(c, rank, world, if (c.engram_fp8_embedding) .packed_ else .stored) catch 0;
+    } else 0;
     return w_bytes + e_bytes;
 }
 

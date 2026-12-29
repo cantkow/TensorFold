@@ -108,13 +108,18 @@ pub fn weightBytes(c: Config, rank: usize, world: usize, scale: Scale, stored: S
     return n;
 }
 
-/// A rank's Engram rows across the four layers: bf16 as stored, or packed (e4m3 codes and an fp32 scale a row).
-pub fn engramTableBytes(c: Config, rank: usize, world: usize, row: enum { stored, packed_ }) !usize {
+/// A rank's Engram rows across the four layers at `per_row` bytes per row.
+pub fn engramTableRowBytes(c: Config, rank: usize, world: usize, per_row: usize) !usize {
     const e = try part.Engram.of(c, rank, world);
-    const per_row = if (row == .stored) 2 * c.engram_dim else c.engram_dim + 4;
     var n: usize = 0;
     for (0..config.engram_layers) |s| n += e.rows(c, s).len * per_row;
     return n;
+}
+
+/// A rank's Engram rows across the four layers: bf16 as stored, or packed (e4m3 codes and an fp32 scale a row).
+pub fn engramTableBytes(c: Config, rank: usize, world: usize, row: enum { stored, packed_ }) !usize {
+    const per_row = if (row == .stored) 2 * c.engram_dim else c.engram_dim + 4;
+    return engramTableRowBytes(c, rank, world, per_row);
 }
 
 /// KV a token on each rank: the indexed layers' latent and roped columns (bf16, whole on both ranks) and token key.
