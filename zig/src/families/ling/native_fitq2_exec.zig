@@ -146,47 +146,29 @@ pub const Pipes = struct {
         }) |f| @field(p, f).deinit();
     }
 
-    pub fn encode(
-        p: *const Pipes,
-        e: anytype,
-        x: Ref,
-        fq: fitq2.LayerExperts,
-        picks: Ref,
-        weights: Ref,
-        shared: Ref,
-        out: Ref,
-        sc: Scratch,
-        rows_n: u32,
-        hidden: u32,
-        inter: u32,
-        num_experts: u32,
-        top_k: u32,
-        has_shared: bool,
-        limit: f32,
-    ) void {
+    pub fn encodePrep(p: *const Pipes, e: anytype, x: Ref, fq: fitq2.LayerExperts, picks: Ref, sc: Scratch, rows_n: u32, hidden: u32, inter: u32, num_experts: u32, top_k: u32) void {
         if (!validDispatch(rows_n, hidden, inter, num_experts, top_k, fq.rot_in, fq.bufs[0] != null)) return;
-        const fb = fq.bufs[0].?;
-        const pairs_u64 = @as(u64, rows_n) * top_k;
-        const max_act: u32 = @min(num_experts, @as(u32, @intCast(pairs_u64)));
+        const max_act: u32 = @min(num_experts, @as(u32, @intCast(@as(u64, rows_n) * top_k)));
         const gu_si = fq.gu_sign_in orelse sc.x_rot;
-        const dn_si = fq.down_sign_in orelse sc.act_rot;
-        const pinned_jobs = Ref{ .buf = fq.jobs_buf };
-
         e.setPipeline(p.rot_in);
         bind(e, .{ x, gu_si, sc.x_rot });
         e.setValue(RotArgs{ .rows = rows_n, .K = hidden, .rot_in = fq.rot_in, .x_stride = hidden }, 3);
         e.dispatchGroups(mtl.Size.of(hidden / fq.rot_in, rows_n, 1), mtl.Size.of(128, 1, 1));
-
         e.setPipeline(p.moe_pack);
-        bind(e, .{ picks, pinned_jobs, sc.jobs, sc.pairs });
+        bind(e, .{ picks, Ref{ .buf = fq.jobs_buf }, sc.jobs, sc.pairs });
         e.setValue(PackArgs{ .rows = rows_n, .topk = top_k, .experts = num_experts, .max_active = max_act }, 4);
         e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
         e.barrier();
+    }
 
+    pub fn encodeGu(p: *const Pipes, e: anytype, fq: fitq2.LayerExperts, sc: Scratch, rows_n: u32, hidden: u32, inter: u32, num_experts: u32, top_k: u32, limit: f32) void {
+        if (!validDispatch(rows_n, hidden, inter, num_experts, top_k, fq.rot_in, fq.bufs[0] != null)) return;
+        const fb = fq.bufs[0].?;
+        const pairs_u64 = @as(u64, rows_n) * top_k;
+        const max_act: u32 = @min(num_experts, @as(u32, @intCast(pairs_u64)));
         const args = MoeArgs{ .num_jobs = max_act, .hidden = hidden, .inter = inter, .topk = top_k, .limit = limit };
         const use_nax = rows_n > 16 and pairs_u64 >= @as(u64, max_act) * 2 and
             p.nax_gu_c7 != null and p.nax_gu_any != null and p.nax_dn_c7 != null and p.nax_dn_any != null;
-
         const gu_pipe = if (use_nax)
             (if (fq.guPureC7()) p.nax_gu_c7.? else p.nax_gu_any.?)
         else if (rows_n == 1)
@@ -199,6 +181,17 @@ pub const Pipes = struct {
         for (0..fitq2.max_slabs) |i| e.setBuffer(fq.bufs[i] orelse fb, 0, 8 + i);
         e.dispatchGroups(mtl.Size.of(if (use_nax) inter / 64 else inter / 32, max_act, 2), mtl.Size.of(if (use_nax) 128 else 256, 1, 1));
         e.barrier();
+    }
+
+    pub fn encodeDown(p: *const Pipes, e: anytype, fq: fitq2.LayerExperts, picks: Ref, weights: Ref, shared: Ref, out: Ref, sc: Scratch, rows_n: u32, hidden: u32, inter: u32, num_experts: u32, top_k: u32, has_shared: bool, limit: f32) void {
+        if (!validDispatch(rows_n, hidden, inter, num_experts, top_k, fq.rot_in, fq.bufs[0] != null)) return;
+        const fb = fq.bufs[0].?;
+        const pairs_u64 = @as(u64, rows_n) * top_k;
+        const max_act: u32 = @min(num_experts, @as(u32, @intCast(pairs_u64)));
+        const dn_si = fq.down_sign_in orelse sc.act_rot;
+        const args = MoeArgs{ .num_jobs = max_act, .hidden = hidden, .inter = inter, .topk = top_k, .limit = limit };
+        const use_nax = rows_n > 16 and pairs_u64 >= @as(u64, max_act) * 2 and
+            p.nax_gu_c7 != null and p.nax_gu_any != null and p.nax_dn_c7 != null and p.nax_dn_any != null;
 
         e.setPipeline(p.moe_gu_epilogue);
         bind(e, .{ sc.part, sc.jobs, sc.pairs, sc.act_rot, dn_si });
@@ -221,10 +214,16 @@ pub const Pipes = struct {
         e.barrier();
 
         e.setPipeline(p.moe_down_combine);
-        bind(e, .{ sc.part, picks, weights, pinned_jobs, shared, out });
+        bind(e, .{ sc.part, picks, weights, Ref{ .buf = fq.jobs_buf }, shared, out });
         e.setValue(MoeCombArgs{ .rows = rows_n, .hidden = hidden, .topk = top_k, .has_shared = @intFromBool(has_shared), .num_experts = num_experts }, 6);
         for (0..fitq2.max_slabs) |i| e.setBuffer(fq.bufs[i] orelse fb, 0, 8 + i);
         e.dispatchGroups(mtl.Size.of(hidden / 128, rows_n, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn encode(p: *const Pipes, e: anytype, x: Ref, fq: fitq2.LayerExperts, picks: Ref, weights: Ref, shared: Ref, out: Ref, sc: Scratch, rows_n: u32, hidden: u32, inter: u32, num_experts: u32, top_k: u32, has_shared: bool, limit: f32) void {
+        p.encodePrep(e, x, fq, picks, sc, rows_n, hidden, inter, num_experts, top_k);
+        p.encodeGu(e, fq, sc, rows_n, hidden, inter, num_experts, top_k, limit);
+        p.encodeDown(e, fq, picks, weights, shared, out, sc, rows_n, hidden, inter, num_experts, top_k, has_shared, limit);
     }
 };
 

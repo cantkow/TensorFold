@@ -289,26 +289,7 @@ pub const Pipes = struct {
         e.barrier();
     }
 
-    pub fn body(
-        p: *const Pipes,
-        e: anytype,
-        desc_g: Ref,
-        desc_u: Ref,
-        desc_d: Ref,
-        nax_cb: u8,
-        picks: Ref,
-        weights: Ref,
-        shared: Ref,
-        out: Ref,
-        sc: Scratch,
-        rows_n: u32,
-        hidden: u32,
-        inter: u32,
-        num_experts: u32,
-        top_k: u32,
-        has_shared: bool,
-        limit: f32,
-    ) void {
+    pub fn bodyGu(p: *const Pipes, e: anytype, desc_g: Ref, desc_u: Ref, nax_cb: u8, picks: Ref, sc: Scratch, rows_n: u32, hidden: u32, inter: u32, num_experts: u32, top_k: u32, has_shared: bool, limit: f32) void {
         if (!validDispatch(rows_n, hidden, inter, num_experts, top_k, nax_cb)) return;
         const pairs = rows_n * top_k;
         const use_nax = p.nax != null and nax_cb != 0;
@@ -317,19 +298,12 @@ pub const Pipes = struct {
         const args = Args{ .rows = rows_n, .hidden = hidden, .num_experts = num_experts, .top_k = top_k, .moe_inter = inter, .flags = flags, .limit = limit };
         const nargs = NaxArgs{ .rows = rows_n, .hidden = hidden, .num_experts = num_experts, .top_k = top_k, .moe_inter = inter, .use_buckets = @intFromBool(rows_n > 1) };
         const use_p64 = rows_n >= 3072 or (rows_n >= 1024 and num_experts <= 256);
-
         if (use_nax) {
-            const cbi: usize = @as(usize, nax_cb - 1);
             const mi: usize = if (rows_n == 1) 0 else if (rows_n <= 8) 1 else if (rows_n < 32) 2 else if (!use_p64) 3 else 4;
-            e.setPipeline(p.nax.?.gu[cbi][mi]);
+            e.setPipeline(p.nax.?.gu[@as(usize, nax_cb - 1)][mi]);
             bind(e, .{ sc.xrg, sc.xru, desc_g, desc_u, picks, sc.buckets, sc.bpairs, sc.bcount, sc.sg, sc.su });
             e.setValue(nargs, 10);
-            if (mi >= 3) {
-                const bmax: u32 = if (mi == 4) 64 else 32;
-                e.dispatchGroups(mtl.Size.of((inter + 127) / 128, @min(pairs, num_experts + pairs / bmax), 2), mtl.Size.of(128, 1, 1));
-            } else {
-                e.dispatchGroups(mtl.Size.of(inter / 32, pairs, 2), mtl.Size.of(256, 1, 1));
-            }
+            if (mi >= 3) e.dispatchGroups(mtl.Size.of((inter + 127) / 128, @min(pairs, num_experts + pairs / (if (mi == 4) @as(u32, 64) else 32)), 2), mtl.Size.of(128, 1, 1)) else e.dispatchGroups(mtl.Size.of(inter / 32, pairs, 2), mtl.Size.of(256, 1, 1));
         } else {
             e.setPipeline(p.gu_matmul);
             bind(e, .{ sc.xrg, sc.xru, desc_g, desc_u, picks, sc.sg, sc.su });
@@ -337,7 +311,17 @@ pub const Pipes = struct {
             e.dispatchGroups(mtl.Size.of(inter / 32, pairs, 2), mtl.Size.of(256, 1, 1));
         }
         e.barrier();
+    }
 
+    pub fn bodyDown(p: *const Pipes, e: anytype, desc_g: Ref, desc_u: Ref, desc_d: Ref, nax_cb: u8, picks: Ref, weights: Ref, shared: Ref, out: Ref, sc: Scratch, rows_n: u32, hidden: u32, inter: u32, num_experts: u32, top_k: u32, has_shared: bool, limit: f32) void {
+        if (!validDispatch(rows_n, hidden, inter, num_experts, top_k, nax_cb)) return;
+        const pairs = rows_n * top_k;
+        const use_nax = p.nax != null and nax_cb != 0;
+        const sorted = use_nax and rows_n >= 32;
+        const flags: u32 = (@as(u32, @intFromBool(has_shared))) | (if (sorted) @as(u32, 2) else 0);
+        const args = Args{ .rows = rows_n, .hidden = hidden, .num_experts = num_experts, .top_k = top_k, .moe_inter = inter, .flags = flags, .limit = limit };
+        const nargs = NaxArgs{ .rows = rows_n, .hidden = hidden, .num_experts = num_experts, .top_k = top_k, .moe_inter = inter, .use_buckets = @intFromBool(rows_n > 1) };
+        const use_p64 = rows_n >= 3072 or (rows_n >= 1024 and num_experts <= 256);
         e.setPipeline(p.swiglu_rot_in);
         bind(e, .{ sc.sg, sc.su, desc_g, desc_u, desc_d, picks, sc.act });
         e.setValue(args, 7);
@@ -345,19 +329,12 @@ pub const Pipes = struct {
         const wg_w: u32 = if (rows_n == 1) (inter + 127) / 128 else (inter + 511) / 512;
         e.dispatchGroups(mtl.Size.of(wg_w, pairs, 1), mtl.Size.of(if (rows_n == 1) 32 else 128, 1, 1));
         e.barrier();
-
         if (use_nax) {
-            const cbi: usize = @as(usize, nax_cb - 1);
             const mi: usize = if (rows_n == 1) 0 else if (rows_n <= 8) 1 else if (rows_n < 32) 2 else if (!use_p64) 3 else 4;
-            e.setPipeline(p.nax.?.down[cbi][mi]);
+            e.setPipeline(p.nax.?.down[@as(usize, nax_cb - 1)][mi]);
             bind(e, .{ sc.act, desc_d, picks, sc.buckets, sc.bpairs, sc.bcount, sc.sd });
             e.setValue(nargs, 7);
-            if (mi >= 3) {
-                const bmax: u32 = if (mi == 4) 64 else 32;
-                e.dispatchGroups(mtl.Size.of((hidden + 127) / 128, @min(pairs, num_experts + pairs / bmax), 1), mtl.Size.of(128, 1, 1));
-            } else {
-                e.dispatchGroups(mtl.Size.of(hidden / 32, pairs, 1), mtl.Size.of(128, 1, 1));
-            }
+            if (mi >= 3) e.dispatchGroups(mtl.Size.of((hidden + 127) / 128, @min(pairs, num_experts + pairs / (if (mi == 4) @as(u32, 64) else 32)), 1), mtl.Size.of(128, 1, 1)) else e.dispatchGroups(mtl.Size.of(hidden / 32, pairs, 1), mtl.Size.of(128, 1, 1));
         } else {
             e.setPipeline(p.down_matmul);
             bind(e, .{ sc.act, desc_d, picks, sc.sd });
@@ -365,12 +342,16 @@ pub const Pipes = struct {
             e.dispatchGroups(mtl.Size.of(hidden / 32, pairs, 1), mtl.Size.of(128, 1, 1));
         }
         e.barrier();
-
         e.setPipeline(p.rot_out_combine);
         bind(e, .{ sc.sd, desc_d, picks, weights, shared, out });
         e.setValue(args, 6);
         e.setBuffer(sc.p2s.buf, sc.p2s.off, 7);
         e.dispatchGroups(mtl.Size.of(hidden / 128, rows_n, 1), mtl.Size.of(256, 1, 1));
+    }
+
+    pub fn body(p: *const Pipes, e: anytype, desc_g: Ref, desc_u: Ref, desc_d: Ref, nax_cb: u8, picks: Ref, weights: Ref, shared: Ref, out: Ref, sc: Scratch, rows_n: u32, hidden: u32, inter: u32, num_experts: u32, top_k: u32, has_shared: bool, limit: f32) void {
+        p.bodyGu(e, desc_g, desc_u, nax_cb, picks, sc, rows_n, hidden, inter, num_experts, top_k, has_shared, limit);
+        p.bodyDown(e, desc_g, desc_u, desc_d, nax_cb, picks, weights, shared, out, sc, rows_n, hidden, inter, num_experts, top_k, has_shared, limit);
     }
 };
 

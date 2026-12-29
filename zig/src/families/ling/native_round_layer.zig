@@ -202,29 +202,19 @@ pub fn linearProjRows(k: *const kernels.Kernels, g: *const Graph, sc: *const Scr
         .exl3 => |*ex| {
             var items: [16]exl3_dense.BatchItem = undefined;
             var n: usize = 0;
-            const p = Proj{ .x = in, .w = w, .y = out, .K = x_stride, .N = y_stride, .f32_out = f32_out };
-            collectParts(exl3_dense.BatchItem, &items, &n, ex.parts[0..ex.n], &p);
-            g.exl3_dense_pipes.?.encodeBatch(e, items[0..n], sc.ref("rot"), rows_n, false);
-            return;
+            collectParts(exl3_dense.BatchItem, &items, &n, ex.parts[0..ex.n], &.{ .x = in, .w = w, .y = out, .K = x_stride, .N = y_stride, .f32_out = f32_out });
+            return g.exl3_dense_pipes.?.encodeBatch(e, items[0..n], sc.ref("rot"), rows_n, false);
         },
         .fitq2 => |*fq| {
             var items: [16]fitq2_dense.BatchItem = undefined;
             var n: usize = 0;
-            const p = Proj{ .x = in, .w = w, .y = out, .K = x_stride, .N = y_stride, .f32_out = f32_out };
-            collectParts(fitq2_dense.BatchItem, &items, &n, fq.parts[0..fq.n], &p);
-            g.fitq2_dense_pipes.?.encodeBatch(e, items[0..n], sc.ref("rot"), rows_n, false);
-            return;
+            collectParts(fitq2_dense.BatchItem, &items, &n, fq.parts[0..fq.n], &.{ .x = in, .w = w, .y = out, .K = x_stride, .N = y_stride, .f32_out = f32_out });
+            return g.fitq2_dense_pipes.?.encodeBatch(e, items[0..n], sc.ref("rot"), rows_n, false);
         },
         .bf16 => {},
     }
-    if (g.row_major_bf16 and k.bf16_nax != null and x_stride == K) {
-        k.bf16NaxGemm(e, in, .{ .buf = w.bf16 }, out, f32_out, .{ .rows = rows_n, .n = N, .k = K, .ldy = y_stride });
-        return;
-    }
-    if (g.row_major_bf16 and (K & 255) == 0) {
-        k.bf16RowProj(e, in, .{ .buf = w.bf16 }, out, f32_out, .{ .rows = rows_n, .n = N, .k = K, .ldx = x_stride, .ldy = y_stride, .col_off = 0 });
-        return;
-    }
+    if (g.row_major_bf16 and k.bf16_nax != null and x_stride == K) return k.bf16NaxGemm(e, in, .{ .buf = w.bf16 }, out, f32_out, .{ .rows = rows_n, .n = N, .k = K, .ldy = y_stride });
+    if (g.row_major_bf16 and (K & 255) == 0) return k.bf16RowProj(e, in, .{ .buf = w.bf16 }, out, f32_out, .{ .rows = rows_n, .n = N, .k = K, .ldx = x_stride, .ldy = y_stride, .col_off = 0 });
     k.rows(e, in, .{ .buf = w.bf16 }, out, f32_out, .{ .K = K, .N = N, .rows = rows_n, .x_stride = x_stride, .y_stride = y_stride });
 }
 
@@ -476,17 +466,33 @@ pub fn encodeLayerLocalMoe(k: *const kernels.Kernels, g: *const Graph, sc: *cons
             switch (m.routed) {
                 .exl3 => |ex| {
                     const ex_sc = sc.exl3ScratchRows(c, rows_n);
+                    const sh_ex: ?*const exl3_dense.Part = if (m.shared) |*sh| (if (sh.down == .exl3 and sh.down.exl3.n == 1 and g.exl3_dense_pipes.?.canOverlap(&sh.down.exl3.parts[0], rows_n)) &sh.down.exl3.parts[0] else null) else null;
+                    if (sh_ex) |p| g.exl3_dense_pipes.?.overlapRotIn(e, p, sc.ref("dact"), sc.ref("rot"), rows_n);
                     k.exl3.prep(e, xin, ex.slab, .{ .buf = ex.gate }, .{ .buf = ex.up }, ex.nax_cb, sc.ref("tids"), ex_sc, rows_n, H, c.moe_inter, c.experts, c.topk, m.shared != null, lim.routed);
-                    if (m.shared) |sh| {
-                        linearProjRows(k, g, sc, e, sc.ref("dact"), sh.down, sc.ref("sh"), rows_n, c.shared_inter, H, c.shared_inter, H, false);
+                    if (sh_ex) |p| {
+                        g.exl3_dense_pipes.?.overlapMatmul(e, p, sc.ref("rot"), rows_n);
+                        k.exl3.bodyGu(e, .{ .buf = ex.gate }, .{ .buf = ex.up }, ex.nax_cb, sc.ref("tids"), ex_sc, rows_n, H, c.moe_inter, c.experts, c.topk, true, lim.routed);
+                        g.exl3_dense_pipes.?.overlapRotOut(e, p, sc.ref("sh"), sc.ref("rot"), rows_n);
+                        k.exl3.bodyDown(e, .{ .buf = ex.gate }, .{ .buf = ex.up }, .{ .buf = ex.down }, ex.nax_cb, sc.ref("tids"), sc.ref("tw"), sc.ref("sh"), sc.ref("delta"), ex_sc, rows_n, H, c.moe_inter, c.experts, c.topk, true, lim.routed);
+                    } else {
+                        if (m.shared) |sh| linearProjRows(k, g, sc, e, sc.ref("dact"), sh.down, sc.ref("sh"), rows_n, c.shared_inter, H, c.shared_inter, H, false);
+                        k.exl3.body(e, .{ .buf = ex.gate }, .{ .buf = ex.up }, .{ .buf = ex.down }, ex.nax_cb, sc.ref("tids"), sc.ref("tw"), sc.ref("sh"), sc.ref("delta"), ex_sc, rows_n, H, c.moe_inter, c.experts, c.topk, m.shared != null, lim.routed);
                     }
-                    k.exl3.body(e, .{ .buf = ex.gate }, .{ .buf = ex.up }, .{ .buf = ex.down }, ex.nax_cb, sc.ref("tids"), sc.ref("tw"), sc.ref("sh"), sc.ref("delta"), ex_sc, rows_n, H, c.moe_inter, c.experts, c.topk, m.shared != null, lim.routed);
                 },
                 .fitq2 => |fq| {
-                    if (m.shared) |sh| {
-                        linearProjRows(k, g, sc, e, sc.ref("dact"), sh.down, sc.ref("sh"), rows_n, c.shared_inter, H, c.shared_inter, H, false);
+                    const fq_sc = sc.fitq2ScratchRows(c, rows_n);
+                    const sh_fq: ?*const fitq2_dense.Part = if (m.shared) |*sh| (if (sh.down == .fitq2 and sh.down.fitq2.n == 1 and g.fitq2_dense_pipes.?.canOverlap(&sh.down.fitq2.parts[0], rows_n)) &sh.down.fitq2.parts[0] else null) else null;
+                    if (sh_fq) |p| {
+                        g.fitq2_dense_pipes.?.overlapRotIn(e, p, sc.ref("dact"), sc.ref("rot"), rows_n);
+                        k.fitq2.encodePrep(e, xin, fq, sc.ref("tids"), fq_sc, rows_n, H, c.moe_inter, c.experts, c.topk);
+                        g.fitq2_dense_pipes.?.overlapMatmul(e, p, sc.ref("rot"), rows_n);
+                        k.fitq2.encodeGu(e, fq, fq_sc, rows_n, H, c.moe_inter, c.experts, c.topk, lim.routed);
+                        g.fitq2_dense_pipes.?.overlapReduce(e, p, sc.ref("sh"), sc.ref("rot"), rows_n);
+                        k.fitq2.encodeDown(e, fq, sc.ref("tids"), sc.ref("tw"), sc.ref("sh"), sc.ref("delta"), fq_sc, rows_n, H, c.moe_inter, c.experts, c.topk, true, lim.routed);
+                    } else {
+                        if (m.shared) |sh| linearProjRows(k, g, sc, e, sc.ref("dact"), sh.down, sc.ref("sh"), rows_n, c.shared_inter, H, c.shared_inter, H, false);
+                        k.fitq2.encode(e, xin, fq, sc.ref("tids"), sc.ref("tw"), sc.ref("sh"), sc.ref("delta"), fq_sc, rows_n, H, c.moe_inter, c.experts, c.topk, m.shared != null, lim.routed);
                     }
-                    k.fitq2.encode(e, xin, fq, sc.ref("tids"), sc.ref("tw"), sc.ref("sh"), sc.ref("delta"), sc.fitq2ScratchRows(c, rows_n), rows_n, H, c.moe_inter, c.experts, c.topk, m.shared != null, lim.routed);
                 },
                 .bf16 => |bf| {
                     if (m.shared) |sh| {

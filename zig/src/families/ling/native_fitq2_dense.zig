@@ -231,6 +231,63 @@ pub const Pipes = struct {
         }) |f| @field(p, f).deinit();
     }
 
+    /// True if a single dense FITQ 2.0 part can run 3-stage zero-extra-barrier overlap beside routed MoE.
+    pub fn canOverlap(p: *const Pipes, part: *const Part, rows_n: u32) bool {
+        return rows_n > 0 and rows_n <= 16 and p.nax_part_16 != null and p.nax_part_16_fq6 != null and
+            validPartDispatch(rows_n, part, part.k, part.n);
+    }
+
+    pub fn overlapRotIn(p: *const Pipes, e: anytype, part: *const Part, x: Ref, scratch: Ref, rows_n: u32) void {
+        const si = part.sign_in orelse scratch;
+        e.setPipeline(p.rot_in);
+        bind(e, .{ x, si, scratch });
+        e.setValue(RotArgs{ .rows = rows_n, .K = part.k, .rot_in = part.rot_in, .x_stride = part.k }, 3);
+        e.dispatchGroups(mtl.Size.of(part.k / part.rot_in, rows_n, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn overlapMatmul(p: *const Pipes, e: anytype, part: *const Part, scratch: Ref, rows_n: u32) void {
+        const rot_b = align16(@as(usize, rows_n) * part.k * 2);
+        const ks = splitK(rows_n, part.k, part.n);
+        const args = DenseArgs{
+            .rows = rows_n,
+            .K = part.k,
+            .N = part.n,
+            .x_stride = part.k,
+            .y_stride = part.n,
+            .code = part.code,
+            .rot_in = part.rot_in,
+            .rot_out = part.rot_out,
+            .unit = part.unit,
+            .k_splits = ks,
+        };
+        e.setPipeline(if (part.code == 14) p.nax_part_16_fq6.? else p.nax_part_16.?);
+        bind(e, .{ part.w, scratch, scratch.at(rot_b) });
+        e.setValue(args, 3);
+        e.dispatchGroups(mtl.Size.of((part.n + 63) / 64, (rows_n + 15) / 16, ks), mtl.Size.of(128, 1, 1));
+    }
+
+    pub fn overlapReduce(p: *const Pipes, e: anytype, part: *const Part, y: Ref, scratch: Ref, rows_n: u32) void {
+        const rot_b = align16(@as(usize, rows_n) * part.k * 2);
+        const ks = splitK(rows_n, part.k, part.n);
+        const so = part.sign_out orelse scratch;
+        const args = DenseArgs{
+            .rows = rows_n,
+            .K = part.k,
+            .N = part.n,
+            .x_stride = part.k,
+            .y_stride = part.n,
+            .code = part.code,
+            .rot_in = part.rot_in,
+            .rot_out = part.rot_out,
+            .unit = part.unit,
+            .k_splits = ks,
+        };
+        e.setPipeline(p.reduce_bf16);
+        bind(e, .{ scratch.at(rot_b), part.s_row, so, y });
+        e.setValue(args, 4);
+        e.dispatchGroups(mtl.Size.of(part.n / 128, rows_n, 1), mtl.Size.of(128, 1, 1));
+    }
+
     /// Encode one FITQ 2.0 dense part into `y` (row-invariant across rows 1..16 on both Metal 3 and Metal 4 NAX).
     pub fn encodePart(
         p: *const Pipes,
