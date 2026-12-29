@@ -153,7 +153,8 @@ inline uint4 lfd_load_fq6(const device uchar* w_base, uint n_dim, uint tk, uint 
     const uint rn = tid & 15u, half_base = tid & 16u;
     const device uint* gt = reinterpret_cast<const device uint*>(w_base) +
                             (ulong(tk) * (n_dim >> 4) + tile_n) * 48u;
-    return lfd_decode_fq6_words(gt[rn], gt[16u + 2u * rn], gt[17u + 2u * rn], rn, half_base);
+    const uint2 f = *reinterpret_cast<const device uint2*>(gt + 16u + 2u * rn);
+    return lfd_decode_fq6_words(gt[rn], f.x, f.y, rn, half_base);
 }
 
 inline uint4 lfd_load_row16_fast(
@@ -480,7 +481,7 @@ inline void lfd_nax_stage16_h(threadgroup half* dst, uint4 q4, half hc) {
     *reinterpret_cast<threadgroup half4*>(dst + 12u) = half4(as_type<uchar4>(q4.w)) - hc;
 }
 
-// 3. Double-buffered Metal 4 NAX BMx64x32 (BM=16 Split-K decode/verify, BM=64 prefill) Stage 1.
+// 3. Double-buffered Metal 4 NAX BMx64x32 (BM=16 Split-K decode/verify, BM=128 prefill) Stage 1.
 template <bool IsFq6, uint BM>
 inline void lfd_nax_part_impl(
     device const uchar* w_buf, device const half* x_rot, device float* partials,
@@ -493,13 +494,15 @@ inline void lfd_nax_part_impl(
     if (a.code > 15u || n0 >= a.N || r0 >= a.rows || s >= ks || (a.K & 31u) != 0u) return;
     const uint nm = min(BM, a.rows - r0);
     const half hc = IsFq6 ? half(120.0h) : half(lfd_centre[a.code]);
-    const uint col_half = tid >> 6;
+    const bool w_thr = (BM == 16u) || (tid < 128u);
+    const uint col_half = (tid & 127u) >> 6;
     const uint tile_n = (n0 >> 4) + ((tid >> 4) & 3u);
     const uint wrow = tid & 63u;
-    const bool wlive = (n0 + wrow) < a.N;
+    const bool wlive = w_thr && ((n0 + wrow) < a.N);
 
     constexpr auto desc = matmul2d_descriptor(BM, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> op;
+    constexpr uint SG = (BM == 128u) ? 8u : 4u;
+    matmul2d<desc, execution_simdgroups<SG>> op;
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tx0(sm_x[0], dextents<int32_t, 2>(32, BM));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tx1(sm_x[1], dextents<int32_t, 2>(32, BM));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tw0(sm_w[0], dextents<int32_t, 2>(32, 64));
@@ -512,7 +515,7 @@ inline void lfd_nax_part_impl(
     const uint g0 = s * per_s;
     const uint g1 = min(groups_total, g0 + per_s);
     const uint xr0 = (BM == 16u) ? (tid >> 3) : (tid >> 2);
-    const uint xr1 = xr0 + 32u;
+    const uint xr1 = xr0 + 64u;
     const uint xc = (BM == 16u) ? ((tid & 7u) << 2) : ((tid & 3u) << 3);
 
     if (xr0 >= nm) {
@@ -524,26 +527,26 @@ inline void lfd_nax_part_impl(
             *reinterpret_cast<threadgroup uint4*>(sm_x[1] + xr0 * 32u + xc) = uint4(0u);
         }
     }
-    if constexpr (BM == 64u) {
+    if constexpr (BM == 128u) {
         if (xr1 >= nm) {
             *reinterpret_cast<threadgroup uint4*>(sm_x[0] + xr1 * 32u + xc) = uint4(0u);
             *reinterpret_cast<threadgroup uint4*>(sm_x[1] + xr1 * 32u + xc) = uint4(0u);
         }
     }
-    if (!wlive) {
+    if (w_thr && !wlive) {
         _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 16u; j += 4u) {
             *reinterpret_cast<threadgroup half4*>(sm_w[0] + wrow * 32u + col_half * 16u + j) = half4(0);
             *reinterpret_cast<threadgroup half4*>(sm_w[1] + wrow * 32u + col_half * 16u + j) = half4(0);
         }
     }
     device const half* x_row0 = (xr0 < nm) ? (x_rot + ulong(r0 + xr0) * a.x_stride + xc) : nullptr;
-    device const half* x_row1 = (BM == 64u && xr1 < nm) ? (x_rot + ulong(r0 + xr1) * a.x_stride + xc) : nullptr;
+    device const half* x_row1 = (BM == 128u && xr1 < nm) ? (x_rot + ulong(r0 + xr1) * a.x_stride + xc) : nullptr;
     auto stage_group = [&](uint buf_i, uint grp) {
         if (xr0 < nm) {
             if constexpr (BM == 16u) *reinterpret_cast<threadgroup half4*>(sm_x[buf_i] + xr0 * 32u + xc) = *reinterpret_cast<const device half4*>(x_row0 + grp * 32u);
             else *reinterpret_cast<threadgroup uint4*>(sm_x[buf_i] + xr0 * 32u + xc) = *reinterpret_cast<const device uint4*>(x_row0 + grp * 32u);
         }
-        if constexpr (BM == 64u) {
+        if constexpr (BM == 128u) {
             if (xr1 < nm) *reinterpret_cast<threadgroup uint4*>(sm_x[buf_i] + xr1 * 32u + xc) = *reinterpret_cast<const device uint4*>(x_row1 + grp * 32u);
         }
         if (wlive) {
@@ -572,8 +575,8 @@ inline void lfd_nax_part_impl(
     }
 }
 
-#define LFD_NAX_KERNEL(NAME, IS_FQ6, BM) \
-[[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
+#define LFD_NAX_KERNEL(NAME, IS_FQ6, BM, THR) \
+[[kernel, max_total_threads_per_threadgroup(THR)]] void NAME( \
     device const uchar* w_buf [[buffer(0)]], device const half* x_rot [[buffer(1)]], \
     device float* partials [[buffer(2)]], constant LingFitq2DenseArgs& a [[buffer(3)]], \
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]] \
@@ -582,9 +585,9 @@ inline void lfd_nax_part_impl(
     alignas(16) threadgroup half sm_w[2][64 * 32]; \
     lfd_nax_part_impl<IS_FQ6, BM>(w_buf, x_rot, partials, a, tg, tid, sm_x, sm_w); \
 }
-LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_16, false, 16u)
-LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_16_fq6, true, 16u)
-LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_64, false, 64u)
-LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_64_fq6, true, 64u)
+LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_16, false, 16u, 128)
+LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_16_fq6, true, 16u, 128)
+LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_128, false, 128u, 256)
+LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_128_fq6, true, 128u, 256)
 #undef LFD_NAX_KERNEL
 #endif

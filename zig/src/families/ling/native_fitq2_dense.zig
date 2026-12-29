@@ -144,9 +144,19 @@ pub fn validPartDispatch(rows_n: u32, part: *const Part, x_stride: u32, y_stride
     return true;
 }
 
-pub fn splitK(rows_n: u32, k: u32) u32 {
+pub const BatchItem = struct {
+    part: *const Part,
+    x: Ref,
+    y: Ref,
+    x_stride: u32,
+    y_stride: u32,
+    f32_out: bool,
+};
+
+pub fn splitK(rows_n: u32, k: u32, n: u32) u32 {
     if (rows_n > 16) return 1;
     const k_tiles = k / 16;
+    if (n >= 8192) return if (k_tiles >= 128) 2 else 1;
     if (k_tiles >= 256) return 4;
     if (k_tiles >= 128) return 2;
     return 1;
@@ -160,7 +170,8 @@ fn align16(v: usize) usize {
 pub fn scratchBytes(k: usize, n: usize, rows_pad: usize) usize {
     if (k == 0 or n == 0 or rows_pad == 0) return 0;
     const rot_b = align16(rows_pad * k * 2);
-    const max_part_rows = @max(rows_pad, @as(usize, 16) * 4);
+    const max_ks: usize = if (n >= 8192) 2 else 4;
+    const max_part_rows = @max(rows_pad, @as(usize, 16) * max_ks);
     const part_b = align16(max_part_rows * n * 4);
     return rot_b + part_b + 64;
 }
@@ -174,8 +185,8 @@ pub const Pipes = struct {
     reduce_bf16: mtl.Pipeline,
     nax_part_16: ?mtl.Pipeline = null,
     nax_part_16_fq6: ?mtl.Pipeline = null,
-    nax_part_64: ?mtl.Pipeline = null,
-    nax_part_64_fq6: ?mtl.Pipeline = null,
+    nax_part_128: ?mtl.Pipeline = null,
+    nax_part_128_fq6: ?mtl.Pipeline = null,
 
     pub fn load(device: mtl.Device, metal4_kernels: bool) !Pipes {
         const use_m4 = metal4_kernels and device.tensorUnits();
@@ -204,14 +215,14 @@ pub const Pipes = struct {
             .reduce_bf16 = reduce_bf16,
             .nax_part_16 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_16", false) catch null else null,
             .nax_part_16_fq6 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_16_fq6", false) catch null else null,
-            .nax_part_64 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_64", false) catch null else null,
-            .nax_part_64_fq6 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_64_fq6", false) catch null else null,
+            .nax_part_128 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_128", false) catch null else null,
+            .nax_part_128_fq6 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_128_fq6", false) catch null else null,
         };
     }
 
     pub fn deinit(p: *Pipes) void {
-        if (p.nax_part_64_fq6) |*x| x.deinit();
-        if (p.nax_part_64) |*x| x.deinit();
+        if (p.nax_part_128_fq6) |*x| x.deinit();
+        if (p.nax_part_128) |*x| x.deinit();
         if (p.nax_part_16_fq6) |*x| x.deinit();
         if (p.nax_part_16) |*x| x.deinit();
         inline for (.{
@@ -233,104 +244,207 @@ pub const Pipes = struct {
         y_stride: u32,
         f32_out: bool,
     ) void {
-        if (!validPartDispatch(rows_n, part, x_stride, y_stride)) return;
-        std.debug.assert(!f32_out);
-        const si = part.sign_in orelse scratch;
-        const so = part.sign_out orelse scratch;
+        const item = [1]BatchItem{.{ .part = part, .x = x, .y = y, .x_stride = x_stride, .y_stride = y_stride, .f32_out = f32_out }};
+        p.encodeBatch(e, &item, scratch, rows_n, true);
+    }
+
+    /// Encode independent dense FITQ 2.0 parts concurrently (deduplicated rot_in -> NAX/Split-K -> reduce_bf16).
+    pub fn encodeBatch(
+        p: *const Pipes,
+        e: anytype,
+        items: []const BatchItem,
+        scratch: Ref,
+        rows_n: u32,
+        trailing_barrier: bool,
+    ) void {
+        if (items.len == 0 or rows_n == 0) return;
         const has_nax16 = p.nax_part_16 != null and p.nax_part_16_fq6 != null;
-        const has_nax64 = p.nax_part_64 != null and p.nax_part_64_fq6 != null;
+        const has_nax128 = p.nax_part_128 != null and p.nax_part_128_fq6 != null;
 
-        // Metal 3 fast path: single-launch zero-scratch fused fq6 or plain8 decode for all verify windows (rows 1..16).
-        if (!has_nax16 and part.code == 14 and part.rot_in == 128 and part.rot_out == 128 and rows_n <= 16) {
-            const args = DenseArgs{
-                .rows = rows_n,
-                .K = part.k,
-                .N = part.n,
-                .x_stride = x_stride,
-                .y_stride = y_stride,
-                .code = 14,
-                .rot_in = 128,
-                .rot_out = 128,
-                .unit = part.unit,
-                .k_splits = 1,
-            };
-            e.setPipeline(p.fused_fq6_bf16);
-            bind(e, .{ part.w, part.s_row, si, so, x, y });
-            e.setValue(args, 6);
-            e.dispatchGroups(mtl.Size.of(part.n / 128, (rows_n + 5) / 6, 1), mtl.Size.of(256, 1, 1));
-            return;
-        }
-        if (!has_nax16 and part.code == 15 and part.rot_in == 128 and part.rot_out == 1 and rows_n <= 16) {
-            const args = DenseArgs{
-                .rows = rows_n,
-                .K = part.k,
-                .N = part.n,
-                .x_stride = x_stride,
-                .y_stride = y_stride,
-                .code = 15,
-                .rot_in = 128,
-                .rot_out = 1,
-                .unit = 1.0,
-                .k_splits = 1,
-            };
-            e.setPipeline(p.fused_plain8_bf16);
-            bind(e, .{ part.w, part.s_row, si, x, y });
-            e.setValue(args, 5);
-            e.dispatchGroups(mtl.Size.of(part.n / 32, (rows_n + 5) / 6, 1), mtl.Size.of(256, 1, 1));
-            return;
+        // Metal 3 fused decode path: single-launch zero-scratch for rows 1..16 when all parts are fused-eligible.
+        if (!has_nax16 and rows_n <= 16) {
+            var any_fused = false;
+            var all_fused = true;
+            for (items) |it| {
+                if (!validPartDispatch(rows_n, it.part, it.x_stride, it.y_stride)) continue;
+                const ok = (it.part.code == 14 and it.part.rot_in == 128 and it.part.rot_out == 128) or
+                    (it.part.code == 15 and it.part.rot_in == 128 and it.part.rot_out == 1);
+                if (ok) any_fused = true else all_fused = false;
+            }
+            if (any_fused and all_fused) {
+                for (items) |it| {
+                    if (!validPartDispatch(rows_n, it.part, it.x_stride, it.y_stride)) continue;
+                    std.debug.assert(!it.f32_out);
+                    const si = it.part.sign_in orelse scratch;
+                    const so = it.part.sign_out orelse scratch;
+                    const args = DenseArgs{
+                        .rows = rows_n,
+                        .K = it.part.k,
+                        .N = it.part.n,
+                        .x_stride = it.x_stride,
+                        .y_stride = it.y_stride,
+                        .code = it.part.code,
+                        .rot_in = it.part.rot_in,
+                        .rot_out = it.part.rot_out,
+                        .unit = if (it.part.code == 15) 1.0 else it.part.unit,
+                        .k_splits = 1,
+                    };
+                    if (it.part.code == 14) {
+                        e.setPipeline(p.fused_fq6_bf16);
+                        bind(e, .{ it.part.w, it.part.s_row, si, so, it.x, it.y });
+                        e.setValue(args, 6);
+                        e.dispatchGroups(mtl.Size.of(it.part.n / 128, (rows_n + 5) / 6, 1), mtl.Size.of(256, 1, 1));
+                    } else {
+                        e.setPipeline(p.fused_plain8_bf16);
+                        bind(e, .{ it.part.w, it.part.s_row, si, it.x, it.y });
+                        e.setValue(args, 5);
+                        e.dispatchGroups(mtl.Size.of(it.part.n / 32, (rows_n + 5) / 6, 1), mtl.Size.of(256, 1, 1));
+                    }
+                }
+                if (trailing_barrier) e.barrier();
+                return;
+            }
         }
 
-        const rot_b = align16(@as(usize, rows_n) * part.k * 2);
+        const cap = scratch.buf.length() - scratch.off;
         const use_nax16 = rows_n <= 16 and has_nax16;
-        const use_nax64 = rows_n > 16 and has_nax64;
-        const ks: u32 = if (use_nax64) 1 else splitK(rows_n, part.k);
-        const part_b = align16(@as(usize, rows_n) * ks * part.n * 4);
-        if (scratch.off + rot_b + part_b > scratch.buf.length()) @panic("ling: FITQ2 dense scratch too small");
+        const use_nax128 = rows_n > 16 and has_nax128;
+        var from: usize = 0;
+        while (from < items.len) {
+            if (!validPartDispatch(rows_n, items[from].part, items[from].x_stride, items[from].y_stride)) {
+                from += 1;
+                continue;
+            }
+            const RotKey = struct { x_id: usize, x_off: usize, xs: u32, si_id: usize, si_off: usize, k: u32, ri: u16 };
+            var rot_keys: [16]RotKey = undefined;
+            var rot_offs: [16]usize = undefined;
+            var n_rot: usize = 0;
+            var item_rot: [16]usize = undefined;
+            var item_part: [16]usize = undefined;
+            var item_ks: [16]u32 = undefined;
+            var used: usize = 0;
+            var count: usize = 0;
 
-        const x_rot = scratch;
-        const partials = scratch.at(rot_b);
+            while (from + count < items.len and count < 16) {
+                const it = items[from + count];
+                if (!validPartDispatch(rows_n, it.part, it.x_stride, it.y_stride)) break;
+                std.debug.assert(!it.f32_out);
+                const si = it.part.sign_in orelse scratch;
+                const rk = RotKey{
+                    .x_id = @intFromPtr(it.x.buf.id),
+                    .x_off = it.x.off,
+                    .xs = it.x_stride,
+                    .si_id = @intFromPtr(si.buf.id),
+                    .si_off = si.off,
+                    .k = it.part.k,
+                    .ri = it.part.rot_in,
+                };
+                var found_rot: ?usize = null;
+                for (rot_keys[0..n_rot], rot_offs[0..n_rot]) |k0, off0| {
+                    if (std.meta.eql(k0, rk)) {
+                        found_rot = off0;
+                        break;
+                    }
+                }
+                const rot_add = if (found_rot != null) 0 else align16(@as(usize, rows_n) * it.part.k * 2);
+                const ks: u32 = if (use_nax128) 1 else splitK(rows_n, it.part.k, it.part.n);
+                const part_b = align16(@as(usize, rows_n) * ks * it.part.n * 4);
+                if (used + rot_add + part_b > cap) {
+                    if (count == 0) @panic("ling: FITQ2 dense scratch too small");
+                    break;
+                }
+                const r_off = found_rot orelse blk: {
+                    const o = used;
+                    rot_keys[n_rot] = rk;
+                    rot_offs[n_rot] = o;
+                    n_rot += 1;
+                    used += rot_add;
+                    break :blk o;
+                };
+                item_rot[count] = r_off;
+                item_part[count] = used;
+                item_ks[count] = ks;
+                used += part_b;
+                count += 1;
+            }
 
-        e.setPipeline(p.rot_in);
-        bind(e, .{ x, si, x_rot });
-        e.setValue(RotArgs{ .rows = rows_n, .K = part.k, .rot_in = part.rot_in, .x_stride = x_stride }, 3);
-        e.dispatchGroups(mtl.Size.of(part.k / part.rot_in, rows_n, 1), mtl.Size.of(128, 1, 1));
-        e.barrier();
+            // Wave 1: unique rot_in launches concurrently (e.g. 1 launch shared across KDA q/k/v/f/g or MLP gate/up).
+            var rot_emitted: [16]bool = @splat(false);
+            for (0..count) |i| {
+                const it = items[from + i];
+                var r_idx: usize = 0;
+                while (rot_offs[r_idx] != item_rot[i]) : (r_idx += 1) {}
+                if (rot_emitted[r_idx]) continue;
+                rot_emitted[r_idx] = true;
+                const si = it.part.sign_in orelse scratch;
+                e.setPipeline(p.rot_in);
+                bind(e, .{ it.x, si, scratch.at(item_rot[i]) });
+                e.setValue(RotArgs{ .rows = rows_n, .K = it.part.k, .rot_in = it.part.rot_in, .x_stride = it.x_stride }, 3);
+                e.dispatchGroups(mtl.Size.of(it.part.k / it.part.rot_in, rows_n, 1), mtl.Size.of(128, 1, 1));
+            }
+            e.barrier();
 
-        const args = DenseArgs{
-            .rows = rows_n,
-            .K = part.k,
-            .N = part.n,
-            .x_stride = part.k,
-            .y_stride = y_stride,
-            .code = part.code,
-            .rot_in = part.rot_in,
-            .rot_out = part.rot_out,
-            .unit = part.unit,
-            .k_splits = ks,
-        };
-        if (use_nax16) {
-            e.setPipeline(if (part.code == 14) p.nax_part_16_fq6.? else p.nax_part_16.?);
-            bind(e, .{ part.w, x_rot, partials });
-            e.setValue(args, 3);
-            e.dispatchGroups(mtl.Size.of((part.n + 63) / 64, (rows_n + 15) / 16, ks), mtl.Size.of(128, 1, 1));
-        } else if (use_nax64) {
-            e.setPipeline(if (part.code == 14) p.nax_part_64_fq6.? else p.nax_part_64.?);
-            bind(e, .{ part.w, x_rot, partials });
-            e.setValue(args, 3);
-            e.dispatchGroups(mtl.Size.of((part.n + 63) / 64, (rows_n + 63) / 64, 1), mtl.Size.of(128, 1, 1));
-        } else {
-            e.setPipeline(if (part.code == 14) p.splitk_fq6 else p.splitk);
-            bind(e, .{ part.w, x_rot, partials });
-            e.setValue(args, 3);
-            e.dispatchGroups(mtl.Size.of(part.n / 32, ks, (rows_n + 5) / 6), mtl.Size.of(256, 1, 1));
+            // Wave 2: matmul launches concurrently.
+            for (0..count) |i| {
+                const it = items[from + i];
+                const ks = item_ks[i];
+                const x_rot = scratch.at(item_rot[i]);
+                const partials = scratch.at(item_part[i]);
+                const args = DenseArgs{
+                    .rows = rows_n,
+                    .K = it.part.k,
+                    .N = it.part.n,
+                    .x_stride = it.part.k,
+                    .y_stride = it.y_stride,
+                    .code = it.part.code,
+                    .rot_in = it.part.rot_in,
+                    .rot_out = it.part.rot_out,
+                    .unit = it.part.unit,
+                    .k_splits = ks,
+                };
+                if (use_nax16) {
+                    e.setPipeline(if (it.part.code == 14) p.nax_part_16_fq6.? else p.nax_part_16.?);
+                    bind(e, .{ it.part.w, x_rot, partials });
+                    e.setValue(args, 3);
+                    e.dispatchGroups(mtl.Size.of((it.part.n + 63) / 64, (rows_n + 15) / 16, ks), mtl.Size.of(128, 1, 1));
+                } else if (use_nax128) {
+                    e.setPipeline(if (it.part.code == 14) p.nax_part_128_fq6.? else p.nax_part_128.?);
+                    bind(e, .{ it.part.w, x_rot, partials });
+                    e.setValue(args, 3);
+                    e.dispatchGroups(mtl.Size.of((it.part.n + 63) / 64, (rows_n + 127) / 128, 1), mtl.Size.of(256, 1, 1));
+                } else {
+                    e.setPipeline(if (it.part.code == 14) p.splitk_fq6 else p.splitk);
+                    bind(e, .{ it.part.w, x_rot, partials });
+                    e.setValue(args, 3);
+                    e.dispatchGroups(mtl.Size.of(it.part.n / 32, ks, (rows_n + 5) / 6), mtl.Size.of(256, 1, 1));
+                }
+            }
+            e.barrier();
+
+            // Wave 3: reduce_bf16 launches concurrently.
+            for (0..count) |i| {
+                const it = items[from + i];
+                const so = it.part.sign_out orelse scratch;
+                const args = DenseArgs{
+                    .rows = rows_n,
+                    .K = it.part.k,
+                    .N = it.part.n,
+                    .x_stride = it.part.k,
+                    .y_stride = it.y_stride,
+                    .code = it.part.code,
+                    .rot_in = it.part.rot_in,
+                    .rot_out = it.part.rot_out,
+                    .unit = it.part.unit,
+                    .k_splits = item_ks[i],
+                };
+                e.setPipeline(p.reduce_bf16);
+                bind(e, .{ scratch.at(item_part[i]), it.part.s_row, so, it.y });
+                e.setValue(args, 4);
+                e.dispatchGroups(mtl.Size.of(it.part.n / 128, rows_n, 1), mtl.Size.of(128, 1, 1));
+            }
+            if (trailing_barrier or from + count < items.len) e.barrier();
+            from += count;
         }
-        e.barrier();
-
-        e.setPipeline(p.reduce_bf16);
-        bind(e, .{ partials, part.s_row, so, y });
-        e.setValue(args, 4);
-        e.dispatchGroups(mtl.Size.of(part.n / 128, rows_n, 1), mtl.Size.of(128, 1, 1));
-        e.barrier();
     }
 };
 

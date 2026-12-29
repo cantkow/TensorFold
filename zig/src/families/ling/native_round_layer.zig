@@ -33,9 +33,36 @@ fn rotation(p: *const Proj, m: *const tfq6.Matrix) tfq6.Rotations.Key {
     return .{ .x = @intFromPtr(p.x.buf.id), .x_off = p.x.off, .signs = signs, .su = m.at.su, .c = m.at.c, .orig_c = m.at.orig_c };
 }
 
-/// A step's independent products. TFQ6: rotate into slices of `rot`, barrier, decode side by side, barrier.
+fn collectParts(comptime T: type, items: *[16]T, n: *usize, parts: anytype, p: *const Proj) void {
+    const eb: usize = if (p.f32_out) 4 else 2;
+    var col: usize = 0;
+    for (parts) |*part| {
+        items[n.*] = .{ .part = part, .x = p.x, .y = p.y.at(col * eb), .x_stride = p.K, .y_stride = p.N, .f32_out = p.f32_out };
+        n.* += 1;
+        col += part.n;
+    }
+}
+
+/// A step's independent products. TFQ6, EXL3 and FITQ2 batch their waves side by side across `rot`.
 pub fn project(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e: mtl.ComputeEncoder, rows_n: u32, products: []const Proj) void {
     const rot = sc.ref("rot");
+    var ex_items: [16]exl3_dense.BatchItem = undefined;
+    var ex_n: usize = 0;
+    var fq_items: [16]fitq2_dense.BatchItem = undefined;
+    var fq_n: usize = 0;
+    var has_tfq6 = false;
+    for (products) |*p| switch (p.w) {
+        .tfq6 => has_tfq6 = true,
+        .exl3 => |*ex| collectParts(exl3_dense.BatchItem, &ex_items, &ex_n, ex.parts[0..ex.n], p),
+        .fitq2 => |*fq| collectParts(fitq2_dense.BatchItem, &fq_items, &fq_n, fq.parts[0..fq.n], p),
+        .bf16 => {},
+    };
+    if (!has_tfq6) {
+        for (products) |*p| if (p.w == .bf16) linearProjRows(k, g, sc, e, p.x, p.w, p.y, rows_n, p.K, p.N, p.K, p.N, p.f32_out);
+        if (ex_n > 0) g.exl3_dense_pipes.?.encodeBatch(e, ex_items[0..ex_n], rot, rows_n, fq_n > 0);
+        if (fq_n > 0) g.fitq2_dense_pipes.?.encodeBatch(e, fq_items[0..fq_n], rot, rows_n, false);
+        return;
+    }
     const cap = rot.buf.length();
     var from: usize = 0;
     while (from < products.len) {
@@ -45,7 +72,6 @@ pub fn project(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e
         fit: while (to < products.len) : (to += 1) {
             const p = &products[to];
             if (p.w != .tfq6) continue;
-            // a product joins the step whole: its parts are placed on a copy before anything is encoded
             const parts = p.w.tfq6.parts[0..p.w.tfq6.n];
             var with = slices;
             var fresh: [3]?usize = @splat(null);
@@ -59,16 +85,13 @@ pub fn project(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e
                 out += m.at.r;
             }
         }
-        // the scratch holds any one product (widestStep), so a step is cut only between products
         if (to == from) @panic("ling: the TFQ6 rotation scratch is smaller than one product");
         if (slices.n > 0) e.barrier();
-        // a step too small to fill the cores splits each tile's blocks between simdgroups, with the same sums
         const split = slices.splits(rows_n, out, cap);
         var sums = rot.at(slices.used);
         for (products[from..to]) |*p| switch (p.w) {
             .bf16, .exl3, .fitq2 => linearProjRows(k, g, sc, e, p.x, p.w, p.y, rows_n, p.K, p.N, p.K, p.N, p.f32_out),
             .tfq6 => |*t| {
-                // the loader keeps FP32-output matrices (the router) out of TFQ6
                 std.debug.assert(!p.f32_out);
                 var col: usize = 0;
                 for (t.parts[0..t.n]) |*m| {
@@ -125,59 +148,42 @@ pub fn widestStep(g: *const Graph) tfq6.Rotations.Step {
     return most;
 }
 
-fn denseLinearScratch(w: Linear, rows_pad: usize) usize {
-    return switch (w) {
-        .exl3 => |ex| blk: {
-            var best: usize = 0;
-            for (ex.parts[0..ex.n]) |p| best = @max(best, exl3_dense.scratchBytes(p.k, p.n, rows_pad));
-            break :blk best;
+fn denseStepScratch(list: []const ?Linear, rows_pad: usize) usize {
+    var total: usize = 0;
+    for (list) |opt| if (opt) |w| switch (w) {
+        .exl3 => |ex| for (ex.parts[0..ex.n]) |p| {
+            total += exl3_dense.scratchBytes(p.k, p.n, rows_pad);
         },
-        .fitq2 => |fq| blk: {
-            var best: usize = 0;
-            for (fq.parts[0..fq.n]) |p| best = @max(best, fitq2_dense.scratchBytes(p.k, p.n, rows_pad));
-            break :blk best;
+        .fitq2 => |fq| for (fq.parts[0..fq.n]) |p| {
+            total += fitq2_dense.scratchBytes(p.k, p.n, rows_pad);
         },
-        else => 0,
+        else => {},
     };
+    return total;
 }
 
 fn layerDenseQuantScratch(w: *const Layer, rows_pad: usize) usize {
-    var best: usize = 0;
-    switch (w.attn) {
-        .kda => |a| {
-            for ([_]Linear{ a.qkv, a.f, a.b, a.g, a.o }) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
+    var best: usize = switch (w.attn) {
+        .kda => |a| @max(denseStepScratch(&.{ a.qkv, a.f, a.b, a.g }, rows_pad), denseStepScratch(&.{a.o}, rows_pad)),
+        .mla => |a| blk: {
+            var m = @max(denseStepScratch(&.{ a.qa, a.kva, a.g }, rows_pad), @max(denseStepScratch(&.{a.qb}, rows_pad), denseStepScratch(&.{a.o}, rows_pad)));
+            if (a.indexer) |idx| m = @max(m, @max(denseStepScratch(&.{idx.wq_b}, rows_pad), denseStepScratch(&.{ idx.wk, idx.wk_gate, idx.weights_proj }, rows_pad)));
+            break :blk m;
         },
-        .mla => |a| {
-            if (a.qa) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
-            for ([_]Linear{ a.qb, a.kva, a.o }) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
-            if (a.g) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
-            if (a.indexer) |idx| {
-                for ([_]Linear{ idx.wq_b, idx.wk, idx.weights_proj }) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
-                if (idx.wk_gate) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
-            }
-        },
-    }
-    switch (w.mlp) {
-        .dense => |d| {
-            for ([_]Linear{ d.gate, d.up, d.down }) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
-        },
-        .moe => |m| {
-            if (m.shared) |d| {
-                for ([_]Linear{ d.gate, d.up, d.down }) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
-            }
-        },
-    }
+    };
+    const mlp: ?DenseWeights = switch (w.mlp) {
+        .dense => |d| d,
+        .moe => |m| m.shared,
+    };
+    if (mlp) |d| best = @max(best, @max(denseStepScratch(&.{ d.gate, d.up }, rows_pad), denseStepScratch(&.{d.down}, rows_pad)));
     return best;
 }
 
 /// Scratch bytes needed in `rot` for dense EXL3 or FITQ 2.0 projections across `g`.
 pub fn denseQuantScratchBytes(g: *const Graph, rows_pad: usize) usize {
-    var best: usize = denseLinearScratch(g.lm_head, rows_pad);
+    var best: usize = denseStepScratch(&.{g.lm_head}, rows_pad);
     for (g.layers) |*w| best = @max(best, layerDenseQuantScratch(w, rows_pad));
-    if (g.mtp) |*m| {
-        best = @max(best, denseLinearScratch(m.eh_proj, rows_pad));
-        best = @max(best, layerDenseQuantScratch(&m.layer, rows_pad));
-    }
+    if (g.mtp) |*m| best = @max(best, @max(denseStepScratch(&.{m.eh_proj}, rows_pad), layerDenseQuantScratch(&m.layer, rows_pad)));
     return best;
 }
 
@@ -194,25 +200,19 @@ pub fn linearProjRows(k: *const kernels.Kernels, g: *const Graph, sc: *const Scr
             return project(k, g, sc, e, rows_n, &.{.{ .x = in, .w = w, .y = out, .K = K, .N = N, .f32_out = f32_out }});
         },
         .exl3 => |*ex| {
-            const pipes = &g.exl3_dense_pipes.?;
-            const rot = sc.ref("rot");
-            const elem_b: usize = if (f32_out) 4 else 2;
-            var col: usize = 0;
-            for (ex.parts[0..ex.n]) |*part| {
-                pipes.encodePart(e, part, in, out.at(col * elem_b), rot, rows_n, x_stride, y_stride, f32_out);
-                col += part.n;
-            }
+            var items: [16]exl3_dense.BatchItem = undefined;
+            var n: usize = 0;
+            const p = Proj{ .x = in, .w = w, .y = out, .K = x_stride, .N = y_stride, .f32_out = f32_out };
+            collectParts(exl3_dense.BatchItem, &items, &n, ex.parts[0..ex.n], &p);
+            g.exl3_dense_pipes.?.encodeBatch(e, items[0..n], sc.ref("rot"), rows_n, false);
             return;
         },
         .fitq2 => |*fq| {
-            const pipes = &g.fitq2_dense_pipes.?;
-            const rot = sc.ref("rot");
-            const elem_b: usize = if (f32_out) 4 else 2;
-            var col: usize = 0;
-            for (fq.parts[0..fq.n]) |*part| {
-                pipes.encodePart(e, part, in, out.at(col * elem_b), rot, rows_n, x_stride, y_stride, f32_out);
-                col += part.n;
-            }
+            var items: [16]fitq2_dense.BatchItem = undefined;
+            var n: usize = 0;
+            const p = Proj{ .x = in, .w = w, .y = out, .K = x_stride, .N = y_stride, .f32_out = f32_out };
+            collectParts(fitq2_dense.BatchItem, &items, &n, fq.parts[0..fq.n], &p);
+            g.fitq2_dense_pipes.?.encodeBatch(e, items[0..n], sc.ref("rot"), rows_n, false);
             return;
         },
         .bf16 => {},
@@ -485,7 +485,6 @@ pub fn encodeLayerLocalMoe(k: *const kernels.Kernels, g: *const Graph, sc: *cons
                 .fitq2 => |fq| {
                     if (m.shared) |sh| {
                         linearProjRows(k, g, sc, e, sc.ref("dact"), sh.down, sc.ref("sh"), rows_n, c.shared_inter, H, c.shared_inter, H, false);
-                        e.barrier();
                     }
                     k.fitq2.encode(e, xin, fq, sc.ref("tids"), sc.ref("tw"), sc.ref("sh"), sc.ref("delta"), sc.fitq2ScratchRows(c, rows_n), rows_n, H, c.moe_inter, c.experts, c.topk, m.shared != null, lim.routed);
                 },

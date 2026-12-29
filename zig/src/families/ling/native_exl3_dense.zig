@@ -24,6 +24,19 @@ pub const DenseLinear = struct {
     n: u32 = 0,
 };
 
+pub const BatchItem = struct {
+    part: *const Part,
+    x: Ref,
+    y: Ref,
+    x_stride: u32,
+    y_stride: u32,
+    f32_out: bool,
+};
+
+fn align16(v: usize) usize {
+    return std.mem.alignForward(usize, v, 16);
+}
+
 pub const Pipes = struct {
     base: exl3.Pipelines,
     nax: ?exl3_nax.Pipelines = null,
@@ -59,34 +72,155 @@ pub const Pipes = struct {
         y_stride: u32,
         f32_out: bool,
     ) void {
-        if (!validPartDispatch(rows_n, part.k, part.n, x_stride, y_stride)) return;
-        const need = scratchBytes(part.k, part.n, rows_n);
-        if (scratch.off + need > scratch.buf.length()) @panic("ling: EXL3 dense scratch too small");
-        const x_view = exl3.View{ .buffer = x.buf, .offset = x.off };
-        const y_view = exl3.View{ .buffer = y.buf, .offset = y.off };
-        const sc_view = exl3.View{ .buffer = scratch.buf, .offset = scratch.off };
-        const rows = exl3.Rows{
-            .count = rows_n,
-            .x_stride = x_stride,
-            .y_stride = y_stride,
-            .output = if (f32_out) .f32 else .bf16,
-        };
-        if (self.nax) |*np| {
-            if (part.repacked) |rep| {
-                if (part.kind) |kind| {
-                    np.encode(&self.base, e, part.matrix, kind, rep, 0, x_view, y_view, sc_view, rows) catch |err| {
-                        std.log.err("ling: EXL3 dense NAX encode failed: {s}", .{@errorName(err)});
-                        @panic("ling: EXL3 dense NAX encode failed");
-                    };
-                    return;
-                }
+        const item = [1]BatchItem{.{ .part = part, .x = x, .y = y, .x_stride = x_stride, .y_stride = y_stride, .f32_out = f32_out }};
+        self.encodeBatch(e, &item, scratch, rows_n, true);
+    }
+
+    /// Encode independent dense EXL3 parts concurrently (3 waves: rotate_in -> NAX matmul -> rotate_out).
+    pub fn encodeBatch(
+        self: *const Pipes,
+        e: mtl.ComputeEncoder,
+        items: []const BatchItem,
+        scratch: Ref,
+        rows_n: u32,
+        trailing_barrier: bool,
+    ) void {
+        if (items.len == 0 or rows_n == 0) return;
+        const cap = scratch.buf.length() - scratch.off;
+        var from: usize = 0;
+        while (from < items.len) {
+            const first = items[from];
+            if (!validPartDispatch(rows_n, first.part.k, first.part.n, first.x_stride, first.y_stride)) {
+                from += 1;
+                continue;
             }
+            const first_nax = self.nax != null and first.part.repacked != null and first.part.kind != null;
+            if (!first_nax) {
+                const need = scratchBytes(first.part.k, first.part.n, rows_n);
+                if (need > cap) @panic("ling: EXL3 dense scratch too small");
+                const rows = exl3.Rows{
+                    .count = rows_n,
+                    .x_stride = first.x_stride,
+                    .y_stride = first.y_stride,
+                    .output = if (first.f32_out) .f32 else .bf16,
+                };
+                exl3.encode(&self.base, e, first.part.matrix, .{ .buffer = first.x.buf, .offset = first.x.off }, .{ .buffer = first.y.buf, .offset = first.y.off }, .{ .buffer = scratch.buf, .offset = scratch.off }, rows) catch |err| {
+                    std.log.err("ling: EXL3 dense encode failed: {s}", .{@errorName(err)});
+                    @panic("ling: EXL3 dense encode failed");
+                };
+                if (trailing_barrier or from + 1 < items.len) e.barrier();
+                from += 1;
+                continue;
+            }
+
+            // Pack as many consecutive NAX parts into `scratch` as fit (max 16 per wave).
+            const RotKey = struct { x_id: usize, x_off: usize, xs: u32, su_id: usize, su_off: usize, k: u32 };
+            var rot_keys: [16]RotKey = undefined;
+            var rot_offs: [16]usize = undefined;
+            var n_rot: usize = 0;
+            var item_rot: [16]usize = undefined;
+            var item_sum: [16]usize = undefined;
+            var used: usize = 0;
+            var count: usize = 0;
+
+            while (from + count < items.len and count < 16) {
+                const it = items[from + count];
+                if (!validPartDispatch(rows_n, it.part.k, it.part.n, it.x_stride, it.y_stride)) break;
+                if (it.part.repacked == null or it.part.kind == null) break;
+                const rk = RotKey{
+                    .x_id = @intFromPtr(it.x.buf.id),
+                    .x_off = it.x.off,
+                    .xs = it.x_stride,
+                    .su_id = @intFromPtr(it.part.matrix.suh.buffer.id),
+                    .su_off = it.part.matrix.suh.offset,
+                    .k = it.part.k,
+                };
+                var found_rot: ?usize = null;
+                for (rot_keys[0..n_rot], rot_offs[0..n_rot]) |k0, off0| {
+                    if (std.meta.eql(k0, rk)) {
+                        found_rot = off0;
+                        break;
+                    }
+                }
+                const rot_add = if (found_rot != null) 0 else align16(exl3.rotatedBytes(it.part.k, rows_n) catch unreachable);
+                const sum_b = align16(exl3_nax.sumsBytes(it.part.n, rows_n) catch unreachable);
+                if (used + rot_add + sum_b > cap) {
+                    if (count == 0) @panic("ling: EXL3 dense scratch too small");
+                    break;
+                }
+                const r_off = found_rot orelse blk: {
+                    const o = used;
+                    rot_keys[n_rot] = rk;
+                    rot_offs[n_rot] = o;
+                    n_rot += 1;
+                    used += rot_add;
+                    break :blk o;
+                };
+                item_rot[count] = r_off;
+                item_sum[count] = used;
+                used += sum_b;
+                count += 1;
+            }
+
+            // Wave 1: unique rotate_in launches concurrently.
+            var rot_emitted: [16]bool = @splat(false);
+            for (0..count) |i| {
+                const it = items[from + i];
+                var r_idx: usize = 0;
+                while (rot_offs[r_idx] != item_rot[i]) : (r_idx += 1) {}
+                if (rot_emitted[r_idx]) continue;
+                rot_emitted[r_idx] = true;
+                const rows = exl3.Rows{
+                    .count = rows_n,
+                    .x_stride = it.x_stride,
+                    .y_stride = it.y_stride,
+                    .output = if (it.f32_out) .f32 else .bf16,
+                };
+                exl3_nax.encodeRotateIn(&self.base, e, it.part.matrix, .{ .buffer = it.x.buf, .offset = it.x.off }, .{ .buffer = scratch.buf, .offset = scratch.off + item_rot[i] }, rows) catch |err| {
+                    std.log.err("ling: EXL3 dense rotate_in failed: {s}", .{@errorName(err)});
+                    @panic("ling: EXL3 dense rotate_in failed");
+                };
+            }
+            e.barrier();
+
+            // Wave 2: NAX matmuls concurrently (SK=8 m8..m64 through 64 rows, 128x64 sequential prefill > 64 rows).
+            const np = &self.nax.?;
+            for (0..count) |i| {
+                const it = items[from + i];
+                np.encodeMatmulPrefill(
+                    e,
+                    it.part.matrix,
+                    it.part.kind.?,
+                    it.part.repacked.?,
+                    0,
+                    .{ .buffer = scratch.buf, .offset = scratch.off + item_rot[i] },
+                    .{ .buffer = scratch.buf, .offset = scratch.off + item_sum[i] },
+                    rows_n,
+                    .seq_128x64,
+                ) catch |err| {
+                    std.log.err("ling: EXL3 dense NAX matmul failed: {s}", .{@errorName(err)});
+                    @panic("ling: EXL3 dense NAX matmul failed");
+                };
+            }
+            e.barrier();
+
+            // Wave 3: rotate_out concurrently.
+            for (0..count) |i| {
+                const it = items[from + i];
+                const rows = exl3.Rows{
+                    .count = rows_n,
+                    .x_stride = it.x_stride,
+                    .y_stride = it.y_stride,
+                    .output = if (it.f32_out) .f32 else .bf16,
+                };
+                exl3_nax.encodeRotateOut(&self.base, e, it.part.matrix, .{ .buffer = scratch.buf, .offset = scratch.off + item_sum[i] }, .{ .buffer = it.y.buf, .offset = it.y.off }, rows) catch |err| {
+                    std.log.err("ling: EXL3 dense rotate_out failed: {s}", .{@errorName(err)});
+                    @panic("ling: EXL3 dense rotate_out failed");
+                };
+            }
+            if (trailing_barrier or from + count < items.len) e.barrier();
+            from += count;
         }
-        exl3.encode(&self.base, e, part.matrix, x_view, y_view, sc_view, rows) catch |err| {
-            std.log.err("ling: EXL3 dense encode failed: {s}", .{@errorName(err)});
-            @panic("ling: EXL3 dense encode failed");
-        };
-        e.barrier();
     }
 };
 
