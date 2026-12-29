@@ -480,42 +480,55 @@ inline void lfd_nax_stage16_h(threadgroup half* dst, uint4 q4, half hc) {
     *reinterpret_cast<threadgroup half4*>(dst + 12u) = half4(as_type<uchar4>(q4.w)) - hc;
 }
 
-// 3. Double-buffered Metal 4 NAX 64x64x32 half-SMEM dense Stage 1 (k_splits=1, 16 KiB SMEM).
-template <bool IsFq6>
-inline void lfd_nax_part_64_impl(
+// 3. Double-buffered Metal 4 NAX BMx64x32 (BM=16 Split-K decode/verify, BM=64 prefill) Stage 1.
+template <bool IsFq6, uint BM>
+inline void lfd_nax_part_impl(
     device const uchar* w_buf, device const half* x_rot, device float* partials,
-    constant LingFitq2DenseArgs& a, uint2 tg, uint tid,
-    threadgroup half (&sm_x)[2][64 * 32], threadgroup half (&sm_w)[2][64 * 32]
+    constant LingFitq2DenseArgs& a, uint3 tg, uint tid,
+    threadgroup half (&sm_x)[2][BM * 32], threadgroup half (&sm_w)[2][64 * 32]
 ) {
     using namespace mpp::tensor_ops;
-    const uint n0 = tg.x * 64u, r0 = tg.y * 64u;
-    if (a.code > 15u || n0 >= a.N || r0 >= a.rows || (a.K & 31u) != 0u) return;
-    const uint nm = min(64u, a.rows - r0);
+    const uint n0 = tg.x * 64u, r0 = tg.y * BM, s = tg.z;
+    const uint ks = max(1u, a.k_splits);
+    if (a.code > 15u || n0 >= a.N || r0 >= a.rows || s >= ks || (a.K & 31u) != 0u) return;
+    const uint nm = min(BM, a.rows - r0);
     const half hc = IsFq6 ? half(120.0h) : half(lfd_centre[a.code]);
     const uint col_half = tid >> 6;
-    const uint n_sub = (tid >> 4) & 3u;
-    const uint tile_n = (n0 >> 4) + n_sub;
+    const uint tile_n = (n0 >> 4) + ((tid >> 4) & 3u);
     const uint wrow = tid & 63u;
     const bool wlive = (n0 + wrow) < a.N;
 
-    constexpr auto desc = matmul2d_descriptor(64, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc = matmul2d_descriptor(BM, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tx0(sm_x[0], dextents<int32_t, 2>(32, 64));
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tx1(sm_x[1], dextents<int32_t, 2>(32, 64));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tx0(sm_x[0], dextents<int32_t, 2>(32, BM));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tx1(sm_x[1], dextents<int32_t, 2>(32, BM));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tw0(sm_w[0], dextents<int32_t, 2>(32, 64));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tw1(sm_w[1], dextents<int32_t, 2>(32, 64));
     auto acc = op.template get_destination_cooperative_tensor<decltype(tx0), decltype(tw0), float>();
     _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
 
-    const uint xr0 = tid >> 2, xr1 = xr0 + 32u, xc = (tid & 3u) << 3;
-    const uint groups = a.K >> 5;
+    const uint groups_total = a.K >> 5;
+    const uint per_s = (groups_total + ks - 1u) / ks;
+    const uint g0 = s * per_s;
+    const uint g1 = min(groups_total, g0 + per_s);
+    const uint xr0 = (BM == 16u) ? (tid >> 3) : (tid >> 2);
+    const uint xr1 = xr0 + 32u;
+    const uint xc = (BM == 16u) ? ((tid & 7u) << 2) : ((tid & 3u) << 3);
+
     if (xr0 >= nm) {
-        *reinterpret_cast<threadgroup uint4*>(sm_x[0] + xr0 * 32u + xc) = uint4(0u);
-        *reinterpret_cast<threadgroup uint4*>(sm_x[1] + xr0 * 32u + xc) = uint4(0u);
+        if constexpr (BM == 16u) {
+            *reinterpret_cast<threadgroup half4*>(sm_x[0] + xr0 * 32u + xc) = half4(0);
+            *reinterpret_cast<threadgroup half4*>(sm_x[1] + xr0 * 32u + xc) = half4(0);
+        } else {
+            *reinterpret_cast<threadgroup uint4*>(sm_x[0] + xr0 * 32u + xc) = uint4(0u);
+            *reinterpret_cast<threadgroup uint4*>(sm_x[1] + xr0 * 32u + xc) = uint4(0u);
+        }
     }
-    if (xr1 >= nm) {
-        *reinterpret_cast<threadgroup uint4*>(sm_x[0] + xr1 * 32u + xc) = uint4(0u);
-        *reinterpret_cast<threadgroup uint4*>(sm_x[1] + xr1 * 32u + xc) = uint4(0u);
+    if constexpr (BM == 64u) {
+        if (xr1 >= nm) {
+            *reinterpret_cast<threadgroup uint4*>(sm_x[0] + xr1 * 32u + xc) = uint4(0u);
+            *reinterpret_cast<threadgroup uint4*>(sm_x[1] + xr1 * 32u + xc) = uint4(0u);
+        }
     }
     if (!wlive) {
         _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 16u; j += 4u) {
@@ -524,58 +537,54 @@ inline void lfd_nax_part_64_impl(
         }
     }
     device const half* x_row0 = (xr0 < nm) ? (x_rot + ulong(r0 + xr0) * a.x_stride + xc) : nullptr;
-    device const half* x_row1 = (xr1 < nm) ? (x_rot + ulong(r0 + xr1) * a.x_stride + xc) : nullptr;
-    if (groups > 0u) {
-        if (xr0 < nm) *reinterpret_cast<threadgroup uint4*>(sm_x[0] + xr0 * 32u + xc) = *reinterpret_cast<const device uint4*>(x_row0);
-        if (xr1 < nm) *reinterpret_cast<threadgroup uint4*>(sm_x[0] + xr1 * 32u + xc) = *reinterpret_cast<const device uint4*>(x_row1);
-        if (wlive) {
-            const uint4 q0 = IsFq6 ? lfd_load_fq6(w_buf, a.N, col_half, tile_n, tid)
-                                   : lfd_load_row16_fast(w_buf, a.code, a.N, a.K, col_half, tile_n, tid);
-            lfd_nax_stage16_h(sm_w[0] + wrow * 32u + col_half * 16u, q0, hc);
+    device const half* x_row1 = (BM == 64u && xr1 < nm) ? (x_rot + ulong(r0 + xr1) * a.x_stride + xc) : nullptr;
+    auto stage_group = [&](uint buf_i, uint grp) {
+        if (xr0 < nm) {
+            if constexpr (BM == 16u) *reinterpret_cast<threadgroup half4*>(sm_x[buf_i] + xr0 * 32u + xc) = *reinterpret_cast<const device half4*>(x_row0 + grp * 32u);
+            else *reinterpret_cast<threadgroup uint4*>(sm_x[buf_i] + xr0 * 32u + xc) = *reinterpret_cast<const device uint4*>(x_row0 + grp * 32u);
         }
+        if constexpr (BM == 64u) {
+            if (xr1 < nm) *reinterpret_cast<threadgroup uint4*>(sm_x[buf_i] + xr1 * 32u + xc) = *reinterpret_cast<const device uint4*>(x_row1 + grp * 32u);
+        }
+        if (wlive) {
+            const uint4 q = IsFq6 ? lfd_load_fq6(w_buf, a.N, 2u * grp + col_half, tile_n, tid)
+                                  : lfd_load_row16_fast(w_buf, a.code, a.N, a.K, 2u * grp + col_half, tile_n, tid);
+            lfd_nax_stage16_h(sm_w[buf_i] + wrow * 32u + col_half * 16u, q, hc);
+        }
+    };
+    if (g0 < g1) {
+        stage_group(0u, g0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint g = 0u; g < groups; ++g) {
-        const uint nxt = (g & 1u) ^ 1u;
-        if (g + 1u < groups) {
-            const uint gn = g + 1u;
-            if (xr0 < nm) *reinterpret_cast<threadgroup uint4*>(sm_x[nxt] + xr0 * 32u + xc) = *reinterpret_cast<const device uint4*>(x_row0 + gn * 32u);
-            if (xr1 < nm) *reinterpret_cast<threadgroup uint4*>(sm_x[nxt] + xr1 * 32u + xc) = *reinterpret_cast<const device uint4*>(x_row1 + gn * 32u);
-            if (wlive) {
-                const uint4 qn = IsFq6 ? lfd_load_fq6(w_buf, a.N, 2u * gn + col_half, tile_n, tid)
-                                       : lfd_load_row16_fast(w_buf, a.code, a.N, a.K, 2u * gn + col_half, tile_n, tid);
-                lfd_nax_stage16_h(sm_w[nxt] + wrow * 32u + col_half * 16u, qn, hc);
-            }
-        }
-        if ((g & 1u) == 0u) op.run(tx0, tw0, acc); else op.run(tx1, tw1, acc);
-        if (g + 1u < groups) threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = g0; g < g1; ++g) {
+        const uint step = g - g0;
+        const uint cur = step & 1u, nxt = cur ^ 1u;
+        if (g + 1u < g1) stage_group(nxt, g + 1u);
+        if (cur == 0u) op.run(tx0, tw0, acc); else op.run(tx1, tw1, acc);
+        if (g + 1u < g1) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc.get_capacity(); ++i) {
         if (acc.is_valid_element(i)) {
             auto idx = acc.get_multidimensional_index(i);
             const uint rr = r0 + uint(idx[1]), cc = n0 + uint(idx[0]);
-            if (rr < a.rows && cc < a.N) partials[ulong(rr) * a.N + cc] = acc[i];
+            if (rr < a.rows && cc < a.N) partials[(ulong(rr) * ks + s) * a.N + cc] = acc[i];
         }
     }
 }
 
-[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ling_nax_fitq2_dense_part_64(
-    device const uchar* w_buf [[buffer(0)]], device const half* x_rot [[buffer(1)]],
-    device float* partials [[buffer(2)]], constant LingFitq2DenseArgs& a [[buffer(3)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) {
-    alignas(16) threadgroup half sm_x[2][64 * 32];
-    alignas(16) threadgroup half sm_w[2][64 * 32];
-    lfd_nax_part_64_impl<false>(w_buf, x_rot, partials, a, tg, tid, sm_x, sm_w);
+#define LFD_NAX_KERNEL(NAME, IS_FQ6, BM) \
+[[kernel, max_total_threads_per_threadgroup(128)]] void NAME( \
+    device const uchar* w_buf [[buffer(0)]], device const half* x_rot [[buffer(1)]], \
+    device float* partials [[buffer(2)]], constant LingFitq2DenseArgs& a [[buffer(3)]], \
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]] \
+) { \
+    alignas(16) threadgroup half sm_x[2][BM * 32]; \
+    alignas(16) threadgroup half sm_w[2][64 * 32]; \
+    lfd_nax_part_impl<IS_FQ6, BM>(w_buf, x_rot, partials, a, tg, tid, sm_x, sm_w); \
 }
-
-[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ling_nax_fitq2_dense_part_64_fq6(
-    device const uchar* w_buf [[buffer(0)]], device const half* x_rot [[buffer(1)]],
-    device float* partials [[buffer(2)]], constant LingFitq2DenseArgs& a [[buffer(3)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) {
-    alignas(16) threadgroup half sm_x[2][64 * 32];
-    alignas(16) threadgroup half sm_w[2][64 * 32];
-    lfd_nax_part_64_impl<true>(w_buf, x_rot, partials, a, tg, tid, sm_x, sm_w);
-}
+LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_16, false, 16u)
+LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_16_fq6, true, 16u)
+LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_64, false, 64u)
+LFD_NAX_KERNEL(tf_ling_nax_fitq2_dense_part_64_fq6, true, 64u)
+#undef LFD_NAX_KERNEL
 #endif

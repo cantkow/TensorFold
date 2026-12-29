@@ -145,7 +145,7 @@ pub fn validPartDispatch(rows_n: u32, part: *const Part, x_stride: u32, y_stride
 }
 
 pub fn splitK(rows_n: u32, k: u32) u32 {
-    if (rows_n > 6) return 1;
+    if (rows_n > 16) return 1;
     const k_tiles = k / 16;
     if (k_tiles >= 256) return 4;
     if (k_tiles >= 128) return 2;
@@ -160,7 +160,7 @@ fn align16(v: usize) usize {
 pub fn scratchBytes(k: usize, n: usize, rows_pad: usize) usize {
     if (k == 0 or n == 0 or rows_pad == 0) return 0;
     const rot_b = align16(rows_pad * k * 2);
-    const max_part_rows = @max(rows_pad, @as(usize, 6) * 4);
+    const max_part_rows = @max(rows_pad, @as(usize, 16) * 4);
     const part_b = align16(max_part_rows * n * 4);
     return rot_b + part_b + 64;
 }
@@ -172,6 +172,8 @@ pub const Pipes = struct {
     splitk: mtl.Pipeline,
     splitk_fq6: mtl.Pipeline,
     reduce_bf16: mtl.Pipeline,
+    nax_part_16: ?mtl.Pipeline = null,
+    nax_part_16_fq6: ?mtl.Pipeline = null,
     nax_part_64: ?mtl.Pipeline = null,
     nax_part_64_fq6: ?mtl.Pipeline = null,
 
@@ -200,6 +202,8 @@ pub const Pipes = struct {
             .splitk = splitk,
             .splitk_fq6 = splitk_fq6,
             .reduce_bf16 = reduce_bf16,
+            .nax_part_16 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_16", false) catch null else null,
+            .nax_part_16_fq6 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_16_fq6", false) catch null else null,
             .nax_part_64 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_64", false) catch null else null,
             .nax_part_64_fq6 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_64_fq6", false) catch null else null,
         };
@@ -208,13 +212,15 @@ pub const Pipes = struct {
     pub fn deinit(p: *Pipes) void {
         if (p.nax_part_64_fq6) |*x| x.deinit();
         if (p.nax_part_64) |*x| x.deinit();
+        if (p.nax_part_16_fq6) |*x| x.deinit();
+        if (p.nax_part_16) |*x| x.deinit();
         inline for (.{
             "reduce_bf16",       "splitk_fq6",     "splitk",
             "fused_plain8_bf16", "fused_fq6_bf16", "rot_in",
         }) |f| @field(p, f).deinit();
     }
 
-    /// Encode one FITQ 2.0 dense part into `y` (fused fq6 zero-scratch for rows 1..6, NAX/Split-K otherwise).
+    /// Encode one FITQ 2.0 dense part into `y` (row-invariant across rows 1..16 on both Metal 3 and Metal 4 NAX).
     pub fn encodePart(
         p: *const Pipes,
         e: anytype,
@@ -231,9 +237,11 @@ pub const Pipes = struct {
         std.debug.assert(!f32_out);
         const si = part.sign_in orelse scratch;
         const so = part.sign_out orelse scratch;
+        const has_nax16 = p.nax_part_16 != null and p.nax_part_16_fq6 != null;
+        const has_nax64 = p.nax_part_64 != null and p.nax_part_64_fq6 != null;
 
-        // Fast path: single-launch zero-scratch fused fq6 or plain8 decode for 1..6 rows.
-        if (part.code == 14 and part.rot_in == 128 and part.rot_out == 128 and rows_n <= 6) {
+        // Metal 3 fast path: single-launch zero-scratch fused fq6 or plain8 decode for all verify windows (rows 1..16).
+        if (!has_nax16 and part.code == 14 and part.rot_in == 128 and part.rot_out == 128 and rows_n <= 16) {
             const args = DenseArgs{
                 .rows = rows_n,
                 .K = part.k,
@@ -252,7 +260,7 @@ pub const Pipes = struct {
             e.dispatchGroups(mtl.Size.of(part.n / 128, (rows_n + 5) / 6, 1), mtl.Size.of(256, 1, 1));
             return;
         }
-        if (part.code == 15 and part.rot_in == 128 and part.rot_out == 1 and rows_n <= 6) {
+        if (!has_nax16 and part.code == 15 and part.rot_in == 128 and part.rot_out == 1 and rows_n <= 16) {
             const args = DenseArgs{
                 .rows = rows_n,
                 .K = part.k,
@@ -273,8 +281,9 @@ pub const Pipes = struct {
         }
 
         const rot_b = align16(@as(usize, rows_n) * part.k * 2);
-        const use_nax = rows_n > 6 and p.nax_part_64 != null and p.nax_part_64_fq6 != null;
-        const ks: u32 = if (use_nax) 1 else splitK(rows_n, part.k);
+        const use_nax16 = rows_n <= 16 and has_nax16;
+        const use_nax64 = rows_n > 16 and has_nax64;
+        const ks: u32 = if (use_nax64) 1 else splitK(rows_n, part.k);
         const part_b = align16(@as(usize, rows_n) * ks * part.n * 4);
         if (scratch.off + rot_b + part_b > scratch.buf.length()) @panic("ling: FITQ2 dense scratch too small");
 
@@ -299,7 +308,12 @@ pub const Pipes = struct {
             .unit = part.unit,
             .k_splits = ks,
         };
-        if (use_nax) {
+        if (use_nax16) {
+            e.setPipeline(if (part.code == 14) p.nax_part_16_fq6.? else p.nax_part_16.?);
+            bind(e, .{ part.w, x_rot, partials });
+            e.setValue(args, 3);
+            e.dispatchGroups(mtl.Size.of((part.n + 63) / 64, (rows_n + 15) / 16, ks), mtl.Size.of(128, 1, 1));
+        } else if (use_nax64) {
             e.setPipeline(if (part.code == 14) p.nax_part_64_fq6.? else p.nax_part_64.?);
             bind(e, .{ part.w, x_rot, partials });
             e.setValue(args, 3);
