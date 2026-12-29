@@ -326,6 +326,16 @@ fn parseStored(allocator: std.mem.Allocator, json_text: []const u8, stored: Stor
             why.set("a {t} build with a quantization_config in config.json", .{stored});
             return error.UnsupportedQuantization;
         }
+    } else if (stored == .exl3) {
+        if (q) |m| if (!string(m.get("quant_method"), "exl3")) {
+            why.set("an EXL3 build with non-exl3 quantization_config in config.json", .{});
+            return error.UnsupportedQuantization;
+        };
+    } else if (stored == .fitq2) {
+        if (q) |m| if (!string(m.get("quant_method"), "fitq")) {
+            why.set("a FITQ 2.0 build with non-fitq quantization_config in config.json", .{});
+            return error.UnsupportedQuantization;
+        };
     } else if (!fp8 or !blocks) {
         why.set("Hy4-flash on CUDA reads its block-FP8 release (e4m3, 128 x 128 blocks)", .{});
         return error.UnsupportedQuantization;
@@ -424,7 +434,7 @@ fn parseStored(allocator: std.mem.Allocator, json_text: []const u8, stored: Stor
         }
     }
     try engram(&c, text, why);
-    if (stored == .radix41 or (stored == .bf16 and string(top.get("dfly_mtp_fusion"), "fuse012"))) {
+    if (stored == .radix41 or ((stored == .bf16 or stored == .exl3 or stored == .fitq2) and string(top.get("dfly_mtp_fusion"), "fuse012"))) {
         // DFly2.1 has logit correction and fuse012. Never feed it to DFly2.
         c.dfly_layers = 0;
     } else try @import("dfly_config.zig").check(top, c, why);

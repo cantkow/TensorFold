@@ -66,6 +66,13 @@ fn ffnBytes(c: Config, layer: usize, rank: usize, world: usize, scale: Scale, st
     var n: usize = 2 * c.experts * d + 4 * c.experts + 2 * 2 * l * d; // router, its bias, latent down and up
     n += try swigluBytes(c, c.shared_width, rank, world, scale, stored); // shared expert, combine_output_norm
     if (stored == .bf16) return n + c.experts * (projBytes(.bf16, 2 * w, l, scale) + projBytes(.bf16, l, w, scale));
+    if (stored == .exl3 or stored == .fitq2) {
+        // Expert-parallel [E / world] routed experts at ~3 bpw plus per-row/col scales.
+        const local_e = c.experts / world;
+        const ew = c.expert_width;
+        const per_exp = (3 * ew * l * 3) / 8 + 6 * (ew + l) * 4;
+        return n + local_e * per_exp;
+    }
     if (stored != .fp8) return n + c.experts * expert4Bytes(w, l, scale);
     return n + c.experts * (projBytes(.fp8, 2 * w, l, scale) + projBytes(.fp8, l, w, scale));
 }

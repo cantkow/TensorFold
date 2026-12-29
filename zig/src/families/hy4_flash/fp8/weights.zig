@@ -6,6 +6,8 @@ const config = @import("config.zig");
 const engram_hash = @import("engram_hash.zig");
 const names = @import("../fp8_weights.zig");
 const partition = @import("partition.zig");
+const exl3_mod = @import("exl3.zig");
+const fitq2_mod = @import("fitq2.zig");
 
 const Config = config.Config;
 const Share = partition.Share;
@@ -38,10 +40,7 @@ pub const Packed = struct {
 pub const Part = struct { p: names.Proj, rows: Share };
 
 fn inputs(p: names.Proj) usize {
-    return switch (p) {
-        .bf16 => |t| t.dim(1),
-        .fp8 => |f| f.weight.dim(1),
-    };
+    return p.cols();
 }
 
 /// A stored scale_inv (bf16 or fp32) widened to fp32: exact.
@@ -52,22 +51,54 @@ fn widened(gpa: std.mem.Allocator, t: core.checkpoint.Tensor) ![]f32 {
     return out;
 }
 
-/// `parts` stacked by rows, inputs `cols` (whole 64-value groups); each format packed as stored, nothing requantized.
+/// `parts` stacked by rows, inputs `cols` (whole 64-value groups); MLX affine g64 packs directly into per-64 `fp8g`.
 pub fn pack(gpa: std.mem.Allocator, parts: []const Part, cols: Share) !Packed {
     if (parts.len == 0) return error.UnexpectedTensor;
-    const mode: qmmf.Mode = if (parts[0].p == .bf16) .bf16 else .fp8g;
+    const tag = std.meta.activeTag(parts[0].p);
     const width = inputs(parts[0].p);
     var n: usize = 0;
     for (parts) |q| {
-        const same = (q.p == .bf16) == (mode == .bf16);
-        if (!same or inputs(q.p) != width) return error.UnexpectedTensor;
+        if (std.meta.activeTag(q.p) != tag or inputs(q.p) != width) return error.UnexpectedTensor;
         if (q.rows.len == 0 or q.rows.lo + q.rows.len > q.p.rows()) return error.SplitOutOfRange;
-        if (parts.len > 1 and q.rows.len % 64 != 0) return error.SplitNotOnBlocks; // scale tiles hold 64 rows
+        if (tag == .fp8 and parts.len > 1 and q.rows.len % 64 != 0) return error.SplitNotOnBlocks; // scale tiles hold 64 rows
         n += q.rows.len;
     }
     if (cols.len == 0 or cols.lo + cols.len > width or cols.lo % qmmf.group != 0 or cols.len % qmmf.group != 0) return error.SplitNotOnBlocks;
     const k = cols.len;
     const npad = fp8.padded(n);
+    if (tag == .affine) {
+        const kg = k / fp8.group;
+        const g0 = cols.lo / fp8.group;
+        const raw_codes = try gpa.alloc(u8, n * k);
+        defer gpa.free(raw_codes);
+        const scales = try gpa.alloc(f32, npad * kg);
+        errdefer gpa.free(scales);
+        @memset(scales, 1.0);
+        var vals: [64]f32 = undefined;
+        var at: usize = 0;
+        for (parts) |q| {
+            const aff = q.p.affine;
+            if (aff.group != 64) return error.UnsupportedQuantization;
+            const ng_all = aff.scales.dim(1);
+            const row_w_bytes = aff.words.dim(1) * 4;
+            for (q.rows.lo..q.rows.lo + q.rows.len) |r| {
+                const w_row = aff.words.bytes[r * row_w_bytes ..][0..row_w_bytes];
+                for (0..kg) |gi| {
+                    const sg = r * ng_all + g0 + gi;
+                    const s16 = std.mem.readInt(u16, aff.scales.bytes[sg * 2 ..][0..2], .little);
+                    const b16 = std.mem.readInt(u16, aff.biases.bytes[sg * 2 ..][0..2], .little);
+                    names.unpackAffineGroup(w_row, aff.bits, (g0 + gi) * 64, 64, s16, b16, &vals);
+                    names.affineGroupToFp8(&vals, raw_codes[at * k + gi * 64 ..][0..64], &scales[(at / 64 * kg + gi) * 64 + (at % 64)]);
+                }
+                at += 1;
+            }
+        }
+        const codes = try gpa.alloc(u8, npad * k);
+        errdefer gpa.free(codes);
+        fp8.packCodes(codes, raw_codes, n, k);
+        return .{ .mode = .fp8g, .codes = codes, .scales = scales, .n = n, .k = k };
+    }
+    const mode: qmmf.Mode = if (tag == .bf16) .bf16 else .fp8g;
     const elem: usize = if (mode == .bf16) 2 else 1;
     const rows = try gpa.alloc(u8, n * k * elem);
     defer gpa.free(rows);
@@ -76,6 +107,7 @@ pub fn pack(gpa: std.mem.Allocator, parts: []const Part, cols: Share) !Packed {
         const bytes = switch (q.p) {
             .bf16 => |t| t.bytes,
             .fp8 => |f| f.weight.bytes,
+            .affine => unreachable,
         };
         for (q.rows.lo..q.rows.lo + q.rows.len) |r| {
             @memcpy(rows[at * k * elem ..][0 .. k * elem], bytes[(r * width + cols.lo) * elem ..][0 .. k * elem]);
@@ -127,6 +159,9 @@ pub const Moe = struct {
     // an NVFP4 build: the shared expert's gate and up [sw, hidden] on their own, `down_shared` latent_down alone
     shared_gate: ?qmmf.Weight = null,
     shared_up: ?qmmf.Weight = null,
+    // expert-parallel EXL3 or FITQ 2.0 routed experts (TP=1/2/4)
+    exl3: ?exl3_mod.Layer = null,
+    fitq2: ?fitq2_mod.Layer = null,
 };
 
 /// One layer's MLP on one rank: the norm before it, its body, and the norm after the all-reduce.
@@ -342,12 +377,12 @@ pub const Weights = struct {
     }
 
     /// gate and up [width, hidden] by the rank's rows, down [hidden, width] by its inputs.
-    fn ffn(w: *Weights, gate: core.checkpoint.Tensor, up: core.checkpoint.Tensor, down: core.checkpoint.Tensor, at: Rank) !Ffn {
-        const width = gate.dim(0);
+    fn ffn(w: *Weights, gate: names.Proj, up: names.Proj, down: names.Proj, at: Rank) !Ffn {
+        const width = gate.rows();
         const s = try partition.ffn(width, at.rank, at.world);
         return .{
-            .gate_up = try w.projPin1(&.{ .{ .p = .{ .bf16 = gate }, .rows = s }, .{ .p = .{ .bf16 = up }, .rows = s } }, .{ .lo = 0, .len = gate.dim(1) }),
-            .down = try w.projPin1(&.{.{ .p = .{ .bf16 = down }, .rows = .{ .lo = 0, .len = down.dim(0) } }}, s),
+            .gate_up = try w.projPin1(&.{ .{ .p = gate, .rows = s }, .{ .p = up, .rows = s } }, .{ .lo = 0, .len = gate.cols() }),
+            .down = try w.projPin1(&.{.{ .p = down, .rows = .{ .lo = 0, .len = down.rows() } }}, s),
             .width = s.len,
         };
     }
@@ -369,14 +404,14 @@ pub const Weights = struct {
             },
             .moe_bf16 => |m| {
                 const share = try partition.expert(c, at.rank, at.world);
-                const ss = try partition.ffn(m.shared.gate.dim(0), at.rank, at.world);
+                const ss = try partition.ffn(m.shared.gate.rows(), at.rank, at.world);
                 const do_shard_ld = shard_replicated and at.world >= 2 and (c.latent % (64 * at.world) == 0);
                 const ld_part: Share = .{ .lo = at.rank * (c.latent / at.world), .len = c.latent / at.world };
                 const ds_part: ?qmmf.Weight = if (do_shard_ld)
                     try w.projPin1(&.{
-                        .{ .p = .{ .bf16 = m.latent_down }, .rows = ld_part },
-                        .{ .p = .{ .bf16 = m.shared.gate }, .rows = ss },
-                        .{ .p = .{ .bf16 = m.shared.up }, .rows = ss },
+                        .{ .p = m.latent_down, .rows = ld_part },
+                        .{ .p = m.shared.gate, .rows = ss },
+                        .{ .p = m.shared.up, .rows = ss },
                     }, all)
                 else
                     null;
@@ -391,13 +426,13 @@ pub const Weights = struct {
                         .router_q = try w.proj(&.{.{ .p = .{ .bf16 = m.router }, .rows = .{ .lo = 0, .len = c.experts } }}, all),
                         .bias = try w.upload(m.bias.bytes),
                         .down_shared = try w.projPin1(&.{
-                            .{ .p = .{ .bf16 = m.latent_down }, .rows = .{ .lo = 0, .len = c.latent } },
-                            .{ .p = .{ .bf16 = m.shared.gate }, .rows = ss },
-                            .{ .p = .{ .bf16 = m.shared.up }, .rows = ss },
+                            .{ .p = m.latent_down, .rows = .{ .lo = 0, .len = c.latent } },
+                            .{ .p = m.shared.gate, .rows = ss },
+                            .{ .p = m.shared.up, .rows = ss },
                         }, all),
                         .down_shared_part = ds_part,
                         .ld_shards = if (do_shard_ld) at.world else 1,
-                        .latent_up = try w.projPin1(&.{.{ .p = .{ .bf16 = m.latent_up }, .rows = all }}, .{ .lo = 0, .len = c.latent }),
+                        .latent_up = try w.projPin1(&.{.{ .p = m.latent_up, .rows = all }}, .{ .lo = 0, .len = c.latent }),
                         .experts = .{
                             .format = .bf16,
                             .swiglu = true,
@@ -408,21 +443,93 @@ pub const Weights = struct {
                             .experts = c.experts,
                             .limit = c.swiglu_limit,
                         },
-                        .shared_down = try w.projPin1(&.{.{ .p = .{ .bf16 = m.shared.down }, .rows = .{ .lo = 0, .len = m.shared.down.dim(0) } }}, ss),
+                        .shared_down = try w.projPin1(&.{.{ .p = m.shared.down, .rows = .{ .lo = 0, .len = m.shared.down.rows() } }}, ss),
                         .shared_width = ss.len,
+                    } },
+                };
+            },
+            .moe_exl3 => |m| {
+                const ss = try partition.ffn(m.shared.gate.rows(), at.rank, at.world);
+                const do_shard_ld = shard_replicated and at.world >= 2 and (c.latent % (64 * at.world) == 0);
+                const ld_part: Share = .{ .lo = at.rank * (c.latent / at.world), .len = c.latent / at.world };
+                const ds_part: ?qmmf.Weight = if (do_shard_ld)
+                    try w.projPin1(&.{
+                        .{ .p = m.latent_down, .rows = ld_part },
+                        .{ .p = m.shared.gate, .rows = ss },
+                        .{ .p = m.shared.up, .rows = ss },
+                    }, all)
+                else
+                    null;
+                const exl3_layer = try exl3_mod.loadLayer(w, m.ck, m.layer, m.experts, m.width, m.latent, c.swiglu_limit, at);
+                return .{
+                    .norm = try w.upload(l.post_attn_norm.bytes),
+                    .post_norm = try w.widen(m.shared.post_norm),
+                    .post_norm_bf16 = try w.upload(m.shared.post_norm.bytes),
+                    .body = .{ .moe = .{
+                        .router = try w.upload(m.router.bytes),
+                        .router_q = try w.proj(&.{.{ .p = .{ .bf16 = m.router }, .rows = .{ .lo = 0, .len = c.experts } }}, all),
+                        .bias = try w.upload(m.bias.bytes),
+                        .down_shared = try w.projPin1(&.{
+                            .{ .p = m.latent_down, .rows = .{ .lo = 0, .len = c.latent } },
+                            .{ .p = m.shared.gate, .rows = ss },
+                            .{ .p = m.shared.up, .rows = ss },
+                        }, all),
+                        .down_shared_part = ds_part,
+                        .ld_shards = if (do_shard_ld) at.world else 1,
+                        .latent_up = try w.projPin1(&.{.{ .p = m.latent_up, .rows = all }}, .{ .lo = 0, .len = c.latent }),
+                        .experts = .{ .format = .bf16, .up = 0, .down = 0, .width = m.width, .dims = m.latent, .experts = m.experts, .limit = c.swiglu_limit },
+                        .shared_down = try w.projPin1(&.{.{ .p = m.shared.down, .rows = .{ .lo = 0, .len = m.shared.down.rows() } }}, ss),
+                        .shared_width = ss.len,
+                        .exl3 = exl3_layer,
+                    } },
+                };
+            },
+            .moe_fitq2 => |m| {
+                const ss = try partition.ffn(m.shared.gate.rows(), at.rank, at.world);
+                const do_shard_ld = shard_replicated and at.world >= 2 and (c.latent % (64 * at.world) == 0);
+                const ld_part: Share = .{ .lo = at.rank * (c.latent / at.world), .len = c.latent / at.world };
+                const ds_part: ?qmmf.Weight = if (do_shard_ld)
+                    try w.projPin1(&.{
+                        .{ .p = m.latent_down, .rows = ld_part },
+                        .{ .p = m.shared.gate, .rows = ss },
+                        .{ .p = m.shared.up, .rows = ss },
+                    }, all)
+                else
+                    null;
+                const fq2_layer = try fitq2_mod.loadLayer(w, m.ck, m.layer, m.experts, m.width, m.latent, c.swiglu_limit, at);
+                return .{
+                    .norm = try w.upload(l.post_attn_norm.bytes),
+                    .post_norm = try w.widen(m.shared.post_norm),
+                    .post_norm_bf16 = try w.upload(m.shared.post_norm.bytes),
+                    .body = .{ .moe = .{
+                        .router = try w.upload(m.router.bytes),
+                        .router_q = try w.proj(&.{.{ .p = .{ .bf16 = m.router }, .rows = .{ .lo = 0, .len = c.experts } }}, all),
+                        .bias = try w.upload(m.bias.bytes),
+                        .down_shared = try w.projPin1(&.{
+                            .{ .p = m.latent_down, .rows = .{ .lo = 0, .len = c.latent } },
+                            .{ .p = m.shared.gate, .rows = ss },
+                            .{ .p = m.shared.up, .rows = ss },
+                        }, all),
+                        .down_shared_part = ds_part,
+                        .ld_shards = if (do_shard_ld) at.world else 1,
+                        .latent_up = try w.projPin1(&.{.{ .p = m.latent_up, .rows = all }}, .{ .lo = 0, .len = c.latent }),
+                        .experts = .{ .format = .bf16, .up = 0, .down = 0, .width = m.width, .dims = m.latent, .experts = m.experts, .limit = c.swiglu_limit },
+                        .shared_down = try w.projPin1(&.{.{ .p = m.shared.down, .rows = .{ .lo = 0, .len = m.shared.down.rows() } }}, ss),
+                        .shared_width = ss.len,
+                        .fitq2 = fq2_layer,
                     } },
                 };
             },
             .moe => |m| {
                 const share = try partition.expert(c, at.rank, at.world);
-                const ss = try partition.ffn(m.shared.gate.dim(0), at.rank, at.world);
+                const ss = try partition.ffn(m.shared.gate.rows(), at.rank, at.world);
                 const do_shard_ld = shard_replicated and at.world >= 2 and (c.latent % (64 * at.world) == 0);
                 const ld_part: Share = .{ .lo = at.rank * (c.latent / at.world), .len = c.latent / at.world };
                 const ds_part: ?qmmf.Weight = if (do_shard_ld)
                     try w.projPin1(&.{
-                        .{ .p = .{ .bf16 = m.latent_down }, .rows = ld_part },
-                        .{ .p = .{ .bf16 = m.shared.gate }, .rows = ss },
-                        .{ .p = .{ .bf16 = m.shared.up }, .rows = ss },
+                        .{ .p = m.latent_down, .rows = ld_part },
+                        .{ .p = m.shared.gate, .rows = ss },
+                        .{ .p = m.shared.up, .rows = ss },
                     }, all)
                 else
                     null;
@@ -437,13 +544,13 @@ pub const Weights = struct {
                         .router_q = try w.proj(&.{.{ .p = .{ .bf16 = m.router }, .rows = .{ .lo = 0, .len = c.experts } }}, all),
                         .bias = try w.upload(m.bias.bytes),
                         .down_shared = try w.projPin1(&.{
-                            .{ .p = .{ .bf16 = m.latent_down }, .rows = .{ .lo = 0, .len = c.latent } },
-                            .{ .p = .{ .bf16 = m.shared.gate }, .rows = ss },
-                            .{ .p = .{ .bf16 = m.shared.up }, .rows = ss },
+                            .{ .p = m.latent_down, .rows = .{ .lo = 0, .len = c.latent } },
+                            .{ .p = m.shared.gate, .rows = ss },
+                            .{ .p = m.shared.up, .rows = ss },
                         }, all),
                         .down_shared_part = ds_part,
                         .ld_shards = if (do_shard_ld) at.world else 1,
-                        .latent_up = try w.projPin1(&.{.{ .p = .{ .bf16 = m.latent_up }, .rows = all }}, .{ .lo = 0, .len = c.latent }),
+                        .latent_up = try w.projPin1(&.{.{ .p = m.latent_up, .rows = all }}, .{ .lo = 0, .len = c.latent }),
                         .experts = .{
                             .format = .fp8g,
                             .up = try w.upload(std.mem.sliceAsBytes(h.up)),
@@ -455,7 +562,7 @@ pub const Weights = struct {
                             .experts = c.experts,
                             .limit = c.swiglu_limit,
                         },
-                        .shared_down = try w.projPin1(&.{.{ .p = .{ .bf16 = m.shared.down }, .rows = .{ .lo = 0, .len = m.shared.down.dim(0) } }}, ss),
+                        .shared_down = try w.projPin1(&.{.{ .p = m.shared.down, .rows = .{ .lo = 0, .len = m.shared.down.rows() } }}, ss),
                         .shared_width = ss.len,
                     } },
                 };
@@ -477,11 +584,11 @@ pub const Weights = struct {
 
         const all: Share = .{ .lo = 0, .len = c.hidden };
         const parts = [5]Part{
-            .{ .p = .{ .bf16 = g.value }, .rows = all },
-            .{ .p = .{ .bf16 = g.keys[0] }, .rows = all },
-            .{ .p = .{ .bf16 = g.keys[1] }, .rows = all },
-            .{ .p = .{ .bf16 = g.keys[2] }, .rows = all },
-            .{ .p = .{ .bf16 = g.keys[3] }, .rows = all },
+            .{ .p = g.value, .rows = all },
+            .{ .p = g.keys[0], .rows = all },
+            .{ .p = g.keys[1], .rows = all },
+            .{ .p = g.keys[2], .rows = all },
+            .{ .p = g.keys[3], .rows = all },
         };
         const norms_slice = g.head_norms[part.heads.lo..][0..part.heads.len];
         const repeats = config.engram_heads / part.heads.len;
