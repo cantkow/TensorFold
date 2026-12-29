@@ -8,6 +8,7 @@ const State = @import("native_state.zig").State;
 const scratch_mod = @import("native_scratch.zig");
 const layer_mod = @import("native_round_layer.zig");
 pub const widestStep = layer_mod.widestStep;
+pub const denseQuantScratchBytes = layer_mod.denseQuantScratchBytes;
 const Ref = kernels.Ref;
 
 pub const Segment = scratch_mod.Segment;

@@ -5,6 +5,9 @@ const st = @import("safetensors");
 const config = @import("config.zig");
 const kernels = @import("native_kernels.zig");
 const tfq6 = @import("native_tfq6.zig");
+const exl3_dense = @import("native_exl3_dense.zig");
+const fitq2_mod = @import("native_fitq2.zig");
+const fitq2_dense = @import("native_fitq2_dense.zig");
 
 const Config = config.Config;
 pub const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
@@ -14,10 +17,12 @@ pub fn align16(v: usize) usize {
     return std.mem.alignForward(usize, v, 16);
 }
 
-/// A matrix as the rounds take it: BF16, or up to three TFQ6 matrices stacked by rows (KDA's q, k and v).
+/// A matrix as the rounds take it: BF16, TFQ6, EXL3 dense, or FITQ 2.0 dense (up to 3 parts for KDA qkv).
 pub const Linear = union(enum) {
     bf16: mtl.Buffer,
     tfq6: Tfq6,
+    exl3: exl3_dense.DenseLinear,
+    fitq2: fitq2_dense.DenseLinear,
 
     pub const Tfq6 = struct { parts: [3]tfq6.Matrix, n: u32 };
 };
@@ -85,6 +90,11 @@ pub const Reader = struct {
     lru: LruCache = .{},
     /// A TFQ6 pack's dense shards: a matrix found there is taken from there, the rest from the safetensors.
     tfq6: ?*tfq6.Dense = null,
+    /// Optional dense EXL3 pipelines + config for one-shot GPU K-repack when backbone tensors have `.trellis`.
+    exl3_dense: ?*const exl3_dense.Pipes = null,
+    exl3_cfg: ?*const Config = null,
+    /// Optional verified FITQ 2.0 store for zero-copy mmap dense projections.
+    fitq2: ?*fitq2_mod.Store = null,
     why: config.Why = .{},
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Reader {
@@ -289,8 +299,60 @@ pub fn tfq6Stack(r: *Reader, modules: []const []const u8, N: u32, K: u32) !?Line
     return null;
 }
 
-/// Refuses `module` as a TFQ6 matrix: the kernels that read it take BF16 only.
+/// `modules` stacked by rows from dense EXL3 safetensors, null when none have `.trellis`; partial is refused.
+pub fn exl3Stack(
+    owned: *std.ArrayList(mtl.Buffer),
+    gpa: std.mem.Allocator,
+    device: mtl.Device,
+    queue: mtl.Queue,
+    r: *Reader,
+    modules: []const []const u8,
+    N: u32,
+    K: u32,
+) !?Linear {
+    const pipes = r.exl3_dense orelse return null;
+    const cfg = r.exl3_cfg orelse return null;
+    var present: usize = 0;
+    for (modules) |module| {
+        if (exl3_dense.hasModule(r, module)) present += 1;
+    }
+    if (present == 0) return null;
+    if (present != modules.len) return error.BadExl3Trellis;
+    var lin = exl3_dense.DenseLinear{ .n = @intCast(modules.len) };
+    for (modules, 0..) |module, i| {
+        lin.parts[i] = try exl3_dense.loadPart(owned, gpa, device, queue, pipes, r, cfg, module, N, K);
+    }
+    return .{ .exl3 = lin };
+}
+
+/// `modules` stacked by rows from a verified FITQ 2.0 container, null when none are packed; partial is refused.
+pub fn fitq2Stack(device: mtl.Device, r: *Reader, modules: []const []const u8, N: u32, K: u32) !?Linear {
+    const store = r.fitq2 orelse return null;
+    var present: usize = 0;
+    for (modules) |module| {
+        if (fitq2_dense.hasDenseLinear(store, module)) present += 1;
+    }
+    if (present == 0) return null;
+    if (present != modules.len) return error.BadFitqManifest;
+    var lin = fitq2_dense.DenseLinear{ .n = @intCast(modules.len) };
+    for (modules, 0..) |module, i| {
+        lin.parts[i] = try fitq2_dense.loadDenseLinear(store, device, module, N, K);
+    }
+    return .{ .fitq2 = lin };
+}
+
+/// Refuses `module` as a quantized matrix: the kernels that read it take BF16 only.
 pub fn plainOnly(r: *Reader, module: []const u8, N: u32, K: u32) !void {
+    if (exl3_dense.hasModule(r, module)) {
+        r.why.set("Ling: {s} is read as BF16 only; leave it unquantized in EXL3 checkpoints", .{module});
+        return error.UnsupportedQuant;
+    }
+    if (r.fitq2) |store| {
+        if (fitq2_dense.hasDenseLinear(store, module)) {
+            r.why.set("Ling: {s} is read as BF16 only; leave it exact in FITQ 2.0 containers", .{module});
+            return error.UnsupportedQuant;
+        }
+    }
     if (try tfq6Stack(r, &.{module}, N, K) == null) return;
     r.why.set("Ling: {s} is read as BF16 only; leave it out of the TFQ6 files", .{module});
     return error.UnsupportedTfq6Module;
@@ -298,6 +360,8 @@ pub fn plainOnly(r: *Reader, module: []const u8, N: u32, K: u32) !void {
 
 pub fn loadLinear(owned: *std.ArrayList(mtl.Buffer), gpa: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, k: *const kernels.Kernels, r: *Reader, module: []const u8, N: u32, K: u32) !Linear {
     if (try tfq6Stack(r, &.{module}, N, K)) |w| return w;
+    if (try exl3Stack(owned, gpa, device, queue, r, &.{module}, N, K)) |w| return w;
+    if (try fitq2Stack(device, r, &.{module}, N, K)) |w| return w;
     const out_bytes = @as(usize, N) * K * 2;
     if (k.bf16_nax != null) {
         const dst = try allocBuf(owned, gpa, device, out_bytes);
@@ -320,11 +384,13 @@ pub fn loadRowMajorLinear(owned: *std.ArrayList(mtl.Buffer), gpa: std.mem.Alloca
 pub fn loadStackedQkv(owned: *std.ArrayList(mtl.Buffer), gpa: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, k: *const kernels.Kernels, r: *Reader, li: usize, W: u32, H: u32) !Linear {
     const part_bytes = @as(usize, W) * H * 2;
     var pbuf: [192]u8 = undefined;
-    if (r.tfq6 != null) {
+    if (r.tfq6 != null or r.exl3_dense != null or r.fitq2 != null) {
         var names: [3][64]u8 = undefined;
         var modules: [3][]const u8 = undefined;
         for ("qkv", &names, &modules) |x, *name, *module| module.* = try std.fmt.bufPrint(name, "model.layers.{d}.attention.{c}_proj", .{ li, x });
         if (try tfq6Stack(r, &modules, W, H)) |w| return w;
+        if (try exl3Stack(owned, gpa, device, queue, r, &modules, W, H)) |w| return w;
+        if (try fitq2Stack(device, r, &modules, W, H)) |w| return w;
     }
     if (k.bf16_nax != null) {
         const dst = try allocBuf(owned, gpa, device, part_bytes * 3);

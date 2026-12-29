@@ -181,8 +181,8 @@ pub const Scratch = struct {
     part: mtl.Buffer,
     rot: mtl.Buffer,
 
-    /// What a TFQ6 pack adds: the rotation scratch for its widest step, and the routed experts' room in `work_sc`.
-    pub const Tfq6Need = struct { widest: tfq6.Rotations.Step = .{}, routed: bool = false };
+    /// What a TFQ6 / dense EXL3 / dense FITQ 2.0 pack adds to `rot` and `work_sc`.
+    pub const Tfq6Need = struct { widest: tfq6.Rotations.Step = .{}, routed: bool = false, dense_quant_bytes: usize = 0 };
 
     pub fn init(device: mtl.Device, c: *const Config, rows_max: u32) !Scratch {
         return initOpts(device, c, graph_mod.defaultRoutedFormat(c.quant), rows_max, rows_max, rows_max, true, .{});
@@ -264,7 +264,7 @@ pub const Scratch = struct {
             .{ "sample_cfg", LR * 4 * 4 },
             .{ "sample_kcap", LR * 4 },
             .{ "part", if (need_part) kernels.partFloats(rows_max) * 4 else 16 },
-            .{ "rot", tfq6.Rotations.scratchBytes(R, tfq6_need.widest) },
+            .{ "rot", @max(tfq6.Rotations.scratchBytes(R, tfq6_need.widest), tfq6_need.dense_quant_bytes) },
         };
         const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
         var made: [sizes.len]mtl.Buffer = undefined;

@@ -11,6 +11,8 @@ const DenseWeights = @import("native_graph.zig").DenseWeights;
 const MoeWeights = @import("native_graph.zig").MoeWeights;
 const tfq6_kernels = @import("native_kernels_tfq6.zig");
 const tfq6 = @import("native_tfq6.zig");
+const exl3_dense = @import("native_exl3_dense.zig");
+const fitq2_dense = @import("native_fitq2_dense.zig");
 const Ref = kernels.Ref;
 
 pub const SparseRun = struct { start: u32, count: u32, is_sparse: bool };
@@ -64,7 +66,7 @@ pub fn project(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e
         const split = slices.splits(rows_n, out, cap);
         var sums = rot.at(slices.used);
         for (products[from..to]) |*p| switch (p.w) {
-            .bf16 => linearProjRows(k, g, sc, e, p.x, p.w, p.y, rows_n, p.K, p.N, p.K, p.N, p.f32_out),
+            .bf16, .exl3, .fitq2 => linearProjRows(k, g, sc, e, p.x, p.w, p.y, rows_n, p.K, p.N, p.K, p.N, p.f32_out),
             .tfq6 => |*t| {
                 // the loader keeps FP32-output matrices (the router) out of TFQ6
                 std.debug.assert(!p.f32_out);
@@ -123,16 +125,97 @@ pub fn widestStep(g: *const Graph) tfq6.Rotations.Step {
     return most;
 }
 
+fn denseLinearScratch(w: Linear, rows_pad: usize) usize {
+    return switch (w) {
+        .exl3 => |ex| blk: {
+            var best: usize = 0;
+            for (ex.parts[0..ex.n]) |p| best = @max(best, exl3_dense.scratchBytes(p.k, p.n, rows_pad));
+            break :blk best;
+        },
+        .fitq2 => |fq| blk: {
+            var best: usize = 0;
+            for (fq.parts[0..fq.n]) |p| best = @max(best, fitq2_dense.scratchBytes(p.k, p.n, rows_pad));
+            break :blk best;
+        },
+        else => 0,
+    };
+}
+
+fn layerDenseQuantScratch(w: *const Layer, rows_pad: usize) usize {
+    var best: usize = 0;
+    switch (w.attn) {
+        .kda => |a| {
+            for ([_]Linear{ a.qkv, a.f, a.b, a.g, a.o }) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
+        },
+        .mla => |a| {
+            if (a.qa) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
+            for ([_]Linear{ a.qb, a.kva, a.o }) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
+            if (a.g) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
+            if (a.indexer) |idx| {
+                for ([_]Linear{ idx.wq_b, idx.wk, idx.weights_proj }) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
+                if (idx.wk_gate) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
+            }
+        },
+    }
+    switch (w.mlp) {
+        .dense => |d| {
+            for ([_]Linear{ d.gate, d.up, d.down }) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
+        },
+        .moe => |m| {
+            if (m.shared) |d| {
+                for ([_]Linear{ d.gate, d.up, d.down }) |lin| best = @max(best, denseLinearScratch(lin, rows_pad));
+            }
+        },
+    }
+    return best;
+}
+
+/// Scratch bytes needed in `rot` for dense EXL3 or FITQ 2.0 projections across `g`.
+pub fn denseQuantScratchBytes(g: *const Graph, rows_pad: usize) usize {
+    var best: usize = denseLinearScratch(g.lm_head, rows_pad);
+    for (g.layers) |*w| best = @max(best, layerDenseQuantScratch(w, rows_pad));
+    if (g.mtp) |*m| {
+        best = @max(best, denseLinearScratch(m.eh_proj, rows_pad));
+        best = @max(best, layerDenseQuantScratch(&m.layer, rows_pad));
+    }
+    return best;
+}
+
 /// The fused BF16 gate/up kernel reads both matrices as BF16 buffers.
 fn bothBf16(d: DenseWeights) bool {
     return d.gate == .bf16 and d.up == .bf16;
 }
 
 pub fn linearProjRows(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e: mtl.ComputeEncoder, in: Ref, w: Linear, out: Ref, rows_n: u32, K: u32, N: u32, x_stride: u32, y_stride: u32, f32_out: bool) void {
-    if (w == .tfq6) {
-        // every caller's rows sit K and N apart, as `project` takes them
-        std.debug.assert(x_stride == K and y_stride == N);
-        return project(k, g, sc, e, rows_n, &.{.{ .x = in, .w = w, .y = out, .K = K, .N = N, .f32_out = f32_out }});
+    switch (w) {
+        .tfq6 => {
+            // every caller's rows sit K and N apart, as `project` takes them
+            std.debug.assert(x_stride == K and y_stride == N);
+            return project(k, g, sc, e, rows_n, &.{.{ .x = in, .w = w, .y = out, .K = K, .N = N, .f32_out = f32_out }});
+        },
+        .exl3 => |*ex| {
+            const pipes = &g.exl3_dense_pipes.?;
+            const rot = sc.ref("rot");
+            const elem_b: usize = if (f32_out) 4 else 2;
+            var col: usize = 0;
+            for (ex.parts[0..ex.n]) |*part| {
+                pipes.encodePart(e, part, in, out.at(col * elem_b), rot, rows_n, x_stride, y_stride, f32_out);
+                col += part.n;
+            }
+            return;
+        },
+        .fitq2 => |*fq| {
+            const pipes = &g.fitq2_dense_pipes.?;
+            const rot = sc.ref("rot");
+            const elem_b: usize = if (f32_out) 4 else 2;
+            var col: usize = 0;
+            for (fq.parts[0..fq.n]) |*part| {
+                pipes.encodePart(e, part, in, out.at(col * elem_b), rot, rows_n, x_stride, y_stride, f32_out);
+                col += part.n;
+            }
+            return;
+        },
+        .bf16 => {},
     }
     if (g.row_major_bf16 and k.bf16_nax != null and x_stride == K) {
         k.bf16NaxGemm(e, in, .{ .buf = w.bf16 }, out, f32_out, .{ .rows = rows_n, .n = N, .k = K, .ldy = y_stride });

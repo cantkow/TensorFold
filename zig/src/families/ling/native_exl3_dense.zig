@@ -1,0 +1,248 @@
+//! Dense EXL3 linear loader (Metal 3.2 fallback + Metal 4 NAX K-repack) and dispatch for Ling-3.3.
+const std = @import("std");
+const mtl = @import("metal");
+const core_exl3 = @import("exl3");
+const config = @import("config.zig");
+const types = @import("native_kernels_types.zig");
+const io_mod = @import("native_graph_io.zig");
+const exl3_moe = @import("native_exl3.zig");
+
+pub const exl3 = core_exl3.projection;
+pub const exl3_nax = core_exl3.nax;
+const Ref = types.Ref;
+
+pub const Part = struct {
+    matrix: exl3.Matrix,
+    repacked: ?mtl.Buffer = null,
+    kind: ?exl3_nax.FastKind = null,
+    k: u32,
+    n: u32,
+};
+
+pub const DenseLinear = struct {
+    parts: [3]Part = undefined,
+    n: u32 = 0,
+};
+
+pub const Pipes = struct {
+    base: exl3.Pipelines,
+    nax: ?exl3_nax.Pipelines = null,
+
+    pub fn load(device: mtl.Device, metal4_kernels: bool) !Pipes {
+        const base = try exl3.Pipelines.load(device);
+        errdefer {
+            var b = base;
+            b.deinit();
+        }
+        const nax = if (metal4_kernels and device.tensorUnits())
+            exl3_nax.Pipelines.load(device) catch null
+        else
+            null;
+        return .{ .base = base, .nax = nax };
+    }
+
+    pub fn deinit(self: *Pipes) void {
+        if (self.nax) |*n| n.deinit();
+        self.base.deinit();
+    }
+
+    /// Encode one dense EXL3 part into `y` (`y_stride >= part.n`), using `scratch` (`rot`).
+    pub fn encodePart(
+        self: *const Pipes,
+        e: mtl.ComputeEncoder,
+        part: *const Part,
+        x: Ref,
+        y: Ref,
+        scratch: Ref,
+        rows_n: u32,
+        x_stride: u32,
+        y_stride: u32,
+        f32_out: bool,
+    ) void {
+        if (!validPartDispatch(rows_n, part.k, part.n, x_stride, y_stride)) return;
+        const need = scratchBytes(part.k, part.n, rows_n);
+        if (scratch.off + need > scratch.buf.length()) @panic("ling: EXL3 dense scratch too small");
+        const x_view = exl3.View{ .buffer = x.buf, .offset = x.off };
+        const y_view = exl3.View{ .buffer = y.buf, .offset = y.off };
+        const sc_view = exl3.View{ .buffer = scratch.buf, .offset = scratch.off };
+        const rows = exl3.Rows{
+            .count = rows_n,
+            .x_stride = x_stride,
+            .y_stride = y_stride,
+            .output = if (f32_out) .f32 else .bf16,
+        };
+        if (self.nax) |*np| {
+            if (part.repacked) |rep| {
+                if (part.kind) |kind| {
+                    np.encode(&self.base, e, part.matrix, kind, rep, 0, x_view, y_view, sc_view, rows) catch |err| {
+                        std.log.err("ling: EXL3 dense NAX encode failed: {s}", .{@errorName(err)});
+                        @panic("ling: EXL3 dense NAX encode failed");
+                    };
+                    return;
+                }
+            }
+        }
+        exl3.encode(&self.base, e, part.matrix, x_view, y_view, sc_view, rows) catch |err| {
+            std.log.err("ling: EXL3 dense encode failed: {s}", .{@errorName(err)});
+            @panic("ling: EXL3 dense encode failed");
+        };
+        e.barrier();
+    }
+};
+
+pub fn validPartDispatch(rows_n: u32, k: u32, n: u32, x_stride: u32, y_stride: u32) bool {
+    if (rows_n == 0 or k == 0 or n == 0) return false;
+    if ((k % 128) != 0 or (n % 128) != 0) return false;
+    if (x_stride < k or y_stride < n) return false;
+    return true;
+}
+
+/// Scratch bytes for one dense EXL3 projection (`rotated[rows, k]` FP16 + `sums[rows, n]` FP32).
+pub fn scratchBytes(k: usize, n: usize, rows: usize) usize {
+    if (k == 0 or n == 0 or rows == 0) return 0;
+    return exl3.scratchBytes(k, n, rows) catch 0;
+}
+
+/// True if `r` contains any non-expert `.trellis` tensor (indicating dense backbone EXL3 weights).
+pub fn hasAnyDense(r: *const io_mod.Reader) bool {
+    var it = r.where.keyIterator();
+    while (it.next()) |kp| {
+        const name = kp.*;
+        if (std.mem.endsWith(u8, name, ".trellis") and std.mem.indexOf(u8, name, ".experts.") == null) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn hasModule(r: *const io_mod.Reader, module: []const u8) bool {
+    var kbuf: [256]u8 = undefined;
+    const key = std.fmt.bufPrint(&kbuf, "{s}.trellis", .{module}) catch return false;
+    return r.contains(key);
+}
+
+/// Load one dense EXL3 module (`{module}.trellis`, `.suh`/`.su`, `.svh`/`.sv`, optional `.mul1`/`.mcg`).
+pub fn loadPart(
+    owned: *std.ArrayList(mtl.Buffer),
+    gpa: std.mem.Allocator,
+    device: mtl.Device,
+    queue: mtl.Queue,
+    pipes: *const Pipes,
+    r: *io_mod.Reader,
+    c: *const config.Config,
+    module: []const u8,
+    N: u32,
+    K: u32,
+) !Part {
+    var kbuf: [256]u8 = undefined;
+    const t_key = try std.fmt.bufPrint(&kbuf, "{s}.trellis", .{module});
+    const t_sl = try r.get(t_key);
+    if (t_sl.entry.dtype != .i16) return error.BadExl3Trellis;
+    const info = exl3_moe.validTrellisShape(t_sl.entry.rank, &t_sl.entry.shape, t_sl.bytes.len, K, N) orelse return error.BadExl3Trellis;
+
+    const has_mul1 = r.contains(try std.fmt.bufPrint(&kbuf, "{s}.mul1", .{module}));
+    const has_mcg = r.contains(try std.fmt.bufPrint(&kbuf, "{s}.mcg", .{module}));
+    if (has_mul1 and has_mcg) return error.TwoCodebookMarkers;
+    const cb: exl3.format.Codebook = if (has_mul1) .mul1 else if (has_mcg) .mcg else .inst3;
+    if (c.codebook) |want| {
+        const want_cb: exl3.format.Codebook = switch (want) {
+            .mul1 => .mul1,
+            .mcg => .mcg,
+            .inst3 => .inst3,
+        };
+        if (cb != want_cb) return error.CodebookDiffers;
+    }
+
+    const width = exl3.format.Width{ .halves = @intCast(info.halves) };
+    const kind = exl3_nax.FastKind.from(cb, width.halves);
+    const use_nax = pipes.nax != null and kind != null;
+
+    // Copy trellis before calling r.get again (8-shard LRU safety).
+    const t_bytes = t_sl.bytes.len;
+    var trellis_buf: mtl.Buffer = undefined;
+    var repacked_buf: ?mtl.Buffer = null;
+    if (use_nax) {
+        const stage = try device.buffer(t_bytes, io_mod.opts);
+        defer stage.deinit();
+        @memcpy(stage.contents()[0..t_bytes], t_sl.bytes);
+
+        const rep_bytes = try exl3_nax.repackedBytes(K, N, width);
+        const rep = try io_mod.allocBuf(owned, gpa, device, rep_bytes);
+        const dummy_mat = exl3.Matrix{
+            .trellis = .{ .buffer = stage, .offset = 0 },
+            .suh = .{ .buffer = stage, .offset = 0 },
+            .svh = .{ .buffer = stage, .offset = 0 },
+            .k = K,
+            .n = N,
+            .width = width,
+            .codebook = cb,
+        };
+        const cb_cmd = queue.commandBuffer();
+        const enc = cb_cmd.compute(.serial);
+        try pipes.nax.?.encodeRepack(enc, dummy_mat, rep, 0);
+        enc.end();
+        cb_cmd.commit();
+        cb_cmd.wait();
+        if (cb_cmd.failure() != null) return error.GpuFailed;
+        trellis_buf = rep;
+        repacked_buf = rep;
+    } else {
+        trellis_buf = try io_mod.allocBuf(owned, gpa, device, t_bytes);
+        @memcpy(trellis_buf.contents()[0..t_bytes], t_sl.bytes);
+    }
+
+    const su_h_key = try std.fmt.bufPrint(&kbuf, "{s}.suh", .{module});
+    const su_signs = !r.contains(su_h_key);
+    const su_sl = if (!su_signs) try r.get(su_h_key) else try r.get(try std.fmt.bufPrint(&kbuf, "{s}.su", .{module}));
+    if (!exl3_moe.validScaleBytes(K, su_signs, su_sl.bytes.len)) return error.BadExl3Trellis;
+    const su_buf = try io_mod.allocBuf(owned, gpa, device, su_sl.bytes.len);
+    @memcpy(su_buf.contents()[0..su_sl.bytes.len], su_sl.bytes);
+
+    const sv_h_key = try std.fmt.bufPrint(&kbuf, "{s}.svh", .{module});
+    const sv_signs = !r.contains(sv_h_key);
+    const sv_sl = if (!sv_signs) try r.get(sv_h_key) else try r.get(try std.fmt.bufPrint(&kbuf, "{s}.sv", .{module}));
+    if (!exl3_moe.validScaleBytes(N, sv_signs, sv_sl.bytes.len)) return error.BadExl3Trellis;
+    const sv_buf = try io_mod.allocBuf(owned, gpa, device, sv_sl.bytes.len);
+    @memcpy(sv_buf.contents()[0..sv_sl.bytes.len], sv_sl.bytes);
+
+    const matrix = exl3.Matrix{
+        .trellis = .{ .buffer = trellis_buf, .offset = 0 },
+        .suh = .{ .buffer = su_buf, .offset = 0 },
+        .svh = .{ .buffer = sv_buf, .offset = 0 },
+        .k = K,
+        .n = N,
+        .width = width,
+        .codebook = cb,
+        .suh_format = if (su_signs) .packed_signs else .f16,
+        .svh_format = if (sv_signs) .packed_signs else .f16,
+    };
+    try matrix.validate();
+    return .{
+        .matrix = matrix,
+        .repacked = repacked_buf,
+        .kind = kind,
+        .k = K,
+        .n = N,
+    };
+}
+
+test "EXL3 dense host dispatch validation and scratch sizing cover 6 bpw and 5 bpw shapes" {
+    const t = std.testing;
+    try t.expect(validPartDispatch(1, 4096, 8192, 4096, 24576));
+    try t.expect(validPartDispatch(64, 10240, 4096, 10240, 4096));
+    try t.expect(!validPartDispatch(0, 4096, 8192, 4096, 8192));
+    try t.expect(!validPartDispatch(1, 4096, 576, 4096, 576));
+    try t.expect(!validPartDispatch(1, 4096, 8192, 2048, 8192));
+    try t.expect(!validPartDispatch(1, 4096, 8192, 4096, 4096));
+
+    // Ling-3.3 widest dense EXL3 shapes: K=10240, N=12288.
+    const sc1 = scratchBytes(10240, 12288, 1);
+    try t.expectEqual(@as(usize, 10240 * 2 + 12288 * 4), sc1);
+    const sc64 = scratchBytes(10240, 12288, 64);
+    try t.expectEqual(@as(usize, 64 * (10240 * 2 + 12288 * 4)), sc64);
+    try t.expectEqual(@as(usize, 0), scratchBytes(0, 4096, 1));
+
+    // Both 6.0 bpw (halves=12) and 5.0 bpw (halves=10) map to NAX FastKind.
+    try t.expectEqual(exl3_nax.FastKind.mul1_12, exl3_nax.FastKind.from(.mul1, 12).?);
+    try t.expectEqual(exl3_nax.FastKind.mul1_10, exl3_nax.FastKind.from(.mul1, 10).?);
+}

@@ -9,7 +9,9 @@ const tfq6 = @import("native_tfq6.zig");
 const tfq6_pack = @import("tfq6_pack.zig");
 const tfq6_kernels = @import("native_kernels_tfq6.zig");
 const exl3_mod = @import("native_exl3.zig");
+const exl3_dense = @import("native_exl3_dense.zig");
 const fitq2_mod = @import("native_fitq2.zig");
+const fitq2_dense = @import("native_fitq2_dense.zig");
 
 const Config = config.Config;
 const Reader = io_mod.Reader;
@@ -148,6 +150,9 @@ pub const Graph = struct {
     /// A TFQ6 pack's mapped files and pipelines; empty and null for BF16 and FP8 checkpoints.
     tfq6: tfq6.Pack = .{},
     tfq6_pipes: ?tfq6_kernels.Pipes = null,
+    /// Optional dense EXL3 and FITQ 2.0 pipelines (compiled only when backbone matrices use them).
+    exl3_dense_pipes: ?exl3_dense.Pipes = null,
+    fitq2_dense_pipes: ?fitq2_dense.Pipes = null,
 
     fn loadIndexer(owned: *std.ArrayList(mtl.Buffer), gpa: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, k: *const kernels.Kernels, r: *Reader, c: *const Config, li: usize) !IndexerWeights {
         var pbuf: [192]u8 = undefined;
@@ -335,6 +340,26 @@ pub const Graph = struct {
             return error.UnsupportedQuant;
         }
 
+        const has_exl3_dense = exl3_dense.hasAnyDense(&r);
+        const has_fq2_dense = if (fq2_store) |s| fitq2_dense.hasAnyDense(s) else false;
+        if (has_exl3_dense and has_fq2_dense) {
+            r.why.set("Ling: cannot mix dense EXL3 and dense FITQ 2.0 backbone weights", .{});
+            return error.UnsupportedQuant;
+        }
+        var exl3_dense_pipes: ?exl3_dense.Pipes = null;
+        errdefer if (exl3_dense_pipes) |*p| p.deinit();
+        if (has_exl3_dense) {
+            exl3_dense_pipes = try exl3_dense.Pipes.load(device, k.metal4_kernels);
+            r.exl3_dense = &exl3_dense_pipes.?;
+            r.exl3_cfg = &c;
+        }
+        var fitq2_dense_pipes: ?fitq2_dense.Pipes = null;
+        errdefer if (fitq2_dense_pipes) |*p| p.deinit();
+        if (has_fq2_dense) {
+            fitq2_dense_pipes = try fitq2_dense.Pipes.load(device, k.metal4_kernels);
+            r.fitq2 = fq2_store;
+        }
+
         const has_fp8_backbone = r.contains("model.layers.0.attention.q_proj.weight_scale_inv") or
             r.contains("model.layers.0.attention.q_a_proj.weight_scale_inv") or
             r.contains("model.layers.0.mlp.gate_proj.weight_scale_inv");
@@ -399,6 +424,8 @@ pub const Graph = struct {
             .owned = owned,
             .tfq6 = pack,
             .tfq6_pipes = pipes,
+            .exl3_dense_pipes = exl3_dense_pipes,
+            .fitq2_dense_pipes = fitq2_dense_pipes,
         };
     }
 
@@ -467,6 +494,8 @@ pub const Graph = struct {
         g.owned.deinit(g.gpa);
         g.tfq6.deinit(g.gpa);
         if (g.tfq6_pipes) |*p| p.deinit();
+        if (g.exl3_dense_pipes) |*p| p.deinit();
+        if (g.fitq2_dense_pipes) |*p| p.deinit();
         g.gpa.free(g.layers);
     }
 };

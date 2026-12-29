@@ -122,7 +122,12 @@ pub const Metal = struct {
         const logits_rows: u32 = if (full_logits) eff_batch else @max(streams * window, 32);
         const partial_rows: u32 = eff_batch;
         const need_part: bool = false;
-        var scratch = try round.Scratch.initOpts(device, &c, graph.routed_format, eff_batch, logits_rows, partial_rows, need_part, .{ .widest = round.widestStep(graph), .routed = graph.tfq6.experts.items.len > 0 });
+        const eff_pad: usize = (@as(usize, eff_batch) + 31) / 32 * 32;
+        var scratch = try round.Scratch.initOpts(device, &c, graph.routed_format, eff_batch, logits_rows, partial_rows, need_part, .{
+            .widest = round.widestStep(graph),
+            .routed = graph.tfq6.experts.items.len > 0,
+            .dense_quant_bytes = round.denseQuantScratchBytes(graph, eff_pad),
+        });
         errdefer scratch.deinit();
         scratch.yarn_factor = yarn_factor;
         scratch.trained_ctx = c.max_position_embeddings;

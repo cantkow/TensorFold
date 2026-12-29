@@ -97,11 +97,11 @@ pub fn validTensorSpan(loc: TensorLoc, file_size: u64, want_bytes: u64) bool {
     return end <= file_size;
 }
 
-fn validRotIn(r: u16, k: u32) bool {
+pub fn validRotIn(r: u16, k: u32) bool {
     return (r == 1 or r == 128 or r == 256 or r == 512) and (k % r) == 0;
 }
 
-fn validRotOut(r: u16) bool {
+pub fn validRotOut(r: u16) bool {
     return r == 1 or r == 128;
 }
 
@@ -215,7 +215,7 @@ pub const Store = struct {
         return self;
     }
 
-    fn locateSlice(self: *Store, slice: []const u8, want_bytes: u64) !TensorLoc {
+    pub fn locateSlice(self: *Store, slice: []const u8, want_bytes: u64) !TensorLoc {
         if (slice.len != want_bytes) return error.BadFitqTensorBounds;
         const addr = @intFromPtr(slice.ptr);
         const files = self.container.files;
@@ -252,7 +252,7 @@ pub const Store = struct {
         return (std.math.add(usize, mem.len, page - 1) catch return null) & ~(page - 1);
     }
 
-    fn ensureMapped(self: *Store, device: mtl.Device, file_idx: u16) !mtl.Buffer {
+    pub fn ensureMapped(self: *Store, device: mtl.Device, file_idx: u16) !mtl.Buffer {
         if (file_idx >= self.container.files.len) return error.BadShardIndex;
         if (self.bufs[file_idx]) |b| return b;
         const f = &self.container.files[file_idx];
@@ -274,7 +274,7 @@ pub const Store = struct {
         return buf;
     }
 
-    fn lookupSignBits(self: *Store, device: mtl.Device, sign_name: []const u8, dim: u32) !Ref {
+    pub fn lookupSignBits(self: *Store, device: mtl.Device, sign_name: []const u8, dim: u32) !Ref {
         const srec = self.container.record(sign_name) orelse return error.MissingTensor;
         if (srec.kind != .signs or srec.n != dim) return error.BadFitqManifest;
         const want_bytes: u64 = (@as(u64, dim) + 31) / 32 * 4;
@@ -299,18 +299,18 @@ pub const Store = struct {
         return rec.kind == .@"packed" or rec.kind == .plain8;
     }
 
-    fn payloadOf(r: *const fitq.Record) []const u8 {
+    pub fn payloadOf(r: *const fitq.Record) []const u8 {
         return if (r.kind == .plain8) r.parts.u8 else r.parts.streams;
     }
 
-    fn unitOf(r: *const fitq.Record) error{BadFitqManifest}!f32 {
+    pub fn unitOf(r: *const fitq.Record) error{BadFitqManifest}!f32 {
         if (r.kind == .plain8) return 1.0;
         const u = r.unit32();
         if (!std.math.isFinite(u) or u <= 0.0) return error.BadFitqManifest;
         return u;
     }
 
-    fn checkMatrixShape(r: *const fitq.Record, n: u32, k: u32) error{BadFitqManifest}!void {
+    pub fn checkMatrixShape(r: *const fitq.Record, n: u32, k: u32) error{BadFitqManifest}!void {
         if (r.rank != 2 or r.shape[0] != n or r.shape[1] != k) return error.BadFitqManifest;
     }
 

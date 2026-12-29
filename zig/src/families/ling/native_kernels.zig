@@ -92,6 +92,7 @@ pub const Kernels = struct {
     sample_full: ?mtl.Pipeline = null,
     exl3: exl3_mod.Pipes,
     fitq2: fitq2_exec.Pipes,
+    metal4_kernels: bool = false,
 
     pub const Fp8Scratch = types.Fp8Scratch;
 

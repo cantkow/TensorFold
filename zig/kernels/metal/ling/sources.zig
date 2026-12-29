@@ -9,6 +9,7 @@ pub const csa_indexer = @embedFile("csa_indexer.metal");
 pub const moe_fp8_nax = @embedFile("moe_fp8_nax.metal");
 pub const moe_exl3_nax = @embedFile("moe_exl3_nax.metal");
 pub const moe_fitq2 = @embedFile("moe_fitq2.metal");
+pub const dense_fitq2 = @embedFile("dense_fitq2.metal");
 pub const ling_kda = @embedFile("kda.metal");
 pub const dspark = @embedFile("dspark.metal");
 /// Ling's own parts of the TFQ6 libraries that ling_sources.zig joins with the shared kernels.

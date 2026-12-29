@@ -13,6 +13,12 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .optimize = optimize,
         .imports = &.{.{ .name = "core", .module = engine }},
     });
+    const exl3 = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/ling/core_exl3.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "core", .module = engine }},
+    });
     const ling = b.createModule(.{
         .root_source_file = b.path("zig/src/families/ling/ling.zig"),
         .target = target,
@@ -28,6 +34,7 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
                 .imports = &.{.{ .name = "core", .module = engine }},
             }) },
             .{ .name = "tfq6", .module = tfq6 },
+            .{ .name = "exl3", .module = exl3 },
             .{ .name = "lanes", .module = lanes },
         },
     });

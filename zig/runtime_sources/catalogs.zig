@@ -70,6 +70,7 @@ pub fn add(s: *Set, device: @import("metal").Device) !void {
     try s.raw("ling", "moe_fp8_nax", ling.moe_fp8_nax);
     try s.raw("ling", "moe_exl3_nax", ling.moe_exl3_nax);
     try s.raw("ling", "moe_fitq2", ling.moe_fitq2);
+    try s.raw("ling", "dense_fitq2", ling.dense_fitq2);
     try s.raw("ling", "dspark", ling.dspark);
     try s.rawFrom("ling", "ling_kda", &.{ling.ling_kda}, try ling_rt.withKimiCommon(s.a, ling.ling_kda));
     try s.rawFrom("ling", "tfq6_dense", &.{ling.tfq6_dense}, ling_rt.tfq6_dense);

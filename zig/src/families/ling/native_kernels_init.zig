@@ -86,6 +86,7 @@ pub fn initKernels(comptime Kernels: type, a: std.mem.Allocator, device: mtl.Dev
     defer pool.pop();
     const use_m4 = metal4_kernels and device.tensorUnits();
     var k: Kernels = undefined;
+    k.metal4_kernels = metal4_kernels;
     var tracked: PipeTracker = .{};
     errdefer tracked.deinitAll();
 
