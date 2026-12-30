@@ -73,110 +73,88 @@ inline float gl_bf16x16_dot(uint4 w0, uint4 w1, uint4 x0, uint4 x1, float acc) {
   }
 }
 
-// 4-SG 32B/lane BF16 linear -> BF16 (grid (ceil(N/4), ceil(rows/4)), tg 128).
+// 4-SG 32B/lane 8-row BF16 linear -> BF16/FP32 (1 weight read per 8 rows, 0-ULP invariant across nr=1..8).
+template <typename OutT>
+inline void gl_linear_bf16_impl(
+    device const bfloat* x, device const bfloat* w, device OutT* y, constant LinearArgs& a,
+    uint2 tg, uint sg, uint lane) {
+  const uint n = tg.x * 4u + sg, r0 = tg.y * 8u;
+  if (n >= a.N || r0 >= a.rows) return;
+  const uint nr = min(8u, a.rows - r0);
+  device const bfloat* wr = w + ulong(n) * a.K;
+  device const bfloat* xr0 = x + ulong(r0) * a.x_stride;
+  const ulong xs = a.x_stride;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  if ((a.K & 15u) == 0u) {
+    const uint n16 = a.K >> 4;
+    if (nr == 1u) {
+      for (uint g = lane; g < n16; g += 32u) {
+        device const uchar* wp = reinterpret_cast<device const uchar*>(wr + (g << 4));
+        device const uchar* xp = reinterpret_cast<device const uchar*>(xr0 + (g << 4));
+        a0 = gl_bf16x16_dot(gl_load_u32x4(wp), gl_load_u32x4(wp + 16u), gl_load_u32x4(xp), gl_load_u32x4(xp + 16u), a0);
+      }
+      a0 = gl_simd_sum(a0);
+      if (lane == 0u) y[ulong(r0) * a.y_stride + n] = OutT(a0);
+      return;
+    }
+    for (uint g = lane; g < n16; g += 32u) {
+      device const uchar* wp = reinterpret_cast<device const uchar*>(wr + (g << 4));
+      const uint4 w0 = gl_load_u32x4(wp), w1 = gl_load_u32x4(wp + 16u);
+      device const uchar* xp0 = reinterpret_cast<device const uchar*>(xr0 + (g << 4));
+      a0 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0), gl_load_u32x4(xp0 + 16u), a0);
+      if (nr > 1u) a1 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 2u), gl_load_u32x4(xp0 + xs * 2u + 16u), a1);
+      if (nr > 2u) a2 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 4u), gl_load_u32x4(xp0 + xs * 4u + 16u), a2);
+      if (nr > 3u) a3 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 6u), gl_load_u32x4(xp0 + xs * 6u + 16u), a3);
+      if (nr > 4u) a4 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 8u), gl_load_u32x4(xp0 + xs * 8u + 16u), a4);
+      if (nr > 5u) a5 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 10u), gl_load_u32x4(xp0 + xs * 10u + 16u), a5);
+      if (nr > 6u) a6 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 12u), gl_load_u32x4(xp0 + xs * 12u + 16u), a6);
+      if (nr > 7u) a7 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 14u), gl_load_u32x4(xp0 + xs * 14u + 16u), a7);
+    }
+  } else {
+    for (uint k = lane; k < a.K; k += 32u) {
+      const float wf = float(wr[k]);
+      a0 = fma(float(xr0[k]), wf, a0);
+      if (nr > 1u) a1 = fma(float(xr0[xs + k]), wf, a1);
+      if (nr > 2u) a2 = fma(float(xr0[2u * xs + k]), wf, a2);
+      if (nr > 3u) a3 = fma(float(xr0[3u * xs + k]), wf, a3);
+      if (nr > 4u) a4 = fma(float(xr0[4u * xs + k]), wf, a4);
+      if (nr > 5u) a5 = fma(float(xr0[5u * xs + k]), wf, a5);
+      if (nr > 6u) a6 = fma(float(xr0[6u * xs + k]), wf, a6);
+      if (nr > 7u) a7 = fma(float(xr0[7u * xs + k]), wf, a7);
+    }
+  }
+  a0 = gl_simd_sum(a0);
+  if (nr > 1u) a1 = gl_simd_sum(a1); if (nr > 2u) a2 = gl_simd_sum(a2); if (nr > 3u) a3 = gl_simd_sum(a3);
+  if (nr > 4u) a4 = gl_simd_sum(a4); if (nr > 5u) a5 = gl_simd_sum(a5); if (nr > 6u) a6 = gl_simd_sum(a6);
+  if (nr > 7u) a7 = gl_simd_sum(a7);
+  if (lane == 0u) {
+    y[ulong(r0) * a.y_stride + n] = OutT(a0);
+    if (nr > 1u) y[ulong(r0 + 1u) * a.y_stride + n] = OutT(a1);
+    if (nr > 2u) y[ulong(r0 + 2u) * a.y_stride + n] = OutT(a2);
+    if (nr > 3u) y[ulong(r0 + 3u) * a.y_stride + n] = OutT(a3);
+    if (nr > 4u) y[ulong(r0 + 4u) * a.y_stride + n] = OutT(a4);
+    if (nr > 5u) y[ulong(r0 + 5u) * a.y_stride + n] = OutT(a5);
+    if (nr > 6u) y[ulong(r0 + 6u) * a.y_stride + n] = OutT(a6);
+    if (nr > 7u) y[ulong(r0 + 7u) * a.y_stride + n] = OutT(a7);
+  }
+}
+
+// 4-SG 32B/lane 8-row BF16 linear -> BF16 (grid (ceil(N/4), ceil(rows/8)), tg 128).
 [[kernel, max_total_threads_per_threadgroup(128)]] void gl_linear_bf16_bf16(
     device const bfloat* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
     device bfloat* y [[buffer(2)]], constant LinearArgs& a [[buffer(3)]],
     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const uint n = tg.x * 4u + sg, r0 = tg.y * 4u;
-  if (n >= a.N || r0 >= a.rows) return;
-  const uint nr = min(4u, a.rows - r0);
-  device const bfloat* wr = w + ulong(n) * a.K;
-  device const bfloat* xr0 = x + ulong(r0) * a.x_stride;
-  const ulong xs = a.x_stride;
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-  if ((a.K & 15u) == 0u) {
-    const uint n16 = a.K >> 4;
-    if (nr == 1u) {
-      for (uint g = lane; g < n16; g += 32u) {
-        device const uchar* wp = reinterpret_cast<device const uchar*>(wr + (g << 4));
-        device const uchar* xp = reinterpret_cast<device const uchar*>(xr0 + (g << 4));
-        a0 = gl_bf16x16_dot(gl_load_u32x4(wp), gl_load_u32x4(wp + 16u), gl_load_u32x4(xp), gl_load_u32x4(xp + 16u), a0);
-      }
-      a0 = gl_simd_sum(a0);
-      if (lane == 0u) y[ulong(r0) * a.y_stride + n] = bfloat(a0);
-      return;
-    }
-    for (uint g = lane; g < n16; g += 32u) {
-      device const uchar* wp = reinterpret_cast<device const uchar*>(wr + (g << 4));
-      const uint4 w0 = gl_load_u32x4(wp), w1 = gl_load_u32x4(wp + 16u);
-      device const uchar* xp0 = reinterpret_cast<device const uchar*>(xr0 + (g << 4));
-      a0 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0), gl_load_u32x4(xp0 + 16u), a0);
-      if (nr > 1u) a1 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 2u), gl_load_u32x4(xp0 + xs * 2u + 16u), a1);
-      if (nr > 2u) a2 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 4u), gl_load_u32x4(xp0 + xs * 4u + 16u), a2);
-      if (nr > 3u) a3 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 6u), gl_load_u32x4(xp0 + xs * 6u + 16u), a3);
-    }
-  } else {
-    for (uint k = lane; k < a.K; k += 32u) {
-      const float wf = float(wr[k]);
-      a0 = fma(float(xr0[k]), wf, a0);
-      if (nr > 1u) a1 = fma(float(xr0[xs + k]), wf, a1);
-      if (nr > 2u) a2 = fma(float(xr0[2u * xs + k]), wf, a2);
-      if (nr > 3u) a3 = fma(float(xr0[3u * xs + k]), wf, a3);
-    }
-  }
-  a0 = gl_simd_sum(a0);
-  if (nr > 1u) a1 = gl_simd_sum(a1); if (nr > 2u) a2 = gl_simd_sum(a2); if (nr > 3u) a3 = gl_simd_sum(a3);
-  if (lane == 0u) {
-    y[ulong(r0) * a.y_stride + n] = bfloat(a0);
-    if (nr > 1u) y[ulong(r0 + 1u) * a.y_stride + n] = bfloat(a1);
-    if (nr > 2u) y[ulong(r0 + 2u) * a.y_stride + n] = bfloat(a2);
-    if (nr > 3u) y[ulong(r0 + 3u) * a.y_stride + n] = bfloat(a3);
-  }
+  gl_linear_bf16_impl<bfloat>(x, w, y, a, tg, sg, lane);
 }
 
-// 4-SG 32B/lane BF16 linear -> FP32 (lm_head, router, indexer weights_proj).
+// 4-SG 32B/lane 8-row BF16 linear -> FP32 (lm_head, router, indexer weights_proj).
 [[kernel, max_total_threads_per_threadgroup(128)]] void gl_linear_bf16_f32(
     device const bfloat* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
     device float* y [[buffer(2)]], constant LinearArgs& a [[buffer(3)]],
     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  const uint n = tg.x * 4u + sg, r0 = tg.y * 4u;
-  if (n >= a.N || r0 >= a.rows) return;
-  const uint nr = min(4u, a.rows - r0);
-  device const bfloat* wr = w + ulong(n) * a.K;
-  device const bfloat* xr0 = x + ulong(r0) * a.x_stride;
-  const ulong xs = a.x_stride;
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-  if ((a.K & 15u) == 0u) {
-    const uint n16 = a.K >> 4;
-    if (nr == 1u) {
-      for (uint g = lane; g < n16; g += 32u) {
-        device const uchar* wp = reinterpret_cast<device const uchar*>(wr + (g << 4));
-        device const uchar* xp = reinterpret_cast<device const uchar*>(xr0 + (g << 4));
-        a0 = gl_bf16x16_dot(gl_load_u32x4(wp), gl_load_u32x4(wp + 16u), gl_load_u32x4(xp), gl_load_u32x4(xp + 16u), a0);
-      }
-      a0 = gl_simd_sum(a0);
-      if (lane == 0u) y[ulong(r0) * a.y_stride + n] = a0;
-      return;
-    }
-    for (uint g = lane; g < n16; g += 32u) {
-      device const uchar* wp = reinterpret_cast<device const uchar*>(wr + (g << 4));
-      const uint4 w0 = gl_load_u32x4(wp), w1 = gl_load_u32x4(wp + 16u);
-      device const uchar* xp0 = reinterpret_cast<device const uchar*>(xr0 + (g << 4));
-      a0 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0), gl_load_u32x4(xp0 + 16u), a0);
-      if (nr > 1u) a1 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 2u), gl_load_u32x4(xp0 + xs * 2u + 16u), a1);
-      if (nr > 2u) a2 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 4u), gl_load_u32x4(xp0 + xs * 4u + 16u), a2);
-      if (nr > 3u) a3 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 6u), gl_load_u32x4(xp0 + xs * 6u + 16u), a3);
-    }
-  } else {
-    for (uint k = lane; k < a.K; k += 32u) {
-      const float wf = float(wr[k]);
-      a0 = fma(float(xr0[k]), wf, a0);
-      if (nr > 1u) a1 = fma(float(xr0[xs + k]), wf, a1);
-      if (nr > 2u) a2 = fma(float(xr0[2u * xs + k]), wf, a2);
-      if (nr > 3u) a3 = fma(float(xr0[3u * xs + k]), wf, a3);
-    }
-  }
-  a0 = gl_simd_sum(a0);
-  if (nr > 1u) a1 = gl_simd_sum(a1); if (nr > 2u) a2 = gl_simd_sum(a2); if (nr > 3u) a3 = gl_simd_sum(a3);
-  if (lane == 0u) {
-    y[ulong(r0) * a.y_stride + n] = a0;
-    if (nr > 1u) y[ulong(r0 + 1u) * a.y_stride + n] = a1;
-    if (nr > 2u) y[ulong(r0 + 2u) * a.y_stride + n] = a2;
-    if (nr > 3u) y[ulong(r0 + 3u) * a.y_stride + n] = a3;
-  }
+  gl_linear_bf16_impl<float>(x, w, y, a, tg, sg, lane);
 }
 
 // 4-SG 32B/lane grouped MXFP8 MoE gate+up+SwiGLU (grid (ceil(inter/4), num_jobs), tg 128).

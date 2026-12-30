@@ -344,32 +344,112 @@ inline uint gl_f32_to_ord(float v) {
   }
 }
 
-// Q absorb (BF16 kv_b_proj, 8-row tile): for BF16 checkpoints and synthetic parity tests.
-[[kernel, max_total_threads_per_threadgroup(256)]] void gl_mla_q_absorb_bf16(
+// Q absorb (BF16 kv_b_proj, 64-col coalesced bfloat4 x 8 d-splits, bit-identical across nr=1..8).
+// Grid: (ceil(kv_lora / 64), heads, ceil(rows / 8)), tg 128.
+[[kernel, max_total_threads_per_threadgroup(128)]] void gl_mla_q_absorb_bf16(
     device const bfloat* q_b_out [[buffer(0)]], device const bfloat* kvb_w [[buffer(1)]],
     device const float* inv_freq [[buffer(2)]], device const uint* axis_map [[buffer(3)]],
     device const RowMeta* rows [[buffer(4)]], device float* q_lat [[buffer(5)]],
     device float* q_rope [[buffer(6)]], constant MlaArgs& a [[buffer(7)]],
     uint3 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
-  const uint c = tg.x * 256u + t;
+  const uint c0 = tg.x * 64u;
   const uint h = tg.y;
   const uint r0 = tg.z * 8u;
-  if (h >= a.heads || r0 >= a.rows) return;
+  if (h >= a.heads || r0 >= a.rows || c0 >= a.kv_lora) return;
   const uint nr = min(8u, a.rows - r0);
   const uint qk_dim = a.nope + a.rope;
   threadgroup float qs[8][256];
-  if (t < a.nope) {
-    for (uint i = 0u; i < nr; ++i) qs[i][t] = float(q_b_out[(ulong(r0 + i) * a.heads + h) * qk_dim + t]);
+  for (uint d = t; d < a.nope; d += 128u) {
+    for (uint i = 0u; i < nr; ++i) qs[i][d] = float(q_b_out[(ulong(r0 + i) * a.heads + h) * qk_dim + d]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (c < a.kv_lora) {
-    const uint head_row0 = h * (a.nope + a.v_dim);
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint d = 0u; d < a.nope; ++d) {
-      const float wf = float(kvb_w[ulong(head_row0 + d) * a.kv_lora + c]);
-      for (uint i = 0u; i < nr; ++i) acc[i] = fma(qs[i][d], wf, acc[i]);
+
+  const uint sg16 = t >> 4, cn = t & 15u;
+  const uint col = c0 + (cn << 2);
+  const uint head_row0 = h * (a.nope + a.v_dim);
+  const ulong kv_s = a.kv_lora;
+  const bool live4 = (col + 3u) < a.kv_lora;
+  threadgroup float4 red[8][16];
+
+  if (nr == 1u) {
+    float4 a0 = float4(0.0f);
+    if (live4) {
+      device const bfloat* wp = kvb_w + ulong(head_row0) * kv_s + col;
+      for (uint d = sg16; d < a.nope; d += 8u) {
+        const float4 wf = gl_load_bf4(wp + ulong(d) * kv_s);
+        a0 = fma(float4(qs[0][d]), wf, a0);
+      }
+    } else if (col < a.kv_lora) {
+      for (uint d = sg16; d < a.nope; d += 8u) {
+        const float qv = qs[0][d];
+        device const bfloat* wp = kvb_w + ulong(head_row0 + d) * kv_s + col;
+        a0.x = fma(qv, float(wp[0]), a0.x);
+        if (col + 1u < a.kv_lora) a0.y = fma(qv, float(wp[1]), a0.y);
+        if (col + 2u < a.kv_lora) a0.z = fma(qv, float(wp[2]), a0.z);
+      }
     }
-    for (uint i = 0u; i < nr; ++i) q_lat[(ulong(r0 + i) * a.heads + h) * a.kv_lora + c] = float(bfloat(acc[i]));
+    red[sg16][cn] = a0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg16 == 0u && col < a.kv_lora) {
+      const float4 s = ((red[0][cn] + red[1][cn]) + (red[2][cn] + red[3][cn])) +
+                       ((red[4][cn] + red[5][cn]) + (red[6][cn] + red[7][cn]));
+      device float* ql = q_lat + (ulong(r0) * a.heads + h) * a.kv_lora + col;
+      ql[0] = float(bfloat(s.x));
+      if (col + 1u < a.kv_lora) ql[1] = float(bfloat(s.y));
+      if (col + 2u < a.kv_lora) ql[2] = float(bfloat(s.z));
+      if (col + 3u < a.kv_lora) ql[3] = float(bfloat(s.w));
+    }
+  } else {
+    float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+    float4 a4 = float4(0.0f), a5 = float4(0.0f), a6 = float4(0.0f), a7 = float4(0.0f);
+    if (live4) {
+      device const bfloat* wp = kvb_w + ulong(head_row0) * kv_s + col;
+      for (uint d = sg16; d < a.nope; d += 8u) {
+        const float4 wf = gl_load_bf4(wp + ulong(d) * kv_s);
+        a0 = fma(float4(qs[0][d]), wf, a0);
+        if (nr > 1u) a1 = fma(float4(qs[1][d]), wf, a1);
+        if (nr > 2u) a2 = fma(float4(qs[2][d]), wf, a2);
+        if (nr > 3u) a3 = fma(float4(qs[3][d]), wf, a3);
+        if (nr > 4u) a4 = fma(float4(qs[4][d]), wf, a4);
+        if (nr > 5u) a5 = fma(float4(qs[5][d]), wf, a5);
+        if (nr > 6u) a6 = fma(float4(qs[6][d]), wf, a6);
+        if (nr > 7u) a7 = fma(float4(qs[7][d]), wf, a7);
+      }
+    } else if (col < a.kv_lora) {
+      for (uint d = sg16; d < a.nope; d += 8u) {
+        device const bfloat* wp = kvb_w + ulong(head_row0 + d) * kv_s + col;
+        const float4 wf = float4(float(wp[0]), (col + 1u < a.kv_lora) ? float(wp[1]) : 0.0f,
+                                 (col + 2u < a.kv_lora) ? float(wp[2]) : 0.0f, 0.0f);
+        a0 = fma(float4(qs[0][d]), wf, a0);
+        if (nr > 1u) a1 = fma(float4(qs[1][d]), wf, a1);
+        if (nr > 2u) a2 = fma(float4(qs[2][d]), wf, a2);
+        if (nr > 3u) a3 = fma(float4(qs[3][d]), wf, a3);
+        if (nr > 4u) a4 = fma(float4(qs[4][d]), wf, a4);
+        if (nr > 5u) a5 = fma(float4(qs[5][d]), wf, a5);
+        if (nr > 6u) a6 = fma(float4(qs[6][d]), wf, a6);
+        if (nr > 7u) a7 = fma(float4(qs[7][d]), wf, a7);
+      }
+    }
+    const ulong qs_s = ulong(a.heads) * a.kv_lora;
+    device float* ql = q_lat + (ulong(r0) * a.heads + h) * a.kv_lora + col;
+    for (uint i = 0u; i < nr; ++i) {
+      float4 v = float4(0.0f);
+      switch (i) {
+        case 0u: v = a0; break; case 1u: v = a1; break; case 2u: v = a2; break; case 3u: v = a3; break;
+        case 4u: v = a4; break; case 5u: v = a5; break; case 6u: v = a6; break; default: v = a7; break;
+      }
+      red[sg16][cn] = v;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg16 == 0u && col < a.kv_lora) {
+        const float4 s = ((red[0][cn] + red[1][cn]) + (red[2][cn] + red[3][cn])) +
+                         ((red[4][cn] + red[5][cn]) + (red[6][cn] + red[7][cn]));
+        ql[ulong(i) * qs_s + 0u] = float(bfloat(s.x));
+        if (col + 1u < a.kv_lora) ql[ulong(i) * qs_s + 1u] = float(bfloat(s.y));
+        if (col + 2u < a.kv_lora) ql[ulong(i) * qs_s + 2u] = float(bfloat(s.z));
+        if (col + 3u < a.kv_lora) ql[ulong(i) * qs_s + 3u] = float(bfloat(s.w));
+      }
+      if (i + 1u < nr) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
   }
   const uint half_r = a.rope >> 1;
   if (tg.x == 0u && t < half_r) {
@@ -566,7 +646,7 @@ inline float gl_dot_f4(device const float* p, float4 wf, float acc) {
   }
 }
 
-// V up-projection (BF16 kv_b_proj, 8-row tile).
+// V up-projection (BF16 kv_b_proj, 8-row tile, vectorized float4/bfloat4 fast path, 0-ULP row-invariant).
 [[kernel, max_total_threads_per_threadgroup(256)]] void gl_mla_v_up_bf16(
     device const float* o_lat [[buffer(0)]], device const bfloat* kvb_w [[buffer(1)]],
     device bfloat* o_v [[buffer(2)]], constant MlaArgs& a [[buffer(3)]],
@@ -579,13 +659,52 @@ inline float gl_dot_f4(device const float* p, float4 wf, float acc) {
   const uint nr = min(8u, a.rows - r0);
   const ulong row_idx = ulong(h * (a.nope + a.v_dim) + a.nope + vd);
   device const bfloat* wr = kvb_w + row_idx * a.kv_lora;
-  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  for (uint c = lane; c < a.kv_lora; c += 32u) {
-    const float wf = float(wr[c]);
-    for (uint i = 0u; i < nr; ++i) acc[i] = fma(o_lat[(ulong(r0 + i) * a.heads + h) * a.kv_lora + c], wf, acc[i]);
+  const ulong rstride = ulong(a.heads) * a.kv_lora;
+  device const float* ol0 = o_lat + (ulong(r0) * a.heads + h) * a.kv_lora;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  if ((a.kv_lora & 127u) == 0u) {
+    const uint steps = a.kv_lora >> 7;
+    const uint off = lane << 2;
+    if (nr == 1u) {
+      for (uint st = 0u; st < steps; ++st) {
+        const uint col = (st << 7) + off;
+        const float4 wf = gl_load_bf4(wr + col);
+        a0 = gl_dot_f4(ol0 + col, wf, a0);
+      }
+      a0 = gl_simd_sum(a0);
+      if (lane == 0u) o_v[(ulong(r0) * a.heads + h) * a.v_dim + vd] = bfloat(a0);
+      return;
+    }
+    for (uint st = 0u; st < steps; ++st) {
+      const uint col = (st << 7) + off;
+      const float4 wf = gl_load_bf4(wr + col);
+      a0 = gl_dot_f4(ol0 + col, wf, a0);
+      if (nr > 1u) a1 = gl_dot_f4(ol0 + rstride + col, wf, a1); if (nr > 2u) a2 = gl_dot_f4(ol0 + 2u * rstride + col, wf, a2);
+      if (nr > 3u) a3 = gl_dot_f4(ol0 + 3u * rstride + col, wf, a3); if (nr > 4u) a4 = gl_dot_f4(ol0 + 4u * rstride + col, wf, a4);
+      if (nr > 5u) a5 = gl_dot_f4(ol0 + 5u * rstride + col, wf, a5); if (nr > 6u) a6 = gl_dot_f4(ol0 + 6u * rstride + col, wf, a6);
+      if (nr > 7u) a7 = gl_dot_f4(ol0 + 7u * rstride + col, wf, a7);
+    }
+  } else {
+    for (uint c = lane; c < a.kv_lora; c += 32u) {
+      const float wf = float(wr[c]);
+      a0 = fma(ol0[c], wf, a0);
+      if (nr > 1u) a1 = fma(ol0[rstride + c], wf, a1); if (nr > 2u) a2 = fma(ol0[2u * rstride + c], wf, a2);
+      if (nr > 3u) a3 = fma(ol0[3u * rstride + c], wf, a3); if (nr > 4u) a4 = fma(ol0[4u * rstride + c], wf, a4);
+      if (nr > 5u) a5 = fma(ol0[5u * rstride + c], wf, a5); if (nr > 6u) a6 = fma(ol0[6u * rstride + c], wf, a6);
+      if (nr > 7u) a7 = fma(ol0[7u * rstride + c], wf, a7);
+    }
   }
-  for (uint i = 0u; i < nr; ++i) {
-    const float sum = gl_simd_sum(acc[i]);
-    if (lane == 0u) o_v[(ulong(r0 + i) * a.heads + h) * a.v_dim + vd] = bfloat(sum);
+  a0 = gl_simd_sum(a0);
+  if (nr > 1u) a1 = gl_simd_sum(a1); if (nr > 2u) a2 = gl_simd_sum(a2); if (nr > 3u) a3 = gl_simd_sum(a3);
+  if (nr > 4u) a4 = gl_simd_sum(a4); if (nr > 5u) a5 = gl_simd_sum(a5); if (nr > 6u) a6 = gl_simd_sum(a6);
+  if (nr > 7u) a7 = gl_simd_sum(a7);
+  if (lane == 0u) {
+    const ulong ov_s = ulong(a.heads) * a.v_dim;
+    device bfloat* ovp = o_v + (ulong(r0) * a.heads + h) * a.v_dim + vd;
+    ovp[0] = bfloat(a0);
+    if (nr > 1u) ovp[ov_s] = bfloat(a1); if (nr > 2u) ovp[2u * ov_s] = bfloat(a2);
+    if (nr > 3u) ovp[3u * ov_s] = bfloat(a3); if (nr > 4u) ovp[4u * ov_s] = bfloat(a4);
+    if (nr > 5u) ovp[5u * ov_s] = bfloat(a5); if (nr > 6u) ovp[6u * ov_s] = bfloat(a6);
+    if (nr > 7u) ovp[7u * ov_s] = bfloat(a7);
   }
 }

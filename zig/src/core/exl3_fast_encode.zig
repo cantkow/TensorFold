@@ -169,8 +169,7 @@ pub fn encodeDense(p: *const Pipelines, e: mtl.ComputeEncoder, m: Matrix, x: Vie
                 e.setValue(a, 3);
                 e.setBuffer(p.codebook_table, 0, 4);
                 const h: usize = (@as(usize, a.rows) + pick.r - 1) / pick.r;
-                const thr: usize = if (pick.idx <= 1) 512 else 256;
-                e.dispatchGroups(.{ .width = a.n / 16, .height = h, .depth = splits }, .{ .width = thr });
+                e.dispatchGroups(.{ .width = a.n / 16, .height = h, .depth = splits }, .{ .width = 256 });
                 e.barrier();
                 if (opts.no_epilogue) return;
                 if (splits > 1) {

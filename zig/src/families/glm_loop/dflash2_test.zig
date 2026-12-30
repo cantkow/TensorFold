@@ -103,7 +103,7 @@ test "glm_loop dflash2: Metal 3.2 vs Metal 4 NAX linear parity and fused round v
     const opt = mtl.ResourceOptions.shared;
     const rows: u32 = 8;
     const K: u32 = 256;
-    const N: u32 = 192;
+    const N: u32 = 2048;
     const x = try device.buffer(@as(usize, rows) * K * 2, opt);
     defer x.deinit();
     const w = try device.buffer(@as(usize, N) * K * 2, opt);
@@ -192,39 +192,42 @@ test "glm_loop dflash2: Metal 3.2 vs Metal 4 NAX linear parity and fused round v
             try list.append(a, b);
             return .{ .buf = b, .off = 0 };
         }
-    }.f;
+        fn lin(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), b: mtl.Buffer) !gl.dflash2_weights.LinearW {
+            return gl.dflash2_weights.LinearW.bf16(try f(a, list, b));
+        }
+    };
 
-    const embed_ref = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.vocab) * c.hidden, 10, 0.2));
-    const lmh_ref = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.vocab) * c.hidden, 11, 0.2));
+    const embed_ref = try push.f(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.vocab) * c.hidden, 10, 0.2));
+    const lmh_ref = try push.f(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.vocab) * c.hidden, 11, 0.2));
     var dw: gl.dflash2_weights.Weights = .{
-        .fc = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.hidden) * c.tapWidth(), 12, 0.1)),
-        .hidden_norm = try push(t.allocator, &owned, try allocBuf.ones(device, c.hidden)),
-        .norm = try push(t.allocator, &owned, try allocBuf.ones(device, c.hidden)),
-        .hproj = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.rank) * c.hidden, 13, 0.1)),
-        .pred_cb = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.vocab) * c.rank, 14, 0.1)),
-        .succ_cb = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.vocab) * c.rank, 15, 0.1)),
+        .fc = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.hidden) * c.tapWidth(), 12, 0.1)),
+        .hidden_norm = try push.f(t.allocator, &owned, try allocBuf.ones(device, c.hidden)),
+        .norm = try push.f(t.allocator, &owned, try allocBuf.ones(device, c.hidden)),
+        .hproj = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.rank) * c.hidden, 13, 0.1)),
+        .pred_cb = try push.f(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.vocab) * c.rank, 14, 0.1)),
+        .succ_cb = try push.f(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.vocab) * c.rank, 15, 0.1)),
     };
     for (0..c.layers) |li| {
         const s0: u64 = 100 + li * 20;
         dw.layers[li] = .{
-            .in_norm = try push(t.allocator, &owned, try allocBuf.ones(device, c.hidden)),
-            .post_norm = try push(t.allocator, &owned, try allocBuf.ones(device, c.hidden)),
-            .q_norm = try push(t.allocator, &owned, try allocBuf.ones(device, c.head_dim)),
-            .k_norm = try push(t.allocator, &owned, try allocBuf.ones(device, c.head_dim)),
-            .q_proj = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.qWidth()) * c.hidden, s0 + 1, 0.1)),
-            .k_proj = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.kvWidth()) * c.hidden, s0 + 2, 0.1)),
-            .v_proj = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.kvWidth()) * c.hidden, s0 + 3, 0.1)),
-            .o_proj = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.hidden) * c.qWidth(), s0 + 4, 0.1)),
-            .gate_proj = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.intermediate) * c.hidden, s0 + 5, 0.1)),
-            .up_proj = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.intermediate) * c.hidden, s0 + 6, 0.1)),
-            .down_proj = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.hidden) * c.intermediate, s0 + 7, 0.1)),
+            .in_norm = try push.f(t.allocator, &owned, try allocBuf.ones(device, c.hidden)),
+            .post_norm = try push.f(t.allocator, &owned, try allocBuf.ones(device, c.hidden)),
+            .q_norm = try push.f(t.allocator, &owned, try allocBuf.ones(device, c.head_dim)),
+            .k_norm = try push.f(t.allocator, &owned, try allocBuf.ones(device, c.head_dim)),
+            .q_proj = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.qWidth()) * c.hidden, s0 + 1, 0.1)),
+            .k_proj = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.kvWidth()) * c.hidden, s0 + 2, 0.1)),
+            .v_proj = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.kvWidth()) * c.hidden, s0 + 3, 0.1)),
+            .o_proj = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.hidden) * c.qWidth(), s0 + 4, 0.1)),
+            .gate_proj = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.intermediate) * c.hidden, s0 + 5, 0.1)),
+            .up_proj = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.intermediate) * c.hidden, s0 + 6, 0.1)),
+            .down_proj = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.hidden) * c.intermediate, s0 + 7, 0.1)),
             .attn_conv = .{
-                .base = try push(t.allocator, &owned, try allocBuf.make(device, 2 * @as(usize, c.conv) * c.hidden, s0 + 8, 0.2)),
-                .proj = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.dynWidth()) * c.hidden, s0 + 9, 0.1)),
+                .base = try push.f(t.allocator, &owned, try allocBuf.make(device, 2 * @as(usize, c.conv) * c.hidden, s0 + 8, 0.2)),
+                .proj = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.dynWidth()) * c.hidden, s0 + 9, 0.1)),
             },
             .mlp_conv = .{
-                .base = try push(t.allocator, &owned, try allocBuf.make(device, 2 * @as(usize, c.conv) * c.hidden, s0 + 10, 0.2)),
-                .proj = try push(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.dynWidth()) * c.hidden, s0 + 11, 0.1)),
+                .base = try push.f(t.allocator, &owned, try allocBuf.make(device, 2 * @as(usize, c.conv) * c.hidden, s0 + 10, 0.2)),
+                .proj = try push.lin(t.allocator, &owned, try allocBuf.make(device, @as(usize, c.dynWidth()) * c.hidden, s0 + 11, 0.1)),
             },
         };
     }
@@ -247,7 +250,7 @@ test "glm_loop dflash2: Metal 3.2 vs Metal 4 NAX linear parity and fused round v
     const ctx = gl.dflash2_forward.RunCtx{
         .k = &k,
         .embed = embed_ref,
-        .lm_head = lmh_ref,
+        .lm_head = .{ .w = lmh_ref, .out_dim = c.vocab, .in_dim = c.hidden },
         .config = &c,
         .weights = &dw,
         .inv_freq = inv_freq,
@@ -412,7 +415,7 @@ test "glm_loop dflash2: forward.runWithTaps captures post-enterRegion coda bound
         .c = c,
         .arena = undefined,
         .embed = try mk.bf(t.allocator, &owned, device, @as(usize, c.vocab) * c.hidden, 700, 0.5),
-        .lm_head = try mk.bf(t.allocator, &owned, device, @as(usize, c.vocab) * c.hidden, 701, 0.2),
+        .lm_head = .{ .w = try mk.bf(t.allocator, &owned, device, @as(usize, c.vocab) * c.hidden, 701, 0.2), .out_dim = c.vocab, .in_dim = c.hidden },
         .norm = try mk.cst(t.allocator, &owned, device, c.hidden, 2.5), // != 1.0 to distinguish pre vs post norm
         .layers = layers,
         .experts = undefined,
@@ -482,4 +485,790 @@ test "glm_loop dflash2: forward.runWithTaps captures post-enterRegion coda bound
         for (b3, b5) |a, b| max_delta = @max(max_delta, @abs(bf16ToF32(a) - bf16ToF32(b)));
     }
     try t.expect(max_delta > 0.1);
+}
+
+fn makeSyntheticExl3(
+    device: mtl.Device,
+    owned: *std.ArrayList(mtl.Buffer),
+    a: std.mem.Allocator,
+    k: usize,
+    n: usize,
+    halves: u16,
+    book: gl.exl3.x3_fmt.Codebook,
+    seed: u64,
+) !gl.exl3.Matrix {
+    const opt = mtl.ResourceOptions.shared;
+    const w = gl.exl3.x3_fmt.Width{ .halves = halves };
+    const tw: usize = (k / 16) * (n / 16) * w.tileWords();
+    const trellis = try device.buffer(tw * 2, opt);
+    errdefer trellis.deinit();
+    const suh = try device.buffer(k * 2, opt);
+    errdefer suh.deinit();
+    const svh = try device.buffer(n * 2, opt);
+    errdefer svh.deinit();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    for (trellis.slice(u16, tw)) |*v| v.* = rng.int(u16);
+    for (suh.slice(f16, k)) |*v| v.* = @floatCast((rng.float(f32) - 0.5) * 0.2);
+    for (svh.slice(f16, n)) |*v| v.* = @floatCast((rng.float(f32) - 0.5) * 0.2);
+    try owned.append(a, trellis);
+    try owned.append(a, suh);
+    try owned.append(a, svh);
+    const m = gl.exl3.Matrix{
+        .trellis = .{ .buffer = trellis, .offset = 0 },
+        .suh = .{ .buffer = suh, .offset = 0 },
+        .svh = .{ .buffer = svh, .offset = 0 },
+        .k = k,
+        .n = n,
+        .width = w,
+        .codebook = book,
+    };
+    try m.validate();
+    return m;
+}
+
+fn cosineF32Slice(a: []const f32, b: []const f32) f64 {
+    var dot: f64 = 0;
+    var na: f64 = 0;
+    var nb: f64 = 0;
+    for (a, b) |x, y| {
+        dot += @as(f64, x) * @as(f64, y);
+        na += @as(f64, x) * @as(f64, x);
+        nb += @as(f64, y) * @as(f64, y);
+    }
+    return dot / (@sqrt(na) * @sqrt(nb) + 1e-30);
+}
+
+test "glm_loop dflash2: EXL3 6.0 bpw lm_head + CandidateSelector parity and end-to-end EXL3 forward taps" {
+    const t = std.testing;
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    const device = mtl.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    const queue = device.queue4() catch try device.queue();
+    defer queue.deinit();
+    const lib = try mtl.Library.fromBytes(device, metallib_mod.bytes);
+    defer lib.deinit();
+    var k = try gl.kernels.Kernels.init(device, lib);
+    defer k.deinit();
+    try k.initExl3(device);
+    var p = try gl.dflash2_kernels.Pipelines.load(device, lib);
+    defer p.deinit();
+
+    // 1) DFlash2 with EXL3 6.0 bpw (h=12 mul1) target.lm_head + CandidateSelector.
+    {
+        const c = gl.dflash2_config.Config{
+            .layers = 2,
+            .heads = 4,
+            .kv_heads = 2,
+            .head_dim = 64,
+            .hidden = 128,
+            .intermediate = 256,
+            .vocab = 512,
+            .window = 16,
+            .block = 8,
+            .mask = 511,
+            .rank = 64,
+            .topk = 16,
+            .group = 16,
+            .conv = 2,
+            .tap_count = 2,
+            .boundaries = .{ 1, 2, 0, 0, 0, 0, 0, 0 },
+            .full = .{ false, true, false, false, false, false, false, false },
+            .theta = 10000.0,
+            .eps = 1e-5,
+        };
+        var owned: std.ArrayList(mtl.Buffer) = .empty;
+        defer {
+            for (owned.items) |b| b.deinit();
+            owned.deinit(t.allocator);
+        }
+        const mk = struct {
+            fn bf(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, n: usize, seed: u64, scale: f32) !gl.weights.Ref {
+                const b = try dev.buffer(@max(n * 2, 256), mtl.ResourceOptions.shared);
+                errdefer b.deinit();
+                fillBf16(b, n, seed, scale);
+                try list.append(a, b);
+                return .{ .buf = b, .off = 0 };
+            }
+            fn ones(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, n: usize) !gl.weights.Ref {
+                const b = try dev.buffer(@max(n * 2, 256), mtl.ResourceOptions.shared);
+                errdefer b.deinit();
+                fillConstBf16(b, n, 1.0);
+                try list.append(a, b);
+                return .{ .buf = b, .off = 0 };
+            }
+            fn lin(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, n: usize, seed: u64, scale: f32) !gl.dflash2_weights.LinearW {
+                return gl.dflash2_weights.LinearW.bf16(try bf(a, list, dev, n, seed, scale));
+            }
+        };
+
+        const embed_ref = try mk.bf(t.allocator, &owned, device, @as(usize, c.vocab) * c.hidden, 0xDF300, 0.2);
+        const ex_lmh = try makeSyntheticExl3(device, &owned, t.allocator, c.hidden, c.vocab, 12, .mul1, 0xDF301);
+        const lmh_w = gl.weights.LinearW{ .w = .{ .buf = ex_lmh.trellis.buffer }, .exl3 = ex_lmh, .out_dim = c.vocab, .in_dim = c.hidden };
+        const x3_sc_need = @max(
+            try gl.exl3.x3_fast.partialsOffset(c.hidden, c.vocab, c.block),
+            try gl.exl3.x3.scratchBytes(c.hidden, c.vocab, c.block),
+        ) + 4 * @as(usize, c.block) * c.vocab * 4;
+        const x3_sc = try device.buffer(x3_sc_need, mtl.ResourceOptions.shared);
+        defer x3_sc.deinit();
+
+        var dw: gl.dflash2_weights.Weights = .{
+            .fc = try mk.lin(t.allocator, &owned, device, @as(usize, c.hidden) * c.tapWidth(), 0xDF302, 0.1),
+            .hidden_norm = try mk.ones(t.allocator, &owned, device, c.hidden),
+            .norm = try mk.ones(t.allocator, &owned, device, c.hidden),
+            .hproj = try mk.lin(t.allocator, &owned, device, @as(usize, c.rank) * c.hidden, 0xDF303, 0.1),
+            .pred_cb = try mk.bf(t.allocator, &owned, device, @as(usize, c.vocab) * c.rank, 0xDF304, 0.1),
+            .succ_cb = try mk.bf(t.allocator, &owned, device, @as(usize, c.vocab) * c.rank, 0xDF305, 0.1),
+        };
+        for (0..c.layers) |li| {
+            const s0: u64 = 0xDF310 + li * 20;
+            dw.layers[li] = .{
+                .in_norm = try mk.ones(t.allocator, &owned, device, c.hidden),
+                .post_norm = try mk.ones(t.allocator, &owned, device, c.hidden),
+                .q_norm = try mk.ones(t.allocator, &owned, device, c.head_dim),
+                .k_norm = try mk.ones(t.allocator, &owned, device, c.head_dim),
+                .q_proj = try mk.lin(t.allocator, &owned, device, @as(usize, c.qWidth()) * c.hidden, s0 + 1, 0.1),
+                .k_proj = try mk.lin(t.allocator, &owned, device, @as(usize, c.kvWidth()) * c.hidden, s0 + 2, 0.1),
+                .v_proj = try mk.lin(t.allocator, &owned, device, @as(usize, c.kvWidth()) * c.hidden, s0 + 3, 0.1),
+                .o_proj = try mk.lin(t.allocator, &owned, device, @as(usize, c.hidden) * c.qWidth(), s0 + 4, 0.1),
+                .gate_proj = try mk.lin(t.allocator, &owned, device, @as(usize, c.intermediate) * c.hidden, s0 + 5, 0.1),
+                .up_proj = try mk.lin(t.allocator, &owned, device, @as(usize, c.intermediate) * c.hidden, s0 + 6, 0.1),
+                .down_proj = try mk.lin(t.allocator, &owned, device, @as(usize, c.hidden) * c.intermediate, s0 + 7, 0.1),
+                .attn_conv = .{
+                    .base = try mk.bf(t.allocator, &owned, device, 2 * @as(usize, c.conv) * c.hidden, s0 + 8, 0.2),
+                    .proj = try mk.lin(t.allocator, &owned, device, @as(usize, c.dynWidth()) * c.hidden, s0 + 9, 0.1),
+                },
+                .mlp_conv = .{
+                    .base = try mk.bf(t.allocator, &owned, device, 2 * @as(usize, c.conv) * c.hidden, s0 + 10, 0.2),
+                    .proj = try mk.lin(t.allocator, &owned, device, @as(usize, c.dynWidth()) * c.hidden, s0 + 11, 0.1),
+                },
+            };
+        }
+
+        const inv_freq = try gl.dflash2_weights.buildInvFreqBuf(device, c.head_dim, c.theta);
+        defer inv_freq.deinit();
+        var sc = try gl.dflash2_forward.Scratch.init(device, &c, 64);
+        defer sc.deinit();
+        var lane_sep: gl.dflash2_forward.Lane = .{};
+        defer lane_sep.deinit();
+        try lane_sep.makeRings(device, &c, 64);
+        var lane_fused: gl.dflash2_forward.Lane = .{};
+        defer lane_fused.deinit();
+        try lane_fused.makeRings(device, &c, 64);
+
+        const taps_buf = try device.buffer(@as(usize, 6) * c.tapWidth() * 2, mtl.ResourceOptions.shared);
+        defer taps_buf.deinit();
+        fillBf16(taps_buf, @as(usize, 6) * c.tapWidth(), 0xDF399, 0.3);
+
+        const ctx = gl.dflash2_forward.RunCtx{
+            .k = &k,
+            .embed = embed_ref,
+            .lm_head = lmh_w,
+            .exl3_scratch = x3_sc,
+            .config = &c,
+            .weights = &dw,
+            .inv_freq = inv_freq,
+            .pipes = &p,
+            .scratch = &sc,
+            .max_ctx = 64,
+            .allow_nax = true,
+        };
+
+        var seq_sep: [8]u32 = undefined;
+        var seq_fused: [8]u32 = undefined;
+        {
+            const cb1 = queue.commandBufferUnretained();
+            const e1 = cb1.compute(.serial);
+            try gl.dflash2_forward.absorbRows(ctx, e1, &lane_sep, .{ .buf = taps_buf }, 0, 6);
+            e1.end();
+            cb1.commit();
+            cb1.wait();
+            try t.expect(cb1.failure() == null);
+            const cb2 = queue.commandBufferUnretained();
+            const e2 = cb2.compute(.serial);
+            try gl.dflash2_forward.encodeBlock(ctx, e2, &lane_sep, 42, 6, 1.0);
+            e2.end();
+            cb2.commit();
+            cb2.wait();
+            try t.expect(cb2.failure() == null);
+            @memcpy(&seq_sep, sc.seq.slice(u32, 8));
+        }
+        {
+            const cb = queue.commandBufferUnretained();
+            const e = cb.compute(.serial);
+            try gl.dflash2_forward.encodeRound(ctx, e, &lane_fused, .{ .taps = .{ .buf = taps_buf }, .start = 0, .rows = 6 }, 42, 6, 1.0);
+            e.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+            @memcpy(&seq_fused, sc.seq.slice(u32, 8));
+        }
+        try t.expectEqualSlices(u32, &seq_sep, &seq_fused);
+
+        // Verify EXL3 lm_head logits inside DFlash2 match standalone x3_gl.encodeLinear bit-for-bit.
+        const slots = c.block - 1;
+        const ref_logits = try device.buffer(@as(usize, slots) * c.vocab * 4, mtl.ResourceOptions.shared);
+        defer ref_logits.deinit();
+        {
+            const cb = queue.commandBufferUnretained();
+            const e = cb.compute(.serial);
+            try gl.exl3.encodeLinear(&k.exl3.?, e, ex_lmh, sc.xn, 0, ref_logits, x3_sc, slots, true, false);
+            e.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+        }
+        try t.expectEqualSlices(u8, ref_logits.contents()[0 .. @as(usize, slots) * c.vocab * 4], sc.logits.contents()[0 .. @as(usize, slots) * c.vocab * 4]);
+        for (sc.logits.slice(f32, @as(usize, slots) * c.vocab)) |v| try t.expect(std.math.isFinite(v));
+
+        // Verify CandidateSelector walk produced valid tokens and finite probabilities.
+        var s_toks: [7]u32 = undefined;
+        var s_probs: [7]f32 = undefined;
+        try gl.dflash2_forward.sampleCoupledWalk(&c, &dw, &sc, 42, 7, 7, .{ .temperature = 0.7, .seed = 999 }, &s_toks, &s_probs);
+        for (s_toks, s_probs) |tok, pr| {
+            try t.expect(tok < c.vocab);
+            try t.expect(std.math.isFinite(pr) and pr >= 0.0 and pr <= 1.0);
+        }
+    }
+
+    // 2) End-to-end EXL3 glm_loop forward.runWithTaps: rows=1 vs rows=8 0-ULP logits AND taps parity!
+    {
+        var c = gl.config.Config{
+            .hidden = 128,
+            .layers = 4,
+            .vocab = 256,
+            .eps = 1e-5,
+            .dense_layers = 1,
+            .dense_inter = 256,
+            .experts = 8,
+            .shared_experts = 1,
+            .topk = 4,
+            .moe_inter = 128,
+            .heads = 2,
+            .nope = 64,
+            .rope = 64,
+            .v_dim = 64,
+            .q_lora = 128,
+            .kv_lora = 128,
+            .i_heads = 4,
+            .i_dim = 128,
+            .i_topk = 16,
+            .loop_prelude_layers = 1,
+            .loop_layers = 2,
+            .loop_cycles = 2,
+            .loop_coda_layers = 1,
+            .loop_swa_window = 16,
+            .mtp = 0,
+            .quant = .exl3,
+            .multimodal = false,
+        };
+        c.full_indexer.set(0);
+        c.full_indexer.set(1);
+        c.full_indexer.set(3);
+
+        var owned: std.ArrayList(mtl.Buffer) = .empty;
+        defer {
+            for (owned.items) |b| b.deinit();
+            owned.deinit(t.allocator);
+        }
+        const mk = struct {
+            fn bf(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, n: usize, seed: u64, scale: f32) !gl.weights.Ref {
+                const b = try dev.buffer(@max(n * 2, 256), mtl.ResourceOptions.shared);
+                errdefer b.deinit();
+                fillBf16(b, n, seed, scale);
+                try list.append(a, b);
+                return .{ .buf = b, .off = 0 };
+            }
+            fn cst(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, n: usize, v: f32) !gl.weights.Ref {
+                const b = try dev.buffer(@max(n * 2, 256), mtl.ResourceOptions.shared);
+                errdefer b.deinit();
+                fillConstBf16(b, n, v);
+                try list.append(a, b);
+                return .{ .buf = b, .off = 0 };
+            }
+            fn bfLin(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, out_d: u32, in_d: u32, seed: u64) !gl.weights.LinearW {
+                return .{ .w = try bf(a, list, dev, @as(usize, out_d) * in_d, seed, 0.08), .out_dim = out_d, .in_dim = in_d };
+            }
+            fn x3Lin(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, out_d: u32, in_d: u32, h: u16, seed: u64) !gl.weights.LinearW {
+                const m = try makeSyntheticExl3(dev, list, a, in_d, out_d, h, .mul1, seed);
+                return .{ .w = .{ .buf = m.trellis.buffer }, .exl3 = m, .out_dim = out_d, .in_dim = in_d };
+            }
+        };
+
+        const layers = try t.allocator.alloc(gl.weights.LayerW, c.layers);
+        defer t.allocator.free(layers);
+        const moe_layers = try t.allocator.alloc(gl.exl3.MoeLayer, c.layers);
+        defer t.allocator.free(moe_layers);
+        @memset(moe_layers, .{});
+
+        for (0..c.layers) |li| {
+            const s0: u64 = 0xE500 + li * 100;
+            const ix: ?gl.weights.IndexerW = if (c.full_indexer.isSet(li)) .{
+                .wq_b = try mk.bfLin(t.allocator, &owned, device, c.i_heads * c.i_dim, c.q_lora, s0 + 1),
+                .wk = try mk.bfLin(t.allocator, &owned, device, c.i_dim, c.hidden, s0 + 2),
+                .k_norm_w = try mk.cst(t.allocator, &owned, device, c.i_dim, 1.0),
+                .k_norm_b = try mk.cst(t.allocator, &owned, device, c.i_dim, 0.0),
+                .weights_proj = try mk.bf(t.allocator, &owned, device, @as(usize, c.i_heads) * c.hidden, s0 + 3, 0.08),
+            } else null;
+
+            const mlp: gl.weights.MlpW = if (li < c.dense_layers) .{ .dense = .{
+                .gate = try mk.x3Lin(t.allocator, &owned, device, c.dense_inter, c.hidden, 8, s0 + 10),
+                .up = try mk.x3Lin(t.allocator, &owned, device, c.dense_inter, c.hidden, 8, s0 + 11),
+                .down = try mk.x3Lin(t.allocator, &owned, device, c.hidden, c.dense_inter, 8, s0 + 12),
+            } } else blk: {
+                const table = try device.buffer(3 * c.experts * @sizeOf(gl.exl3.Descriptor), mtl.ResourceOptions.shared);
+                try owned.append(t.allocator, table);
+                const descs = table.slice(gl.exl3.Descriptor, 3 * c.experts);
+                for (0..c.experts) |e| {
+                    const gm = try makeSyntheticExl3(device, &owned, t.allocator, c.hidden, c.moe_inter, 5, .mul1, s0 + 20 + e * 3);
+                    const um = try makeSyntheticExl3(device, &owned, t.allocator, c.hidden, c.moe_inter, 5, .mul1, s0 + 21 + e * 3);
+                    const dm = try makeSyntheticExl3(device, &owned, t.allocator, c.moe_inter, c.hidden, 5, .mul1, s0 + 22 + e * 3);
+                    descs[e] = try gl.exl3.x3.descriptor(gm);
+                    descs[c.experts + e] = try gl.exl3.x3.descriptor(um);
+                    descs[2 * c.experts + e] = try gl.exl3.x3.descriptor(dm);
+                }
+                moe_layers[li] = .{ .table = table, .count = c.experts, .no_mul1 = false, .all_h5_mcg = false };
+                const rb = try device.buffer(@as(usize, c.experts) * 4, mtl.ResourceOptions.shared);
+                try owned.append(t.allocator, rb);
+                @memset(rb.slice(f32, c.experts), 0.0);
+                break :blk .{ .moe = .{
+                    .router_w = try mk.bf(t.allocator, &owned, device, @as(usize, c.experts) * c.hidden, s0 + 13, 0.08),
+                    .router_bias = .{ .buf = rb },
+                    .shared = .{
+                        .gate = try mk.x3Lin(t.allocator, &owned, device, c.moe_inter, c.hidden, 8, s0 + 14),
+                        .up = try mk.x3Lin(t.allocator, &owned, device, c.moe_inter, c.hidden, 8, s0 + 15),
+                        .down = try mk.x3Lin(t.allocator, &owned, device, c.hidden, c.moe_inter, 8, s0 + 16),
+                    },
+                } };
+            };
+
+            layers[li] = .{
+                .in_norm = try mk.cst(t.allocator, &owned, device, c.hidden, 1.0),
+                .post_norm = try mk.cst(t.allocator, &owned, device, c.hidden, 1.0),
+                .q_a = try mk.x3Lin(t.allocator, &owned, device, c.q_lora, c.hidden, 8, s0 + 4),
+                .q_a_norm = try mk.cst(t.allocator, &owned, device, c.q_lora, 1.0),
+                .q_b = try mk.x3Lin(t.allocator, &owned, device, c.heads * (c.nope + c.rope), c.q_lora, 8, s0 + 5),
+                .kv_a = try mk.bfLin(t.allocator, &owned, device, c.kv_lora + c.rope, c.hidden, s0 + 6),
+                .kv_a_norm = try mk.cst(t.allocator, &owned, device, c.kv_lora, 1.0),
+                .kv_b = try mk.bfLin(t.allocator, &owned, device, c.heads * (c.nope + c.v_dim), c.kv_lora, s0 + 7),
+                .o_proj = try mk.x3Lin(t.allocator, &owned, device, c.hidden, c.heads * c.v_dim, 8, s0 + 8),
+                .indexer = ix,
+                .mlp = mlp,
+            };
+        }
+
+        const inv_buf = try gl.dflash2_weights.buildInvFreqBuf(device, c.rope, c.rope_theta);
+        defer inv_buf.deinit();
+        const axis_buf = try device.buffer(256, mtl.ResourceOptions.shared);
+        defer axis_buf.deinit();
+        @memset(axis_buf.slice(u32, c.rope / 2), 0);
+
+        var model = gl.weights.Model{
+            .gpa = t.allocator,
+            .c = c,
+            .arena = undefined,
+            .embed = try mk.bf(t.allocator, &owned, device, @as(usize, c.vocab) * c.hidden, 0xE900, 0.3),
+            .lm_head = try mk.x3Lin(t.allocator, &owned, device, c.vocab, c.hidden, 12, 0xE901),
+            .norm = try mk.cst(t.allocator, &owned, device, c.hidden, 1.0),
+            .layers = layers,
+            .experts = undefined,
+            .exl3_experts = .{ .gpa = t.allocator, .layers = moe_layers },
+            .inv_freq_buf = inv_buf,
+            .axis_map_buf = axis_buf,
+        };
+        model.loop_gates[0] = .{ .weight = try mk.cst(t.allocator, &owned, device, c.hidden, 0.0), .bias = try mk.cst(t.allocator, &owned, device, 1, 0.0) };
+        model.loop_gates[1] = .{ .weight = try mk.cst(t.allocator, &owned, device, c.hidden, 0.0), .bias = try mk.cst(t.allocator, &owned, device, 1, 0.0) };
+
+        var state = try gl.state.State.init(t.allocator, device, c, .{ .slots = 1, .max_ctx = 32, .max_rows = 8 });
+        defer state.deinit();
+        var sc = try gl.round.Scratch.init(t.allocator, device, &c, 8, 32);
+        defer sc.deinit();
+        var taps = try gl.dflash2_taps.TapStore.init(device, c.effectiveLayers(), c.hidden, 8, 1, &.{ 1, 3, 5, 6 });
+        defer taps.deinit();
+
+        const ids = [_]u32{ 5, 17, 42, 88, 101, 13, 77, 200 };
+        var metas: [8]gl.kernels.RowMeta = undefined;
+        for (&metas, 0..) |*m, r| {
+            m.* = .{ .slot = 0, .seq_pos = @intCast(r), .pos_t = @intCast(r), .pos_h = @intCast(r), .pos_w = @intCast(r) };
+        }
+
+        // Run 8 sequential 1-row steps (exact decode reference)
+        const logit_row_b: usize = @as(usize, c.vocab) * 4;
+        const tap_row_b: usize = taps.row_bytes;
+        const ref_logits = try t.allocator.alloc(u8, 8 * logit_row_b);
+        defer t.allocator.free(ref_logits);
+        const ref_taps = try t.allocator.alloc(u8, 8 * tap_row_b);
+        defer t.allocator.free(ref_taps);
+        for (0..8) |r| {
+            try gl.forward.runWithTaps(&model, &k, queue, &state, &sc, metas[r..][0..1], ids[r..][0..1], .all_rows, null, .decode, taps.capture(k.df2_tap));
+            @memcpy(ref_logits[r * logit_row_b ..][0..logit_row_b], sc.logits.contents()[0..logit_row_b]);
+            @memcpy(ref_taps[r * tap_row_b ..][0..tap_row_b], taps.scratch_buf.contents()[0..tap_row_b]);
+        }
+
+        // Reset KV state and run all 8 rows in one .decode verify batch (zero-copy fast dense)
+        state.reset(0);
+        try gl.forward.runWithTaps(&model, &k, queue, &state, &sc, &metas, &ids, .all_rows, null, .decode, taps.capture(k.df2_tap));
+        try t.expectEqualSlices(u8, ref_logits, sc.logits.contents()[0 .. 8 * logit_row_b]);
+        try t.expectEqualSlices(u8, ref_taps, taps.scratch_buf.contents()[0 .. 8 * tap_row_b]);
+
+        // Now GPU K-repack dense/shared/lm_head for Metal 4 NAX m8..m64 and verify 0-ULP rows=1 vs rows=8 parity!
+        if (device.tensorUnits()) {
+            const rep_b = try model.repackExl3Dense(device, queue, &k.exl3.?);
+            defer if (model.nax_slab) |b| b.deinit();
+            try t.expect(rep_b > 0);
+            try t.expect(model.lm_head.nax != null);
+            state.reset(0);
+            for (0..8) |r| {
+                try gl.forward.runWithTaps(&model, &k, queue, &state, &sc, metas[r..][0..1], ids[r..][0..1], .all_rows, null, .decode, taps.capture(k.df2_tap));
+                @memcpy(ref_logits[r * logit_row_b ..][0..logit_row_b], sc.logits.contents()[0..logit_row_b]);
+                @memcpy(ref_taps[r * tap_row_b ..][0..tap_row_b], taps.scratch_buf.contents()[0..tap_row_b]);
+            }
+            state.reset(0);
+            try gl.forward.runWithTaps(&model, &k, queue, &state, &sc, &metas, &ids, .all_rows, null, .decode, taps.capture(k.df2_tap));
+            try t.expectEqualSlices(u8, ref_logits, sc.logits.contents()[0 .. 8 * logit_row_b]);
+            try t.expectEqualSlices(u8, ref_taps, taps.scratch_buf.contents()[0 .. 8 * tap_row_b]);
+        }
+    }
+}
+
+test "glm_loop dflash2: q8/q4 host refusals, GPU quantizeWeights parity, and M5 Ultra shape microbenchmark" {
+    const t = std.testing;
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    const device = mtl.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    const queue = device.queue4() catch try device.queue();
+    defer queue.deinit();
+    const lib = try mtl.Library.fromBytes(device, metallib_mod.bytes);
+    defer lib.deinit();
+    var k = try gl.kernels.Kernels.init(device, lib);
+    defer k.deinit();
+    var p = try gl.dflash2_kernels.Pipelines.load(device, lib);
+    defer p.deinit();
+
+    // 1) Host refusals for Q8/Q4 quantize and linear encoders.
+    {
+        const tiny = try device.buffer(256, mtl.ResourceOptions.shared);
+        defer tiny.deinit();
+        const ref = gl.weights.Ref{ .buf = tiny, .off = 0 };
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.serial);
+        defer enc.end();
+        try t.expectError(error.InvalidDispatchDims, p.encodeQuantQ8(enc, ref, ref, ref, 0, 64));
+        try t.expectError(error.InvalidDispatchDims, p.encodeQuantQ8(enc, ref, ref, ref, 4, 48));
+        try t.expectError(error.BufferOutOfBounds, p.encodeQuantQ8(enc, ref, ref, ref, 16, 64));
+        try t.expectError(error.InvalidDispatchDims, p.encodeQuantQ4(enc, ref, ref, ref, 0, 64));
+        try t.expectError(error.InvalidDispatchDims, p.encodeQuantQ4(enc, ref, ref, ref, 4, 48));
+        try t.expectError(error.BufferOutOfBounds, p.encodeQuantQ4(enc, ref, ref, ref, 16, 64));
+        try t.expectError(error.InvalidDispatchDims, p.encodeLinearQ8(enc, ref, ref, ref, ref, 0, 64, 64, true));
+        try t.expectError(error.InvalidDispatchDims, p.encodeLinearQ8(enc, ref, ref, ref, ref, 8, 48, 64, true));
+        try t.expectError(error.BufferOutOfBounds, p.encodeLinearQ8(enc, ref, ref, ref, ref, 8, 64, 64, true));
+        try t.expectError(error.InvalidDispatchDims, p.encodeLinearQ4(enc, ref, ref, ref, ref, 0, 64, 64, true));
+        try t.expectError(error.InvalidDispatchDims, p.encodeLinearQ4(enc, ref, ref, ref, ref, 8, 48, 64, true));
+        try t.expectError(error.BufferOutOfBounds, p.encodeLinearQ4(enc, ref, ref, ref, ref, 8, 64, 64, true));
+    }
+
+    // 2) Full 2-layer DFlash2 GPU quantizeWeights parity: bf16 vs q8 vs q4 (both M3 and NAX).
+    {
+        const c = gl.dflash2_config.Config{
+            .layers = 2,
+            .heads = 4,
+            .kv_heads = 2,
+            .head_dim = 64,
+            .hidden = 128,
+            .intermediate = 256,
+            .vocab = 512,
+            .window = 16,
+            .block = 8,
+            .mask = 511,
+            .rank = 64,
+            .topk = 16,
+            .group = 16,
+            .conv = 2,
+            .tap_count = 2,
+            .boundaries = .{ 1, 2, 0, 0, 0, 0, 0, 0 },
+            .full = .{ false, true, false, false, false, false, false, false },
+            .theta = 10000.0,
+            .eps = 1e-5,
+        };
+        var owned: std.ArrayList(mtl.Buffer) = .empty;
+        defer {
+            for (owned.items) |b| b.deinit();
+            owned.deinit(t.allocator);
+        }
+        const mk = struct {
+            fn bf(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, n: usize, seed: u64, scale: f32) !gl.weights.Ref {
+                const b = try dev.buffer(@max(n * 2, 256), mtl.ResourceOptions.shared);
+                errdefer b.deinit();
+                fillBf16(b, n, seed, scale);
+                try list.append(a, b);
+                return .{ .buf = b, .off = 0 };
+            }
+            fn ones(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, n: usize) !gl.weights.Ref {
+                const b = try dev.buffer(@max(n * 2, 256), mtl.ResourceOptions.shared);
+                errdefer b.deinit();
+                fillConstBf16(b, n, 1.0);
+                try list.append(a, b);
+                return .{ .buf = b, .off = 0 };
+            }
+            fn lin(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, n: usize, seed: u64, scale: f32) !gl.dflash2_weights.LinearW {
+                return gl.dflash2_weights.LinearW.bf16(try bf(a, list, dev, n, seed, scale));
+            }
+        };
+
+        const embed_ref = try mk.bf(t.allocator, &owned, device, @as(usize, c.vocab) * c.hidden, 0xDF400, 0.2);
+        const lmh_ref = try mk.bf(t.allocator, &owned, device, @as(usize, c.vocab) * c.hidden, 0xDF401, 0.2);
+        const buildDw = struct {
+            fn run(a: std.mem.Allocator, list: *std.ArrayList(mtl.Buffer), dev: mtl.Device, cfg: gl.dflash2_config.Config) !gl.dflash2_weights.Weights {
+                var dw: gl.dflash2_weights.Weights = .{
+                    .fc = try mk.lin(a, list, dev, @as(usize, cfg.hidden) * cfg.tapWidth(), 0xDF402, 0.1),
+                    .hidden_norm = try mk.ones(a, list, dev, cfg.hidden),
+                    .norm = try mk.ones(a, list, dev, cfg.hidden),
+                    .hproj = try mk.lin(a, list, dev, @as(usize, cfg.rank) * cfg.hidden, 0xDF403, 0.1),
+                    .pred_cb = try mk.bf(a, list, dev, @as(usize, cfg.vocab) * cfg.rank, 0xDF404, 0.1),
+                    .succ_cb = try mk.bf(a, list, dev, @as(usize, cfg.vocab) * cfg.rank, 0xDF405, 0.1),
+                };
+                for (0..cfg.layers) |li| {
+                    const s0: u64 = 0xDF410 + li * 20;
+                    dw.layers[li] = .{
+                        .in_norm = try mk.ones(a, list, dev, cfg.hidden),
+                        .post_norm = try mk.ones(a, list, dev, cfg.hidden),
+                        .q_norm = try mk.ones(a, list, dev, cfg.head_dim),
+                        .k_norm = try mk.ones(a, list, dev, cfg.head_dim),
+                        .q_proj = try mk.lin(a, list, dev, @as(usize, cfg.qWidth()) * cfg.hidden, s0 + 1, 0.1),
+                        .k_proj = try mk.lin(a, list, dev, @as(usize, cfg.kvWidth()) * cfg.hidden, s0 + 2, 0.1),
+                        .v_proj = try mk.lin(a, list, dev, @as(usize, cfg.kvWidth()) * cfg.hidden, s0 + 3, 0.1),
+                        .o_proj = try mk.lin(a, list, dev, @as(usize, cfg.hidden) * cfg.qWidth(), s0 + 4, 0.1),
+                        .gate_proj = try mk.lin(a, list, dev, @as(usize, cfg.intermediate) * cfg.hidden, s0 + 5, 0.1),
+                        .up_proj = try mk.lin(a, list, dev, @as(usize, cfg.intermediate) * cfg.hidden, s0 + 6, 0.1),
+                        .down_proj = try mk.lin(a, list, dev, @as(usize, cfg.hidden) * cfg.intermediate, s0 + 7, 0.1),
+                        .attn_conv = .{
+                            .base = try mk.bf(a, list, dev, 2 * @as(usize, cfg.conv) * cfg.hidden, s0 + 8, 0.2),
+                            .proj = try mk.lin(a, list, dev, @as(usize, cfg.dynWidth()) * cfg.hidden, s0 + 9, 0.1),
+                        },
+                        .mlp_conv = .{
+                            .base = try mk.bf(a, list, dev, 2 * @as(usize, cfg.conv) * cfg.hidden, s0 + 10, 0.2),
+                            .proj = try mk.lin(a, list, dev, @as(usize, cfg.dynWidth()) * cfg.hidden, s0 + 11, 0.1),
+                        },
+                    };
+                }
+                return dw;
+            }
+        }.run;
+
+        const dw_bf = try buildDw(t.allocator, &owned, device, c);
+        var pack_q8 = try gl.dflash2_weights.quantizeWeights(device, queue, &p, &c, dw_bf, .q8);
+        defer pack_q8.deinit();
+        var pack_q4 = try gl.dflash2_weights.quantizeWeights(device, queue, &p, &c, dw_bf, .q4);
+        defer pack_q4.deinit();
+
+        const inv_freq = try gl.dflash2_weights.buildInvFreqBuf(device, c.head_dim, c.theta);
+        defer inv_freq.deinit();
+        var sc = try gl.dflash2_forward.Scratch.init(device, &c, 64);
+        defer sc.deinit();
+        const taps_buf = try device.buffer(@as(usize, 6) * c.tapWidth() * 2, mtl.ResourceOptions.shared);
+        defer taps_buf.deinit();
+        fillBf16(taps_buf, @as(usize, 6) * c.tapWidth(), 0xDF499, 0.3);
+
+        const n_logits: usize = @as(usize, c.block - 1) * c.vocab;
+        const runOne = struct {
+            fn f(
+                a: std.mem.Allocator,
+                dev: mtl.Device,
+                q: mtl.Queue,
+                kn: *const gl.kernels.Kernels,
+                pp: *const gl.dflash2_kernels.Pipelines,
+                cfg: *const gl.dflash2_config.Config,
+                w: *const gl.dflash2_weights.Weights,
+                emb: gl.weights.Ref,
+                lmh: gl.weights.Ref,
+                invf: mtl.Buffer,
+                scr: *gl.dflash2_forward.Scratch,
+                taps_b: mtl.Buffer,
+                allow_nax: bool,
+            ) ![]f32 {
+                var ln: gl.dflash2_forward.Lane = .{};
+                defer ln.deinit();
+                try ln.makeRings(dev, cfg, 64);
+                const ctx = gl.dflash2_forward.RunCtx{
+                    .k = kn,
+                    .embed = emb,
+                    .lm_head = .{ .w = lmh, .out_dim = cfg.vocab, .in_dim = cfg.hidden },
+                    .config = cfg,
+                    .weights = w,
+                    .inv_freq = invf,
+                    .pipes = pp,
+                    .scratch = scr,
+                    .max_ctx = 64,
+                    .allow_nax = allow_nax,
+                };
+                const cb = q.commandBufferUnretained();
+                const e = cb.compute(.serial);
+                try gl.dflash2_forward.encodeRound(ctx, e, &ln, .{ .taps = .{ .buf = taps_b }, .start = 0, .rows = 6 }, 42, 6, 1.0);
+                e.end();
+                cb.commit();
+                cb.wait();
+                try std.testing.expect(cb.failure() == null);
+                const out = try a.alloc(f32, @as(usize, cfg.block - 1) * cfg.vocab);
+                @memcpy(out, scr.logits.slice(f32, out.len));
+                for (out) |v| try std.testing.expect(std.math.isFinite(v));
+                return out;
+            }
+        }.f;
+
+        const lg_bf = try runOne(t.allocator, device, queue, &k, &p, &c, &dw_bf, embed_ref, lmh_ref, inv_freq, &sc, taps_buf, false);
+        defer t.allocator.free(lg_bf);
+        const lg_q8_m3 = try runOne(t.allocator, device, queue, &k, &p, &c, &pack_q8.weights, embed_ref, lmh_ref, inv_freq, &sc, taps_buf, false);
+        defer t.allocator.free(lg_q8_m3);
+        const lg_q8_m4 = try runOne(t.allocator, device, queue, &k, &p, &c, &pack_q8.weights, embed_ref, lmh_ref, inv_freq, &sc, taps_buf, true);
+        defer t.allocator.free(lg_q8_m4);
+        const lg_q4_m3 = try runOne(t.allocator, device, queue, &k, &p, &c, &pack_q4.weights, embed_ref, lmh_ref, inv_freq, &sc, taps_buf, false);
+        defer t.allocator.free(lg_q4_m3);
+        const lg_q4_m4 = try runOne(t.allocator, device, queue, &k, &p, &c, &pack_q4.weights, embed_ref, lmh_ref, inv_freq, &sc, taps_buf, true);
+        defer t.allocator.free(lg_q4_m4);
+
+        const c_q8 = cosineF32Slice(lg_bf, lg_q8_m3);
+        const c_q4 = cosineF32Slice(lg_bf, lg_q4_m3);
+        const c_q8_nax = cosineF32Slice(lg_q8_m3, lg_q8_m4);
+        const c_q4_nax = cosineF32Slice(lg_q4_m3, lg_q4_m4);
+        _ = n_logits;
+        std.debug.print("DF2_QUANT_PARITY q8_cos={d:.6} q4_cos={d:.6} q8_m3_nax={d:.6} q4_m3_nax={d:.6}\n", .{ c_q8, c_q4, c_q8_nax, c_q4_nax });
+        try t.expect(c_q8 > 0.999);
+        try t.expect(c_q4 > 0.94);
+        try t.expect(c_q8_nax > 0.9999);
+        try t.expect(c_q4_nax > 0.9999);
+    }
+
+    // 3) M5 Ultra microbenchmark of real GLM-5.4 DFlash2 shapes (rows=8): bf16 vs q8 vs q4 (M3 vs NAX m8).
+    if (device.tensorUnits()) {
+        const opt = mtl.ResourceOptions.shared;
+        const Shape = struct { name: []const u8, k: u32, n: u32, reps: u32 };
+        const shapes = [_]Shape{
+            .{ .name = "fc", .k = 30720, .n = 6144, .reps = 1 },
+            .{ .name = "q_proj", .k = 6144, .n = 8192, .reps = 5 },
+            .{ .name = "kv_proj", .k = 6144, .n = 1024, .reps = 20 }, // 5L x (absorb k,v + block k,v)
+            .{ .name = "o_proj", .k = 8192, .n = 6144, .reps = 5 },
+            .{ .name = "gate_up", .k = 6144, .n = 16384, .reps = 10 },
+            .{ .name = "down_proj", .k = 16384, .n = 6144, .reps = 5 },
+            .{ .name = "conv_dyn", .k = 6144, .n = 1536, .reps = 10 },
+            .{ .name = "hproj", .k = 6144, .n = 256, .reps = 1 },
+        };
+        const rows: u32 = 8;
+        const iters: usize = 8;
+        var tot_bf_m3: f64 = 0;
+        var tot_bf_nax: f64 = 0;
+        var tot_bf_hyb: f64 = 0;
+        var tot_q8_m3: f64 = 0;
+        var tot_q8_nax: f64 = 0;
+        var tot_q8_hyb: f64 = 0;
+        var tot_q4_m3: f64 = 0;
+        var tot_q4_nax: f64 = 0;
+        var tot_q4_hyb: f64 = 0;
+
+        for (shapes) |sh| {
+            const x = try device.buffer(@as(usize, rows) * sh.k * 2, opt);
+            defer x.deinit();
+            const w_bf = try device.buffer(@as(usize, sh.n) * sh.k * 2, opt);
+            defer w_bf.deinit();
+            const w_q8 = try device.buffer(@as(usize, sh.n) * sh.k, opt);
+            defer w_q8.deinit();
+            const s_q8 = try device.buffer(@as(usize, sh.n) * (sh.k / 32) * 2, opt);
+            defer s_q8.deinit();
+            const w_q4 = try device.buffer(@as(usize, sh.n) * (sh.k / 2), opt);
+            defer w_q4.deinit();
+            const s_q4 = try device.buffer(@as(usize, sh.n) * (sh.k / 32) * 4, opt);
+            defer s_q4.deinit();
+            const y = try device.buffer(@as(usize, rows) * sh.n * 2, opt);
+            defer y.deinit();
+            fillBf16(x, @as(usize, rows) * sh.k, 0xDF500, 0.3);
+            fillBf16(w_bf, @as(usize, sh.n) * sh.k, 0xDF501 + sh.n, 0.2);
+
+            {
+                const cb = queue.commandBufferUnretained();
+                const e = cb.compute(.serial);
+                try p.encodeQuantQ8(e, .{ .buf = w_bf }, .{ .buf = w_q8 }, .{ .buf = s_q8 }, sh.n, sh.k);
+                try p.encodeQuantQ4(e, .{ .buf = w_bf }, .{ .buf = w_q4 }, .{ .buf = s_q4 }, sh.n, sh.k);
+                e.end();
+                cb.commit();
+                cb.wait();
+                try t.expect(cb.failure() == null);
+            }
+
+            const la = gl.dflash2_kernels.LinearArgs{ .rows = rows, .K = sh.k, .N = sh.n, .x_stride = sh.k, .y_stride = sh.n };
+            const bench = struct {
+                fn run(q: mtl.Queue, pl: mtl.Pipeline, b0: mtl.Buffer, b1: mtl.Buffer, b2: ?mtl.Buffer, out: mtl.Buffer, args: gl.dflash2_kernels.LinearArgs, gx: usize, gy: usize, tw: usize, n_it: usize) f64 {
+                    const ops: usize = 16;
+                    for (0..2) |_| {
+                        const cb = q.commandBufferUnretained();
+                        const e = cb.compute(.serial);
+                        for (0..ops) |_| {
+                            e.setPipeline(pl);
+                            e.setBuffer(b0, 0, 0);
+                            e.setBuffer(b1, 0, 1);
+                            if (b2) |s| {
+                                e.setBuffer(s, 0, 2);
+                                e.setBuffer(out, 0, 3);
+                                e.setValue(args, 4);
+                            } else {
+                                e.setBuffer(out, 0, 2);
+                                e.setValue(args, 3);
+                            }
+                            e.dispatchGroups(.{ .width = gx, .height = gy, .depth = 1 }, .{ .width = tw, .height = 1, .depth = 1 });
+                        }
+                        e.end();
+                        cb.commit();
+                        cb.wait();
+                    }
+                    const t0 = std.Io.Clock.awake.now(std.testing.io).toNanoseconds();
+                    for (0..n_it) |_| {
+                        const cb = q.commandBufferUnretained();
+                        const e = cb.compute(.serial);
+                        for (0..ops) |_| {
+                            e.setPipeline(pl);
+                            e.setBuffer(b0, 0, 0);
+                            e.setBuffer(b1, 0, 1);
+                            if (b2) |s| {
+                                e.setBuffer(s, 0, 2);
+                                e.setBuffer(out, 0, 3);
+                                e.setValue(args, 4);
+                            } else {
+                                e.setBuffer(out, 0, 2);
+                                e.setValue(args, 3);
+                            }
+                            e.dispatchGroups(.{ .width = gx, .height = gy, .depth = 1 }, .{ .width = tw, .height = 1, .depth = 1 });
+                        }
+                        e.end();
+                        cb.commit();
+                        cb.wait();
+                    }
+                    return @as(f64, @floatFromInt(std.Io.Clock.awake.now(std.testing.io).toNanoseconds() - t0)) / (@as(f64, @floatFromInt(n_it * ops)) * 1e6);
+                }
+            }.run;
+
+            const m_bf_m3 = bench(queue, p.lin_bf16, x, w_bf, null, y, la, (sh.n + 3) / 4, 1, 128, iters);
+            const m_bf_nax = bench(queue, p.nax_lin_bf16.?, x, w_bf, null, y, la, (sh.n + 31) / 32, 1, 64, iters);
+            const m_q8_m3 = bench(queue, p.lin_q8, x, w_q8, s_q8, y, la, (sh.n + 3) / 4, 1, 128, iters);
+            const m_q8_nax = bench(queue, p.nax_lin_q8_m8.?, x, w_q8, s_q8, y, la, (sh.n + 31) / 32, 1, 64, iters);
+            const m_q4_m3 = bench(queue, p.lin_q4, x, w_q4, s_q4, y, la, (sh.n + 3) / 4, 1, 128, iters);
+            const m_q4_nax = bench(queue, p.nax_lin_q4_m8.?, x, w_q4, s_q4, y, la, (sh.n + 31) / 32, 1, 64, iters);
+
+            const rf: f64 = @floatFromInt(sh.reps);
+            tot_bf_m3 += m_bf_m3 * rf;
+            tot_bf_nax += m_bf_nax * rf;
+            tot_bf_hyb += (if (sh.n >= 2048) m_bf_nax else m_bf_m3) * rf;
+            tot_q8_m3 += m_q8_m3 * rf;
+            tot_q8_nax += m_q8_nax * rf;
+            tot_q8_hyb += (if (sh.n >= 4096) m_q8_nax else m_q8_m3) * rf;
+            tot_q4_m3 += m_q4_m3 * rf;
+            tot_q4_nax += m_q4_nax * rf;
+            tot_q4_hyb += (if (sh.n >= 4096) m_q4_nax else m_q4_m3) * rf;
+            std.debug.print("DF2_BENCH {s} [{d}->{d} r=8]: bf16(m3={d:.3} nax={d:.3}) | q8(m3={d:.3} nax={d:.3}) | q4(m3={d:.3} nax={d:.3}) ms\n", .{
+                sh.name, sh.k, sh.n, m_bf_m3, m_bf_nax, m_q8_m3, m_q8_nax, m_q4_m3, m_q4_nax,
+            });
+        }
+        std.debug.print("DF2_BENCH_5L_LINEARS: bf16(m3={d:.2} nax={d:.2} hyb={d:.2}) | q8(m3={d:.2} nax={d:.2} hyb={d:.2}) | q4(m3={d:.2} nax={d:.2} hyb={d:.2}) ms\n", .{
+            tot_bf_m3, tot_bf_nax, tot_bf_hyb, tot_q8_m3, tot_q8_nax, tot_q8_hyb, tot_q4_m3, tot_q4_nax, tot_q4_hyb,
+        });
+    }
 }

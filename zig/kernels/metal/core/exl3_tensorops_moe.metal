@@ -165,7 +165,7 @@ inline uint tf_exl3_to_moe_bucket(uint halves) {
     const uint b = tf_exl3_to_moe_bucket(descriptors[e].halves);
     if (b >= 6u) continue;
     const uint start = offsets[e];
-    const bool mhalf = b == 1u || b == 2u || b == 5u;
+    const bool mhalf = b == 0u || b == 1u || b == 2u || b == 5u;
     if (greedy && mhalf) {
       const uint full = count / 64u;
       const uint rem = count % 64u;
@@ -528,6 +528,7 @@ inline float tf_exl3_to_moe_e4m3_val(uint c) {
   float s = (g / (1.0f + precise::exp(-g))) * u;
   if (a.weighted != 0u) s *= weights[row];
   const float bf = float(bfloat(s));
+  if (a.has_y == 2u) { yq[at] = bfloat(bf); return; }
   if (a.has_y != 0u) y[at] = bfloat(s);
   const float vq = bf;
   const float amax = simd_max(isfinite(vq) ? fabs(vq) : 0.0f);

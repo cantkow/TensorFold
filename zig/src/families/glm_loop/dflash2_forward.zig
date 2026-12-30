@@ -1,9 +1,10 @@
-//! GLM-5.4 DFlash2 GPU scratch, per-stream KV rings, forward/absorb passes, and coupled sampling walk.
+//! GLM-5.4 DFlash2 GPU scratch, KV rings, forward/absorb passes (BF16/Q8/Q4 + EXL3 lm_head), and coupled walk.
 const std = @import("std");
 const mtl = @import("metal");
 const lanes = @import("lanes");
 const wt = @import("weights.zig");
 const kn = @import("kernels.zig");
+const x3_gl = @import("exl3.zig");
 const cfg = @import("dflash2_config.zig");
 const dw = @import("dflash2_weights.zig");
 const dk = @import("dflash2_kernels.zig");
@@ -188,7 +189,8 @@ pub const Lane = struct {
 pub const RunCtx = struct {
     k: *const kn.Kernels,
     embed: Ref,
-    lm_head: Ref,
+    lm_head: wt.LinearW,
+    exl3_scratch: ?mtl.Buffer = null,
     config: *const cfg.Config,
     weights: *const dw.Weights,
     inv_freq: mtl.Buffer,
@@ -209,7 +211,7 @@ pub fn absorbRows(ctx: RunCtx, e: mtl.ComputeEncoder, l: *const Lane, taps: Ref,
     const s = ctx.scratch;
     if (rows == 0 or rows > absorb_rows) return error.InvalidDispatchDims;
 
-    try ctx.pipes.encodeLinear(ctx.k, e, taps, w.fc, at(s.fcx, 0), rows, c.tapWidth(), c.hidden, ctx.allow_nax);
+    try ctx.pipes.encodeLinearW(ctx.k, e, taps, w.fc, at(s.fcx, 0), rows, c.tapWidth(), c.hidden, ctx.allow_nax);
     e.barrier();
     try ctx.pipes.encodeRms(e, at(s.fcx, 0), w.hidden_norm, at(s.hctx, 0), rows, c.hidden, c.eps);
     e.barrier();
@@ -217,8 +219,8 @@ pub fn absorbRows(ctx: RunCtx, e: mtl.ComputeEncoder, l: *const Lane, taps: Ref,
     const kvw = c.kvWidth();
     for (0..c.layers) |i| {
         const L = &w.layers[i];
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.hctx, 0), L.k_proj, at(s.abs_k, 0), rows, c.hidden, kvw, ctx.allow_nax);
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.hctx, 0), L.v_proj, at(s.abs_v, 0), rows, c.hidden, kvw, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.hctx, 0), L.k_proj, at(s.abs_k, 0), rows, c.hidden, kvw, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.hctx, 0), L.v_proj, at(s.abs_v, 0), rows, c.hidden, kvw, ctx.allow_nax);
         e.barrier();
         try ctx.pipes.encodeQkRopeKv(e, at(s.q, 0), at(s.abs_k, 0), at(s.abs_v, 0), L.q_norm, L.k_norm, ctx.inv_freq, l.k[i], l.v[i], .{
             .rows = rows,
@@ -263,7 +265,7 @@ pub fn encodeBlock(ctx: RunCtx, e: mtl.ComputeEncoder, l: *const Lane, anchor_to
         // Attention sub-block wrapped by local dynamic conv.
         try ctx.pipes.encodeRms(e, at(s.x, 0), L.in_norm, at(s.xn, 0), n, h, c.eps);
         e.barrier();
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.xn, 0), L.attn_conv.proj, at(s.dyn, 0), n, h, dyn, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.xn, 0), L.attn_conv.proj, at(s.dyn, 0), n, h, dyn, ctx.allow_nax);
         e.barrier();
         try ctx.pipes.encodeConv(e, at(s.xn, 0), at(s.dyn, 0), L.attn_conv.base, at(s.xc, 0), .{
             .rows = n,
@@ -276,9 +278,9 @@ pub fn encodeBlock(ctx: RunCtx, e: mtl.ComputeEncoder, l: *const Lane, anchor_to
         });
         e.barrier();
 
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.xc, 0), L.q_proj, at(s.q, 0), n, h, qw, ctx.allow_nax);
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.xc, 0), L.k_proj, at(s.k_tmp, 0), n, h, kvw, ctx.allow_nax);
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.xc, 0), L.v_proj, at(s.v_tmp, 0), n, h, kvw, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.xc, 0), L.q_proj, at(s.q, 0), n, h, qw, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.xc, 0), L.k_proj, at(s.k_tmp, 0), n, h, kvw, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.xc, 0), L.v_proj, at(s.v_tmp, 0), n, h, kvw, ctx.allow_nax);
         e.barrier();
 
         try ctx.pipes.encodeQkRopeKv(e, at(s.q, 0), at(s.k_tmp, 0), at(s.v_tmp, 0), L.q_norm, L.k_norm, ctx.inv_freq, l.k[i], l.v[i], .{
@@ -316,7 +318,7 @@ pub fn encodeBlock(ctx: RunCtx, e: mtl.ComputeEncoder, l: *const Lane, anchor_to
         });
         e.barrier();
 
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.attn_out, 0), L.o_proj, at(s.o_out, 0), n, qw, h, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.attn_out, 0), L.o_proj, at(s.o_out, 0), n, qw, h, ctx.allow_nax);
         e.barrier();
         try ctx.pipes.encodeConv(e, at(s.o_out, 0), at(s.dyn, 0), L.attn_conv.base, at(s.x, 0), .{
             .rows = n,
@@ -332,7 +334,7 @@ pub fn encodeBlock(ctx: RunCtx, e: mtl.ComputeEncoder, l: *const Lane, anchor_to
         // MLP sub-block wrapped by local dynamic conv.
         try ctx.pipes.encodeRms(e, at(s.x, 0), L.post_norm, at(s.xn, 0), n, h, c.eps);
         e.barrier();
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.xn, 0), L.mlp_conv.proj, at(s.dyn, 0), n, h, dyn, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.xn, 0), L.mlp_conv.proj, at(s.dyn, 0), n, h, dyn, ctx.allow_nax);
         e.barrier();
         try ctx.pipes.encodeConv(e, at(s.xn, 0), at(s.dyn, 0), L.mlp_conv.base, at(s.xc, 0), .{
             .rows = n,
@@ -345,12 +347,12 @@ pub fn encodeBlock(ctx: RunCtx, e: mtl.ComputeEncoder, l: *const Lane, anchor_to
         });
         e.barrier();
 
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.xc, 0), L.gate_proj, at(s.mlp_g, 0), n, h, inter, ctx.allow_nax);
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.xc, 0), L.up_proj, at(s.mlp_u, 0), n, h, inter, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.xc, 0), L.gate_proj, at(s.mlp_g, 0), n, h, inter, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.xc, 0), L.up_proj, at(s.mlp_u, 0), n, h, inter, ctx.allow_nax);
         e.barrier();
         try ctx.k.encodeSiluMul(e, s.mlp_g, s.mlp_u, s.mlp_act, n, inter);
         e.barrier();
-        try ctx.pipes.encodeLinear(ctx.k, e, at(s.mlp_act, 0), L.down_proj, at(s.o_out, 0), n, inter, h, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.mlp_act, 0), L.down_proj, at(s.o_out, 0), n, inter, h, ctx.allow_nax);
         e.barrier();
         try ctx.pipes.encodeConv(e, at(s.o_out, 0), at(s.dyn, 0), L.mlp_conv.base, at(s.x, 0), .{
             .rows = n,
@@ -369,9 +371,18 @@ pub fn encodeBlock(ctx: RunCtx, e: mtl.ComputeEncoder, l: *const Lane, anchor_to
     try ctx.pipes.encodeRms(e, at(s.x, @as(usize, h) * 2), w.norm, at(s.xn, 0), slots, h, c.eps);
     e.barrier();
 
-    // Target lm_head + selector hidden_projection.
-    try ctx.pipes.encodeLinearF32(e, at(s.xn, 0), ctx.lm_head, at(s.logits, 0), slots, h, c.vocab, ctx.allow_nax);
-    try ctx.pipes.encodeLinear(ctx.k, e, at(s.xn, 0), w.hproj, at(s.hid, 0), slots, h, c.rank, ctx.allow_nax);
+    // Target lm_head (EXL3 6.0 bpw or verbatim BF16) + CandidateSelector hidden_projection.
+    if (ctx.lm_head.exl3) |xm| {
+        const xp = if (ctx.k.exl3) |*p| p else return error.MissingExl3Pipelines;
+        const sb = ctx.exl3_scratch orelse return error.MissingExl3Scratch;
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.xn, 0), w.hproj, at(s.hid, 0), slots, h, c.rank, ctx.allow_nax);
+        try x3_gl.encodeLinearNax(xp, e, xm, ctx.lm_head.nax, s.xn, 0, s.logits, sb, slots, true, false);
+    } else if (ctx.lm_head.s != null) {
+        return error.UnsupportedGlmLoopQuantization;
+    } else {
+        try ctx.pipes.encodeLinearF32(e, at(s.xn, 0), ctx.lm_head.w, at(s.logits, 0), slots, h, c.vocab, ctx.allow_nax);
+        try ctx.pipes.encodeLinearW(ctx.k, e, at(s.xn, 0), w.hproj, at(s.hid, 0), slots, h, c.rank, ctx.allow_nax);
+    }
     e.barrier();
 
     const chunks: u32 = (c.vocab + 2047) / 2048;

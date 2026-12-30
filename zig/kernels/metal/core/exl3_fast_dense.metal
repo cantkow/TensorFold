@@ -12,66 +12,37 @@ inline void tf_exl3_fast_dense_loop(const device half* x, const device uchar* ba
   uint p0 = 0u, p1 = 0u, p2 = 0u;
   if (b0 < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(b0) * ks, walk, p0, p1, p2);
 
-  if (R == 1u) {
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    for (uint bb = b0; bb < b1; ++bb) {
-      const uint w0 = p0, w1 = p1, w2 = p2;
-      if (bb + 1u < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(bb + 1u) * ks, walk, p0, p1, p2);
-      uint c0, c1; tf_fast_funnel<H>(w0, w1, w2, walk, c0, c1);
-      const device half* xr = x + ulong(row0) * k_dim + (bb << 4u) + xoff;
-      const half2 xa = *(const device half2*)xr;
-      const half2 xb = *(const device half2*)(xr + 8u);
-      a0 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 0>(c0, c1), tab)), a0);
-      a1 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 1>(c0, c1), tab)), a1);
-      a2 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 2>(c0, c1), tab)), a2);
-      a3 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 3>(c0, c1), tab)), a3);
-      a4 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 4>(c0, c1), tab)), a4);
-      a5 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 5>(c0, c1), tab)), a5);
-      a6 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 6>(c0, c1), tab)), a6);
-      a7 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 7>(c0, c1), tab)), a7);
-    }
-    float s0 = (a0 + a1) + (a2 + a3);
-    float s1 = (a4 + a5) + (a6 + a7);
-    s0 += simd_shuffle_xor(s0, ushort(1)); s0 += simd_shuffle_xor(s0, ushort(2));
-    s1 += simd_shuffle_xor(s1, ushort(1)); s1 += simd_shuffle_xor(s1, ushort(2));
-    if ((lane & 3u) == 0u) {
-      const uint c = n_sg * 16u + (lane >> 2u);
-      red_buf[k_sg * 128u + c] = s0;
-      red_buf[k_sg * 128u + c + 8u] = s1;
-    }
-  } else {
-    float acc0[R], acc1[R];
-    TF_FAST_UNROLL
-    for (uint r = 0; r < R; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
-    for (uint bb = b0; bb < b1; ++bb) {
-      const uint w0 = p0, w1 = p1, w2 = p2;
-      if (bb + 1u < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(bb + 1u) * ks, walk, p0, p1, p2);
-      uint c0, c1; tf_fast_funnel<H>(w0, w1, w2, walk, c0, c1);
-      const uint kb = bb << 4u;
-      half2 xa[R], xb[R];
-      TF_FAST_UNROLL
-      for (uint r = 0; r < R; ++r) {
-        if (row0 + r < rows_total) {
-          const device half* xr = x + ulong(row0 + r) * k_dim + kb + xoff;
-          xa[r] = *(const device half2*)xr;
-          xb[r] = *(const device half2*)(xr + 8u);
-        } else {
-          xa[r] = half2(0.0h);
-          xb[r] = half2(0.0h);
-        }
-      }
-      tf_fast_accum_multi<S, R, Mul1>(c0, c1, tab, xa, xb, acc0, acc1);
-    }
+  float acc0[R], acc1[R];
+  TF_FAST_UNROLL
+  for (uint r = 0; r < R; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
+  for (uint bb = b0; bb < b1; ++bb) {
+    const uint w0 = p0, w1 = p1, w2 = p2;
+    if (bb + 1u < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(bb + 1u) * ks, walk, p0, p1, p2);
+    uint c0, c1; tf_fast_funnel<H>(w0, w1, w2, walk, c0, c1);
+    const uint kb = bb << 4u;
+    half2 xa[R], xb[R];
     TF_FAST_UNROLL
     for (uint r = 0; r < R; ++r) {
-      if (row0 + r >= rows_total) break;
-      float s0 = acc0[r]; s0 += simd_shuffle_xor(s0, ushort(1)); s0 += simd_shuffle_xor(s0, ushort(2));
-      float s1 = acc1[r]; s1 += simd_shuffle_xor(s1, ushort(1)); s1 += simd_shuffle_xor(s1, ushort(2));
-      if ((lane & 3u) == 0u) {
-        const uint c = n_sg * 16u + (lane >> 2u);
-        red_buf[(r * KW + k_sg) * 128u + c] = s0;
-        red_buf[(r * KW + k_sg) * 128u + c + 8u] = s1;
+      if (row0 + r < rows_total) {
+        const device half* xr = x + ulong(row0 + r) * k_dim + kb + xoff;
+        xa[r] = *(const device half2*)xr;
+        xb[r] = *(const device half2*)(xr + 8u);
+      } else {
+        xa[r] = half2(0.0h);
+        xb[r] = half2(0.0h);
       }
+    }
+    tf_fast_accum_multi<S, R, Mul1>(c0, c1, tab, xa, xb, acc0, acc1);
+  }
+  TF_FAST_UNROLL
+  for (uint r = 0; r < R; ++r) {
+    if (row0 + r >= rows_total) break;
+    float s0 = acc0[r]; s0 += simd_shuffle_xor(s0, ushort(1)); s0 += simd_shuffle_xor(s0, ushort(2));
+    float s1 = acc1[r]; s1 += simd_shuffle_xor(s1, ushort(1)); s1 += simd_shuffle_xor(s1, ushort(2));
+    if ((lane & 3u) == 0u) {
+      const uint c = n_sg * 16u + (lane >> 2u);
+      red_buf[(r * KW + k_sg) * 128u + c] = s0;
+      red_buf[(r * KW + k_sg) * 128u + c + 8u] = s1;
     }
   }
 }
@@ -148,23 +119,27 @@ TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h6_r2,  6, 2, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h6_r4,  6, 4, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h6_r5,  6, 5, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h6_r6,  6, 6, 2)
+TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h6_r8,  6, 8, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h8_r1,  8, 1, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h8_r2,  8, 2, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h8_r4,  8, 4, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h8_r5,  8, 5, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h8_r6,  8, 6, 2)
+TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h8_r8,  8, 8, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h10_r1, 10, 1, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h10_r2, 10, 2, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h10_r4, 10, 4, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h10_r5, 10, 5, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h10_r6, 10, 6, 2)
+TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h10_r8, 10, 8, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h12_r1, 12, 1, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h12_r2, 12, 2, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h12_r4, 12, 4, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h12_r5, 12, 5, 2)
 TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h12_r6, 12, 6, 2)
+TF_FAST_DENSE_KERNEL(tf_exl3_fast_dense_h12_r8, 12, 8, 2)
 
-// 2. NARROW-MATRIX 16-COLUMN DECODE (16 warps for R<=2, 8 warps for R>=4).
+// 2. NARROW-MATRIX 16-COLUMN DECODE (8 warps across R=1..8 for 0-ULP row-invariance).
 template <uint H, uint R, uint W, bool Mul1, bool Aligned4>
 inline void tf_exl3_fast_narrow_loop(const device half* x, const device uchar* base_n,
                                      ulong ks, uint k_dim, uint rows_total, uint row0,
@@ -176,66 +151,37 @@ inline void tf_exl3_fast_narrow_loop(const device half* x, const device uchar* b
   uint p0 = 0u, p1 = 0u, p2 = 0u;
   if (b0 < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(b0) * ks, walk, p0, p1, p2);
 
-  if (R == 1u) {
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    for (uint bb = b0; bb < b1; ++bb) {
-      const uint w0 = p0, w1 = p1, w2 = p2;
-      if (bb + 1u < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(bb + 1u) * ks, walk, p0, p1, p2);
-      uint c0, c1; tf_fast_funnel<H>(w0, w1, w2, walk, c0, c1);
-      const device half* xr = x + ulong(row0) * k_dim + (bb << 4u) + xoff;
-      const half2 xa = *(const device half2*)xr;
-      const half2 xb = *(const device half2*)(xr + 8u);
-      a0 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 0>(c0, c1), tab)), a0);
-      a1 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 1>(c0, c1), tab)), a1);
-      a2 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 2>(c0, c1), tab)), a2);
-      a3 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 3>(c0, c1), tab)), a3);
-      a4 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 4>(c0, c1), tab)), a4);
-      a5 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 5>(c0, c1), tab)), a5);
-      a6 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 6>(c0, c1), tab)), a6);
-      a7 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 7>(c0, c1), tab)), a7);
-    }
-    float s0 = (a0 + a1) + (a2 + a3);
-    float s1 = (a4 + a5) + (a6 + a7);
-    s0 += simd_shuffle_xor(s0, ushort(1)); s0 += simd_shuffle_xor(s0, ushort(2));
-    s1 += simd_shuffle_xor(s1, ushort(1)); s1 += simd_shuffle_xor(s1, ushort(2));
-    if ((lane & 3u) == 0u) {
-      const uint c = lane >> 2u;
-      red_buf[sg * 16u + c] = s0;
-      red_buf[sg * 16u + c + 8u] = s1;
-    }
-  } else {
-    float acc0[R], acc1[R];
-    TF_FAST_UNROLL
-    for (uint r = 0; r < R; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
-    for (uint bb = b0; bb < b1; ++bb) {
-      const uint w0 = p0, w1 = p1, w2 = p2;
-      if (bb + 1u < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(bb + 1u) * ks, walk, p0, p1, p2);
-      uint c0, c1; tf_fast_funnel<H>(w0, w1, w2, walk, c0, c1);
-      const uint kb = bb << 4u;
-      half2 xa[R], xb[R];
-      TF_FAST_UNROLL
-      for (uint r = 0; r < R; ++r) {
-        if (row0 + r < rows_total) {
-          const device half* xr = x + ulong(row0 + r) * k_dim + kb + xoff;
-          xa[r] = *(const device half2*)xr;
-          xb[r] = *(const device half2*)(xr + 8u);
-        } else {
-          xa[r] = half2(0.0h);
-          xb[r] = half2(0.0h);
-        }
-      }
-      tf_fast_accum_multi<S, R, Mul1>(c0, c1, tab, xa, xb, acc0, acc1);
-    }
+  float acc0[R], acc1[R];
+  TF_FAST_UNROLL
+  for (uint r = 0; r < R; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
+  for (uint bb = b0; bb < b1; ++bb) {
+    const uint w0 = p0, w1 = p1, w2 = p2;
+    if (bb + 1u < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(bb + 1u) * ks, walk, p0, p1, p2);
+    uint c0, c1; tf_fast_funnel<H>(w0, w1, w2, walk, c0, c1);
+    const uint kb = bb << 4u;
+    half2 xa[R], xb[R];
     TF_FAST_UNROLL
     for (uint r = 0; r < R; ++r) {
-      if (row0 + r >= rows_total) break;
-      float s0 = acc0[r]; s0 += simd_shuffle_xor(s0, ushort(1)); s0 += simd_shuffle_xor(s0, ushort(2));
-      float s1 = acc1[r]; s1 += simd_shuffle_xor(s1, ushort(1)); s1 += simd_shuffle_xor(s1, ushort(2));
-      if ((lane & 3u) == 0u) {
-        const uint c = lane >> 2u;
-        red_buf[(r * W + sg) * 16u + c] = s0;
-        red_buf[(r * W + sg) * 16u + c + 8u] = s1;
+      if (row0 + r < rows_total) {
+        const device half* xr = x + ulong(row0 + r) * k_dim + kb + xoff;
+        xa[r] = *(const device half2*)xr;
+        xb[r] = *(const device half2*)(xr + 8u);
+      } else {
+        xa[r] = half2(0.0h);
+        xb[r] = half2(0.0h);
       }
+    }
+    tf_fast_accum_multi<S, R, Mul1>(c0, c1, tab, xa, xb, acc0, acc1);
+  }
+  TF_FAST_UNROLL
+  for (uint r = 0; r < R; ++r) {
+    if (row0 + r >= rows_total) break;
+    float s0 = acc0[r]; s0 += simd_shuffle_xor(s0, ushort(1)); s0 += simd_shuffle_xor(s0, ushort(2));
+    float s1 = acc1[r]; s1 += simd_shuffle_xor(s1, ushort(1)); s1 += simd_shuffle_xor(s1, ushort(2));
+    if ((lane & 3u) == 0u) {
+      const uint c = lane >> 2u;
+      red_buf[(r * W + sg) * 16u + c] = s0;
+      red_buf[(r * W + sg) * 16u + c + 8u] = s1;
     }
   }
 }
@@ -294,26 +240,30 @@ inline void tf_exl3_fast_narrow_body(const device half* x, const device uchar* t
   tf_exl3_fast_narrow_body<H, R, W>(x, trellis, sums, a, table, lane, sg, tg, red_buf); \
 }
 
-TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h6_r1,  6, 1, 16)
-TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h6_r2,  6, 2, 16)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h6_r1,  6, 1,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h6_r2,  6, 2,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h6_r4,  6, 4,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h6_r5,  6, 5,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h6_r6,  6, 6,  8)
-TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h8_r1,  8, 1, 16)
-TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h8_r2,  8, 2, 16)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h6_r8,  6, 8,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h8_r1,  8, 1,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h8_r2,  8, 2,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h8_r4,  8, 4,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h8_r5,  8, 5,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h8_r6,  8, 6,  8)
-TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h10_r1, 10, 1, 16)
-TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h10_r2, 10, 2, 16)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h8_r8,  8, 8,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h10_r1, 10, 1,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h10_r2, 10, 2,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h10_r4, 10, 4,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h10_r5, 10, 5,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h10_r6, 10, 6,  8)
-TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r1, 12, 1, 16)
-TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r2, 12, 2, 16)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h10_r8, 10, 8,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r1, 12, 1,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r2, 12, 2,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r4, 12, 4,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r5, 12, 5,  8)
 TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r6, 12, 6,  8)
+TF_FAST_NARROW_KERNEL(tf_exl3_fast_narrow_h12_r8, 12, 8,  8)
 
 // 3. 16-COLUMN MULTI-ROW BATCHED-MATRIX DECODE (8 warps = 256 threads).
 template <uint H, uint R, uint W, bool Mul1, bool Aligned4>

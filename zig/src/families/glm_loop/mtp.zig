@@ -16,6 +16,14 @@ pub const window_costs = [_]lanes.config.Cost{
     .{ .width = 5, .ms = 214.0 },
     .{ .width = 6, .ms = 235.0 },
 };
+pub const exl3_window_costs = [_]lanes.config.Cost{
+    .{ .width = 1, .ms = 65.0 },
+    .{ .width = 2, .ms = 73.0 },
+    .{ .width = 3, .ms = 80.0 },
+    .{ .width = 4, .ms = 87.0 },
+    .{ .width = 5, .ms = 93.0 },
+    .{ .width = 6, .ms = 99.0 },
+};
 pub const prior = [_]f64{ 0.92, 0.88, 0.72, 0.55, 0.40 };
 
 fn ceilDiv(a: u32, b: u32) usize {
@@ -40,6 +48,7 @@ fn buildIndexArgs(model: *const wt.Model, state: *const st.State, sc: *const rd.
 
 fn buildMlaArgs(model: *const wt.Model, state: *const st.State, rows: u32) kn.MlaArgs {
     const c = &model.c;
+    const has_kvb_s = if (model.mtp) |m| (m.layer.kv_b.s != null) else (c.quant == .mxfp8);
     return .{
         .rows = rows,
         .heads = c.heads,
@@ -48,7 +57,7 @@ fn buildMlaArgs(model: *const wt.Model, state: *const st.State, rows: u32) kn.Ml
         .v_dim = c.v_dim,
         .kv_lora = c.kv_lora,
         .kv_width = c.kv_lora + c.rope,
-        .kvb_scale_cols = if (c.quant == .mxfp8) c.kv_lora / 32 else 0,
+        .kvb_scale_cols = if (has_kvb_s) c.kv_lora / 32 else 0,
         .max_ctx = state.limits.max_ctx,
         .swa_window = c.loop_swa_window,
         .topk = c.i_topk,
@@ -99,25 +108,31 @@ fn encodeAbsorbBody(
             blit.copy(vo.rows_buf, src_off, sc.mtp_emb, dst_off, @as(usize, n_copy) * row_bytes);
         }
         blit.end();
-        enc_ptr.* = cb.compute(.serial);
+        enc_ptr.* = cb.compute(.concurrent);
     }
 
     try k.encodeRmsStrided(enc_ptr.*, sc.mtp_emb, 0, m.enorm, sc.mtp_eh, 0, rows, c.hidden, c.hidden, c.hidden * 2, c.eps);
     try k.encodeRmsStrided(enc_ptr.*, h_src, h_src_off, m.hnorm, sc.mtp_eh, @as(usize, c.hidden) * 2, rows, c.hidden, c.hidden, c.hidden * 2, c.eps);
     enc_ptr.barrier();
 
-    try k.encodeLinear(enc_ptr.*, sc.mtp_eh, m.eh_proj, res_out, rows, false);
+    try k.encodeLinearEx(enc_ptr.*, sc.mtp_eh, sc.exl3_scratch, m.eh_proj, res_out, rows, false);
     enc_ptr.barrier();
     try k.encodeRms(enc_ptr.*, res_out, m.layer.in_norm, xn_out, rows, c.hidden, c.eps);
     enc_ptr.barrier();
 
-    try k.encodeLinear(enc_ptr.*, xn_out, m.layer.kv_a, sc.kv_a, rows, false);
-    try k.encodeLinear(enc_ptr.*, xn_out, ix.wk, sc.idx_wk, rows, false);
+    try k.encodeLinearEx(enc_ptr.*, xn_out, sc.exl3_scratch, m.layer.kv_a, sc.kv_a, rows, false);
+    if (m.layer.kv_a.exl3 != null and ix.wk.exl3 != null) enc_ptr.barrier();
+    try k.encodeLinearEx(enc_ptr.*, xn_out, sc.exl3_scratch, ix.wk, sc.idx_wk, rows, false);
     enc_ptr.barrier();
 
+    const kv_mode = state.limits.kv_mode;
     const margs = buildMlaArgs(model, state, rows);
     const iargs = buildIndexArgs(model, state, sc, rows);
-    enc_ptr.setPipeline(k.mla_kv_store);
+    enc_ptr.setPipeline(switch (kv_mode) {
+        .bf16 => k.mla_kv_store,
+        .q8 => k.mla_kv_store_q8,
+        .q4 => k.mla_kv_store_q4,
+    });
     enc_ptr.setBuffer(sc.kv_a, 0, 0);
     enc_ptr.setBuffer(m.layer.kv_a_norm.buf, m.layer.kv_a_norm.off, 1);
     enc_ptr.setBuffer(model.inv_freq_buf, 0, 2);
@@ -127,7 +142,7 @@ fn encodeAbsorbBody(
     enc_ptr.setValue(margs, 6);
     enc_ptr.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
 
-    enc_ptr.setPipeline(k.index_key);
+    enc_ptr.setPipeline(if (kv_mode == .bf16) k.index_key else k.index_key_q8);
     enc_ptr.setBuffer(sc.idx_wk, 0, 0);
     enc_ptr.setBuffer(ix.k_norm_w.buf, ix.k_norm_w.off, 1);
     enc_ptr.setBuffer(ix.k_norm_b.buf, ix.k_norm_b.off, 2);
@@ -165,7 +180,7 @@ pub fn absorb(
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const cb = queue.commandBufferUnretained();
-    var enc = cb.compute(.serial);
+    var enc = cb.compute(.concurrent);
     var enc_open = true;
     errdefer if (enc_open) enc.end();
     try encodeAbsorbBody(model, k, state, sc, cb, &enc, m, h_src, h_src_off, sc.mtp_res, sc.mtp_xn, rows, vis);
@@ -194,18 +209,20 @@ fn encodeFinishAndDraft(
     const kv_buf = state.mtp_kv orelse return error.MissingMtpState;
     const idx_kv = state.mtp_index_kv orelse return error.MissingMtpState;
     const topk_bank = sc.topk_banks[0];
+    const kv_mode = state.limits.kv_mode;
     const margs = buildMlaArgs(model, state, 1);
     const iargs = buildIndexArgs(model, state, sc, 1);
 
-    try k.encodeLinear(enc_ptr.*, sc.x_norm, lw.q_a, sc.q_a, 1, false);
+    try k.encodeLinearEx(enc_ptr.*, sc.x_norm, sc.exl3_scratch, lw.q_a, sc.q_a, 1, false);
     try k.encodeLinearBf16F32(enc_ptr.*, sc.x_norm, 0, ix.weights_proj, sc.idx_wts, 1, c.hidden, c.i_heads, false);
     enc_ptr.barrier();
 
     try k.encodeRms(enc_ptr.*, sc.q_a, lw.q_a_norm, sc.q_a_norm, 1, c.q_lora, c.eps);
     enc_ptr.barrier();
 
-    try k.encodeLinear(enc_ptr.*, sc.q_a_norm, ix.wq_b, sc.idx_wqb, 1, false);
-    try k.encodeLinear(enc_ptr.*, sc.q_a_norm, lw.q_b, sc.q_b, 1, false);
+    try k.encodeLinearEx(enc_ptr.*, sc.q_a_norm, sc.exl3_scratch, ix.wq_b, sc.idx_wqb, 1, false);
+    if (ix.wq_b.exl3 != null and lw.q_b.exl3 != null) enc_ptr.barrier();
+    try k.encodeLinearEx(enc_ptr.*, sc.q_a_norm, sc.exl3_scratch, lw.q_b, sc.q_b, 1, false);
     enc_ptr.barrier();
 
     enc_ptr.setPipeline(k.index_q_prep);
@@ -228,6 +245,7 @@ fn encodeFinishAndDraft(
         enc_ptr.setBuffer(sc.q_lat, 0, 6);
         enc_ptr.setBuffer(sc.q_rope, 0, 7);
         enc_ptr.setValue(margs, 8);
+        enc_ptr.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 256), .height = c.heads, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
     } else {
         enc_ptr.setPipeline(k.mla_q_abs_bf);
         enc_ptr.setBuffer(sc.q_b, 0, 0);
@@ -238,13 +256,13 @@ fn encodeFinishAndDraft(
         enc_ptr.setBuffer(sc.q_lat, 0, 5);
         enc_ptr.setBuffer(sc.q_rope, 0, 6);
         enc_ptr.setValue(margs, 7);
+        enc_ptr.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
     }
-    enc_ptr.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 256), .height = c.heads, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
     enc_ptr.barrier();
 
     const total_keys = seq_pos + 1;
     if (total_keys > c.i_topk) {
-        enc_ptr.setPipeline(k.index_scores);
+        enc_ptr.setPipeline(if (kv_mode == .bf16) k.index_scores else k.index_scores_q8);
         enc_ptr.setBuffer(sc.idx_q, 0, 0);
         enc_ptr.setBuffer(sc.idx_wts, 0, 1);
         enc_ptr.setBuffer(idx_kv, 0, 2);
@@ -264,7 +282,11 @@ fn encodeFinishAndDraft(
     enc_ptr.dispatchGroups(.{ .width = 1, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
     enc_ptr.barrier();
 
-    enc_ptr.setPipeline(k.mla_attend);
+    enc_ptr.setPipeline(switch (kv_mode) {
+        .bf16 => k.mla_attend,
+        .q8 => k.mla_attend_q8,
+        .q4 => k.mla_attend_q4,
+    });
     enc_ptr.setBuffer(sc.q_lat, 0, 0);
     enc_ptr.setBuffer(sc.q_rope, 0, 1);
     enc_ptr.setBuffer(sc.row_meta, 0, 2);
@@ -301,7 +323,7 @@ fn encodeFinishAndDraft(
     enc_ptr.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 8), .height = c.heads, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
     enc_ptr.barrier();
 
-    try k.encodeLinear(enc_ptr.*, sc.o_v, lw.o_proj, sc.h, 1, false);
+    try k.encodeLinearEx(enc_ptr.*, sc.o_v, sc.exl3_scratch, lw.o_proj, sc.h, 1, false);
     enc_ptr.barrier();
 
     try k.encodeAddRms(enc_ptr.*, sc.h, sc.residual, lw.post_norm, sc.x_norm, 1, c.hidden, c.eps, true);
@@ -314,7 +336,7 @@ fn encodeFinishAndDraft(
 
     try k.encodeAddRms(enc_ptr.*, sc.h, sc.residual, m.shared_head_norm, sc.x_norm, 1, c.hidden, c.eps, true);
     enc_ptr.barrier();
-    try k.encodeLinearBf16F32(enc_ptr.*, sc.x_norm, 0, model.lm_head, sc.logits, 1, c.hidden, c.vocab, false);
+    try k.encodeLinearF32Ex(enc_ptr.*, sc.x_norm, 0, sc.exl3_scratch, model.lm_head, sc.logits, 1, false);
     enc_ptr.barrier();
     try k.encodeArgmax(enc_ptr.*, sc.logits, sc.tokens, c.vocab, 1);
 }
@@ -343,7 +365,7 @@ pub fn finishOne(
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     var cb = queue.commandBufferUnretained();
-    var enc = cb.compute(.serial);
+    var enc = cb.compute(.concurrent);
     var enc_open = true;
     errdefer if (enc_open) enc.end();
     try encodeFinishAndDraft(model, k, queue, state, sc, &cb, &enc, &enc_open, m, meta.seq_pos);
@@ -381,7 +403,7 @@ pub fn stepOne(
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     var cb = queue.commandBufferUnretained();
-    var enc = cb.compute(.serial);
+    var enc = cb.compute(.concurrent);
     var enc_open = true;
     errdefer if (enc_open) enc.end();
     try encodeAbsorbBody(model, k, state, sc, cb, &enc, m, h_src, h_src_off, sc.residual, sc.x_norm, 1, null);

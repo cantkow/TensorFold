@@ -44,6 +44,8 @@ pub const records = [_]M{
     .{ .name = base ++ "moe tf_exl3_to_moe_h10_bm16", .threads = 128, .tg_memory = 8192, .reserved = 128, .offline = false },
     .{ .name = base ++ "moe tf_exl3_to_moe_h12_bm16", .threads = 128, .tg_memory = 8192, .reserved = 128, .offline = false },
     .{ .name = base ++ "moe tf_exl3_to_moe_h4_bm32", .threads = 128, .tg_memory = 16384, .reserved = 128, .offline = false },
+    .{ .name = base ++ "moe tf_exl3_to_moe_h4_bm32m", .threads = 128, .tg_memory = 8192, .reserved = 128, .offline = false },
+    .{ .name = base ++ "moe tf_exl3_to_moe_h4_bm64m", .threads = 128, .tg_memory = 16384, .reserved = 128, .offline = false },
     .{ .name = base ++ "moe tf_exl3_to_moe_h5_bm32", .threads = 128, .tg_memory = 16384, .reserved = 128, .offline = false },
     .{ .name = base ++ "moe tf_exl3_to_moe_h5_bm32m", .threads = 128, .tg_memory = 8192, .reserved = 128, .offline = false },
     .{ .name = base ++ "moe tf_exl3_to_moe_h5_bm64m", .threads = 128, .tg_memory = 16384, .reserved = 128, .offline = false },

@@ -6,8 +6,8 @@ const x3 = @import("exl3_projection.zig");
 
 /// Rows one launch carries at most.
 pub const max_rows: usize = 2048;
-/// The widest K the rotated-input lane holds (wo_b's 8192).
-pub const max_k: usize = 8192;
+/// The widest K the rotated-input lane holds (GLM-5.4 o_proj / dense_mlp down 16384).
+pub const max_k: usize = 16384;
 /// The rotated fp16 rows of one launch, [row][K]: the one serial lane's buffer, taken only by a load.
 pub const rot_lane_bytes: usize = max_rows * max_k * 2;
 /// The widths with a tensor kernel, in halves.
@@ -309,7 +309,7 @@ test "the tensor path takes the served widths from 16 rows and leaves routed, gr
     m.width.halves = 16;
     try std.testing.expect(!supports(m, 256, r));
     m.width.halves = 4;
-    m.k = 8320;
+    m.k = max_k + 128;
     try std.testing.expect(!supports(m, 256, r));
     m.k = 5120;
     var routed = r;

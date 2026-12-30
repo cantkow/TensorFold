@@ -104,8 +104,8 @@ pub const Pipelines = struct {
     rotate_in: mtl.Pipeline,
     rotate_out: mtl.Pipeline,
     rotate_out_reduce: mtl.Pipeline,
-    dense: [4][5]mtl.Pipeline,
-    narrow: [4][5]mtl.Pipeline,
+    dense: [4][6]mtl.Pipeline,
+    narrow: [4][6]mtl.Pipeline,
     batched: [4]mtl.Pipeline,
     routed_narrow: mtl.Pipeline,
     routed_narrow32: mtl.Pipeline,
@@ -142,17 +142,17 @@ pub const Pipelines = struct {
         const lib = try mtl.Library.fromSource(device, src, mtl.CompileOptions.mlx());
         defer lib.deinit();
 
-        const dense_names = [4][5][:0]const u8{
-            .{ "tf_exl3_fast_dense_h6_r1", "tf_exl3_fast_dense_h6_r2", "tf_exl3_fast_dense_h6_r4", "tf_exl3_fast_dense_h6_r5", "tf_exl3_fast_dense_h6_r6" },
-            .{ "tf_exl3_fast_dense_h8_r1", "tf_exl3_fast_dense_h8_r2", "tf_exl3_fast_dense_h8_r4", "tf_exl3_fast_dense_h8_r5", "tf_exl3_fast_dense_h8_r6" },
-            .{ "tf_exl3_fast_dense_h10_r1", "tf_exl3_fast_dense_h10_r2", "tf_exl3_fast_dense_h10_r4", "tf_exl3_fast_dense_h10_r5", "tf_exl3_fast_dense_h10_r6" },
-            .{ "tf_exl3_fast_dense_h12_r1", "tf_exl3_fast_dense_h12_r2", "tf_exl3_fast_dense_h12_r4", "tf_exl3_fast_dense_h12_r5", "tf_exl3_fast_dense_h12_r6" },
+        const dense_names = [4][6][:0]const u8{
+            .{ "tf_exl3_fast_dense_h6_r1", "tf_exl3_fast_dense_h6_r2", "tf_exl3_fast_dense_h6_r4", "tf_exl3_fast_dense_h6_r5", "tf_exl3_fast_dense_h6_r6", "tf_exl3_fast_dense_h6_r8" },
+            .{ "tf_exl3_fast_dense_h8_r1", "tf_exl3_fast_dense_h8_r2", "tf_exl3_fast_dense_h8_r4", "tf_exl3_fast_dense_h8_r5", "tf_exl3_fast_dense_h8_r6", "tf_exl3_fast_dense_h8_r8" },
+            .{ "tf_exl3_fast_dense_h10_r1", "tf_exl3_fast_dense_h10_r2", "tf_exl3_fast_dense_h10_r4", "tf_exl3_fast_dense_h10_r5", "tf_exl3_fast_dense_h10_r6", "tf_exl3_fast_dense_h10_r8" },
+            .{ "tf_exl3_fast_dense_h12_r1", "tf_exl3_fast_dense_h12_r2", "tf_exl3_fast_dense_h12_r4", "tf_exl3_fast_dense_h12_r5", "tf_exl3_fast_dense_h12_r6", "tf_exl3_fast_dense_h12_r8" },
         };
-        const narrow_names = [4][5][:0]const u8{
-            .{ "tf_exl3_fast_narrow_h6_r1", "tf_exl3_fast_narrow_h6_r2", "tf_exl3_fast_narrow_h6_r4", "tf_exl3_fast_narrow_h6_r5", "tf_exl3_fast_narrow_h6_r6" },
-            .{ "tf_exl3_fast_narrow_h8_r1", "tf_exl3_fast_narrow_h8_r2", "tf_exl3_fast_narrow_h8_r4", "tf_exl3_fast_narrow_h8_r5", "tf_exl3_fast_narrow_h8_r6" },
-            .{ "tf_exl3_fast_narrow_h10_r1", "tf_exl3_fast_narrow_h10_r2", "tf_exl3_fast_narrow_h10_r4", "tf_exl3_fast_narrow_h10_r5", "tf_exl3_fast_narrow_h10_r6" },
-            .{ "tf_exl3_fast_narrow_h12_r1", "tf_exl3_fast_narrow_h12_r2", "tf_exl3_fast_narrow_h12_r4", "tf_exl3_fast_narrow_h12_r5", "tf_exl3_fast_narrow_h12_r6" },
+        const narrow_names = [4][6][:0]const u8{
+            .{ "tf_exl3_fast_narrow_h6_r1", "tf_exl3_fast_narrow_h6_r2", "tf_exl3_fast_narrow_h6_r4", "tf_exl3_fast_narrow_h6_r5", "tf_exl3_fast_narrow_h6_r6", "tf_exl3_fast_narrow_h6_r8" },
+            .{ "tf_exl3_fast_narrow_h8_r1", "tf_exl3_fast_narrow_h8_r2", "tf_exl3_fast_narrow_h8_r4", "tf_exl3_fast_narrow_h8_r5", "tf_exl3_fast_narrow_h8_r6", "tf_exl3_fast_narrow_h8_r8" },
+            .{ "tf_exl3_fast_narrow_h10_r1", "tf_exl3_fast_narrow_h10_r2", "tf_exl3_fast_narrow_h10_r4", "tf_exl3_fast_narrow_h10_r5", "tf_exl3_fast_narrow_h10_r6", "tf_exl3_fast_narrow_h10_r8" },
+            .{ "tf_exl3_fast_narrow_h12_r1", "tf_exl3_fast_narrow_h12_r2", "tf_exl3_fast_narrow_h12_r4", "tf_exl3_fast_narrow_h12_r5", "tf_exl3_fast_narrow_h12_r6", "tf_exl3_fast_narrow_h12_r8" },
         };
         const batched_names = [4][:0]const u8{
             "tf_exl3_fast_batched_r2", "tf_exl3_fast_batched_r4", "tf_exl3_fast_batched_r5", "tf_exl3_fast_batched_r6",
@@ -175,12 +175,12 @@ pub const Pipelines = struct {
             "tf_exl3_fast_moe_rows_r1", "tf_exl3_fast_moe_rows_r2", "tf_exl3_fast_moe_rows_r3", "tf_exl3_fast_moe_rows_r4",
         };
 
-        var loaded: [96]mtl.Pipeline = undefined;
+        var loaded: [112]mtl.Pipeline = undefined;
         var count: usize = 0;
         errdefer for (loaded[0..count]) |pipe| pipe.deinit();
 
         const one = struct {
-            fn f(dev: mtl.Device, l: mtl.Library, name: [:0]const u8, arr: *[96]mtl.Pipeline, n: *usize) !mtl.Pipeline {
+            fn f(dev: mtl.Device, l: mtl.Library, name: [:0]const u8, arr: *[112]mtl.Pipeline, n: *usize) !mtl.Pipeline {
                 const pipe = try mtl.Pipeline.init(dev, l, name, false);
                 arr[n.*] = pipe;
                 n.* += 1;
@@ -193,10 +193,10 @@ pub const Pipelines = struct {
         p.rotate_out = try one(device, lib, "tf_exl3_fast_rotate_out", &loaded, &count);
         p.rotate_out_reduce = try one(device, lib, "tf_exl3_rotate_out_reduce", &loaded, &count);
         for (0..4) |hi| {
-            for (0..5) |ri| p.dense[hi][ri] = try one(device, lib, dense_names[hi][ri], &loaded, &count);
+            for (0..6) |ri| p.dense[hi][ri] = try one(device, lib, dense_names[hi][ri], &loaded, &count);
         }
         for (0..4) |hi| {
-            for (0..5) |ri| p.narrow[hi][ri] = try one(device, lib, narrow_names[hi][ri], &loaded, &count);
+            for (0..6) |ri| p.narrow[hi][ri] = try one(device, lib, narrow_names[hi][ri], &loaded, &count);
         }
         for (0..4) |bi| p.batched[bi] = try one(device, lib, batched_names[bi], &loaded, &count);
         p.routed_narrow = try one(device, lib, "tf_exl3_fast_routed_narrow", &loaded, &count);
@@ -229,10 +229,10 @@ pub const Pipelines = struct {
         p.rotate_out.deinit();
         p.rotate_out_reduce.deinit();
         for (0..4) |hi| {
-            for (0..5) |ri| p.dense[hi][ri].deinit();
+            for (0..6) |ri| p.dense[hi][ri].deinit();
         }
         for (0..4) |hi| {
-            for (0..5) |ri| p.narrow[hi][ri].deinit();
+            for (0..6) |ri| p.narrow[hi][ri].deinit();
         }
         for (0..4) |bi| p.batched[bi].deinit();
         p.routed_narrow.deinit();

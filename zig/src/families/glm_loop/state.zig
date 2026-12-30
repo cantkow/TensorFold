@@ -3,10 +3,32 @@ const std = @import("std");
 const mtl = @import("metal");
 const cfg = @import("config.zig");
 
+pub const KvMode = enum(u8) {
+    bf16 = 0,
+    q8 = 1,
+    q4 = 2,
+
+    pub fn fullRowBytes(self: KvMode, c: cfg.Config) u64 {
+        return switch (self) {
+            .bf16 => (@as(u64, c.kv_lora) + c.rope) * 2,
+            .q8 => 672,
+            .q4 => 416,
+        };
+    }
+
+    pub fn indexRowBytes(self: KvMode, c: cfg.Config) u64 {
+        return switch (self) {
+            .bf16 => @as(u64, c.i_dim) * 2,
+            .q8, .q4 => 132,
+        };
+    }
+};
+
 pub const Limits = struct {
     slots: u32,
     max_ctx: u32,
     max_rows: u32 = 64,
+    kv_mode: KvMode = .bf16,
 };
 
 pub const StreamState = struct {
@@ -19,39 +41,45 @@ pub const State = struct {
     gpa: std.mem.Allocator,
     c: cfg.Config,
     limits: Limits,
-    /// Full-context MLA KV bank per physical layer: [slots, max_ctx, kv_lora + rope] bf16.
+    /// Full-context MLA KV bank per physical layer: [slots, max_ctx, kv_lora + rope] (BF16/Q8/Q4).
     full_kv: []mtl.Buffer,
-    /// Cycle-1 SWA ring KV bank per later-cycle slot: [slots, loop_swa_window, kv_lora + rope] bf16.
+    /// Cycle-1 SWA ring KV bank per later-cycle slot: [slots, swaCap, kv_lora + rope] bf16.
     swa_kv: []mtl.Buffer,
-    /// Full-indexer key cache per full-indexer physical layer: [slots, max_ctx, i_dim] bf16.
+    /// Full-indexer key cache per full-indexer physical layer: [slots, max_ctx, i_dim] (BF16/Q8).
     index_kv: []mtl.Buffer,
-    /// Optional MTP Layer KV bank [slots, max_ctx, kv_lora + rope] bf16 and indexer key bank.
+    /// Optional MTP Layer KV bank [slots, max_ctx, kv_lora + rope] and indexer key bank.
     mtp_kv: ?mtl.Buffer = null,
     mtp_index_kv: ?mtl.Buffer = null,
     streams: []StreamState,
     total_bytes: u64 = 0,
 
+    /// SWA ring headroom beyond the 128-token window for multi-turn prompt-prefix KV cache reuse.
+    pub const swa_prefix_slack: u32 = 4096;
+
     pub fn swaCap(c: cfg.Config, limits: Limits) u32 {
-        return c.loop_swa_window + @max(limits.max_rows, 1);
+        return @min(limits.max_ctx, c.loop_swa_window + @max(limits.max_rows, 1) + swa_prefix_slack);
     }
 
     pub fn estimateBytes(c: cfg.Config, limits: Limits) u64 {
         const slots: u64 = limits.slots;
         const max_ctx: u64 = limits.max_ctx;
         const kv_w: u64 = c.kv_lora + c.rope;
-        const full_bytes = @as(u64, c.layers) * slots * max_ctx * kv_w * 2;
+        const full_row = limits.kv_mode.fullRowBytes(c);
+        const idx_row = limits.kv_mode.indexRowBytes(c);
+        const full_bytes = @as(u64, c.layers) * slots * max_ctx * full_row;
         const swa_bytes = @as(u64, c.laterCycleCount()) * slots * @as(u64, swaCap(c, limits)) * kv_w * 2;
-        const idx_bytes = @as(u64, c.fullIndexerCount()) * slots * max_ctx * @as(u64, c.i_dim) * 2;
-        const mtp_bytes: u64 = if (c.mtp > 0) slots * max_ctx * (kv_w + @as(u64, c.i_dim)) * 2 else 0;
+        const idx_bytes = @as(u64, c.fullIndexerCount()) * slots * max_ctx * idx_row;
+        const mtp_bytes: u64 = if (c.mtp > 0) slots * max_ctx * (full_row + idx_row) else 0;
         return full_bytes + swa_bytes + idx_bytes + mtp_bytes;
     }
 
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, c: cfg.Config, limits: Limits) !State {
         if (limits.slots == 0 or limits.slots > 8 or limits.max_ctx == 0 or limits.max_rows == 0) return error.InvalidGlmLoopCapacity;
+        if (limits.kv_mode != .bf16 and (c.kv_lora != 512 or c.rope != 64 or c.i_dim != 128)) return error.UnsupportedGlmLoopShape;
         const kv_w: usize = c.kv_lora + c.rope;
-        const full_each = @as(usize, limits.slots) * limits.max_ctx * kv_w * 2;
-        const swa_each = @as(usize, limits.slots) * swaCap(c, limits) * kv_w * 2;
-        const idx_each = @as(usize, limits.slots) * limits.max_ctx * c.i_dim * 2;
+        const full_each: usize = @intCast(@as(u64, limits.slots) * limits.max_ctx * limits.kv_mode.fullRowBytes(c));
+        const swa_each: usize = @as(usize, limits.slots) * swaCap(c, limits) * kv_w * 2;
+        const idx_each: usize = @intCast(@as(u64, limits.slots) * limits.max_ctx * limits.kv_mode.indexRowBytes(c));
 
         const full_kv = try gpa.alloc(mtl.Buffer, c.layers);
         var n_full: usize = 0;

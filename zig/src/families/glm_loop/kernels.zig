@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const wt = @import("weights.zig");
 const ec = @import("expert_cache.zig");
+const x3_gl = @import("exl3.zig");
 
 pub const EmbedArgs = extern struct { rows: u32, hidden: u32, vocab: u32, pad0: u32 = 0 };
 pub const NormArgs = extern struct { rows: u32, D: u32, x_stride: u32, y_stride: u32, eps: f32, has_residual: u32, pad0: u32 = 0, pad1: u32 = 0 };
@@ -27,7 +28,7 @@ pub const IndexArgs = extern struct {
     topk: u32,
     max_ctx: u32,
     score_stride: u32,
-    pad0: u32 = 0,
+    row_offset: u32 = 0,
     eps: f32,
     key_scale: f32,
     head_scale: f32,
@@ -85,13 +86,21 @@ pub const Kernels = struct {
     moe_bf16_gu: mtl.Pipeline,
     moe_bf16_dn: mtl.Pipeline,
     index_key: mtl.Pipeline,
+    index_key_q8: mtl.Pipeline,
     index_q_prep: mtl.Pipeline,
     index_scores: mtl.Pipeline,
+    index_scores_q8: mtl.Pipeline,
+    index_scores_bf16_off: mtl.Pipeline,
     index_topk: mtl.Pipeline,
+    index_topk_off: mtl.Pipeline,
     mla_kv_store: mtl.Pipeline,
+    mla_kv_store_q8: mtl.Pipeline,
+    mla_kv_store_q4: mtl.Pipeline,
     mla_q_abs_mx: mtl.Pipeline,
     mla_q_abs_bf: mtl.Pipeline,
     mla_attend: mtl.Pipeline,
+    mla_attend_q8: mtl.Pipeline,
+    mla_attend_q4: mtl.Pipeline,
     mla_merge: mtl.Pipeline,
     mla_v_up_mx: mtl.Pipeline,
     mla_v_up_bf: mtl.Pipeline,
@@ -109,6 +118,9 @@ pub const Kernels = struct {
     nax_moe_mx_dn: ?mtl.Pipeline = null,
     nax_mla_q_abs_mx: ?mtl.Pipeline = null,
     nax_mla_v_up_mx: ?mtl.Pipeline = null,
+    nax_mla_q_abs_bf: ?mtl.Pipeline = null,
+    nax_mla_v_up_bf: ?mtl.Pipeline = null,
+    exl3: ?x3_gl.Pipes = null,
 
     const table = .{
         .{ "embed", "gl_embed_bf16" },
@@ -130,13 +142,21 @@ pub const Kernels = struct {
         .{ "moe_bf16_gu", "gl_moe_bf16_gu_silu" },
         .{ "moe_bf16_dn", "gl_moe_bf16_down" },
         .{ "index_key", "gl_index_key" },
+        .{ "index_key_q8", "gl_index_key_q8" },
         .{ "index_q_prep", "gl_index_q_prep" },
         .{ "index_scores", "gl_index_scores" },
+        .{ "index_scores_q8", "gl_index_scores_q8" },
+        .{ "index_scores_bf16_off", "gl_index_scores_bf16_off" },
         .{ "index_topk", "gl_index_topk" },
+        .{ "index_topk_off", "gl_index_topk_off" },
         .{ "mla_kv_store", "gl_mla_kv_store" },
+        .{ "mla_kv_store_q8", "gl_mla_kv_store_q8" },
+        .{ "mla_kv_store_q4", "gl_mla_kv_store_q4" },
         .{ "mla_q_abs_mx", "gl_mla_q_absorb_mxfp8" },
         .{ "mla_q_abs_bf", "gl_mla_q_absorb_bf16" },
         .{ "mla_attend", "gl_mla_attend" },
+        .{ "mla_attend_q8", "gl_mla_attend_q8" },
+        .{ "mla_attend_q4", "gl_mla_attend_q4" },
         .{ "mla_merge", "gl_mla_merge" },
         .{ "mla_v_up_mx", "gl_mla_v_up_mxfp8" },
         .{ "mla_v_up_bf", "gl_mla_v_up_bf16" },
@@ -167,6 +187,9 @@ pub const Kernels = struct {
         k.nax_moe_mx_dn = null;
         k.nax_mla_q_abs_mx = null;
         k.nax_mla_v_up_mx = null;
+        k.nax_mla_q_abs_bf = null;
+        k.nax_mla_v_up_bf = null;
+        k.exl3 = null;
         if (k.use_nax) {
             k.nax_lin_mx = mtl.Pipeline.init(device, lib, "gl_nax_linear_mxfp8_bf16", false) catch null;
             k.nax_lin_bf = mtl.Pipeline.init(device, lib, "gl_nax_linear_bf16_bf16", false) catch null;
@@ -175,11 +198,21 @@ pub const Kernels = struct {
             k.nax_moe_mx_dn = mtl.Pipeline.init(device, lib, "gl_nax_moe_mxfp8_down", false) catch null;
             k.nax_mla_q_abs_mx = mtl.Pipeline.init(device, lib, "gl_nax_mla_q_absorb_mxfp8", false) catch null;
             k.nax_mla_v_up_mx = mtl.Pipeline.init(device, lib, "gl_nax_mla_v_up_mxfp8", false) catch null;
+            k.nax_mla_q_abs_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_q_absorb_bf16", false) catch null;
+            k.nax_mla_v_up_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_v_up_bf16", false) catch null;
         }
         return k;
     }
 
+    pub fn initExl3(k: *Kernels, device: mtl.Device) !void {
+        if (k.exl3 != null) return;
+        k.exl3 = try x3_gl.Pipes.load(device);
+    }
+
     pub fn deinit(k: *Kernels) void {
+        if (k.exl3) |*xp| xp.deinit();
+        if (k.nax_mla_v_up_bf) |p| p.deinit();
+        if (k.nax_mla_q_abs_bf) |p| p.deinit();
         if (k.nax_lin_mx) |p| p.deinit();
         if (k.nax_lin_bf) |p| p.deinit();
         if (k.nax_lin_bf_f32) |p| p.deinit();
@@ -327,9 +360,28 @@ pub const Kernels = struct {
             if (use_nax) {
                 enc.dispatchGroups(.{ .width = ceilDiv(w.out_dim, 64), .height = ceilDiv(rows, 64), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             } else {
-                enc.dispatchGroups(.{ .width = ceilDiv(w.out_dim, 4), .height = ceilDiv(rows, 4), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.dispatchGroups(.{ .width = ceilDiv(w.out_dim, 4), .height = ceilDiv(rows, 8), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             }
         }
+    }
+
+    pub fn encodeLinearEx(
+        k: *const Kernels,
+        enc: mtl.ComputeEncoder,
+        x: mtl.Buffer,
+        exl3_scratch: ?mtl.Buffer,
+        w: wt.LinearW,
+        y: mtl.Buffer,
+        rows: u32,
+        allow_nax: bool,
+    ) !void {
+        if (w.exl3) |xm| {
+            const xp = if (k.exl3) |*p| p else return error.MissingExl3Pipelines;
+            const sb = exl3_scratch orelse return error.MissingExl3Scratch;
+            try x3_gl.encodeLinearNax(xp, enc, xm, w.nax, x, 0, y, sb, rows, false, allow_nax);
+            return;
+        }
+        try k.encodeLinear(enc, x, w, y, rows, allow_nax);
     }
 
     pub fn encodeLinearBf16F32(k: *const Kernels, enc: mtl.ComputeEncoder, x: mtl.Buffer, x_off: usize, w: wt.Ref, y: mtl.Buffer, rows: u32, in_dim: u32, out_dim: u32, allow_nax: bool) !void {
@@ -346,8 +398,28 @@ pub const Kernels = struct {
         if (use_nax) {
             enc.dispatchGroups(.{ .width = ceilDiv(out_dim, 64), .height = ceilDiv(rows, 64), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
         } else {
-            enc.dispatchGroups(.{ .width = ceilDiv(out_dim, 4), .height = ceilDiv(rows, 4), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            enc.dispatchGroups(.{ .width = ceilDiv(out_dim, 4), .height = ceilDiv(rows, 8), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
         }
+    }
+
+    pub fn encodeLinearF32Ex(
+        k: *const Kernels,
+        enc: mtl.ComputeEncoder,
+        x: mtl.Buffer,
+        x_off: usize,
+        exl3_scratch: ?mtl.Buffer,
+        w: wt.LinearW,
+        y: mtl.Buffer,
+        rows: u32,
+        allow_nax: bool,
+    ) !void {
+        if (w.exl3) |xm| {
+            const xp = if (k.exl3) |*p| p else return error.MissingExl3Pipelines;
+            const sb = exl3_scratch orelse return error.MissingExl3Scratch;
+            try x3_gl.encodeLinearNax(xp, enc, xm, w.nax, x, x_off, y, sb, rows, true, allow_nax);
+            return;
+        }
+        try k.encodeLinearBf16F32(enc, x, x_off, w.w, y, rows, w.in_dim, w.out_dim, allow_nax);
     }
 
     pub fn encodeSiluMul(k: *const Kernels, enc: mtl.ComputeEncoder, g: mtl.Buffer, u: mtl.Buffer, out: mtl.Buffer, rows: u32, inter: u32) !void {

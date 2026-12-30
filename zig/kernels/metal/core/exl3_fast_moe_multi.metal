@@ -282,12 +282,34 @@ TF_MULTI_BUCKET_KERNEL(tf_exl3_fast_moe_multi_h8_r4, 8, 3)
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 tg [[threadgroup_position_in_grid]]) {
   constexpr uint W = 8u;
-  threadgroup float red_buf[W * 16u];
+  threadgroup float red_buf[4u * W * 16u];
   const TfMoeJob job = plan->jobs[plan->off[4] + tg.y];
   const uint nb = tg.x * 16u;
   const TfExl3FastExpert desc = descriptors[job.expert];
   const uint width = desc.reserved != 0u ? desc.reserved : a.n;
   if (nb >= width) return;
+  if (desc.codebook == 2u && desc.halves == 4u && job.count >= 2u && job.count <= 4u &&
+      ((ulong(desc.trellis) & 1u) == 0u) && ((desc.tile_k_stride & 1u) == 0u) &&
+      ((desc.tile_n_stride & 1u) == 0u)) {
+    const uint blocks = a.k >> 4u;
+    const bool aligned4 = ((ulong(desc.trellis) & 3u) == 0u) &&
+                          ((desc.tile_k_stride & 3u) == 0u) && ((desc.tile_n_stride & 3u) == 0u);
+    const TfFastWalk walk = tf_fast_walk_init<4>(lane);
+    const device uchar* base_n = desc.trellis + ulong(nb >> 4u) * desc.tile_n_stride;
+    uint jr[4] = { job.rows[0], job.rows[1], job.rows[2], job.rows[3] };
+    if (job.count == 2u) {
+      if (aligned4) tf_exl3_fast_moe16_exact_multi<4, 2, W, true>(x, base_n, desc.tile_k_stride, a.k, jr, 2u,
+                                                                   blocks, walk, lane, sg, red_buf, sums, a.n, nb);
+      else tf_exl3_fast_moe16_exact_multi<4, 2, W, false>(x, base_n, desc.tile_k_stride, a.k, jr, 2u,
+                                                            blocks, walk, lane, sg, red_buf, sums, a.n, nb);
+    } else {
+      if (aligned4) tf_exl3_fast_moe16_exact_multi<4, 4, W, true>(x, base_n, desc.tile_k_stride, a.k, jr, job.count,
+                                                                   blocks, walk, lane, sg, red_buf, sums, a.n, nb);
+      else tf_exl3_fast_moe16_exact_multi<4, 4, W, false>(x, base_n, desc.tile_k_stride, a.k, jr, job.count,
+                                                            blocks, walk, lane, sg, red_buf, sums, a.n, nb);
+    }
+    return;
+  }
   const device half* tab = table + ulong(desc.codebook) * 65536u;
   for (uint r = 0u; r < job.count; ++r) {
     tf_exl3_fast_routed_general<W>(x, desc.trellis, desc.tile_k_stride, desc.tile_n_stride,

@@ -67,7 +67,7 @@ pub fn fastHalvesIdx(halves: u32) ?usize {
 
 pub const RowPick = struct { idx: usize, r: usize };
 
-/// Selects the dense/narrow multi-row specialization (`r1, r2, r4, r5, r6`).
+/// Selects the dense/narrow multi-row specialization (`r1, r2, r4, r5, r6, r8`).
 pub fn fastRowPick(rows: u32) RowPick {
     return switch (rows) {
         1 => .{ .idx = 0, .r = 1 },
@@ -75,7 +75,8 @@ pub fn fastRowPick(rows: u32) RowPick {
         3, 4 => .{ .idx = 2, .r = 4 },
         5 => .{ .idx = 3, .r = 5 },
         6 => .{ .idx = 4, .r = 6 },
-        else => .{ .idx = 2, .r = 4 },
+        7, 8 => .{ .idx = 5, .r = 8 },
+        else => .{ .idx = 5, .r = 8 },
     };
 }
 

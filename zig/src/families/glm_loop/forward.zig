@@ -1,4 +1,4 @@
-//! Complete GLM-5.4 (glm_loop) 106-effective-slot forward pass with dual-bank Cycle-1 SWA MLA and LRU MoE.
+//! GLM-5.4 (glm_loop) 106-slot forward pass with Cycle-1 SWA MLA, EXL3, Q8/Q4 KV, and DFlash2 taps.
 const std = @import("std");
 const mtl = @import("metal");
 const cfg = @import("config.zig");
@@ -7,6 +7,7 @@ const kn = @import("kernels.zig");
 const st = @import("state.zig");
 const rd = @import("round.zig");
 const ec = @import("expert_cache.zig");
+const x3_gl = @import("exl3.zig");
 const ep_split = @import("ep_split.zig");
 const rdma = @import("rdma_moe.zig");
 pub const TapCapture = @import("dflash2_taps.zig").TapCapture;
@@ -56,13 +57,15 @@ fn encodeIndexFull(
     const idx_kv = state.index_kv[idx_kv_idx];
 
     // 1) wq_b(q_a_norm) -> idx_wqb, wk(x_norm) -> idx_wk, weights_proj(x_norm) -> idx_wts
-    try k.encodeLinear(enc, sc.q_a_norm, ix.wq_b, sc.idx_wqb, rows, allow_nax);
-    try k.encodeLinear(enc, sc.x_norm, ix.wk, sc.idx_wk, rows, allow_nax);
+    try k.encodeLinearEx(enc, sc.q_a_norm, sc.exl3_scratch, ix.wq_b, sc.idx_wqb, rows, allow_nax);
+    if (ix.wq_b.exl3 != null and ix.wk.exl3 != null) enc.barrier();
+    try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, ix.wk, sc.idx_wk, rows, allow_nax);
     try k.encodeLinearBf16F32(enc, sc.x_norm, 0, ix.weights_proj, sc.idx_wts, rows, c.hidden, c.i_heads, allow_nax);
     enc.barrier();
 
+    const kv_mode = state.limits.kv_mode;
     const score_stride: u32 = @max(sc.max_ctx, 256);
-    const iargs: kn.IndexArgs = .{
+    var iargs: kn.IndexArgs = .{
         .rows = rows,
         .ih = c.i_heads,
         .id = c.i_dim,
@@ -70,13 +73,14 @@ fn encodeIndexFull(
         .topk = c.i_topk,
         .max_ctx = state.limits.max_ctx,
         .score_stride = score_stride,
+        .row_offset = 0,
         .eps = 1e-6,
         .key_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_dim))),
         .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_heads))),
     };
 
     // 2) index_key (LayerNorm + MRoPE + WHT -> index_kv) and index_q_prep (MRoPE + WHT -> idx_q)
-    enc.setPipeline(k.index_key);
+    enc.setPipeline(if (kv_mode == .bf16) k.index_key else k.index_key_q8);
     enc.setBuffer(sc.idx_wk, 0, 0);
     enc.setBuffer(ix.k_norm_w.buf, ix.k_norm_w.off, 1);
     enc.setBuffer(ix.k_norm_b.buf, ix.k_norm_b.off, 2);
@@ -97,29 +101,46 @@ fn encodeIndexFull(
     enc.dispatchGroups(.{ .width = c.i_heads, .height = rows, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
     enc.barrier();
 
-    // 3) If any row exceeds topk keys, compute scores across [0..max_seq_pos]
+    // 3) Chunked score + Top-K selection (bounded by sc.score_rows so 1M ctx fits small score scratch).
     const total_keys = max_seq_pos + 1;
-    if (total_keys > c.i_topk) {
-        enc.setPipeline(k.index_scores);
+    if (total_keys <= c.i_topk) {
+        enc.setPipeline(k.index_topk);
+        enc.setBuffer(sc.idx_scores, 0, 0);
+        enc.setBuffer(sc.row_meta, 0, 1);
+        enc.setBuffer(topk_bank.indices, 0, 2);
+        enc.setBuffer(topk_bank.nkeys, 0, 3);
+        enc.setValue(iargs, 4);
+        enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.barrier();
+        return;
+    }
+
+    const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
+    var r_off: u32 = 0;
+    while (r_off < rows) {
+        const chunk = @min(sc.score_rows, rows - r_off);
+        iargs.rows = chunk;
+        iargs.row_offset = r_off;
+        enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
         enc.setBuffer(sc.idx_q, 0, 0);
         enc.setBuffer(sc.idx_wts, 0, 1);
         enc.setBuffer(idx_kv, 0, 2);
         enc.setBuffer(sc.row_meta, 0, 3);
         enc.setBuffer(sc.idx_scores, 0, 4);
         enc.setValue(iargs, 5);
-        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
         enc.barrier();
-    }
 
-    // 4) Top-K selection into topk_bank (fast-paths 0..seq_pos when seq_pos + 1 <= topk)
-    enc.setPipeline(k.index_topk);
-    enc.setBuffer(sc.idx_scores, 0, 0);
-    enc.setBuffer(sc.row_meta, 0, 1);
-    enc.setBuffer(topk_bank.indices, 0, 2);
-    enc.setBuffer(topk_bank.nkeys, 0, 3);
-    enc.setValue(iargs, 4);
-    enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-    enc.barrier();
+        enc.setPipeline(if (use_off) k.index_topk_off else k.index_topk);
+        enc.setBuffer(sc.idx_scores, 0, 0);
+        enc.setBuffer(sc.row_meta, 0, 1);
+        enc.setBuffer(topk_bank.indices, 0, 2);
+        enc.setBuffer(topk_bank.nkeys, 0, 3);
+        enc.setValue(iargs, 4);
+        enc.dispatchGroups(.{ .width = chunk, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.barrier();
+        r_off += chunk;
+    }
 }
 
 fn encodeAttention(
@@ -139,10 +160,17 @@ fn encodeAttention(
     const is_later = c.isLaterCycle(slot);
     const kv_w = c.kv_lora + c.rope;
     const topk_bank = sc.topk_banks[sc.anchor_bank[slot]];
+    const kv_mode = state.limits.kv_mode;
 
-    // Q_a and KV_a projections in parallel
-    try k.encodeLinear(enc, sc.x_norm, lw.q_a, sc.q_a, rows, allow_nax);
-    try k.encodeLinear(enc, sc.x_norm, lw.kv_a, sc.kv_a, rows, allow_nax);
+    // Q_a and KV_a projections in parallel (kv_a is verbatim BF16 in EXL3 checkpoints so no scratch conflict).
+    if (lw.q_a.exl3 != null and lw.kv_a.exl3 == null) {
+        try k.encodeLinear(enc, sc.x_norm, lw.kv_a, sc.kv_a, rows, allow_nax);
+        try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, lw.q_a, sc.q_a, rows, allow_nax);
+    } else {
+        try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, lw.q_a, sc.q_a, rows, allow_nax);
+        if (lw.q_a.exl3 != null and lw.kv_a.exl3 != null) enc.barrier();
+        try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, lw.kv_a, sc.kv_a, rows, allow_nax);
+    }
     enc.barrier();
 
     // q_a_layernorm -> q_a_norm; kv_a -> kv_cache (full bank or Cycle-1 SWA ring bank)
@@ -160,7 +188,7 @@ fn encodeAttention(
         .v_dim = c.v_dim,
         .kv_lora = c.kv_lora,
         .kv_width = kv_w,
-        .kvb_scale_cols = if (c.quant == .mxfp8) c.kv_lora / 32 else 0,
+        .kvb_scale_cols = if (lw.kv_b.s != null) c.kv_lora / 32 else 0,
         .max_ctx = state.limits.max_ctx,
         .swa_window = c.loop_swa_window,
         .topk = c.i_topk,
@@ -171,7 +199,8 @@ fn encodeAttention(
         .swa_cap = st.State.swaCap(c.*, state.limits),
     };
 
-    enc.setPipeline(k.mla_kv_store);
+    const store_pipe = if (is_later or kv_mode == .bf16) k.mla_kv_store else if (kv_mode == .q8) k.mla_kv_store_q8 else k.mla_kv_store_q4;
+    enc.setPipeline(store_pipe);
     enc.setBuffer(sc.kv_a, 0, 0);
     enc.setBuffer(lw.kv_a_norm.buf, lw.kv_a_norm.off, 1);
     enc.setBuffer(model.inv_freq_buf, 0, 2);
@@ -190,7 +219,7 @@ fn encodeAttention(
     }
 
     // q_b_proj(q_a_norm) -> q_b
-    try k.encodeLinear(enc, sc.q_a_norm, lw.q_b, sc.q_b, rows, allow_nax);
+    try k.encodeLinearEx(enc, sc.q_a_norm, sc.exl3_scratch, lw.q_b, sc.q_b, rows, allow_nax);
     enc.barrier();
 
     // Q absorb + MRoPE -> q_lat, q_rope
@@ -212,7 +241,8 @@ fn encodeAttention(
             enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 256), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
         }
     } else {
-        enc.setPipeline(k.mla_q_abs_bf);
+        const use_nax_q = k.use_nax and allow_nax and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_bf != null;
+        enc.setPipeline(if (use_nax_q) k.nax_mla_q_abs_bf.? else k.mla_q_abs_bf);
         enc.setBuffer(sc.q_b, 0, 0);
         enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
         enc.setBuffer(model.inv_freq_buf, 0, 2);
@@ -221,13 +251,22 @@ fn encodeAttention(
         enc.setBuffer(sc.q_lat, 0, 5);
         enc.setBuffer(sc.q_rope, 0, 6);
         enc.setValue(margs, 7);
-        enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 256), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
+        if (use_nax_q) {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 128, .height = 1, .depth = 1 });
+        }
     }
     enc.barrier();
 
     // Split-K sparse MLA attend (Bank A splits 0..15 + Bank B SWA split 16 on Cycle 1)
     const n_splits: usize = if (is_later) 17 else 16;
-    enc.setPipeline(k.mla_attend);
+    const attend_pipe = switch (kv_mode) {
+        .bf16 => k.mla_attend,
+        .q8 => k.mla_attend_q8,
+        .q4 => k.mla_attend_q4,
+    };
+    enc.setPipeline(attend_pipe);
     enc.setBuffer(sc.q_lat, 0, 0);
     enc.setBuffer(sc.q_rope, 0, 1);
     enc.setBuffer(sc.row_meta, 0, 2);
@@ -263,17 +302,22 @@ fn encodeAttention(
             enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 8), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
         }
     } else {
-        enc.setPipeline(k.mla_v_up_bf);
+        const use_nax_v = k.use_nax and allow_nax and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_bf != null;
+        enc.setPipeline(if (use_nax_v) k.nax_mla_v_up_bf.? else k.mla_v_up_bf);
         enc.setBuffer(sc.o_lat, 0, 0);
         enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
         enc.setBuffer(sc.o_v, 0, 2);
         enc.setValue(margs, 3);
-        enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 8), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
+        if (use_nax_v) {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 8), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
     }
     enc.barrier();
 
     // Output projection -> sc.h
-    try k.encodeLinear(enc, sc.o_v, lw.o_proj, sc.h, rows, allow_nax);
+    try k.encodeLinearEx(enc, sc.o_v, sc.exl3_scratch, lw.o_proj, sc.h, rows, allow_nax);
     enc.barrier();
 }
 
@@ -286,12 +330,20 @@ fn encodeDenseMlp(
     rows: u32,
     allow_nax: bool,
 ) !void {
-    try k.encodeLinear(enc, sc.x_norm, w.gate, sc.mlp_g, rows, allow_nax);
-    try k.encodeLinear(enc, sc.x_norm, w.up, sc.mlp_u, rows, allow_nax);
+    if (w.gate.exl3 != null and w.up.exl3 != null and w.down.exl3 != null) {
+        const xp = if (k.exl3) |*p| p else return error.MissingExl3Pipelines;
+        const sb = sc.exl3_scratch orelse return error.MissingExl3Scratch;
+        try x3_gl.encodeDenseMlp(xp, enc, k, w.gate.exl3.?, w.up.exl3.?, w.down.exl3.?, w.gate.nax, w.up.nax, w.down.nax, sc.x_norm, sc.mlp_g, sc.mlp_u, sc.mlp_act, out_buf, sb, rows, allow_nax);
+        enc.barrier();
+        return;
+    }
+    try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, w.gate, sc.mlp_g, rows, allow_nax);
+    if (w.gate.exl3 != null and w.up.exl3 != null) enc.barrier();
+    try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, w.up, sc.mlp_u, rows, allow_nax);
     enc.barrier();
     try k.encodeSiluMul(enc, sc.mlp_g, sc.mlp_u, sc.mlp_act, rows, w.gate.out_dim);
     enc.barrier();
-    try k.encodeLinear(enc, sc.mlp_act, w.down, out_buf, rows, allow_nax);
+    try k.encodeLinearEx(enc, sc.mlp_act, sc.exl3_scratch, w.down, out_buf, rows, allow_nax);
     enc.barrier();
 }
 
@@ -309,6 +361,13 @@ pub fn runMoe(
     allow_nax: bool,
 ) !void {
     const c = &model.c;
+    if (model.exl3_experts) |*xe| {
+        const xp = if (k.exl3) |*p| p else return error.MissingExl3Pipelines;
+        const sb = sc.exl3_scratch orelse return error.MissingExl3Scratch;
+        try x3_gl.encodeMoe(xp, enc_ptr.*, k, xe, phys, mm.router_w, mm.router_bias, mm.shared, sc.x_norm, sc.moe_logits, sc.moe_pick, sc.moe_wts, sc.mlp_g, sc.mlp_u, sc.mlp_act, sc.mlp_shared, sc.moe_act, sc.moe_routed, sc.h, sb, rows, c, allow_nax);
+        enc_ptr.barrier();
+        return;
+    }
     const nax_flag: u32 = if (allow_nax) rdma.flag_nax else 0;
     if (model.remote_moe != null and model.remote_moe.?.ep_mode) {
         const rm = model.remote_moe.?;
@@ -338,7 +397,7 @@ pub fn runMoe(
         const run_gpu = (n_loc > 0 or mm.shared != null);
         if (run_gpu) {
             cb_ptr.* = queue.commandBufferUnretained();
-            enc_ptr.* = cb_ptr.compute(.serial);
+            enc_ptr.* = cb_ptr.compute(.concurrent);
             enc_open.* = true;
             if (mm.shared) |sh_w| try encodeDenseMlp(k, sc, enc_ptr.*, sh_w, sc.mlp_shared, rows, allow_nax);
             if (n_loc > 0) {
@@ -367,7 +426,7 @@ pub fn runMoe(
         }
 
         cb_ptr.* = queue.commandBufferUnretained();
-        enc_ptr.* = cb_ptr.compute(.serial);
+        enc_ptr.* = cb_ptr.compute(.concurrent);
         enc_open.* = true;
         try k.encodeMoeCombine(enc_ptr.*, sc.moe_routed, sc.moe_wts, if (mm.shared != null) sc.mlp_shared else null, sc.h, rows, c.hidden, c.topk);
         enc_ptr.barrier();
@@ -408,7 +467,7 @@ pub fn runMoe(
 
         if (mm.shared) |sh_w| {
             cb_ptr.* = queue.commandBufferUnretained();
-            enc_ptr.* = cb_ptr.compute(.serial);
+            enc_ptr.* = cb_ptr.compute(.concurrent);
             enc_open.* = true;
             try encodeDenseMlp(k, sc, enc_ptr.*, sh_w, sc.mlp_shared, rows, allow_nax);
             enc_ptr.end();
@@ -421,7 +480,7 @@ pub fn runMoe(
             cb_ptr.wait();
             if (cb_ptr.failure() != null) return error.GlmLoopGpuFailed;
             cb_ptr.* = queue.commandBufferUnretained();
-            enc_ptr.* = cb_ptr.compute(.serial);
+            enc_ptr.* = cb_ptr.compute(.concurrent);
             enc_open.* = true;
             enc_ptr.setPipeline(k.add_inplace);
             enc_ptr.setBuffer(sc.h, 0, 0);
@@ -431,7 +490,7 @@ pub fn runMoe(
             enc_ptr.barrier();
         } else {
             cb_ptr.* = queue.commandBufferUnretained();
-            enc_ptr.* = cb_ptr.compute(.serial);
+            enc_ptr.* = cb_ptr.compute(.concurrent);
             enc_open.* = true;
         }
     } else {
@@ -440,7 +499,7 @@ pub fn runMoe(
         const n_jobs = try model.experts.prepareLayerJobs(phys, pick, rows, jobs, pairs);
 
         cb_ptr.* = queue.commandBufferUnretained();
-        enc_ptr.* = cb_ptr.compute(.serial);
+        enc_ptr.* = cb_ptr.compute(.concurrent);
         enc_open.* = true;
         try k.encodeMoeExperts(enc_ptr.*, &model.experts, phys, sc.x_norm, sc.moe_jobs, sc.moe_pairs, sc.moe_act, sc.moe_routed, n_jobs, allow_nax);
         enc_ptr.barrier();
@@ -474,7 +533,7 @@ pub fn runWithTaps(model: *wt.Model, k: *const kn.Kernels, queue: mtl.Queue, sta
     defer pool.pop();
 
     var cb = queue.commandBufferUnretained();
-    var enc = cb.compute(.serial);
+    var enc = cb.compute(.concurrent);
     var enc_open = true;
     errdefer if (enc_open) enc.end();
 
@@ -499,7 +558,7 @@ pub fn runWithTaps(model: *wt.Model, k: *const kn.Kernels, queue: mtl.Queue, sta
             blit.copy(vo.rows_buf, src_off, sc.h, dst_off, @as(usize, n_copy) * row_bytes);
         }
         blit.end();
-        enc = cb.compute(.serial);
+        enc = cb.compute(.concurrent);
         enc_open = true;
     }
 
@@ -559,12 +618,12 @@ pub fn runWithTaps(model: *wt.Model, k: *const kn.Kernels, queue: mtl.Queue, sta
         .none => {},
         .last_row => {
             const last_off: usize = @as(usize, rows - 1) * c.hidden * 2;
-            try k.encodeLinearBf16F32(enc, sc.x_norm, last_off, model.lm_head, sc.logits, 1, c.hidden, c.vocab, false);
+            try k.encodeLinearF32Ex(enc, sc.x_norm, last_off, sc.exl3_scratch, model.lm_head, sc.logits, 1, false);
             enc.barrier();
             try k.encodeArgmax(enc, sc.logits, sc.tokens, c.vocab, 1);
         },
         .all_rows => {
-            try k.encodeLinearBf16F32(enc, sc.x_norm, 0, model.lm_head, sc.logits, rows, c.hidden, c.vocab, false);
+            try k.encodeLinearF32Ex(enc, sc.x_norm, 0, sc.exl3_scratch, model.lm_head, sc.logits, rows, false);
             enc.barrier();
             try k.encodeArgmax(enc, sc.logits, sc.tokens, c.vocab, rows);
         },

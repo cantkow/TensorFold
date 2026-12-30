@@ -67,6 +67,7 @@ pub fn main(init: std.process.Init) !void {
     var mtp_depth: u32 = 0;
     var mtp_chain_post = false;
     var mtp_pre_final = false;
+    var kv_mode: gl.state.KvMode = .bf16;
     var chunk_n: u32 = 0;
     var budget_bytes: u64 = 0;
     var rdma_peer: ?[]const u8 = null;
@@ -98,6 +99,9 @@ pub fn main(init: std.process.Init) !void {
             mtp_chain_post = true;
         } else if (std.mem.eql(u8, args[i], "--mtp-pre-final")) {
             mtp_pre_final = true;
+        } else if (std.mem.eql(u8, args[i], "--kv-mode") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "q8")) kv_mode = .q8 else if (std.mem.eql(u8, args[i], "q4")) kv_mode = .q4 else kv_mode = .bf16;
         } else if (std.mem.eql(u8, args[i], "--ep")) {
             ep_mode = true;
         } else if (std.mem.eql(u8, args[i], "--chunk") and i + 1 < args.len) {
@@ -196,17 +200,31 @@ pub fn main(init: std.process.Init) !void {
         rdma_client = try gl.rdma_moe.Client.connect(gpa, .{ .device = rdma_dev, .peer_ip = peer_ip, .port = rdma_port, .split_layer = split_layer, .ep_mode = ep_mode }, c.hidden, c.topk);
         if (!ep_mode) range = .{ .lo = 0, .hi = split_layer };
     }
-    var model = if (ep_mode and rdma_client != null)
+    if (c.quant == .exl3) try k.initExl3(device);
+    var model = if (c.quant == .exl3)
+        try gl.weights.Model.loadExl3(gpa, device, &shards, c, false)
+    else if (ep_mode and rdma_client != null)
         try gl.weights.Model.loadEpRank0(gpa, device, &shards, c, false)
     else
         try gl.weights.Model.loadWithRange(gpa, device, &shards, c, if (rdma_client != null) 0 else budget, false, range);
+    if (c.quant == .exl3 and device.tensorUnits()) {
+        const raw_nax = std.c.getenv("TF_GLM_LOOP_EXL3_NAX_DENSE");
+        const want_nax = if (raw_nax) |p| blk: {
+            const s = std.mem.sliceTo(p, 0);
+            break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+        } else true;
+        if (want_nax) {
+            const rep_b = try model.repackExl3Dense(device, queue, &k.exl3.?);
+            std.debug.print("repacked_exl3_nax_dense={d:.2}GiB\n", .{@as(f64, @floatFromInt(rep_b)) / (1024.0 * 1024.0 * 1024.0)});
+        }
+    }
     model.remote_moe = rdma_client;
     rdma_client = null;
     defer model.deinit();
     var res_list: std.ArrayList(mtl.Buffer) = .empty;
     defer res_list.deinit(gpa);
     try model.collectResidentBuffers(gpa, &res_list);
-    const res_cap: ?u64 = if (model.remote_moe != null) @as(u64, 420) << 30 else null;
+    const res_cap: ?u64 = if (model.remote_moe != null or c.quant == .exl3) @as(u64, 420) << 30 else null;
     var resident = try mtl.resident.Resident.holdUnder(gpa, io, device, queue, res_list.items, "glm_loop", res_cap);
     defer if (resident) |*r| r.deinit();
     if (resident) |*r| {
@@ -224,7 +242,7 @@ pub fn main(init: std.process.Init) !void {
     const step_cap: u32 = if (chunk_n > 0) chunk_n else @intCast(ids.len);
     const max_ctx: u32 = @max(@as(u32, @intCast(ids.len)) + decode_n + 16, 128);
     const max_rows: u32 = @max(step_cap, 16);
-    var state = try gl.state.State.init(gpa, device, c, .{ .slots = 1, .max_ctx = max_ctx, .max_rows = max_rows });
+    var state = try gl.state.State.init(gpa, device, c, .{ .slots = 1, .max_ctx = max_ctx, .max_rows = max_rows, .kv_mode = kv_mode });
     defer state.deinit();
     var sc = try gl.round.Scratch.init(gpa, device, &c, max_rows, max_ctx);
     defer sc.deinit();
@@ -458,7 +476,7 @@ fn runDflash2Oracle(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
         const ctx = gl.dflash2_forward.RunCtx{
             .k = &k,
             .embed = .{ .buf = emb_buf },
-            .lm_head = .{ .buf = lmh_buf },
+            .lm_head = .{ .w = .{ .buf = lmh_buf }, .out_dim = c.vocab, .in_dim = c.hidden },
             .config = c,
             .weights = &loaded.weights,
             .inv_freq = loaded.inv_freq_buf,
@@ -498,16 +516,17 @@ fn runDflash2Bench(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     defer device.deinit();
     const queue = device.queue4() catch try device.queue();
     defer queue.deinit();
-    const lib = try mtl.Library.fromBytes(device, metallib_mod.bytes);
+    const os = mtl.objc.osVersion();
+    const lib = try mtl.Library.fromBytes(device, mtl.selectMetallib(metallib_mod, os.major, os.minor, device.tensorUnits()));
     defer lib.deinit();
     var k = try gl.kernels.Kernels.init(device, lib);
     defer k.deinit();
     var pipes = try gl.dflash2_kernels.Pipelines.load(device, lib);
     defer pipes.deinit();
 
-    var loaded = try gl.dflash2_weights.load(gpa, io, device, &target_cfg, dir);
-    defer loaded.deinit();
-    const c = &loaded.config;
+    var ref_loaded = try gl.dflash2_weights.load(gpa, io, device, &target_cfg, dir);
+    defer ref_loaded.deinit();
+    const c = &ref_loaded.config;
     const max_ctx: u32 = 4096;
     var sc = try gl.dflash2_forward.Scratch.init(device, c, max_ctx);
     defer sc.deinit();
@@ -515,62 +534,114 @@ fn runDflash2Bench(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     defer lane.deinit();
     try lane.makeRings(device, c, max_ctx);
 
-    const opt = mtl.ResourceOptions.private | mtl.ResourceOptions.untracked;
+    const opt = mtl.ResourceOptions.shared;
     const emb_buf = try device.buffer(@as(usize, c.vocab) * c.hidden * 2, opt);
     defer emb_buf.deinit();
     const lmh_buf = try device.buffer(@as(usize, c.vocab) * c.hidden * 2, opt);
     defer lmh_buf.deinit();
     const taps_buf = try device.buffer(@as(usize, 8) * c.tapWidth() * 2, opt);
     defer taps_buf.deinit();
+    var prng = std.Random.DefaultPrng.init(0xDF2B_E1C4);
+    const rng = prng.random();
+    const fill = struct {
+        fn bf(buf: mtl.Buffer, count: usize, r: std.Random) void {
+            const s = buf.slice(u16, count);
+            for (s) |*dst| {
+                const v: f32 = (r.float(f32) - 0.5) * 0.25;
+                const u: u32 = @bitCast(v);
+                dst.* = @truncate((u +% (0x7FFF + ((u >> 16) & 1))) >> 16);
+            }
+        }
+    }.bf;
+    fill(emb_buf, @as(usize, c.vocab) * c.hidden, rng);
+    fill(lmh_buf, @as(usize, c.vocab) * c.hidden, rng);
+    fill(taps_buf, @as(usize, 8) * c.tapWidth(), rng);
 
     std.debug.print("DFLASH2 BENCH schema={s} layers={d} H={d} I={d} Q={d} KV={d} D={d} V={d} block={d} taps={any}\n", .{
         @tagName(c.schema), c.layers, c.hidden, c.intermediate, c.heads, c.kv_heads, c.head_dim, c.vocab, c.block, c.boundarySlice(),
     });
-    for ([_]bool{ false, true }) |allow_nax| {
-        if (allow_nax and pipes.nax_lin_bf16 == null) continue;
-        const ctx = gl.dflash2_forward.RunCtx{
-            .k = &k,
-            .embed = .{ .buf = emb_buf },
-            .lm_head = .{ .buf = lmh_buf },
-            .config = c,
-            .weights = &loaded.weights,
-            .inv_freq = loaded.inv_freq_buf,
-            .pipes = &pipes,
-            .scratch = &sc,
-            .max_ctx = max_ctx,
-            .allow_nax = allow_nax,
+    const slots: usize = c.depth();
+    const ref_logits = try gpa.alloc(f32, slots * c.vocab);
+    defer gpa.free(ref_logits);
+    var ref_seq: [gl.dflash2_config.max_block]u32 = @splat(0);
+    var have_ref = false;
+
+    for ([_]gl.dflash2_weights.QuantMode{ .bf16, .q8, .q4 }) |qmode| {
+        var pack: ?gl.dflash2_weights.QuantizedPack = null;
+        defer if (pack) |*pk| pk.deinit();
+        const weights_ptr: *const gl.dflash2_weights.Weights = if (qmode == .bf16)
+            &ref_loaded.weights
+        else blk: {
+            pack = try gl.dflash2_weights.quantizeWeights(device, queue, &pipes, c, ref_loaded.weights, qmode);
+            break :blk &pack.?.weights;
         };
-        const iters: usize = 10;
-        var blk_ns: i128 = 0;
-        var rnd_ns: i128 = 0;
-        for (0..3 + iters) |it| {
-            const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
-            const cb = queue.commandBufferUnretained();
-            const enc = cb.compute(.concurrent);
-            try gl.dflash2_forward.encodeBlock(ctx, enc, &lane, 42, 512, 1.0);
-            enc.end();
-            cb.commit();
-            cb.wait();
-            if (cb.failure() != null) return error.GlmLoopGpuFailed;
-            const dt = std.Io.Clock.awake.now(io).toNanoseconds() - t0;
-            if (it >= 3) blk_ns += dt;
+        const w_mib: f64 = if (pack) |pk|
+            @as(f64, @floatFromInt(pk.quant_buf.length() + pk.bf16_buf.length())) / (1024.0 * 1024.0)
+        else
+            @as(f64, @floatFromInt(ref_loaded.fixedBytes())) / (1024.0 * 1024.0);
+
+        for ([_]bool{ false, true }) |allow_nax| {
+            if (allow_nax and pipes.nax_lin_bf16 == null) continue;
+            const ctx = gl.dflash2_forward.RunCtx{
+                .k = &k,
+                .embed = .{ .buf = emb_buf },
+                .lm_head = .{ .w = .{ .buf = lmh_buf }, .out_dim = c.vocab, .in_dim = c.hidden },
+                .config = c,
+                .weights = weights_ptr,
+                .inv_freq = ref_loaded.inv_freq_buf,
+                .pipes = &pipes,
+                .scratch = &sc,
+                .max_ctx = max_ctx,
+                .allow_nax = allow_nax,
+            };
+            const iters: usize = 10;
+            var blk_ns: i128 = 0;
+            var rnd_ns: i128 = 0;
+            for (0..3 + iters) |it| {
+                const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                try gl.dflash2_forward.encodeBlock(ctx, enc, &lane, 42, 512, 1.0);
+                enc.end();
+                cb.commit();
+                cb.wait();
+                if (cb.failure() != null) return error.GlmLoopGpuFailed;
+                const dt = std.Io.Clock.awake.now(io).toNanoseconds() - t0;
+                if (it >= 3) blk_ns += dt;
+            }
+            for (0..3 + iters) |it| {
+                const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                try gl.dflash2_forward.encodeRound(ctx, enc, &lane, .{ .taps = .{ .buf = taps_buf }, .start = 508, .rows = 4 }, 42, 512, 1.0);
+                enc.end();
+                cb.commit();
+                cb.wait();
+                if (cb.failure() != null) return error.GlmLoopGpuFailed;
+                const dt = std.Io.Clock.awake.now(io).toNanoseconds() - t0;
+                if (it >= 3) rnd_ns += dt;
+            }
+            const got_logits = sc.logits.slice(f32, slots * c.vocab);
+            const got_seq = sc.seq.slice(u32, c.block);
+            if (!have_ref and qmode == .bf16 and !allow_nax) {
+                @memcpy(ref_logits, got_logits);
+                @memcpy(ref_seq[0..c.block], got_seq);
+                have_ref = true;
+            }
+            var dmatch: usize = 0;
+            for (0..slots) |s| if (got_seq[1 + s] == ref_seq[1 + s]) {
+                dmatch += 1;
+            };
+            std.debug.print("  quant={s: <4} {s} ({d:.0}MiB): block_only={d:.2}ms  fused_round(abs=4+blk=8)={d:.2}ms  draft_match={d}/{d} ", .{
+                @tagName(qmode),
+                if (allow_nax) "Metal4-NAX" else "Metal3.2  ",
+                w_mib,
+                @as(f64, @floatFromInt(blk_ns)) / @as(f64, @floatFromInt(iters)) / 1e6,
+                @as(f64, @floatFromInt(rnd_ns)) / @as(f64, @floatFromInt(iters)) / 1e6,
+                dmatch,
+                slots,
+            });
+            compareF32(got_logits, ref_logits, slots, c.vocab, true);
         }
-        for (0..3 + iters) |it| {
-            const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
-            const cb = queue.commandBufferUnretained();
-            const enc = cb.compute(.concurrent);
-            try gl.dflash2_forward.encodeRound(ctx, enc, &lane, .{ .taps = .{ .buf = taps_buf }, .start = 508, .rows = 4 }, 42, 512, 1.0);
-            enc.end();
-            cb.commit();
-            cb.wait();
-            if (cb.failure() != null) return error.GlmLoopGpuFailed;
-            const dt = std.Io.Clock.awake.now(io).toNanoseconds() - t0;
-            if (it >= 3) rnd_ns += dt;
-        }
-        std.debug.print("  {s}: block_only={d:.2}ms  fused_round(abs=4+blk=8)={d:.2}ms\n", .{
-            if (allow_nax) "Metal4-NAX" else "Metal3.2  ",
-            @as(f64, @floatFromInt(blk_ns)) / @as(f64, @floatFromInt(iters)) / 1e6,
-            @as(f64, @floatFromInt(rnd_ns)) / @as(f64, @floatFromInt(iters)) / 1e6,
-        });
     }
 }

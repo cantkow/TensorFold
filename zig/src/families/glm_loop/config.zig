@@ -10,6 +10,7 @@ pub const max_experts: usize = 512;
 pub const QuantKind = enum {
     bf16,
     mxfp8,
+    exl3,
 };
 
 pub const VisionConfig = struct {
@@ -28,6 +29,9 @@ pub const VisionConfig = struct {
     image_token_id: u32 = 154854,
     image_start_token_id: u32 = 154830,
     image_end_token_id: u32 = 154831,
+    video_token_id: u32 = 154855,
+    video_start_token_id: u32 = 154832,
+    video_end_token_id: u32 = 154833,
     min_image_tokens: u32 = 16,
     max_image_tokens: u32 = 8000,
     mean: [3]f32 = .{ 0.48145466, 0.4578275, 0.40821073 },
@@ -226,7 +230,18 @@ fn parseQuant(root: std.json.ObjectMap, text: std.json.ObjectMap) Error!QuantKin
     if (qv != .object) return error.UnsupportedGlmLoopQuantization;
     const qo = qv.object;
     const method = qo.get("quant_method") orelse return error.UnsupportedGlmLoopQuantization;
-    if (method != .string or !std.mem.eql(u8, method.string, "mxfp8")) return error.UnsupportedGlmLoopQuantization;
+    if (method != .string) return error.UnsupportedGlmLoopQuantization;
+    if (std.mem.eql(u8, method.string, "exl3")) {
+        if (qo.get("codebook")) |cb| {
+            if (cb != .string) return error.UnsupportedGlmLoopQuantization;
+            const ok = std.mem.eql(u8, cb.string, "mul1") or
+                std.mem.eql(u8, cb.string, "mcg") or
+                std.mem.eql(u8, cb.string, "inst3");
+            if (!ok) return error.UnsupportedGlmLoopQuantization;
+        }
+        return .exl3;
+    }
+    if (!std.mem.eql(u8, method.string, "mxfp8")) return error.UnsupportedGlmLoopQuantization;
     const sfmt = qo.get("scale_fmt") orelse return error.UnsupportedGlmLoopQuantization;
     if (sfmt != .string or !std.mem.eql(u8, sfmt.string, "ue8m0")) return error.UnsupportedGlmLoopQuantization;
     const bs = qo.get("weight_block_size") orelse return error.UnsupportedGlmLoopQuantization;
@@ -264,6 +279,9 @@ fn parseVision(root: std.json.ObjectMap, proc_json: ?[]const u8, arena: std.mem.
     vc.image_token_id = try getU32(root, "image_token_id", vc.image_token_id);
     vc.image_start_token_id = try getU32(root, "image_start_token_id", vc.image_start_token_id);
     vc.image_end_token_id = try getU32(root, "image_end_token_id", vc.image_end_token_id);
+    vc.video_token_id = try getU32(root, "video_token_id", vc.video_token_id);
+    vc.video_start_token_id = try getU32(root, "video_start_token_id", vc.video_start_token_id);
+    vc.video_end_token_id = try getU32(root, "video_end_token_id", vc.video_end_token_id);
     if (vc.depth == 0 or vc.hidden_size == 0 or vc.num_heads == 0 or vc.intermediate_size == 0 or
         vc.out_hidden_size == 0 or vc.projection_intermediate_size == 0 or
         vc.patch_size == 0 or vc.temporal_patch_size == 0 or vc.spatial_merge_size == 0 or vc.in_channels == 0)

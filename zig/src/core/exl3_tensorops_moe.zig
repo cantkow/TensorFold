@@ -13,8 +13,8 @@ pub const max_slots = @import("exl3_moe_scratch.zig").max_slots;
 pub const max_experts: u32 = 512;
 /// The most 16-, 32-, or 64-row tiles 24,576 slots over 512 experts can need.
 pub const max_tiles: u32 = 1264;
-/// The widest gate/up K and down N the lane holds.
-pub const max_k: u32 = 5120;
+/// The widest gate/up K and down N the lane holds (GLM-5.4's 6144).
+pub const max_k: u32 = 6144;
 /// Picks a combine sorts.
 pub const max_picks: u32 = 8;
 /// Rotated fp16 rows of the widest plan, [tile * 32 + row][K].
@@ -130,6 +130,7 @@ pub const Call = struct {
     width: u32,
     limit: f32,
     has_shared: bool = false,
+    act_quant: bool = true,
 };
 
 /// True for shapes the lane's plan and six width buckets can carry; descriptors must hold h4/h5/h6/h8/h10/h12.
@@ -161,12 +162,13 @@ fn heightClass(height: u32) usize {
     return if (height == 16) 0 else if (height == 32) 1 else 2;
 }
 
-/// The m_half bucket order: h6, h8, h5; other widths have no m_half kernel.
+/// The m_half bucket order: h4, h6, h8, h5; other widths have no m_half kernel.
 fn mhalfIndex(bucket: usize) ?usize {
     return switch (bucket) {
-        1 => 0,
-        2 => 1,
-        5 => 2,
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        5 => 3,
         else => null,
     };
 }
@@ -190,7 +192,7 @@ pub const Pipelines = struct {
     plan: mtl.Pipeline,
     rot_in: mtl.Pipeline,
     gemm: [6][2]mtl.Pipeline,
-    gemm_mhalf: [3][2]mtl.Pipeline,
+    gemm_mhalf: [4][2]mtl.Pipeline,
     swiglu_actq: mtl.Pipeline,
     combine: mtl.Pipeline,
     x_rot: mtl.Buffer,
@@ -221,7 +223,7 @@ pub const Pipelines = struct {
         var gemm: [6][2]mtl.Pipeline = undefined;
         var made: usize = 0;
         errdefer for (0..made) |i| if (mode == .turbo) gemm[i / 2][i % 2].deinit() else gemm[i][0].deinit();
-        var gemm_mhalf: [3][2]mtl.Pipeline = undefined;
+        var gemm_mhalf: [4][2]mtl.Pipeline = undefined;
         var made_m: usize = 0;
         errdefer for (0..made_m) |i| gemm_mhalf[i / 2][i % 2].deinit();
         if (mode == .turbo) {
@@ -240,7 +242,8 @@ pub const Pipelines = struct {
                     if (gemm[bi][mi].simdWidth() != 32 or gemm[bi][mi].maxThreads() < 128) return error.UnsupportedExl3Simd;
                 }
             }
-            const mhalf_names: [3][2][:0]const u8 = .{
+            const mhalf_names: [4][2][:0]const u8 = .{
+                .{ "tf_exl3_to_moe_h4_bm32m", "tf_exl3_to_moe_h4_bm64m" },
                 .{ "tf_exl3_to_moe_h6_bm32m", "tf_exl3_to_moe_h6_bm64m" },
                 .{ "tf_exl3_to_moe_h8_bm32m", "tf_exl3_to_moe_h8_bm64m" },
                 .{ "tf_exl3_to_moe_h5_bm32m", "tf_exl3_to_moe_h5_bm64m" },
@@ -281,7 +284,7 @@ pub const Pipelines = struct {
     pub fn deinit(p: *Pipelines) void {
         if (p.mode == .turbo) {
             for (0..6) |bi| for (0..2) |mi| p.gemm[bi][mi].deinit();
-            for (0..3) |bi| for (0..2) |mi| p.gemm_mhalf[bi][mi].deinit();
+            for (0..4) |bi| for (0..2) |mi| p.gemm_mhalf[bi][mi].deinit();
         } else {
             for (0..6) |bi| p.gemm[bi][0].deinit();
         }
@@ -366,14 +369,14 @@ fn encodeGemms(p: *const Pipelines, e: mtl.ComputeEncoder, descriptors: x3.View,
     e.barrier();
 }
 
-fn encodeSwiglu(p: *const Pipelines, e: mtl.ComputeEncoder, gate: x3.View, up: x3.View, weights: x3.View, y: x3.View, yq: x3.View, rows: u32, width: u32, weighted: bool, has_y: bool, limit: f32) void {
+fn encodeSwiglu(p: *const Pipelines, e: mtl.ComputeEncoder, gate: x3.View, up: x3.View, weights: x3.View, y: x3.View, yq: x3.View, rows: u32, width: u32, weighted: bool, has_y_mode: u32, limit: f32) void {
     e.setPipeline(p.swiglu_actq);
     e.setBuffer(gate.buffer, gate.offset, 0);
     e.setBuffer(up.buffer, up.offset, 1);
     e.setBuffer(weights.buffer, weights.offset, 2);
     e.setBuffer(y.buffer, y.offset, 3);
     e.setBuffer(yq.buffer, yq.offset, 4);
-    e.setValue(SwigluArgs{ .rows = rows, .width = width, .weighted = @intFromBool(weighted), .has_y = @intFromBool(has_y), .limit = limit }, 5);
+    e.setValue(SwigluArgs{ .rows = rows, .width = width, .weighted = @intFromBool(weighted), .has_y = has_y_mode, .limit = limit }, 5);
     e.dispatchGroups(.{ .width = width / 128, .height = rows }, .{ .width = 128 });
     e.barrier();
 }
@@ -391,7 +394,7 @@ fn encodeCombine(p: *const Pipelines, e: mtl.ComputeEncoder, eout: x3.View, shar
 
 /// The shared gate/up's clamped SwiGLU and act_quant, in place when gate and up share y and yq.
 pub fn encodeSwigluActq(p: *const Pipelines, e: mtl.ComputeEncoder, gate: x3.View, up: x3.View, y: x3.View, yq: x3.View, rows: u32, width: u32, limit: f32) void {
-    encodeSwiglu(p, e, gate, up, yq, y, yq, rows, width, false, true, limit);
+    encodeSwiglu(p, e, gate, up, yq, y, yq, rows, width, false, 1, limit);
 }
 
 /// Count a call the tensor path cannot take, for the prompt profile.
@@ -492,7 +495,7 @@ pub fn encodeLaunch(
     encodeProjectionWithPlan(p, e, gate_desc, picks, x, eout, c.rows, c.experts, c.picks, c.hidden, c.width, c.hidden, 0, tile_m, false);
     const reuse = sameHalves(gate_desc, up_desc, c.experts);
     encodeProjectionWithPlan(p, e, up_desc, picks, x, view(eout.buffer, eout.offset + up_off), c.rows, c.experts, c.picks, c.hidden, c.width, c.hidden, 0, tile_m, reuse);
-    encodeSwiglu(p, e, eout, view(eout.buffer, eout.offset + up_off), wts, act, act, slots, c.width, true, false, c.limit);
+    encodeSwiglu(p, e, eout, view(eout.buffer, eout.offset + up_off), wts, act, act, slots, c.width, true, if (c.act_quant) 0 else 2, c.limit);
     encodeProjectionWithPlan(p, e, down_desc, picks, act, eout, c.rows, c.experts, c.picks, c.width, c.hidden, c.width, 1, tile_m, false);
     encodeCombine(p, e, eout, shared_down, picks, out, c.rows, c.hidden, c.picks, c.experts, c.has_shared);
     _ = dispatches_moe_tensorops.fetchAdd(1, .monotonic);
@@ -587,7 +590,7 @@ test "the MoE tensor path takes the served shapes and refuses what the plan cann
     c = base;
     c.width = 100;
     try std.testing.expect(!supports(c));
-    try std.testing.expect(x_rot_bytes == 1264 * 32 * 5120 * 2);
+    try std.testing.expect(x_rot_bytes == 1264 * 32 * 6144 * 2);
     try std.testing.expectEqual(@as(u32, 64), chooseTileM(24576, 384));
     try std.testing.expectEqual(@as(u32, 32), chooseTileM(12288, 384));
     try std.testing.expectEqual(@as(u32, 16), chooseTileM(3072, 384));

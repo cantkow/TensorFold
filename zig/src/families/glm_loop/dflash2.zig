@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const lanes = @import("lanes");
 const wt = @import("weights.zig");
 const kn = @import("kernels.zig");
+const x3_gl = @import("exl3.zig");
 const cfg = @import("dflash2_config.zig");
 const dw = @import("dflash2_weights.zig");
 const dk = @import("dflash2_kernels.zig");
@@ -16,7 +17,7 @@ const dr = lanes.drafter;
 const Stream = lanes.Stream;
 const Ref = wt.Ref;
 
-/// Calibrated GLM-5.4 target verify costs (ms) for widths 1..8 and 16 (live-refined by lanes WallClock).
+/// Calibrated GLM-5.4 MXFP8 2-node RDMA target verify costs (ms) for widths 1..8 and 16.
 pub const verify_window_costs = [_]lanes.config.Cost{
     .{ .width = 1, .ms = 131.4 },
     .{ .width = 2, .ms = 145.0 },
@@ -28,6 +29,20 @@ pub const verify_window_costs = [_]lanes.config.Cost{
     .{ .width = 8, .ms = 223.0 },
     .{ .width = 12, .ms = 275.0 },
     .{ .width = 16, .ms = 325.0 },
+};
+
+/// Calibrated GLM-5.4 EXL3 1x M5 Ultra target verify costs (ms) for widths 1..8 and 16.
+pub const exl3_verify_window_costs = [_]lanes.config.Cost{
+    .{ .width = 1, .ms = 65.0 },
+    .{ .width = 2, .ms = 73.0 },
+    .{ .width = 3, .ms = 80.0 },
+    .{ .width = 4, .ms = 87.0 },
+    .{ .width = 5, .ms = 93.0 },
+    .{ .width = 6, .ms = 99.0 },
+    .{ .width = 7, .ms = 105.0 },
+    .{ .width = 8, .ms = 110.0 },
+    .{ .width = 12, .ms = 145.0 },
+    .{ .width = 16, .ms = 180.0 },
 };
 
 /// Prior acceptance curve for 7-slot DFlash2 drafting (GSM8K/HumanEval/MT-Bench midpoint).
@@ -43,6 +58,13 @@ fn at(buf: mtl.Buffer, off: usize) Ref {
     return .{ .buf = buf, .off = off };
 }
 
+pub fn exl3HeadScratchBytes(xm: x3_gl.Matrix, slots: u32) !usize {
+    return @max(
+        try x3_gl.x3_fast.partialsOffset(xm.k, xm.n, slots),
+        try x3_gl.x3.scratchBytes(xm.k, xm.n, slots),
+    );
+}
+
 pub const Drafter = struct {
     gpa: std.mem.Allocator,
     device: mtl.Device,
@@ -53,6 +75,7 @@ pub const Drafter = struct {
     loaded: dw.Loaded,
     pipes: dk.Pipelines,
     scratch: dfwd.Scratch,
+    exl3_scratch: ?mtl.Buffer = null,
     resident: ?mtl.ResidencySet = null,
     lanes_map: std.AutoHashMapUnmanaged(*Stream, *dfwd.Lane) = .empty,
     free_lanes: [2]?*dfwd.Lane = .{ null, null },
@@ -70,22 +93,44 @@ pub const Drafter = struct {
         dir: []const u8,
         max_ctx: u32,
     ) !*Drafter {
+        return initWithQuant(gpa, io, device, queue, lib, k, target, dir, max_ctx, .bf16);
+    }
+
+    pub fn initWithQuant(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        device: mtl.Device,
+        queue: mtl.Queue,
+        lib: mtl.Library,
+        k: *const kn.Kernels,
+        target: *const wt.Model,
+        dir: []const u8,
+        max_ctx: u32,
+        quant_mode: dw.QuantMode,
+    ) !*Drafter {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
 
         const d = try gpa.create(Drafter);
         errdefer gpa.destroy(d);
-        var loaded = try dw.load(gpa, io, device, &target.c, dir);
-        errdefer loaded.deinit();
         var pipes = try dk.Pipelines.load(device, lib);
         errdefer pipes.deinit();
+        var loaded = try dw.loadWithQuant(gpa, io, device, queue, &pipes, &target.c, dir, quant_mode);
+        errdefer loaded.deinit();
         var scratch = try dfwd.Scratch.init(device, &loaded.config, max_ctx);
         errdefer scratch.deinit();
+        const exl3_scratch: ?mtl.Buffer = if (target.lm_head.exl3) |xm|
+            try device.buffer(@max(try exl3HeadScratchBytes(xm, loaded.config.depth()), 256), mtl.ResourceOptions.shared)
+        else
+            null;
+        errdefer if (exl3_scratch) |b| b.deinit();
 
         var bufs: std.ArrayList(mtl.Buffer) = .empty;
         defer bufs.deinit(gpa);
         try loaded.buffers(&bufs, gpa);
         try scratch.buffers(&bufs, gpa);
+        if (exl3_scratch) |b| try bufs.append(gpa, b);
+        if (target.lm_head.nax) |nr| try bufs.append(gpa, nr.buf);
         const resident = device.residencySet(bufs.items.len + 32) catch null;
         errdefer if (resident) |r| r.deinit();
         if (resident) |r| {
@@ -105,18 +150,22 @@ pub const Drafter = struct {
             .loaded = loaded,
             .pipes = pipes,
             .scratch = scratch,
+            .exl3_scratch = exl3_scratch,
             .resident = resident,
         };
         try d.warm();
-        std.log.info("glm_loop DFlash2: loaded {s} (schema={s}, layers={d}, heads={d}/{d}, hd={d}, block={d}, taps={any}, nax={}, block_ms={d:.2})", .{
+        std.log.info("glm_loop DFlash2: loaded {s} (schema={s}, quant={s}, weights={d:.0}MiB, layers={d}, heads={d}/{d}, hd={d}, block={d}, taps={any}, exl3_head={}, nax={}, block_ms={d:.2})", .{
             dir,
             @tagName(d.loaded.config.schema),
+            @tagName(d.loaded.quant_mode),
+            @as(f64, @floatFromInt(d.loaded.fixedBytes())) / (1024.0 * 1024.0),
             d.loaded.config.layers,
             d.loaded.config.heads,
             d.loaded.config.kv_heads,
             d.loaded.config.head_dim,
             d.loaded.config.block,
             d.loaded.config.boundarySlice(),
+            target.lm_head.exl3 != null,
             d.pipes.nax_lin_bf16 != null,
             d.block_ms,
         });
@@ -135,6 +184,7 @@ pub const Drafter = struct {
             d.queue.removeResidencySet(r);
             r.deinit();
         }
+        if (d.exl3_scratch) |b| b.deinit();
         d.scratch.deinit();
         d.pipes.deinit();
         d.loaded.deinit();
@@ -144,6 +194,7 @@ pub const Drafter = struct {
     pub fn collectBuffers(d: *const Drafter, gpa: std.mem.Allocator, out: *std.ArrayList(mtl.Buffer)) !void {
         try d.loaded.buffers(out, gpa);
         try d.scratch.buffers(out, gpa);
+        if (d.exl3_scratch) |b| try out.append(gpa, b);
     }
 
     pub fn drafter(d: *Drafter) dr.Drafter {
@@ -178,6 +229,10 @@ pub const Drafter = struct {
         const d = cast(ptr);
         const c = &d.loaded.config;
         const depth = c.depth();
+        const costs: []const lanes.config.Cost = if (d.target.c.quant == .exl3)
+            &exl3_verify_window_costs
+        else
+            &verify_window_costs;
         return .{
             .fixed_block = true,
             .depth = depth,
@@ -188,8 +243,8 @@ pub const Drafter = struct {
             .slack = depth,
             .copy_first = false,
             .stream_bytes = @intCast(dfwd.Lane.streamBytes(c, d.max_ctx)),
-            .window_costs = &verify_window_costs,
-            .lane_costs = &verify_window_costs,
+            .window_costs = costs,
+            .lane_costs = costs,
             .prompt_reach = c.maxSpan(d.max_ctx) - 1,
             .prefill_warm_last_row = true,
         };
@@ -287,6 +342,7 @@ pub const Drafter = struct {
             .k = d.k,
             .embed = d.target.embed,
             .lm_head = d.target.lm_head,
+            .exl3_scratch = d.exl3_scratch,
             .config = &d.loaded.config,
             .weights = &d.loaded.weights,
             .inv_freq = d.loaded.inv_freq_buf,

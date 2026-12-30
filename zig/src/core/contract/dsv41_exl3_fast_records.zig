@@ -9,6 +9,7 @@ const row_specs = [_]struct { tag: []const u8, r: u32 }{
     .{ .tag = "r4", .r = 4 },
     .{ .tag = "r5", .r = 5 },
     .{ .tag = "r6", .r = 6 },
+    .{ .tag = "r8", .r = 8 },
 };
 
 const dense_records = blk: {
@@ -27,7 +28,7 @@ const dense_records = blk: {
 const narrow_records = blk: {
     var out: [halves.len * row_specs.len]M = undefined;
     for (halves, 0..) |h, hi| for (row_specs, 0..) |rs, ri| {
-        const w: u32 = if (ri <= 1) 16 else 8;
+        const w: u32 = 8;
         out[hi * row_specs.len + ri] = .{
             .name = "dsv41 exl3 fast tf_exl3_fast_narrow_" ++ h ++ "_" ++ rs.tag,
             .threads = w * 32,
@@ -58,7 +59,7 @@ const core_records = [_]M{
     .{ .name = "dsv41 exl3 fast tf_exl3_fast_moe_multi_h6_r4", .threads = 256, .tg_memory = 4 * 8 * 16 * 4, .reserved = 256 },
     .{ .name = "dsv41 exl3 fast tf_exl3_fast_moe_multi_h5_r4", .threads = 256, .tg_memory = 4 * 8 * 16 * 4, .reserved = 256 },
     .{ .name = "dsv41 exl3 fast tf_exl3_fast_moe_multi_h8_r4", .threads = 256, .tg_memory = 4 * 8 * 16 * 4, .reserved = 256 },
-    .{ .name = "dsv41 exl3 fast tf_exl3_fast_moe_multi_other", .threads = 256, .tg_memory = 8 * 16 * 4, .reserved = 256 },
+    .{ .name = "dsv41 exl3 fast tf_exl3_fast_moe_multi_other", .threads = 256, .tg_memory = 4 * 8 * 16 * 4, .reserved = 256 },
     .{ .name = "dsv41 exl3 fast tf_exl3_fast_moe_h6_r1", .threads = 256, .tg_memory = 8 * 16 * 4, .reserved = 256 },
     .{ .name = "dsv41 exl3 fast tf_exl3_fast_moe_h6_r4", .threads = 256, .tg_memory = 4 * 8 * 16 * 4, .reserved = 256 },
     .{ .name = "dsv41 exl3 fast tf_exl3_fast_moe_h5_r4", .threads = 256, .tg_memory = 4 * 8 * 16 * 4, .reserved = 256 },

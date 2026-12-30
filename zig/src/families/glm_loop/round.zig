@@ -3,6 +3,7 @@ const std = @import("std");
 const mtl = @import("metal");
 const cfg = @import("config.zig");
 const ec = @import("expert_cache.zig");
+const x3_gl = @import("exl3.zig");
 const kn = @import("kernels.zig");
 
 pub const max_topk_banks: usize = 32; // covers 1 common + all retained Cycle-0 indexer anchors
@@ -16,6 +17,7 @@ pub const Scratch = struct {
     gpa: std.mem.Allocator,
     max_rows: u32,
     max_ctx: u32,
+    score_rows: u32,
     ids: mtl.Buffer,
     row_meta: mtl.Buffer,
     h: mtl.Buffer,
@@ -44,6 +46,7 @@ pub const Scratch = struct {
     moe_pick: mtl.Buffer,
     moe_wts: mtl.Buffer,
     moe_jobs: mtl.Buffer,
+    exl3_scratch: ?mtl.Buffer = null,
     moe_pairs: mtl.Buffer,
     moe_act: mtl.Buffer,
     moe_routed: mtl.Buffer,
@@ -62,8 +65,35 @@ pub const Scratch = struct {
     verify_h: mtl.Buffer,
     ep_remote: []u8,
 
+    pub fn scoreRowsCap(max_rows: u32, max_ctx: u32) u32 {
+        return @min(max_rows, if (max_ctx > 131072) @as(u32, 64) else max_rows);
+    }
+
+    pub fn estimateBytes(c: *const cfg.Config, max_rows: u32, max_ctx: u32) u64 {
+        const mr: u64 = max_rows;
+        const sr: u64 = scoreRowsCap(max_rows, max_ctx);
+        const qk_dim: u64 = c.nope + c.rope;
+        const max_inter: u64 = @max(c.dense_inter, c.moe_inter * @max(c.shared_experts, 1));
+        const score_stride: u64 = @max(max_ctx, 256);
+        const pstride: u64 = c.kv_lora + 2;
+        var tot: u64 = 0;
+        tot += sr * score_stride * 4; // idx_scores
+        tot += mr * c.heads * 17 * pstride * 4; // mla_partial
+        tot += mr * c.vocab * 4; // logits
+        tot += mr * c.heads * (qk_dim * 2 + c.kv_lora * 8 + c.rope * 4 + c.v_dim * 2);
+        tot += mr * c.topk * (c.moe_inter * 2 + c.hidden * 2);
+        tot += mr * max_inter * 6;
+        tot += mr * c.hidden * 24;
+        tot += 16 * mr * c.i_topk * 4; // topk banks upper estimate
+        if (c.quant == .exl3) {
+            tot += (x3_gl.scratchBytes(c) catch (64 << 20)) + (600 << 20);
+        }
+        return tot;
+    }
+
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, c: *const cfg.Config, max_rows: u32, max_ctx: u32) !Scratch {
         const mr: usize = max_rows;
+        const score_rows: u32 = scoreRowsCap(max_rows, max_ctx);
         const opt = mtl.ResourceOptions.shared;
         const qk_dim: usize = c.nope + c.rope;
         const max_inter: usize = @max(c.dense_inter, c.moe_inter * @max(c.shared_experts, 1));
@@ -81,7 +111,6 @@ pub const Scratch = struct {
                 bank_count += 1;
             }
         }
-        // Map every effective slot to its anchor's bank.
         for (0..c.effectiveLayers()) |slot| {
             anchor_bank[slot] = anchor_bank[anchors[slot]];
         }
@@ -146,7 +175,7 @@ pub const Scratch = struct {
         errdefer idx_wk.deinit();
         const idx_wts = try device.buffer(@max(mr * c.i_heads * 4, 256), opt);
         errdefer idx_wts.deinit();
-        const idx_scores = try device.buffer(@max(mr * score_stride * 4, 256), opt);
+        const idx_scores = try device.buffer(@max(@as(usize, score_rows) * score_stride * 4, 256), opt);
         errdefer idx_scores.deinit();
         const moe_logits = try device.buffer(@max(mr * c.experts * 4, 256), opt);
         errdefer moe_logits.deinit();
@@ -156,6 +185,8 @@ pub const Scratch = struct {
         errdefer moe_wts.deinit();
         const moe_jobs = try device.buffer(@max(@as(usize, c.experts) * @sizeOf(ec.MoeJob), 256), opt);
         errdefer moe_jobs.deinit();
+        const exl3_scratch: ?mtl.Buffer = if (c.quant == .exl3) try device.buffer(@max(try x3_gl.scratchBytes(c), 256), opt) else null;
+        errdefer if (exl3_scratch) |b| b.deinit();
         const moe_pairs = try device.buffer(@max(mr * c.topk * 4, 256), opt);
         errdefer moe_pairs.deinit();
         const moe_act = try device.buffer(@max(mr * c.topk * c.moe_inter * 2, 256), opt);
@@ -196,6 +227,7 @@ pub const Scratch = struct {
             .gpa = gpa,
             .max_rows = max_rows,
             .max_ctx = max_ctx,
+            .score_rows = score_rows,
             .ids = ids,
             .row_meta = row_meta,
             .h = h,
@@ -223,6 +255,7 @@ pub const Scratch = struct {
             .moe_pick = moe_pick,
             .moe_wts = moe_wts,
             .moe_jobs = moe_jobs,
+            .exl3_scratch = exl3_scratch,
             .moe_pairs = moe_pairs,
             .moe_act = moe_act,
             .moe_routed = moe_routed,
@@ -261,6 +294,7 @@ pub const Scratch = struct {
         self.moe_routed.deinit();
         self.moe_act.deinit();
         self.moe_pairs.deinit();
+        if (self.exl3_scratch) |b| b.deinit();
         self.moe_jobs.deinit();
         self.moe_wts.deinit();
         self.moe_pick.deinit();

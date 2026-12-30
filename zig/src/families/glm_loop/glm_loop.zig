@@ -3,6 +3,7 @@ pub const config = @import("config.zig");
 pub const shards = @import("shards.zig");
 pub const expert_cache = @import("expert_cache.zig");
 pub const ep_split = @import("ep_split.zig");
+pub const exl3 = @import("exl3.zig");
 pub const weights = @import("weights.zig");
 pub const kernels = @import("kernels.zig");
 pub const state = @import("state.zig");
@@ -10,6 +11,7 @@ pub const round = @import("round.zig");
 pub const forward = @import("forward.zig");
 pub const mtp = @import("mtp.zig");
 pub const vision = @import("vision.zig");
+pub const video = @import("video.zig");
 pub const dflash2_config = @import("dflash2_config.zig");
 pub const dflash2_weights = @import("dflash2_weights.zig");
 pub const dflash2_kernels = @import("dflash2_kernels.zig");
@@ -23,5 +25,6 @@ test {
     _ = config;
     _ = expert_cache;
     _ = dflash2_config;
+    _ = dflash2_weights;
     _ = dflash2_kernels;
 }

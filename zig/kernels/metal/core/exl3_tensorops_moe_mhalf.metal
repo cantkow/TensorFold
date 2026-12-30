@@ -138,6 +138,8 @@ inline void tf_exl3_to_moe_mhalf_impl(const device TfExl3Expert* descriptors, co
     tf_exl3_to_moe_mhalf_impl<H, BM, TwoSum>(descriptors, tiles, order, x_rot, y, a, smem.wt, smem.red, sg, lane, tg); \
   }
 
+TF_EXL3_TO_MOE_MHALF(tf_exl3_to_moe_h4_bm32m, 4u, 16, false)
+TF_EXL3_TO_MOE_MHALF(tf_exl3_to_moe_h4_bm64m, 4u, 32, false)
 TF_EXL3_TO_MOE_MHALF(tf_exl3_to_moe_h5_bm32m, 5u, 16, false)
 TF_EXL3_TO_MOE_MHALF(tf_exl3_to_moe_h5_bm64m, 5u, 32, false)
 TF_EXL3_TO_MOE_MHALF(tf_exl3_to_moe_h6_bm32m, 6u, 16, false)

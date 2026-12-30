@@ -1,15 +1,19 @@
 //! Native Metal adapter for GLM-5.4 (glm_loop / glm_loop_text) through TensorFold's lane host.
 const std = @import("std");
+const builtin = @import("builtin");
 const mtl = @import("metal");
 const family = @import("glm_loop");
 const metallib_mod = @import("glm_loop_metallib");
 const api = @import("engine_api");
 const tf = @import("tensorfold");
 const lanes = tf.lanes;
+const platform = @import("sys");
 
 const M = family.backend.Metal;
+const Vid = family.video.For(tf.picture);
 const A = std.mem.Allocator;
 const GiB: u64 = 1 << 30;
+const MiB: u64 = 1 << 20;
 
 const Gpu = struct {
     device: mtl.Device,
@@ -54,17 +58,22 @@ const Host = struct {
     warm: mtl.keepalive.Target = undefined,
     started: bool = false,
     vis_markers: [3]u32 = .{ 154830, 154854, 154831 },
+    video_markers: [3]u32 = .{ 154832, 154855, 154833 },
 
     fn close(ptr: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(ptr));
         if (h.started) h.host.?.stop();
-        if (h.resident) |*r| r.deinit();
-        if (h.core) |*core| core.deinit();
-        if (h.config) |*config| config.deinit(h.a);
-        if (h.drafted) |*d| d.deinit();
-        if (h.dflash2) |df| df.deinit();
-        if (h.metal) |m| m.deinit();
-        if (h.model) |*model| model.deinit();
+        {
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            if (h.resident) |*r| r.deinit();
+            if (h.core) |*core| core.deinit();
+            if (h.config) |*config| config.deinit(h.a);
+            if (h.drafted) |*d| d.deinit();
+            if (h.dflash2) |df| df.deinit();
+            if (h.metal) |m| m.deinit();
+            if (h.model) |*model| model.deinit();
+        }
         if (h.shards) |*shards| shards.deinit();
         if (h.gpu) |*gpu| gpu.deinit();
         h.a.destroy(h);
@@ -80,8 +89,47 @@ const Host = struct {
         const limits = pic.effectiveLimits();
         try limits.fits(rgb.width, rgb.height);
 
-        const p = try pic.glm5_next.prepare(a, rgb, pic.identity.ofBytes(0x474C3534, bytes), .{ .resize = .torch, .values = .fused, .mean = vc.mean, .std = vc.std_dev, .min_tokens = vc.min_image_tokens, .max_tokens = @min(max_tokens, vc.max_image_tokens) });
+        const p = try pic.glm5_next.prepare(a, rgb, pic.identity.ofBytes(0x474C3534, bytes), .{
+            .resize = .torch,
+            .values = .fused,
+            .mean = vc.mean,
+            .std = vc.std_dev,
+            .min_tokens = vc.min_image_tokens,
+            .max_tokens = @min(max_tokens, vc.max_image_tokens),
+        });
         return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+    }
+
+    fn prepareVideo(ctx: *anyopaque, a: A, src: api.VideoSource, max_tokens: u32, max_frames: u32) anyerror!api.PreparedVideo {
+        const h: *Host = @ptrCast(@alignCast(ctx));
+        const vw = if (h.model.?.vision) |*v| v else return error.VisionNotLoaded;
+        const Adapter = struct {
+            src: api.VideoSource,
+            fn decode(c: *anyopaque, indices: []const u32, sink: *Vid.Sink) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(c));
+                const into = struct {
+                    fn take(s: *anyopaque, k: usize, rgb: []const u8, w: u32, hh: u32, stride: usize) anyerror!void {
+                        const g: *Vid.Sink = @ptrCast(@alignCast(s));
+                        try g.take(k, rgb, w, hh, stride);
+                    }
+                }.take;
+                try self.src.decode(self.src.ctx, indices, .{ .ctx = sink, .take = into });
+            }
+        };
+        var ad: Adapter = .{ .src = src };
+        const vs: Vid.Source = .{
+            .frames = src.frames,
+            .rate_num = src.rate_num,
+            .rate_den = src.rate_den,
+            .width = src.width,
+            .height = src.height,
+            .ctx = &ad,
+            .decode = Adapter.decode,
+        };
+        const p = try Vid.prepare(a, vs, vw.vc, max_tokens, max_frames);
+        const groups = try a.alloc(api.PreparedImage, p.groups.len);
+        for (groups, p.groups) |*g, q| g.* = .{ .pixels = q.pixels, .gh = q.gh, .gw = q.gw, .tokens = q.tokens, .hash = q.hash };
+        return .{ .groups = groups, .times = p.times };
     }
 
     fn healthy(ptr: *anyopaque) bool {
@@ -108,10 +156,86 @@ pub fn refusal(o: api.Open) ?[]const u8 {
     const count = requestedLanes(o);
     if (count == 0 or count > 4) return "GLM-5.4: --parallel must be 1 through 4";
     if (o.keep) |n| if (n < 0) return "GLM-5.4: --checkpoint-slots must be nonnegative";
-    if (o.kv8) return "GLM-5.4: --kv8 is unsupported; Metal serving uses exact BF16 KV only";
     if (o.precision != null) return "GLM-5.4: --precision is unsupported; Metal serving uses checkpoint precision";
-    // Supports --speed-up (2-Mac TB5 RDMA MoE) and --drafter (native Metal DFlash2, disables built-in MTP).
+    // Supports --kv8 / TF_GLM_LOOP_KV_MODE, --speed-up (2-Mac TB5 RDMA MoE), and --drafter (native Metal DFlash2).
     return null;
+}
+
+fn resolveKvMode(kv8: bool) !family.state.KvMode {
+    if (platform.getenv("TF_GLM_LOOP_KV_MODE")) |raw| {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (s.len > 0) {
+            if (std.mem.eql(u8, s, "bf16")) return .bf16;
+            if (std.mem.eql(u8, s, "q8")) return .q8;
+            if (std.mem.eql(u8, s, "q4")) return .q4;
+            return error.InvalidGlmLoopKvMode;
+        }
+    }
+    return if (kv8) .q8 else .bf16;
+}
+
+fn resolveDflash2Quant() !family.dflash2_weights.QuantMode {
+    return family.dflash2_weights.parseQuantMode(platform.getenv("TF_GLM_LOOP_DFLASH2_QUANT"));
+}
+
+pub fn parseWiredGib(raw: ?[]const u8) !?u64 {
+    const val = raw orelse return null;
+    const s = std.mem.trim(u8, val, " \t\r\n");
+    if (s.len == 0) return null;
+    const gib = std.fmt.parseInt(u64, s, 10) catch return error.InvalidGlmLoopWiredGib;
+    if (gib == 0 or gib > 4096) return error.InvalidGlmLoopWiredGib;
+    return gib * GiB;
+}
+
+fn resolveExl3NaxDense() bool {
+    const raw = platform.getenv("TF_GLM_LOOP_EXL3_NAX_DENSE") orelse return true;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return true;
+    return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+}
+
+fn resolveWiredGib() !?u64 {
+    return parseWiredGib(platform.getenv("TF_GLM_LOOP_WIRED_GIB"));
+}
+
+fn wiredLimitBytes(device: mtl.Device, ram_bytes: u64) u64 {
+    if (builtin.os.tag == .macos) {
+        var mb64: u64 = 0;
+        var len: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("iogpu.wired_limit_mb", &mb64, &len, null, 0) == 0) {
+            const mb: u64 = if (len == 4) @as(u32, @truncate(mb64)) else mb64;
+            if (mb > 0) return mb * MiB;
+        }
+    }
+    const ws = device.maxWorkingSet();
+    if (ws > 0) return ws;
+    return (ram_bytes * 85) / 100;
+}
+
+pub fn checkMemoryHeadroom(
+    wired_limit: u64,
+    est_weights: u64,
+    kv_bytes: u64,
+    scratch_bytes: u64,
+    vision_bytes: u64,
+    reserve_bytes: u64,
+) !void {
+    const need = est_weights +| kv_bytes +| scratch_bytes +| vision_bytes +| reserve_bytes;
+    if (need > wired_limit) {
+        std.log.err(
+            "glm_loop: refusing start to prevent OOM (need {d:.1} GiB = weights {d:.1} + kv {d:.1} + scratch {d:.1} + vision {d:.1} + reserve {d:.1}, wired_limit {d:.1} GiB)",
+            .{
+                @as(f64, @floatFromInt(need)) / @as(f64, GiB),
+                @as(f64, @floatFromInt(est_weights)) / @as(f64, GiB),
+                @as(f64, @floatFromInt(kv_bytes)) / @as(f64, GiB),
+                @as(f64, @floatFromInt(scratch_bytes)) / @as(f64, GiB),
+                @as(f64, @floatFromInt(vision_bytes)) / @as(f64, GiB),
+                @as(f64, @floatFromInt(reserve_bytes)) / @as(f64, GiB),
+                @as(f64, @floatFromInt(wired_limit)) / @as(f64, GiB),
+            },
+        );
+        return error.GlmLoopMemoryLimitExceeded;
+    }
 }
 
 pub fn open(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
@@ -140,10 +264,13 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         return error.GlmLoopContextLimit;
     }
     const streams = requestedLanes(o);
+    const kv_mode = try resolveKvMode(o.kv8);
+    const df2_quant = try resolveDflash2Quant();
+    const wired_override = try resolveWiredGib();
     const load_vision = try api.visionGate(o.vision != null, c.vision != null);
     if (load_vision) {
         const vc = c.vision.?;
-        const next = tf.picture.glm5_next; // the one patch layout prepareImage cuts
+        const next = tf.picture.glm5_next;
         if (vc.patch_size != next.patch or vc.spatial_merge_size != next.merge or vc.temporal_patch_size != next.temporal or vc.in_channels != 3) return error.UnsupportedGlmLoopShape;
     }
 
@@ -158,39 +285,73 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const gpu = &h.gpu.?;
     h.shards = try family.shards.Shards.open(gpa, io, o.dir);
 
-    // Cap anonymous LRU slabs safely below macOS per-process anonymous/wired ceiling (~20% of RAM).
     var host_ram: u64 = 0;
     var rlen: usize = @sizeOf(u64);
     const ram = if (std.c.sysctlbyname("hw.memsize", &host_ram, &rlen, null, 0) == 0 and host_ram > 0) host_ram else gpu.device.maxWorkingSet();
-    const kv_bytes = family.state.State.estimateBytes(c, .{ .slots = streams, .max_ctx = @intCast(capacity), .max_rows = family.backend.gpu_rows });
-    const anon_cap: u64 = @min(ram / 5, @as(u64, 88) * GiB);
-    const overhead: u64 = kv_bytes + (26 * GiB);
-    const expert_budget: u64 = if (anon_cap > overhead) anon_cap - overhead else @min(ram / 8, 32 * GiB);
-
-    var rdma_client: ?*family.rdma_moe.Client = null;
-    errdefer if (rdma_client) |rc| rc.deinit();
-    var range: family.expert_cache.ExpertCache.LayerRange = .{};
-    var ep_rank0 = false;
-    if (o.speed_up) |su_path| {
-        const su_bytes = try std.Io.Dir.cwd().readFileAlloc(io, su_path, a, .limited(64 << 10));
-        const rcfg = try family.rdma_moe.parseSpeedUpJson(a, su_bytes);
-        rdma_client = try family.rdma_moe.Client.connect(gpa, rcfg, c.hidden, c.topk);
-        ep_rank0 = rcfg.ep_mode;
-        if (!ep_rank0) range = .{ .lo = 0, .hi = rcfg.split_layer };
-    }
-    h.model = if (ep_rank0)
-        try family.weights.Model.loadEpRank0(gpa, gpu.device, &h.shards.?, c, load_vision)
-    else
-        try family.weights.Model.loadWithRange(gpa, gpu.device, &h.shards.?, c, if (rdma_client != null) 0 else expert_budget, load_vision, range);
-    h.model.?.remote_moe = rdma_client;
-    rdma_client = null;
-    h.metal = try M.init(gpa, &h.model.?, gpu.device, gpu.queue, &gpu.k, streams, @intCast(capacity));
-
+    const wired_limit = wiredLimitBytes(gpu.device, ram);
+    const kv_bytes = family.state.State.estimateBytes(c, .{
+        .slots = streams,
+        .max_ctx = @intCast(capacity),
+        .max_rows = family.backend.gpu_rows,
+        .kv_mode = kv_mode,
+    });
+    const scratch_bytes = family.round.Scratch.estimateBytes(&c, family.backend.gpu_rows, @intCast(capacity));
+    const vision_bytes: u64 = if (load_vision and c.vision != null) 1400 * MiB else 0;
     const drafter_dir: ?[]const u8 = if (o.drafts) o.drafter else null;
     const use_dflash2 = drafter_dir != null;
+    const df2_est_bytes: u64 = if (use_dflash2) switch (df2_quant) {
+        .bf16 => 4 * GiB,
+        .q8 => 2 * GiB,
+        .q4 => 1400 * MiB,
+    } else 0;
+
+    if (c.quant == .exl3) {
+        var total_shards_b: u64 = 0;
+        for (h.shards.?.files.items) |f| total_shards_b += f.size;
+        const est_weights = total_shards_b + df2_est_bytes + GiB;
+        try checkMemoryHeadroom(wired_limit, est_weights, kv_bytes, scratch_bytes, vision_bytes, 8 * GiB);
+        try gpu.k.initExl3(gpu.device);
+        h.model = try family.weights.Model.loadExl3(gpa, gpu.device, &h.shards.?, c, load_vision);
+        if (resolveExl3NaxDense() and gpu.device.tensorUnits()) {
+            const nax_est: u64 = family.exl3.estimateDenseNaxBytes(&h.model.?);
+            const total_with_nax = est_weights +| nax_est +| kv_bytes +| scratch_bytes +| vision_bytes +| (8 * GiB);
+            if (nax_est > 0 and total_with_nax <= wired_limit) {
+                const rep_b = try h.model.?.repackExl3Dense(gpu.device, gpu.queue, &gpu.k.exl3.?);
+                std.log.info("glm_loop: repacked {d:.2} GiB EXL3 dense/shared/lm_head for 0-ULP Metal 4 NAX m8..m64", .{
+                    @as(f64, @floatFromInt(rep_b)) / @as(f64, GiB),
+                });
+            }
+        }
+    } else {
+        try checkMemoryHeadroom(wired_limit, 26 * GiB + df2_est_bytes, kv_bytes, scratch_bytes, vision_bytes, 8 * GiB);
+        const anon_cap: u64 = @min(ram / 5, @as(u64, 88) * GiB);
+        const overhead: u64 = kv_bytes + (26 * GiB);
+        const expert_budget: u64 = if (anon_cap > overhead) anon_cap - overhead else @min(ram / 8, 32 * GiB);
+
+        var rdma_client: ?*family.rdma_moe.Client = null;
+        errdefer if (rdma_client) |rc| rc.deinit();
+        var range: family.expert_cache.ExpertCache.LayerRange = .{};
+        var ep_rank0 = false;
+        if (o.speed_up) |su_path| {
+            const su_bytes = try std.Io.Dir.cwd().readFileAlloc(io, su_path, a, .limited(64 << 10));
+            const rcfg = try family.rdma_moe.parseSpeedUpJson(a, su_bytes);
+            rdma_client = try family.rdma_moe.Client.connect(gpa, rcfg, c.hidden, c.topk);
+            ep_rank0 = rcfg.ep_mode;
+            if (!ep_rank0) range = .{ .lo = 0, .hi = rcfg.split_layer };
+        }
+        h.model = if (ep_rank0)
+            try family.weights.Model.loadEpRank0(gpa, gpu.device, &h.shards.?, c, load_vision)
+        else
+            try family.weights.Model.loadWithRange(gpa, gpu.device, &h.shards.?, c, if (rdma_client != null) 0 else expert_budget, load_vision, range);
+        h.model.?.remote_moe = rdma_client;
+        rdma_client = null;
+    }
+
+    h.metal = try M.initWithKvMode(gpa, &h.model.?, gpu.device, gpu.queue, &gpu.k, streams, @intCast(capacity), kv_mode);
+
     if (drafter_dir) |ddir| {
         h.metal.?.external_drafter = true;
-        h.dflash2 = try family.dflash2.Drafter.init(
+        h.dflash2 = try family.dflash2.Drafter.initWithQuant(
             gpa,
             io,
             gpu.device,
@@ -200,6 +361,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
             &h.model.?,
             ddir,
             @intCast(capacity),
+            df2_quant,
         );
         h.drafted = try lanes.drafted.Drafted.init(gpa, h.metal.?.backend(), h.dflash2.?.drafter());
     }
@@ -216,6 +378,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     if (load_vision) if (c.vision) |vc| {
         const vo = o.vision.?;
         h.vis_markers = .{ vc.image_start_token_id, vc.image_token_id, vc.image_end_token_id };
+        h.video_markers = .{ vc.video_start_token_id, vc.video_token_id, vc.video_end_token_id };
         vision_offer = .{
             .ctx = h,
             .prepare = Host.prepareImage,
@@ -226,10 +389,28 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
             .image_tokens = @min(vo.image_tokens, vc.max_image_tokens),
             .max_images = vo.max_images,
             .image_share = vo.image_share,
+            .video = .{
+                .prepare = Host.prepareVideo,
+                .video_token = vc.video_token_id,
+                .group_open = vc.image_start_token_id,
+                .group_close = vc.image_end_token_id,
+                .markers = &h.video_markers,
+                .video_tokens = vo.video_tokens,
+                .max_videos = vo.max_videos,
+                .max_frames = vo.max_frames,
+            },
         };
     };
 
-    const policy = if (h.model.?.remote_moe != null and use_dflash2)
+    const policy = if (c.quant == .exl3 and use_dflash2) switch (kv_mode) {
+        .bf16 => "GLM-5.4 native Metal EXL3 (LoopLM 106-slot dual-bank SWA MLA, BF16 KV, DFlash2)",
+        .q8 => "GLM-5.4 native Metal EXL3 (LoopLM 106-slot dual-bank SWA MLA, Q8 KV, DFlash2)",
+        .q4 => "GLM-5.4 native Metal EXL3 (LoopLM 106-slot dual-bank SWA MLA, Q4 WHT-32 KV, DFlash2)",
+    } else if (c.quant == .exl3) switch (kv_mode) {
+        .bf16 => "GLM-5.4 native Metal EXL3 (LoopLM 106-slot dual-bank SWA MLA, BF16 KV, zero-copy mmap)",
+        .q8 => "GLM-5.4 native Metal EXL3 (LoopLM 106-slot dual-bank SWA MLA, Q8 KV, zero-copy mmap)",
+        .q4 => "GLM-5.4 native Metal EXL3 (LoopLM 106-slot dual-bank SWA MLA, Q4 WHT-32 KV, zero-copy mmap)",
+    } else if (h.model.?.remote_moe != null and use_dflash2)
         "GLM-5.4 native Metal 2x M5 Ultra TB5 RDMA (official MXFP8 1x32 UE8M0, LoopLM 106-slot, DFlash2)"
     else if (h.model.?.remote_moe != null)
         "GLM-5.4 native Metal 2x M5 Ultra TB5 RDMA (official MXFP8 1x32 UE8M0, LoopLM 106-slot, 100% RAM-resident)"
@@ -262,7 +443,12 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     defer res_list.deinit(gpa);
     try h.model.?.collectResidentBuffers(gpa, &res_list);
     if (h.dflash2) |df| try df.collectBuffers(gpa, &res_list);
-    const res_cap: ?u64 = if (h.model.?.remote_moe != null) 420 * GiB else null;
+    const res_cap: ?u64 = wired_override orelse if (c.quant == .exl3)
+        @min(420 * GiB, wired_limit -| (kv_bytes + scratch_bytes + df2_est_bytes + 12 * GiB))
+    else if (h.model.?.remote_moe != null)
+        420 * GiB
+    else
+        null;
     h.resident = try mtl.resident.Resident.holdUnder(gpa, io, gpu.device, gpu.queue, res_list.items, "glm_loop", res_cap);
     if (h.resident) |*r| {
         h.warm = r.target();
@@ -279,7 +465,11 @@ fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.GlmLoopContextLimit => "GLM-5.4: prompt plus reply exceeds configured --context",
         error.ContextFull => "GLM-5.4: sequence length exceeds configured --context",
-        error.UnsupportedGlmLoopQuantization => "GLM-5.4: Metal supports official MXFP8 (1x32 UE8M0) and BF16 checkpoints only",
+        error.GlmLoopMemoryLimitExceeded => "GLM-5.4: estimated weights + KV + scratch exceeds Metal wired memory limit (lower --context or use --kv8 / TF_GLM_LOOP_KV_MODE=q4)",
+        error.InvalidGlmLoopKvMode => "GLM-5.4: TF_GLM_LOOP_KV_MODE must be one of bf16, q8, q4",
+        error.InvalidGlmLoopDFlash2Quant => "GLM-5.4: TF_GLM_LOOP_DFLASH2_QUANT must be one of bf16, q8, q4",
+        error.InvalidGlmLoopWiredGib => "GLM-5.4: TF_GLM_LOOP_WIRED_GIB must be an integer between 1 and 4096",
+        error.UnsupportedGlmLoopQuantization => "GLM-5.4: Metal supports official MXFP8 (1x32 UE8M0), BF16, and EXL3 checkpoints only",
         error.InsufficientExpertCacheBudget => "GLM-5.4: insufficient Metal memory headroom for the minimum 1-layer expert cache",
         error.NotGlmLoopDFlash2 => "GLM-5.4: --drafter directory is not a valid DFlash2DraftModel checkpoint",
         error.UnsupportedGlmLoopDFlash2 => "GLM-5.4: --drafter geometry or tap boundaries do not match this GLM-5.4 target",
@@ -287,20 +477,24 @@ fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
     };
 }
 
-test "glm_loop_metal refusal accepts --drafter while rejecting slide, learn, kv8, and tp>1" {
+test "glm_loop_metal refusal accepts --drafter and --kv8 while rejecting slide, learn, and tp>1" {
     const t = std.testing;
     const base = api.Open{ .dir = "d", .model_type = "glm_loop" };
     try t.expect(refusal(base) == null);
+    var good = base;
+    good.kv8 = true;
+    good.drafter = "draft";
+    try t.expect(refusal(good) == null);
     var bad = base;
-    bad.kv8 = true;
-    try t.expect(refusal(bad) != null);
-    bad = base;
     bad.slide = true;
     try t.expectEqualStrings("GLM-5.4: learned states and on-disk prompt states are not implemented", refusal(bad).?);
     bad = base;
     bad.tp = 2;
     try t.expect(refusal(bad) != null);
-    var good = base;
-    good.drafter = "draft";
-    try t.expect(refusal(good) == null);
+    try t.expectError(error.GlmLoopMemoryLimitExceeded, checkMemoryHeadroom(230 * GiB, 178 * GiB, 94 * GiB, 1 * GiB, 1 * GiB, 8 * GiB));
+    try checkMemoryHeadroom(230 * GiB, 178 * GiB, 35 * GiB, 1 * GiB, 1 * GiB, 8 * GiB);
+    try t.expectEqual(@as(?u64, null), try parseWiredGib(null));
+    try t.expectEqual(@as(?u64, 420 * GiB), try parseWiredGib("420"));
+    try t.expectError(error.InvalidGlmLoopWiredGib, parseWiredGib("0"));
+    try t.expectError(error.InvalidGlmLoopWiredGib, parseWiredGib("abc"));
 }
