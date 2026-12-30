@@ -1,0 +1,610 @@
+// GLM-5.4 Metal 4 NAX K-contiguous double-buffered uint4 TG-SRAM mixed-BPW MoE (2.0/2.5/3.0/4.0 bpw mul1 & mcg).
+#pragma METAL fp contract(off)
+#include "gl_common.h"
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
+
+constant constexpr uint GL_NAX_MAX_BUCKETS = 1024u;
+constant constexpr uint GL_NAX_NUM_CLS = 8u; // 0..3: h4,5,6,8 mul1; 4..7: h4,5,6,8 mcg
+
+// Exact 72-byte ABI match with exl3_projection.ExpertDescriptor.
+struct GlExl3Expert {
+  const device uchar* trellis;
+  const device ushort* su;
+  const device ushort* sv;
+  const device half* bias;
+  ulong tile_k_stride;
+  ulong tile_n_stride;
+  uint halves;
+  uint codebook;
+  uint su_signs;
+  uint sv_signs;
+  uint has_bias;
+  uint reserved;
+};
+static_assert(sizeof(GlExl3Expert) == 72, "GlExl3Expert ABI mismatch");
+
+struct GlExl3NaxBucket {
+  uint expert, offset, count, pad;
+};
+static_assert(sizeof(GlExl3NaxBucket) == 16, "GlExl3NaxBucket ABI mismatch");
+
+struct GlExl3NaxMoeArgs {
+  uint rows, hidden, moe_inter, num_experts;
+  uint top_k, bmax, has_shared, pad0;
+};
+static_assert(sizeof(GlExl3NaxMoeArgs) == 32, "GlExl3NaxMoeArgs ABI mismatch");
+
+struct GlExl3NaxPlan {
+  uint ind_g[GL_NAX_NUM_CLS][4];
+  uint ind_u[GL_NAX_NUM_CLS][4];
+  uint ind_d[GL_NAX_NUM_CLS][4];
+  uint total_buckets, pairs, bmax, pad0;
+  GlExl3NaxBucket buckets[GL_NAX_MAX_BUCKETS];
+  uint bidx_g[GL_NAX_NUM_CLS][GL_NAX_MAX_BUCKETS];
+  uint bidx_u[GL_NAX_NUM_CLS][GL_NAX_MAX_BUCKETS];
+  uint bidx_d[GL_NAX_NUM_CLS][GL_NAX_MAX_BUCKETS];
+};
+
+inline uint gl_nax_width_cls(uint halves, uint codebook) {
+  uint h = 4u;
+  if (halves == 4u) h = 0u;
+  else if (halves == 5u) h = 1u;
+  else if (halves == 6u) h = 2u;
+  else if (halves == 8u) h = 3u;
+  if (h >= 4u) return GL_NAX_NUM_CLS;
+  if (codebook == 2u) return h;
+  if (codebook == 1u) return 4u + h;
+  return GL_NAX_NUM_CLS;
+}
+
+inline float gl_nax_exl3_scale(const device ushort* p, uint i, uint signs) {
+  if (signs != 0u) return ((p[i >> 4] >> (i & 15u)) & 1u) ? -1.0f : 1.0f;
+  return float(as_type<half>(p[i]));
+}
+
+inline void gl_nax_fwht128(thread float (&v)[4], uint lane) {
+  _Pragma("clang loop unroll(full)") for (uint d = 1u; d < 32u; d <<= 1u) {
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      const float peer = simd_shuffle_xor(v[j], ushort(d));
+      v[j] = (lane & d) ? (peer - v[j]) : (v[j] + peer);
+    }
+  }
+  const float a = v[0], b = v[1], c = v[2], d = v[3];
+  v[0] = a + b; v[1] = a - b; v[2] = c + d; v[3] = c - d;
+  const float e = v[0], f = v[1], g = v[2], h = v[3];
+  v[0] = e + g; v[1] = f + h; v[2] = e - g; v[3] = f - h;
+}
+
+// 1-TG 256-thread parallel bucketer + per-projection mixed-BPW indirect dispatch planner.
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_exl3_nax_bucket_plan(
+    const device uint* picks [[buffer(0)]],
+    const device GlExl3Expert* desc_g [[buffer(1)]],
+    const device GlExl3Expert* desc_u [[buffer(2)]],
+    const device GlExl3Expert* desc_d [[buffer(3)]],
+    device GlExl3NaxPlan* plan [[buffer(4)]],
+    device uint* bucket_pairs [[buffer(5)]],
+    device uint* pair_to_slot [[buffer(6)]],
+    constant GlExl3NaxMoeArgs& a [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup atomic_uint counts[512];
+  threadgroup atomic_uint cursors[512];
+  threadgroup uint sg_cnt[8];
+  threadgroup uint sg_bkt[8];
+  threadgroup atomic_uint cls_g[GL_NAX_NUM_CLS];
+  threadgroup atomic_uint cls_u[GL_NAX_NUM_CLS];
+  threadgroup atomic_uint cls_d[GL_NAX_NUM_CLS];
+
+  const uint ne = min(a.num_experts, 512u);
+  const uint pairs = a.rows * a.top_k;
+  const uint bmax = a.bmax;
+  for (uint e = tid; e < ne; e += 256u) atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
+  if (tid < GL_NAX_NUM_CLS) {
+    atomic_store_explicit(&cls_g[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&cls_u[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&cls_d[tid], 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint p = tid; p < pairs; p += 256u) {
+    const uint e = picks[p];
+    if (e < ne) atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint e0 = tid, e1 = tid + 256u;
+  const uint c0 = (e0 < ne) ? atomic_load_explicit(&counts[e0], memory_order_relaxed) : 0u;
+  const uint c1 = (e1 < ne) ? atomic_load_explicit(&counts[e1], memory_order_relaxed) : 0u;
+  const uint c_sum = c0 + c1;
+  const uint nb0 = (c0 + bmax - 1u) / bmax;
+  const uint nb1 = (c1 + bmax - 1u) / bmax;
+  const uint nb_sum = nb0 + nb1;
+  const uint pc = simd_prefix_exclusive_sum(c_sum);
+  const uint pb = simd_prefix_exclusive_sum(nb_sum);
+  if (lane == 31u) { sg_cnt[sg] = pc + c_sum; sg_bkt[sg] = pb + nb_sum; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u && lane < 8u) {
+    const uint tc = sg_cnt[lane], tb = sg_bkt[lane];
+    sg_cnt[lane] = simd_prefix_exclusive_sum(tc);
+    const uint pb_sg = simd_prefix_exclusive_sum(tb);
+    sg_bkt[lane] = pb_sg;
+    if (lane == 7u) {
+      plan->total_buckets = min(pb_sg + tb, GL_NAX_MAX_BUCKETS);
+      plan->pairs = pairs;
+      plan->bmax = bmax;
+      plan->pad0 = 0u;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint off0 = sg_cnt[sg] + pc;
+  const uint bo0 = sg_bkt[sg] + pb;
+  if (e0 < ne) {
+    atomic_store_explicit(&cursors[e0], off0, memory_order_relaxed);
+    uint rem = c0, cur = off0, bi = bo0;
+    while (rem > 0u && bi < GL_NAX_MAX_BUCKETS) {
+      const uint take = min(rem, bmax);
+      plan->buckets[bi++] = { e0, cur, take, 0u };
+      cur += take;
+      rem -= take;
+    }
+  }
+  if (e1 < ne) {
+    const uint off1 = off0 + c0;
+    atomic_store_explicit(&cursors[e1], off1, memory_order_relaxed);
+    uint rem = c1, cur = off1, bi = bo0 + nb0;
+    while (rem > 0u && bi < GL_NAX_MAX_BUCKETS) {
+      const uint take = min(rem, bmax);
+      plan->buckets[bi++] = { e1, cur, take, 0u };
+      cur += take;
+      rem -= take;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint p = tid; p < pairs; p += 256u) {
+    const uint e = picks[p];
+    if (e < ne) {
+      const uint slot = atomic_fetch_add_explicit(&cursors[e], 1u, memory_order_relaxed);
+      bucket_pairs[slot] = p;
+      pair_to_slot[p] = slot;
+    }
+  }
+
+  const uint nb = plan->total_buckets;
+  for (uint bi = tid; bi < nb; bi += 256u) {
+    const uint e = plan->buckets[bi].expert;
+    const uint cg = gl_nax_width_cls(desc_g[e].halves, desc_g[e].codebook);
+    const uint cu = gl_nax_width_cls(desc_u[e].halves, desc_u[e].codebook);
+    const uint cd = gl_nax_width_cls(desc_d[e].halves, desc_d[e].codebook);
+    if (cg < GL_NAX_NUM_CLS) {
+      const uint pos = atomic_fetch_add_explicit(&cls_g[cg], 1u, memory_order_relaxed);
+      if (pos < GL_NAX_MAX_BUCKETS) plan->bidx_g[cg][pos] = bi;
+    }
+    if (cu < GL_NAX_NUM_CLS) {
+      const uint pos = atomic_fetch_add_explicit(&cls_u[cu], 1u, memory_order_relaxed);
+      if (pos < GL_NAX_MAX_BUCKETS) plan->bidx_u[cu][pos] = bi;
+    }
+    if (cd < GL_NAX_NUM_CLS) {
+      const uint pos = atomic_fetch_add_explicit(&cls_d[cd], 1u, memory_order_relaxed);
+      if (pos < GL_NAX_MAX_BUCKETS) plan->bidx_d[cd][pos] = bi;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < GL_NAX_NUM_CLS) {
+    const uint gx_gu = a.moe_inter >> 5;
+    const uint gx_dn = a.hidden >> 5;
+    plan->ind_g[tid][0] = gx_gu;
+    plan->ind_g[tid][1] = atomic_load_explicit(&cls_g[tid], memory_order_relaxed);
+    plan->ind_g[tid][2] = 1u;
+    plan->ind_g[tid][3] = 0u;
+    plan->ind_u[tid][0] = gx_gu;
+    plan->ind_u[tid][1] = atomic_load_explicit(&cls_u[tid], memory_order_relaxed);
+    plan->ind_u[tid][2] = 1u;
+    plan->ind_u[tid][3] = 0u;
+    plan->ind_d[tid][0] = gx_dn;
+    plan->ind_d[tid][1] = atomic_load_explicit(&cls_d[tid], memory_order_relaxed);
+    plan->ind_d[tid][2] = 1u;
+    plan->ind_d[tid][3] = 0u;
+  }
+}
+
+// Bucket-contiguous Hadamard input rotation for gate (tg.z == 0) and up (tg.z == 1).
+[[kernel, max_total_threads_per_threadgroup(128)]] void gl_exl3_nax_rot_in_gu(
+    const device ushort* x_norm [[buffer(0)]],
+    const device uint* picks [[buffer(1)]],
+    const device uint* bucket_pairs [[buffer(2)]],
+    const device GlExl3Expert* desc_g [[buffer(3)]],
+    const device GlExl3Expert* desc_u [[buffer(4)]],
+    device half* x_rot_g [[buffer(5)]],
+    device half* x_rot_u [[buffer(6)]],
+    constant GlExl3NaxMoeArgs& a [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint slot = tg.y;
+  const uint pairs = a.rows * a.top_k;
+  const uint base = (tg.x * 4u + sg) * 128u;
+  if (slot >= pairs || base >= a.hidden) return;
+  const uint pair = bucket_pairs[slot];
+  const uint row = pair / a.top_k;
+  const uint expert = picks[pair];
+  if (expert >= a.num_experts) return;
+  const device GlExl3Expert* d = (tg.z == 0u) ? (desc_g + expert) : (desc_u + expert);
+  const device ushort* src = x_norm + ulong(row) * a.hidden + base;
+  const device ushort* su = d->su;
+  const uint su_signs = d->su_signs;
+  float v[4];
+  _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+    const uint c = lane + 32u * j;
+    v[j] = as_type<float>(uint(src[c]) << 16) * gl_nax_exl3_scale(su, base + c, su_signs);
+  }
+  gl_nax_fwht128(v, lane);
+  device half* dst = ((tg.z == 0u) ? x_rot_g : x_rot_u) + ulong(slot) * a.hidden + base;
+  _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+    dst[lane + 32u * j] = half(v[j] * 0.08838834764831845f);
+  }
+}
+
+// Fused gate/up output Hadamard + unclamped BF16 weighted SwiGLU + down input Hadamard -> act_rot.
+[[kernel, max_total_threads_per_threadgroup(128)]] void gl_exl3_nax_swiglu_rot(
+    const device float* sums_g [[buffer(0)]],
+    const device float* sums_u [[buffer(1)]],
+    const device float* wts [[buffer(2)]],
+    const device uint* picks [[buffer(3)]],
+    const device uint* bucket_pairs [[buffer(4)]],
+    const device GlExl3Expert* desc_g [[buffer(5)]],
+    const device GlExl3Expert* desc_u [[buffer(6)]],
+    const device GlExl3Expert* desc_d [[buffer(7)]],
+    device half* act_rot [[buffer(8)]],
+    constant GlExl3NaxMoeArgs& a [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint slot = tg.y;
+  const uint pairs = a.rows * a.top_k;
+  const uint base = (tg.x * 4u + sg) * 128u;
+  if (slot >= pairs || base >= a.moe_inter) return;
+  const uint pair = bucket_pairs[slot];
+  const uint expert = picks[pair];
+  if (expert >= a.num_experts) return;
+  const device GlExl3Expert* gd = desc_g + expert;
+  const device GlExl3Expert* ud = desc_u + expert;
+  const device GlExl3Expert* dd = desc_d + expert;
+  const float w = wts[pair];
+
+  const ulong row_base = ulong(slot) * a.moe_inter + base + lane;
+  float vg[4], vu[4];
+  _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+    vg[j] = sums_g[row_base + 32u * j];
+    vu[j] = sums_u[row_base + 32u * j];
+  }
+  gl_nax_fwht128(vg, lane);
+  gl_nax_fwht128(vu, lane);
+
+  float v[4];
+  _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+    const uint col = base + lane + 32u * j;
+    float go = (vg[j] * 0.08838834764831845f) * gl_nax_exl3_scale(gd->sv, col, gd->sv_signs);
+    if (gd->has_bias != 0u) go += float(gd->bias[col]);
+    const float g = float(bfloat(go));
+    float uo = (vu[j] * 0.08838834764831845f) * gl_nax_exl3_scale(ud->sv, col, ud->sv_signs);
+    if (ud->has_bias != 0u) uo += float(ud->bias[col]);
+    const float u = float(bfloat(uo));
+    const float s = w * ((g / (1.0f + precise::exp(-g))) * u);
+    const float act = float(bfloat(s));
+    v[j] = act * gl_nax_exl3_scale(dd->su, col, dd->su_signs);
+  }
+  gl_nax_fwht128(v, lane);
+  _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+    act_rot[row_base + 32u * j] = half(v[j] * 0.08838834764831845f);
+  }
+}
+
+// Fused down output Hadamard + ascending-expert-id combine + shared add -> BF16 out_h.
+[[kernel, max_total_threads_per_threadgroup(128)]] void gl_exl3_nax_combine(
+    const device float* sums_d [[buffer(0)]],
+    const device bfloat* shared_down [[buffer(1)]],
+    const device uint* picks [[buffer(2)]],
+    const device uint* pair_to_slot [[buffer(3)]],
+    const device GlExl3Expert* desc_d [[buffer(4)]],
+    device bfloat* out_h [[buffer(5)]],
+    constant GlExl3NaxMoeArgs& a [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tg.y;
+  const uint base = (tg.x * 4u + sg) * 128u;
+  if (row >= a.rows || base >= a.hidden) return;
+  const uint tk = min(a.top_k, 16u);
+  uint ex[16], sl[16];
+  const uint p0 = row * a.top_k;
+  for (uint k = 0u; k < tk; ++k) {
+    ex[k] = picks[p0 + k];
+    sl[k] = pair_to_slot[p0 + k];
+  }
+  for (uint i = 1u; i < tk; ++i) {
+    const uint ke = ex[i], ks = sl[i];
+    uint j = i;
+    while (j > 0u && ex[j - 1u] > ke) {
+      ex[j] = ex[j - 1u];
+      sl[j] = sl[j - 1u];
+      --j;
+    }
+    ex[j] = ke;
+    sl[j] = ks;
+  }
+
+  float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+  for (uint k = 0u; k < tk; ++k) {
+    const uint e = ex[k];
+    if (e >= a.num_experts) continue;
+    const device GlExl3Expert* dd = desc_d + e;
+    const ulong sbase = ulong(sl[k]) * a.hidden + base + lane;
+    float v[4];
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) v[j] = sums_d[sbase + 32u * j];
+    gl_nax_fwht128(v, lane);
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      const uint col = base + lane + 32u * j;
+      float o = (v[j] * 0.08838834764831845f) * gl_nax_exl3_scale(dd->sv, col, dd->sv_signs);
+      if (dd->has_bias != 0u) o += float(dd->bias[col]);
+      acc[j] += float(bfloat(o));
+    }
+  }
+  const ulong obase = ulong(row) * a.hidden + base + lane;
+  if (a.has_shared != 0u) {
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      acc[j] += float(shared_down[obase + 32u * j]);
+    }
+  }
+  _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+    out_h[obase + 32u * j] = bfloat(acc[j]);
+  }
+}
+
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
+
+inline short2 gl_nax_frag_home(ushort l) {
+  return short2(short((l & 8) + ((l & 1) << 2)), short(((l & 16) >> 2) | ((l >> 1) & 3)));
+}
+
+inline half gl_nax_mcg_half(ushort s) {
+  const uint x = ((uint(s) * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+  const half2 p = as_type<half2>(x);
+  return p.x + p.y;
+}
+
+inline half2 gl_nax_mul1_h2(ushort s0, ushort s1) {
+  const uint x0 = uint(s0) * 0x83DCD12Du, x1 = uint(s1) * 0x83DCD12Du;
+  const half2 p0 = as_type<half2>(((x0 & 0x00FF00FFu) + ((x0 >> 8u) & 0x00FF00FFu)) ^ 0xE5FF6400u);
+  const half2 p1 = as_type<half2>(((x1 & 0x00FF00FFu) + ((x1 >> 8u) & 0x00FF00FFu)) ^ 0xE5FF6400u);
+  const half sc = as_type<half>(ushort(0x1EEE)), of = as_type<half>(ushort(0x1D12));
+  return half2(fma(p0.x + p0.y, sc, of), fma(p1.x + p1.y, sc, of));
+}
+
+template <uint B>
+inline ushort gl_nax_ext16(uint w0, uint w1, uint w2) {
+  constexpr uint wi = B >> 5, bo = B & 31u;
+  const uint hi = (wi == 0u) ? w0 : (wi == 1u ? w1 : w2);
+  const uint lo = (wi == 0u) ? w1 : w2;
+  if constexpr (bo <= 16u) return ushort(hi >> (16u - bo));
+  else return ushort(uint(as_type<ulong>(uint2(lo, hi)) >> (48u - bo)));
+}
+
+template <uint HALVES, bool IS_MCG, typename R>
+inline void gl_exl3_nax_decode_tg(const threadgroup uint* st, uint w32, uint s0, uint s1, uint s2, uint s3,
+                                  uint rs, thread R& right) {
+  const uint a0 = st[s0], a1 = st[s1], a2 = st[s2];
+  const uint b0 = st[w32 + s0], b1 = st[w32 + s1], b2 = st[w32 + s2];
+  const uint w0a = uint(as_type<ulong>(uint2(a1, a0)) >> rs);
+  const uint w1a = uint(as_type<ulong>(uint2(a2, a1)) >> rs);
+  const uint w0b = uint(as_type<ulong>(uint2(b1, b0)) >> rs);
+  const uint w1b = uint(as_type<ulong>(uint2(b2, b1)) >> rs);
+  uint w2a = 0u, w2b = 0u;
+  if constexpr (HALVES >= 8u) {
+    const uint a3 = st[s3], b3 = st[w32 + s3];
+    w2a = uint(as_type<ulong>(uint2(a3, a2)) >> rs);
+    w2b = uint(as_type<ulong>(uint2(b3, b2)) >> rs);
+  }
+  constexpr uint H = HALVES, O1 = (H + 1u) >> 1;
+  auto pair = [&](ushort sa, ushort sb) -> half2 {
+    if constexpr (IS_MCG) return half2(gl_nax_mcg_half(sa), gl_nax_mcg_half(sb));
+    else return gl_nax_mul1_h2(sa, sb);
+  };
+  half2 p;
+  p = pair(gl_nax_ext16<0u>(w0a, w1a, w2a), gl_nax_ext16<O1>(w0a, w1a, w2a));
+  right[0] = p.x; right[1] = p.y;
+  p = pair(gl_nax_ext16<4u * H>(w0a, w1a, w2a), gl_nax_ext16<4u * H + O1>(w0a, w1a, w2a));
+  right[2] = p.x; right[3] = p.y;
+  p = pair(gl_nax_ext16<2u * H>(w0a, w1a, w2a), gl_nax_ext16<2u * H + O1>(w0a, w1a, w2a));
+  right[4] = p.x; right[5] = p.y;
+  p = pair(gl_nax_ext16<6u * H>(w0a, w1a, w2a), gl_nax_ext16<6u * H + O1>(w0a, w1a, w2a));
+  right[6] = p.x; right[7] = p.y;
+  p = pair(gl_nax_ext16<0u>(w0b, w1b, w2b), gl_nax_ext16<O1>(w0b, w1b, w2b));
+  right[8] = p.x; right[9] = p.y;
+  p = pair(gl_nax_ext16<4u * H>(w0b, w1b, w2b), gl_nax_ext16<4u * H + O1>(w0b, w1b, w2b));
+  right[10] = p.x; right[11] = p.y;
+  p = pair(gl_nax_ext16<2u * H>(w0b, w1b, w2b), gl_nax_ext16<2u * H + O1>(w0b, w1b, w2b));
+  right[12] = p.x; right[13] = p.y;
+  p = pair(gl_nax_ext16<6u * H>(w0b, w1b, w2b), gl_nax_ext16<6u * H + O1>(w0b, w1b, w2b));
+  right[14] = p.x; right[15] = p.y;
+}
+
+// Double-buffered 128-bit uint4 TG-SRAM Metal 4 NAX MoE (SK=4: 0-ULP bit-exact across m1/m8/m16).
+template <uint HALVES, bool IS_MCG, uint SK, uint MAX_M>
+inline void gl_exl3_nax_moe_u4_impl(
+    const device half* X,
+    const device GlExl3Expert* desc,
+    const device GlExl3NaxPlan* plan,
+    const device uint* bidx,
+    device float* sums,
+    uint k_dim,
+    uint n_dim,
+    uint2 tg,
+    ushort sg,
+    ushort lane,
+    threadgroup uint* smem,
+    threadgroup float* part) {
+  constexpr uint W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1;
+  constexpr uint TILE_B = 32u * HALVES, U4P = 4u * HALVES, U4S = 2u * HALVES;
+  const GlExl3NaxBucket b = plan->buckets[bidx[tg.y]];
+  const uint b_off = b.offset, count = b.count;
+  const device GlExl3Expert* d = desc + b.expert;
+  const uint w0 = 32u * tg.x, k_tiles = k_dim >> 4;
+  const uint kt0 = (k_tiles * uint(sg)) / SK;
+  const uint kt1 = (k_tiles * (uint(sg) + 1u)) / SK;
+  const uint steps = kt1 - kt0;
+
+  const short2 home = gl_nax_frag_home(lane);
+  const uint hx = uint(home.x), hy = uint(home.y);
+  const uint p0 = (4u * hy + ((hx & 4u) >> 1)) * 8u + 2u * (hx >> 3);
+  const uint start0 = ((p0 >> 1) * HALVES + E0 + RING - 16u) % RING;
+  const uint s0 = start0 >> 5, rs = 32u - (start0 & 31u);
+  const uint s1 = (s0 + 1u == W32) ? 0u : (s0 + 1u);
+  const uint s2 = (s1 + 1u == W32) ? 0u : (s1 + 1u);
+  const uint s3 = (s2 + 1u == W32) ? 0u : (s2 + 1u);
+
+  const device uchar* r0 = d->trellis + ulong(tg.x) * d->tile_n_stride + ulong(kt0) * ulong(TILE_B);
+  const bool live0 = (MAX_M == 1u) ? (hy == 0u) : (hy < count);
+  const bool live1 = (MAX_M > 8u) && ((hy + 8u) < count);
+  const uint xr0 = b_off + (live0 ? hy : 0u);
+  const uint xr1 = b_off + (live1 ? (hy + 8u) : 0u);
+  const device half* x0 = X + ulong(xr0) * k_dim + hx + 16u * kt0;
+  const device half* x1 = X + ulong(xr1) * k_dim + hx + 16u * kt0;
+
+  threadgroup uint* st = smem + uint(sg) * (4u * W32);
+  using namespace mpp::tensor_ops;
+  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<shape, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<half, half, float>();
+  auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+  auto acc = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+  _Pragma("clang loop unroll(full)") for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
+  if constexpr (MAX_M <= 8u) { left[4] = half(0.0); left[5] = half(0.0); left[6] = half(0.0); left[7] = half(0.0); }
+
+  const uint pairs = steps & ~1u;
+  if (pairs > 0u) {
+    const device uint4* rp = reinterpret_cast<const device uint4*>(r0);
+    uint4 reg0 = (U4P >= 32u || lane < U4P) ? rp[lane] : uint4(0u);
+    r0 += 2u * TILE_B;
+    for (uint step = 0u; step < pairs; step += 2u) {
+      threadgroup uint4* sp = reinterpret_cast<threadgroup uint4*>(st);
+      if (U4P >= 32u || lane < U4P) sp[lane] = reg0;
+      if (step + 2u < pairs) {
+        const device uint4* nrp = reinterpret_cast<const device uint4*>(r0);
+        if (U4P >= 32u || lane < U4P) reg0 = nrp[lane];
+        r0 += 2u * TILE_B;
+      }
+      const half4 lx0 = live0 ? *(const device half4*)x0 : half4(half(0.0));
+      const half4 lx1 = live0 ? *(const device half4*)(x0 + 16u) : half4(half(0.0));
+      x0 += 32u;
+      half4 lx2 = half4(half(0.0)), lx3 = half4(half(0.0));
+      if constexpr (MAX_M > 8u) if (live1) {
+        lx2 = *(const device half4*)x1;
+        lx3 = *(const device half4*)(x1 + 16u);
+        x1 += 32u;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      gl_exl3_nax_decode_tg<HALVES, IS_MCG>(st, W32, s0, s1, s2, s3, rs, right);
+      left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
+      if constexpr (MAX_M > 8u) { left[4] = lx2[0]; left[5] = lx2[1]; left[6] = lx2[2]; left[7] = lx2[3]; }
+      op.run(left, right, acc);
+      gl_exl3_nax_decode_tg<HALVES, IS_MCG>(st + 2u * W32, W32, s0, s1, s2, s3, rs, right);
+      left[0] = lx1[0]; left[1] = lx1[1]; left[2] = lx1[2]; left[3] = lx1[3];
+      if constexpr (MAX_M > 8u) { left[4] = lx3[0]; left[5] = lx3[1]; left[6] = lx3[2]; left[7] = lx3[3]; }
+      op.run(left, right, acc);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  if ((steps & 1u) != 0u) {
+    const device uint4* rp = reinterpret_cast<const device uint4*>(r0);
+    threadgroup uint4* sp = reinterpret_cast<threadgroup uint4*>(st);
+    if (U4S >= 32u || lane < U4S) sp[lane] = rp[lane];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    gl_exl3_nax_decode_tg<HALVES, IS_MCG>(st, W32, s0, s1, s2, s3, rs, right);
+    const half4 lx0 = live0 ? *(const device half4*)x0 : half4(half(0.0));
+    left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
+    if constexpr (MAX_M > 8u) {
+      const half4 lx2 = live1 ? *(const device half4*)x1 : half4(half(0.0));
+      left[4] = lx2[0]; left[5] = lx2[1]; left[6] = lx2[2]; left[7] = lx2[3];
+    }
+    op.run(left, right, acc);
+  }
+
+  constexpr uint PM = (MAX_M == 1u) ? 1u : 8u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (live0) {
+    const uint pb = (uint(sg) * PM + ((MAX_M == 1u) ? 0u : hy)) * 32u + hx;
+    _Pragma("clang loop unroll(full)") for (short e = 0; e < 4; ++e) {
+      part[pb + uint(e)] = acc[e];
+      part[pb + 16u + uint(e)] = acc[8 + e];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (MAX_M == 1u) {
+    if (sg == 0u) {
+      float v = part[lane];
+      _Pragma("clang loop unroll(full)") for (uint o = 1u; o < SK; ++o) v += part[o * 32u + lane];
+      sums[ulong(b_off) * n_dim + w0 + lane] = v;
+    }
+  } else {
+    const uint c_lo = min(count, 8u);
+    for (uint r = uint(sg); r < c_lo; r += SK) {
+      float v = part[r * 32u + lane];
+      _Pragma("clang loop unroll(full)") for (uint o = 1u; o < SK; ++o) v += part[(o * 8u + r) * 32u + lane];
+      sums[ulong(b_off + r) * n_dim + w0 + lane] = v;
+    }
+    if constexpr (MAX_M > 8u) if (count > 8u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (live1) {
+        const uint pb = (uint(sg) * 8u + hy) * 32u + hx;
+        _Pragma("clang loop unroll(full)") for (short e = 0; e < 4; ++e) {
+          part[pb + uint(e)] = acc[4 + e];
+          part[pb + 16u + uint(e)] = acc[12 + e];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint c_hi = count - 8u;
+      for (uint r = uint(sg); r < c_hi; r += SK) {
+        float v = part[r * 32u + lane];
+        _Pragma("clang loop unroll(full)") for (uint o = 1u; o < SK; ++o) v += part[(o * 8u + r) * 32u + lane];
+        sums[ulong(b_off + 8u + r) * n_dim + w0 + lane] = v;
+      }
+    }
+  }
+}
+
+#define GL_NAX_MOE_U4(NAME, H, MCG, SK, MAX_M) \
+[[kernel, max_total_threads_per_threadgroup((SK) * 32)]] void NAME( \
+    const device half* X [[buffer(0)]], const device GlExl3Expert* desc [[buffer(1)]], \
+    const device GlExl3NaxPlan* plan [[buffer(2)]], const device uint* bidx [[buffer(3)]], \
+    device float* sums [[buffer(4)]], constant uint2& kn [[buffer(5)]], \
+    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) { \
+  threadgroup union { uint smem[(SK) * 16u * (H)]; float part[(SK) * ((MAX_M) == 1u ? 1u : 8u) * 32u]; } u; \
+  gl_exl3_nax_moe_u4_impl<H, MCG, SK, MAX_M>(X, desc, plan, bidx, sums, kn.x, kn.y, tg, sg, lane, u.smem, u.part); \
+}
+
+#define GL_NAX_MOE_FAMILY(TAG, H, MCG) \
+  GL_NAX_MOE_U4(gl_exl3_nax_moe_sk4_m1_##TAG, H, MCG, 4u, 1u) \
+  GL_NAX_MOE_U4(gl_exl3_nax_moe_sk4_m8_##TAG, H, MCG, 4u, 8u) \
+  GL_NAX_MOE_U4(gl_exl3_nax_moe_sk4_m16_##TAG, H, MCG, 4u, 16u)
+
+GL_NAX_MOE_FAMILY(h4_mul1, 4u, false)
+GL_NAX_MOE_FAMILY(h5_mul1, 5u, false)
+GL_NAX_MOE_FAMILY(h6_mul1, 6u, false)
+GL_NAX_MOE_FAMILY(h8_mul1, 8u, false)
+GL_NAX_MOE_FAMILY(h4_mcg, 4u, true)
+GL_NAX_MOE_FAMILY(h5_mcg, 5u, true)
+GL_NAX_MOE_FAMILY(h6_mcg, 6u, true)
+GL_NAX_MOE_FAMILY(h8_mcg, 8u, true)
+
+#undef GL_NAX_MOE_FAMILY
+#undef GL_NAX_MOE_U4
+#endif

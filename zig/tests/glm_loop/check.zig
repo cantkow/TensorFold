@@ -159,7 +159,8 @@ pub fn main(init: std.process.Init) !void {
     defer device.deinit();
     const queue = device.queue4() catch try device.queue();
     defer queue.deinit();
-    const lib = try mtl.Library.fromBytes(device, metallib_mod.bytes);
+    const os = mtl.objc.osVersion();
+    const lib = try mtl.Library.fromBytes(device, mtl.selectMetallib(metallib_mod, os.major, os.minor, device.tensorUnits()));
     defer lib.deinit();
     var k = try gl.kernels.Kernels.init(device, lib);
     defer k.deinit();
@@ -200,24 +201,31 @@ pub fn main(init: std.process.Init) !void {
         rdma_client = try gl.rdma_moe.Client.connect(gpa, .{ .device = rdma_dev, .peer_ip = peer_ip, .port = rdma_port, .split_layer = split_layer, .ep_mode = ep_mode }, c.hidden, c.topk);
         if (!ep_mode) range = .{ .lo = 0, .hi = split_layer };
     }
-    if (c.quant == .exl3) try k.initExl3(device);
-    var model = if (c.quant == .exl3)
-        try gl.weights.Model.loadExl3(gpa, device, &shards, c, false)
-    else if (ep_mode and rdma_client != null)
+    if (c.quant == .exl3) try k.initExl3(device, lib);
+    const envOn = struct {
+        fn f(name: [:0]const u8, def: bool) bool {
+            const raw = std.c.getenv(name) orelse return def;
+            const s = std.mem.sliceTo(raw, 0);
+            if (s.len == 0) return def;
+            return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+        }
+    }.f;
+    var model = if (c.quant == .exl3) blk: {
+        const want_dense = envOn("TF_GLM_LOOP_EXL3_NAX_DENSE", true) and device.tensorUnits();
+        const want_moe = envOn("TF_GLM_LOOP_EXL3_NAX_MOE", true) and device.tensorUnits();
+        const m = try gl.weights.Model.loadExl3Streaming(gpa, device, queue, &shards, c, false, &k.exl3.?, want_dense, want_moe);
+        const xe = m.exl3_experts.?;
+        std.debug.print("repacked_exl3_nax dense={d:.2}GiB moe={d}_layers/{d:.2}GiB mapped_shards={d:.2}GiB\n", .{
+            @as(f64, @floatFromInt(if (m.nax_slab) |b| b.length() else 0)) / (1024.0 * 1024.0 * 1024.0),
+            xe.nax_layers_count,
+            @as(f64, @floatFromInt(xe.total_nax_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(shards.mappedBytes())) / (1024.0 * 1024.0 * 1024.0),
+        });
+        break :blk m;
+    } else if (ep_mode and rdma_client != null)
         try gl.weights.Model.loadEpRank0(gpa, device, &shards, c, false)
     else
         try gl.weights.Model.loadWithRange(gpa, device, &shards, c, if (rdma_client != null) 0 else budget, false, range);
-    if (c.quant == .exl3 and device.tensorUnits()) {
-        const raw_nax = std.c.getenv("TF_GLM_LOOP_EXL3_NAX_DENSE");
-        const want_nax = if (raw_nax) |p| blk: {
-            const s = std.mem.sliceTo(p, 0);
-            break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
-        } else true;
-        if (want_nax) {
-            const rep_b = try model.repackExl3Dense(device, queue, &k.exl3.?);
-            std.debug.print("repacked_exl3_nax_dense={d:.2}GiB\n", .{@as(f64, @floatFromInt(rep_b)) / (1024.0 * 1024.0 * 1024.0)});
-        }
-    }
     model.remote_moe = rdma_client;
     rdma_client = null;
     defer model.deinit();
@@ -399,6 +407,28 @@ pub fn main(init: std.process.Init) !void {
         const dec_s = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - td0)) / 1e9;
         std.debug.print("\ndecode={d} time={d:.3}s tok/s={d:.2}\n", .{ decode_n, dec_s, @as(f64, @floatFromInt(decode_n)) / dec_s });
     }
+    if (gl.forward.profileEnvEnabled()) {
+        const p_pos: u32 = @intCast(ids.len);
+        const p1_meta = [1]gl.kernels.RowMeta{.{ .slot = 0, .seq_pos = p_pos, .pos_t = p_pos, .pos_h = p_pos, .pos_w = p_pos }};
+        const p1_ids = [1]u32{last_tok};
+        const prof1 = try gl.forward.profileRun(&model, &k, queue, &state, &sc, &p1_meta, &p1_ids, .all_rows, .decode);
+        std.debug.print("PROFILE rows=1 total={d:.2}ms (embed_norms={d:.2} attn={d:.2} dense_mlp={d:.2} moe={d:.2} lm_head={d:.2})\n", .{
+            prof1.total_ms, prof1.embed_norms_ms, prof1.attn_ms, prof1.dense_mlp_ms, prof1.moe_ms, prof1.lm_head_ms,
+        });
+        if (max_rows >= 8 and p_pos + 8 < max_ctx) {
+            var p8_meta: [8]gl.kernels.RowMeta = undefined;
+            var p8_ids: [8]u32 = undefined;
+            for (0..8) |j| {
+                const pj = p_pos + @as(u32, @intCast(j));
+                p8_meta[j] = .{ .slot = 0, .seq_pos = pj, .pos_t = pj, .pos_h = pj, .pos_w = pj };
+                p8_ids[j] = last_tok;
+            }
+            const prof8 = try gl.forward.profileRun(&model, &k, queue, &state, &sc, &p8_meta, &p8_ids, .all_rows, .decode);
+            std.debug.print("PROFILE rows=8 total={d:.2}ms (embed_norms={d:.2} attn={d:.2} dense_mlp={d:.2} moe={d:.2} lm_head={d:.2})\n", .{
+                prof8.total_ms, prof8.embed_norms_ms, prof8.attn_ms, prof8.dense_mlp_ms, prof8.moe_ms, prof8.lm_head_ms,
+            });
+        }
+    }
     if (model.experts.lru) |l| {
         std.debug.print("lru hits={d} misses={d} streamed_bytes={d}\n", .{ l.hits, l.misses, model.experts.bytes_streamed });
     }
@@ -430,7 +460,8 @@ fn runDflash2Oracle(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     defer device.deinit();
     const queue = device.queue4() catch try device.queue();
     defer queue.deinit();
-    const lib = try mtl.Library.fromBytes(device, metallib_mod.bytes);
+    const os = mtl.objc.osVersion();
+    const lib = try mtl.Library.fromBytes(device, mtl.selectMetallib(metallib_mod, os.major, os.minor, device.tensorUnits()));
     defer lib.deinit();
     var k = try gl.kernels.Kernels.init(device, lib);
     defer k.deinit();

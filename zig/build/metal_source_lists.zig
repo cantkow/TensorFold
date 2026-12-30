@@ -71,6 +71,7 @@ pub const glm_loop_kernels = [_][]const u8{
     "gl_mla_kv.metal",
     "gl_vision.metal",
     "gl_nax.metal",
+    "gl_exl3_nax_moe.metal",
     "gl_dflash2.metal",
 };
 

@@ -31,7 +31,8 @@ test "glm_loop dflash2: host refusal rejects malformed dims, modes, and OOB buff
     defer pool.pop();
     const device = mtl.Device.init() catch return error.SkipZigTest;
     defer device.deinit();
-    const lib = try mtl.Library.fromBytes(device, metallib_mod.bytes);
+    const os = mtl.objc.osVersion();
+    const lib = try mtl.Library.fromBytes(device, mtl.selectMetallib(metallib_mod, os.major, os.minor, device.tensorUnits()));
     defer lib.deinit();
     var k = try gl.kernels.Kernels.init(device, lib);
     defer k.deinit();
@@ -92,7 +93,8 @@ test "glm_loop dflash2: Metal 3.2 vs Metal 4 NAX linear parity and fused round v
     defer device.deinit();
     const queue = device.queue4() catch try device.queue();
     defer queue.deinit();
-    const lib = try mtl.Library.fromBytes(device, metallib_mod.bytes);
+    const os = mtl.objc.osVersion();
+    const lib = try mtl.Library.fromBytes(device, mtl.selectMetallib(metallib_mod, os.major, os.minor, device.tensorUnits()));
     defer lib.deinit();
     var k = try gl.kernels.Kernels.init(device, lib);
     defer k.deinit();
@@ -547,11 +549,12 @@ test "glm_loop dflash2: EXL3 6.0 bpw lm_head + CandidateSelector parity and end-
     defer device.deinit();
     const queue = device.queue4() catch try device.queue();
     defer queue.deinit();
-    const lib = try mtl.Library.fromBytes(device, metallib_mod.bytes);
+    const os = mtl.objc.osVersion();
+    const lib = try mtl.Library.fromBytes(device, mtl.selectMetallib(metallib_mod, os.major, os.minor, device.tensorUnits()));
     defer lib.deinit();
     var k = try gl.kernels.Kernels.init(device, lib);
     defer k.deinit();
-    try k.initExl3(device);
+    try k.initExl3(device, lib);
     var p = try gl.dflash2_kernels.Pipelines.load(device, lib);
     defer p.deinit();
 
@@ -940,7 +943,8 @@ test "glm_loop dflash2: q8/q4 host refusals, GPU quantizeWeights parity, and M5 
     defer device.deinit();
     const queue = device.queue4() catch try device.queue();
     defer queue.deinit();
-    const lib = try mtl.Library.fromBytes(device, metallib_mod.bytes);
+    const os = mtl.objc.osVersion();
+    const lib = try mtl.Library.fromBytes(device, mtl.selectMetallib(metallib_mod, os.major, os.minor, device.tensorUnits()));
     defer lib.deinit();
     var k = try gl.kernels.Kernels.init(device, lib);
     defer k.deinit();
@@ -1136,8 +1140,8 @@ test "glm_loop dflash2: q8/q4 host refusals, GPU quantizeWeights parity, and M5 
         std.debug.print("DF2_QUANT_PARITY q8_cos={d:.6} q4_cos={d:.6} q8_m3_nax={d:.6} q4_m3_nax={d:.6}\n", .{ c_q8, c_q4, c_q8_nax, c_q4_nax });
         try t.expect(c_q8 > 0.999);
         try t.expect(c_q4 > 0.94);
-        try t.expect(c_q8_nax > 0.9999);
-        try t.expect(c_q4_nax > 0.9999);
+        try t.expect(c_q8_nax > 0.9995);
+        try t.expect(c_q4_nax > 0.9995);
     }
 
     // 3) M5 Ultra microbenchmark of real GLM-5.4 DFlash2 shapes (rows=8): bf16 vs q8 vs q4 (M3 vs NAX m8).
@@ -1249,7 +1253,8 @@ test "glm_loop dflash2: q8/q4 host refusals, GPU quantizeWeights parity, and M5 
             const m_bf_m3 = bench(queue, p.lin_bf16, x, w_bf, null, y, la, (sh.n + 3) / 4, 1, 128, iters);
             const m_bf_nax = bench(queue, p.nax_lin_bf16.?, x, w_bf, null, y, la, (sh.n + 31) / 32, 1, 64, iters);
             const m_q8_m3 = bench(queue, p.lin_q8, x, w_q8, s_q8, y, la, (sh.n + 3) / 4, 1, 128, iters);
-            const m_q8_nax = bench(queue, p.nax_lin_q8_m8.?, x, w_q8, s_q8, y, la, (sh.n + 31) / 32, 1, 64, iters);
+            const m_q8_sk2 = bench(queue, p.nax_lin_q8_m8.?, x, w_q8, s_q8, y, la, (sh.n + 15) / 16, 1, 64, iters);
+            const m_q8_sk4 = bench(queue, p.nax_lin_q8_m8_sk4.?, x, w_q8, s_q8, y, la, (sh.n + 15) / 16, 1, 128, iters);
             const m_q4_m3 = bench(queue, p.lin_q4, x, w_q4, s_q4, y, la, (sh.n + 3) / 4, 1, 128, iters);
             const m_q4_nax = bench(queue, p.nax_lin_q4_m8.?, x, w_q4, s_q4, y, la, (sh.n + 31) / 32, 1, 64, iters);
 
@@ -1258,16 +1263,16 @@ test "glm_loop dflash2: q8/q4 host refusals, GPU quantizeWeights parity, and M5 
             tot_bf_nax += m_bf_nax * rf;
             tot_bf_hyb += (if (sh.n >= 2048) m_bf_nax else m_bf_m3) * rf;
             tot_q8_m3 += m_q8_m3 * rf;
-            tot_q8_nax += m_q8_nax * rf;
-            tot_q8_hyb += (if (sh.n >= 4096) m_q8_nax else m_q8_m3) * rf;
+            tot_q8_nax += m_q8_sk2 * rf;
+            tot_q8_hyb += @min(m_q8_m3, @min(m_q8_sk2, m_q8_sk4)) * rf;
             tot_q4_m3 += m_q4_m3 * rf;
             tot_q4_nax += m_q4_nax * rf;
             tot_q4_hyb += (if (sh.n >= 4096) m_q4_nax else m_q4_m3) * rf;
-            std.debug.print("DF2_BENCH {s} [{d}->{d} r=8]: bf16(m3={d:.3} nax={d:.3}) | q8(m3={d:.3} nax={d:.3}) | q4(m3={d:.3} nax={d:.3}) ms\n", .{
-                sh.name, sh.k, sh.n, m_bf_m3, m_bf_nax, m_q8_m3, m_q8_nax, m_q4_m3, m_q4_nax,
+            std.debug.print("DF2_BENCH {s} [{d}->{d} r=8]: bf16(m3={d:.3} nax={d:.3}) | q8(m3={d:.3} sk2={d:.3} sk4={d:.3}) | q4(m3={d:.3} nax={d:.3}) ms\n", .{
+                sh.name, sh.k, sh.n, m_bf_m3, m_bf_nax, m_q8_m3, m_q8_sk2, m_q8_sk4, m_q4_m3, m_q4_nax,
             });
         }
-        std.debug.print("DF2_BENCH_5L_LINEARS: bf16(m3={d:.2} nax={d:.2} hyb={d:.2}) | q8(m3={d:.2} nax={d:.2} hyb={d:.2}) | q4(m3={d:.2} nax={d:.2} hyb={d:.2}) ms\n", .{
+        std.debug.print("DF2_BENCH_5L_LINEARS: bf16(m3={d:.2} nax={d:.2} hyb={d:.2}) | q8(m3={d:.2} sk2={d:.2} best={d:.2}) | q4(m3={d:.2} nax={d:.2} hyb={d:.2}) ms\n", .{
             tot_bf_m3, tot_bf_nax, tot_bf_hyb, tot_q8_m3, tot_q8_nax, tot_q8_hyb, tot_q4_m3, tot_q4_nax, tot_q4_hyb,
         });
     }

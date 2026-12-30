@@ -31,18 +31,18 @@ pub const verify_window_costs = [_]lanes.config.Cost{
     .{ .width = 16, .ms = 325.0 },
 };
 
-/// Calibrated GLM-5.4 EXL3 1x M5 Ultra target verify costs (ms) for widths 1..8 and 16.
+/// Calibrated GLM-5.4 EXL3 1x M5 Ultra NAX MoE target verify costs (ms) for widths 1..8 and 16.
 pub const exl3_verify_window_costs = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 65.0 },
-    .{ .width = 2, .ms = 73.0 },
-    .{ .width = 3, .ms = 80.0 },
-    .{ .width = 4, .ms = 87.0 },
-    .{ .width = 5, .ms = 93.0 },
-    .{ .width = 6, .ms = 99.0 },
-    .{ .width = 7, .ms = 105.0 },
-    .{ .width = 8, .ms = 110.0 },
-    .{ .width = 12, .ms = 145.0 },
-    .{ .width = 16, .ms = 180.0 },
+    .{ .width = 1, .ms = 58.0 },
+    .{ .width = 2, .ms = 66.0 },
+    .{ .width = 3, .ms = 74.0 },
+    .{ .width = 4, .ms = 81.0 },
+    .{ .width = 5, .ms = 88.0 },
+    .{ .width = 6, .ms = 95.0 },
+    .{ .width = 7, .ms = 102.0 },
+    .{ .width = 8, .ms = 108.0 },
+    .{ .width = 12, .ms = 140.0 },
+    .{ .width = 16, .ms = 172.0 },
 };
 
 /// Prior acceptance curve for 7-slot DFlash2 drafting (GSM8K/HumanEval/MT-Bench midpoint).
@@ -129,8 +129,13 @@ pub const Drafter = struct {
         defer bufs.deinit(gpa);
         try loaded.buffers(&bufs, gpa);
         try scratch.buffers(&bufs, gpa);
+        try bufs.append(gpa, target.embed.buf);
         if (exl3_scratch) |b| try bufs.append(gpa, b);
         if (target.lm_head.nax) |nr| try bufs.append(gpa, nr.buf);
+        if (target.lm_head.exl3) |xm| {
+            try bufs.append(gpa, xm.suh.buffer);
+            try bufs.append(gpa, xm.svh.buffer);
+        }
         const resident = device.residencySet(bufs.items.len + 32) catch null;
         errdefer if (resident) |r| r.deinit();
         if (resident) |r| {

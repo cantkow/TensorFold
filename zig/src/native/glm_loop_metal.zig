@@ -187,11 +187,19 @@ pub fn parseWiredGib(raw: ?[]const u8) !?u64 {
     return gib * GiB;
 }
 
-fn resolveExl3NaxDense() bool {
-    const raw = platform.getenv("TF_GLM_LOOP_EXL3_NAX_DENSE") orelse return true;
-    const s = std.mem.trim(u8, raw, " \t\r\n");
-    if (s.len == 0) return true;
+fn parseBoolEnv(raw: ?[]const u8, default_val: bool) bool {
+    const val = raw orelse return default_val;
+    const s = std.mem.trim(u8, val, " \t\r\n");
+    if (s.len == 0) return default_val;
     return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+}
+
+fn resolveExl3NaxDense() bool {
+    return parseBoolEnv(platform.getenv("TF_GLM_LOOP_EXL3_NAX_DENSE"), true);
+}
+
+fn resolveExl3NaxMoe() bool {
+    return parseBoolEnv(platform.getenv("TF_GLM_LOOP_EXL3_NAX_MOE"), true);
 }
 
 fn resolveWiredGib() !?u64 {
@@ -308,20 +316,31 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     if (c.quant == .exl3) {
         var total_shards_b: u64 = 0;
         for (h.shards.?.files.items) |f| total_shards_b += f.size;
-        const est_weights = total_shards_b + df2_est_bytes + GiB;
+        const est_weights = total_shards_b + df2_est_bytes + (6 * GiB);
         try checkMemoryHeadroom(wired_limit, est_weights, kv_bytes, scratch_bytes, vision_bytes, 8 * GiB);
-        try gpu.k.initExl3(gpu.device);
-        h.model = try family.weights.Model.loadExl3(gpa, gpu.device, &h.shards.?, c, load_vision);
-        if (resolveExl3NaxDense() and gpu.device.tensorUnits()) {
-            const nax_est: u64 = family.exl3.estimateDenseNaxBytes(&h.model.?);
-            const total_with_nax = est_weights +| nax_est +| kv_bytes +| scratch_bytes +| vision_bytes +| (8 * GiB);
-            if (nax_est > 0 and total_with_nax <= wired_limit) {
-                const rep_b = try h.model.?.repackExl3Dense(gpu.device, gpu.queue, &gpu.k.exl3.?);
-                std.log.info("glm_loop: repacked {d:.2} GiB EXL3 dense/shared/lm_head for 0-ULP Metal 4 NAX m8..m64", .{
-                    @as(f64, @floatFromInt(rep_b)) / @as(f64, GiB),
-                });
-            }
-        }
+        try gpu.k.initExl3(gpu.device, gpu.lib);
+        const want_nax_dense = resolveExl3NaxDense() and gpu.device.tensorUnits();
+        const want_nax_moe = resolveExl3NaxMoe() and gpu.device.tensorUnits();
+        h.model = try family.weights.Model.loadExl3Streaming(
+            gpa,
+            gpu.device,
+            gpu.queue,
+            &h.shards.?,
+            c,
+            load_vision,
+            &gpu.k.exl3.?,
+            want_nax_dense,
+            want_nax_moe,
+        );
+        const xe = h.model.?.exl3_experts.?;
+        std.log.info("glm_loop: EXL3 ready (nax_dense={d:.2} GiB, nax_moe={d}/{d} layers {d:.2} GiB, mapped_shards={d:.2} GiB, resident={d:.2} GiB)", .{
+            @as(f64, @floatFromInt(if (h.model.?.nax_slab) |b| b.length() else 0)) / @as(f64, GiB),
+            xe.nax_layers_count,
+            c.layers - c.dense_layers + c.mtp,
+            @as(f64, @floatFromInt(xe.total_nax_bytes)) / @as(f64, GiB),
+            @as(f64, @floatFromInt(h.shards.?.mappedBytes())) / @as(f64, GiB),
+            @as(f64, @floatFromInt(h.model.?.residentBytes())) / @as(f64, GiB),
+        });
     } else {
         try checkMemoryHeadroom(wired_limit, 26 * GiB + df2_est_bytes, kv_bytes, scratch_bytes, vision_bytes, 8 * GiB);
         const anon_cap: u64 = @min(ram / 5, @as(u64, 88) * GiB);

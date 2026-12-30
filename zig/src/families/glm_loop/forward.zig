@@ -143,6 +143,226 @@ fn encodeIndexFull(
     }
 }
 
+fn encodeQAbsorb(
+    model: *const wt.Model,
+    k: *const kn.Kernels,
+    sc: *const rd.Scratch,
+    enc: mtl.ComputeEncoder,
+    lw: wt.LayerW,
+    margs: kn.MlaArgs,
+    rows: u32,
+    allow_nax: bool,
+) void {
+    const c = &model.c;
+    if (lw.kv_b.s) |sref| {
+        const use_nax_q = k.use_nax and allow_nax and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_mx != null;
+        enc.setPipeline(if (use_nax_q) k.nax_mla_q_abs_mx.? else k.mla_q_abs_mx);
+        enc.setBuffer(sc.q_b, 0, 0);
+        enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
+        enc.setBuffer(sref.buf, sref.off, 2);
+        enc.setBuffer(model.inv_freq_buf, 0, 3);
+        enc.setBuffer(model.axis_map_buf, 0, 4);
+        enc.setBuffer(sc.row_meta, 0, 5);
+        enc.setBuffer(sc.q_lat, 0, 6);
+        enc.setBuffer(sc.q_rope, 0, 7);
+        enc.setValue(margs, 8);
+        if (use_nax_q) {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 256), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
+    } else {
+        const use_nax_pf = k.use_nax and allow_nax and rows > 8 and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_bf != null;
+        const use_nax_m8 = !use_nax_pf and k.use_nax and rows <= 8 and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_bf_m8 != null;
+        enc.setPipeline(if (use_nax_pf) k.nax_mla_q_abs_bf.? else if (use_nax_m8) k.nax_mla_q_abs_bf_m8.? else k.mla_q_abs_bf);
+        enc.setBuffer(sc.q_b, 0, 0);
+        enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
+        enc.setBuffer(model.inv_freq_buf, 0, 2);
+        enc.setBuffer(model.axis_map_buf, 0, 3);
+        enc.setBuffer(sc.row_meta, 0, 4);
+        enc.setBuffer(sc.q_lat, 0, 5);
+        enc.setBuffer(sc.q_rope, 0, 6);
+        enc.setValue(margs, 7);
+        if (use_nax_pf) {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else if (use_nax_m8) {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 128, .height = 1, .depth = 1 });
+        }
+    }
+}
+
+fn encodeVUp(
+    model: *const wt.Model,
+    k: *const kn.Kernels,
+    sc: *const rd.Scratch,
+    enc: mtl.ComputeEncoder,
+    lw: wt.LayerW,
+    margs: kn.MlaArgs,
+    rows: u32,
+    allow_nax: bool,
+) void {
+    const c = &model.c;
+    if (lw.kv_b.s) |sref| {
+        const use_nax_v = k.use_nax and allow_nax and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_mx != null;
+        enc.setPipeline(if (use_nax_v) k.nax_mla_v_up_mx.? else k.mla_v_up_mx);
+        enc.setBuffer(sc.o_lat, 0, 0);
+        enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
+        enc.setBuffer(sref.buf, sref.off, 2);
+        enc.setBuffer(sc.o_v, 0, 3);
+        enc.setValue(margs, 4);
+        if (use_nax_v) {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 8), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
+    } else {
+        const use_nax_pf = k.use_nax and allow_nax and rows > 8 and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_bf != null;
+        const use_nax_m8 = !use_nax_pf and k.use_nax and rows <= 8 and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_bf_m8 != null;
+        enc.setPipeline(if (use_nax_pf) k.nax_mla_v_up_bf.? else if (use_nax_m8) k.nax_mla_v_up_bf_m8.? else k.mla_v_up_bf);
+        enc.setBuffer(sc.o_lat, 0, 0);
+        enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
+        enc.setBuffer(sc.o_v, 0, 2);
+        enc.setValue(margs, 3);
+        if (use_nax_pf) {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else if (use_nax_m8) {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 8), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
+    }
+}
+
+/// Overlapped full indexer (BF16) + q_b (EXL3 NAX) + mla_q_abs (BF16) with 0-ULP identical outputs.
+fn encodeIndexAndQbOverlapped(
+    model: *const wt.Model,
+    k: *const kn.Kernels,
+    state: *const st.State,
+    sc: *const rd.Scratch,
+    enc: mtl.ComputeEncoder,
+    lw: wt.LayerW,
+    ix: wt.IndexerW,
+    phys: u32,
+    topk_bank: rd.TopkBank,
+    margs: kn.MlaArgs,
+    rows: u32,
+    max_seq_pos: u32,
+    allow_nax: bool,
+) !void {
+    const c = &model.c;
+    const idx_kv_idx = c.fullIndexerBank(phys) orelse return error.MissingFullIndexer;
+    const idx_kv = state.index_kv[idx_kv_idx];
+    const xp = &k.exl3.?;
+    const np = &xp.nax.?;
+    const qb_m = lw.q_b.exl3.?;
+    const qb_nr = lw.q_b.nax.?;
+    const sb = sc.exl3_scratch.?;
+    const qb_rot: x3_gl.View = .{ .buffer = sb, .offset = 0 };
+    const qb_sums: x3_gl.View = .{ .buffer = sb, .offset = try x3_gl.x3.rotatedBytes(qb_m.k, rows) };
+    const qb_rs: x3_gl.x3.Rows = .{ .count = rows, .x_stride = qb_m.k, .y_stride = qb_m.n, .output = .bf16 };
+
+    // Stage 1 (parallel): indexer wq_b/wk/weights_proj (BF16) + q_b rotate_in (EXL3)
+    try k.encodeLinear(enc, sc.q_a_norm, ix.wq_b, sc.idx_wqb, rows, allow_nax);
+    try k.encodeLinear(enc, sc.x_norm, ix.wk, sc.idx_wk, rows, allow_nax);
+    try k.encodeLinearBf16F32(enc, sc.x_norm, 0, ix.weights_proj, sc.idx_wts, rows, c.hidden, c.i_heads, allow_nax);
+    try x3_gl.x3_nax.encodeRotateIn(&xp.proj, enc, qb_m, .{ .buffer = sc.q_a_norm, .offset = 0 }, qb_rot, qb_rs);
+    enc.barrier();
+
+    const kv_mode = state.limits.kv_mode;
+    const score_stride: u32 = @max(sc.max_ctx, 256);
+    var iargs: kn.IndexArgs = .{
+        .rows = rows,
+        .ih = c.i_heads,
+        .id = c.i_dim,
+        .rope = c.rope,
+        .topk = c.i_topk,
+        .max_ctx = state.limits.max_ctx,
+        .score_stride = score_stride,
+        .row_offset = 0,
+        .eps = 1e-6,
+        .key_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_dim))),
+        .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_heads))),
+    };
+
+    // Stage 2 (parallel): index_key + index_q_prep + q_b NAX matmul
+    enc.setPipeline(if (kv_mode == .bf16) k.index_key else k.index_key_q8);
+    enc.setBuffer(sc.idx_wk, 0, 0);
+    enc.setBuffer(ix.k_norm_w.buf, ix.k_norm_w.off, 1);
+    enc.setBuffer(ix.k_norm_b.buf, ix.k_norm_b.off, 2);
+    enc.setBuffer(model.inv_freq_buf, 0, 3);
+    enc.setBuffer(model.axis_map_buf, 0, 4);
+    enc.setBuffer(sc.row_meta, 0, 5);
+    enc.setBuffer(idx_kv, 0, 6);
+    enc.setValue(iargs, 7);
+    enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+
+    enc.setPipeline(k.index_q_prep);
+    enc.setBuffer(sc.idx_wqb, 0, 0);
+    enc.setBuffer(model.inv_freq_buf, 0, 1);
+    enc.setBuffer(model.axis_map_buf, 0, 2);
+    enc.setBuffer(sc.row_meta, 0, 3);
+    enc.setBuffer(sc.idx_q, 0, 4);
+    enc.setValue(iargs, 5);
+    enc.dispatchGroups(.{ .width = c.i_heads, .height = rows, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+
+    try np.encodeMatmul(enc, qb_m, qb_nr.kind, qb_nr.buf, qb_nr.off, qb_rot, qb_sums, rows);
+    enc.barrier();
+
+    const total_keys = max_seq_pos + 1;
+    if (total_keys <= c.i_topk) {
+        // Stage 3 (parallel): index_topk + q_b rotate_out
+        enc.setPipeline(k.index_topk);
+        enc.setBuffer(sc.idx_scores, 0, 0);
+        enc.setBuffer(sc.row_meta, 0, 1);
+        enc.setBuffer(topk_bank.indices, 0, 2);
+        enc.setBuffer(topk_bank.nkeys, 0, 3);
+        enc.setValue(iargs, 4);
+        enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        try x3_gl.x3_nax.encodeRotateOut(&xp.proj, enc, qb_m, qb_sums, .{ .buffer = sc.q_b, .offset = 0 }, qb_rs);
+        enc.barrier();
+
+        // Stage 4: MLA Q absorb + MRoPE
+        encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
+        enc.barrier();
+        return;
+    }
+
+    const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
+    var r_off: u32 = 0;
+    while (r_off < rows) {
+        const chunk = @min(sc.score_rows, rows - r_off);
+        iargs.rows = chunk;
+        iargs.row_offset = r_off;
+        enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
+        enc.setBuffer(sc.idx_q, 0, 0);
+        enc.setBuffer(sc.idx_wts, 0, 1);
+        enc.setBuffer(idx_kv, 0, 2);
+        enc.setBuffer(sc.row_meta, 0, 3);
+        enc.setBuffer(sc.idx_scores, 0, 4);
+        enc.setValue(iargs, 5);
+        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        if (r_off == 0) {
+            try x3_gl.x3_nax.encodeRotateOut(&xp.proj, enc, qb_m, qb_sums, .{ .buffer = sc.q_b, .offset = 0 }, qb_rs);
+        }
+        enc.barrier();
+
+        enc.setPipeline(if (use_off) k.index_topk_off else k.index_topk);
+        enc.setBuffer(sc.idx_scores, 0, 0);
+        enc.setBuffer(sc.row_meta, 0, 1);
+        enc.setBuffer(topk_bank.indices, 0, 2);
+        enc.setBuffer(topk_bank.nkeys, 0, 3);
+        enc.setValue(iargs, 4);
+        enc.dispatchGroups(.{ .width = chunk, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        if (r_off == 0) {
+            encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
+        }
+        enc.barrier();
+        r_off += chunk;
+    }
+}
+
 fn encodeAttention(
     model: *const wt.Model,
     k: *const kn.Kernels,
@@ -211,53 +431,27 @@ fn encodeAttention(
     enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
     enc.barrier();
 
-    // Full indexer (only on non-later-cycle full-indexer layers; Cycle 1 reuses Cycle 0's Top-K bank)
-    if (!is_later) {
-        if (lw.indexer) |ix| {
-            try encodeIndexFull(model, k, state, sc, enc, ix, phys, topk_bank, rows, max_seq_pos, allow_nax);
-        }
-    }
+    // Full indexer + q_b + Q absorb (overlap BF16 indexer with EXL3 NAX q_b + mla_q_abs when possible).
+    const can_overlap_idx_qb = !is_later and lw.indexer != null and
+        lw.indexer.?.wq_b.exl3 == null and lw.indexer.?.wk.exl3 == null and
+        lw.q_b.exl3 != null and lw.q_b.nax != null and
+        k.exl3 != null and k.exl3.?.nax != null and sc.exl3_scratch != null and
+        rows <= (if (allow_nax) @as(u32, 64) else @as(u32, 16)) and
+        (x3_gl.x3.scratchBytes(lw.q_b.in_dim, lw.q_b.out_dim, rows) catch std.math.maxInt(usize)) <= sc.exl3_scratch.?.length();
 
-    // q_b_proj(q_a_norm) -> q_b
-    try k.encodeLinearEx(enc, sc.q_a_norm, sc.exl3_scratch, lw.q_b, sc.q_b, rows, allow_nax);
-    enc.barrier();
-
-    // Q absorb + MRoPE -> q_lat, q_rope
-    if (lw.kv_b.s) |sref| {
-        const use_nax_q = k.use_nax and allow_nax and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_mx != null;
-        enc.setPipeline(if (use_nax_q) k.nax_mla_q_abs_mx.? else k.mla_q_abs_mx);
-        enc.setBuffer(sc.q_b, 0, 0);
-        enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
-        enc.setBuffer(sref.buf, sref.off, 2);
-        enc.setBuffer(model.inv_freq_buf, 0, 3);
-        enc.setBuffer(model.axis_map_buf, 0, 4);
-        enc.setBuffer(sc.row_meta, 0, 5);
-        enc.setBuffer(sc.q_lat, 0, 6);
-        enc.setBuffer(sc.q_rope, 0, 7);
-        enc.setValue(margs, 8);
-        if (use_nax_q) {
-            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
-        } else {
-            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 256), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
-        }
+    if (can_overlap_idx_qb) {
+        try encodeIndexAndQbOverlapped(model, k, state, sc, enc, lw, lw.indexer.?, phys, topk_bank, margs, rows, max_seq_pos, allow_nax);
     } else {
-        const use_nax_q = k.use_nax and allow_nax and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_bf != null;
-        enc.setPipeline(if (use_nax_q) k.nax_mla_q_abs_bf.? else k.mla_q_abs_bf);
-        enc.setBuffer(sc.q_b, 0, 0);
-        enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
-        enc.setBuffer(model.inv_freq_buf, 0, 2);
-        enc.setBuffer(model.axis_map_buf, 0, 3);
-        enc.setBuffer(sc.row_meta, 0, 4);
-        enc.setBuffer(sc.q_lat, 0, 5);
-        enc.setBuffer(sc.q_rope, 0, 6);
-        enc.setValue(margs, 7);
-        if (use_nax_q) {
-            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
-        } else {
-            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 128, .height = 1, .depth = 1 });
+        if (!is_later) {
+            if (lw.indexer) |ix| {
+                try encodeIndexFull(model, k, state, sc, enc, ix, phys, topk_bank, rows, max_seq_pos, allow_nax);
+            }
         }
+        try k.encodeLinearEx(enc, sc.q_a_norm, sc.exl3_scratch, lw.q_b, sc.q_b, rows, allow_nax);
+        enc.barrier();
+        encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
+        enc.barrier();
     }
-    enc.barrier();
 
     // Split-K sparse MLA attend (Bank A splits 0..15 + Bank B SWA split 16 on Cycle 1)
     const n_splits: usize = if (is_later) 17 else 16;
@@ -288,32 +482,7 @@ fn encodeAttention(
     enc.barrier();
 
     // V up-projection -> o_v [rows, heads * v_dim]
-    if (lw.kv_b.s) |sref| {
-        const use_nax_v = k.use_nax and allow_nax and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_mx != null;
-        enc.setPipeline(if (use_nax_v) k.nax_mla_v_up_mx.? else k.mla_v_up_mx);
-        enc.setBuffer(sc.o_lat, 0, 0);
-        enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
-        enc.setBuffer(sref.buf, sref.off, 2);
-        enc.setBuffer(sc.o_v, 0, 3);
-        enc.setValue(margs, 4);
-        if (use_nax_v) {
-            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
-        } else {
-            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 8), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
-        }
-    } else {
-        const use_nax_v = k.use_nax and allow_nax and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_bf != null;
-        enc.setPipeline(if (use_nax_v) k.nax_mla_v_up_bf.? else k.mla_v_up_bf);
-        enc.setBuffer(sc.o_lat, 0, 0);
-        enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
-        enc.setBuffer(sc.o_v, 0, 2);
-        enc.setValue(margs, 3);
-        if (use_nax_v) {
-            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
-        } else {
-            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 8), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
-        }
-    }
+    encodeVUp(model, k, sc, enc, lw, margs, rows, allow_nax);
     enc.barrier();
 
     // Output projection -> sc.h
@@ -634,4 +803,152 @@ pub fn runWithTaps(model: *wt.Model, k: *const kn.Kernels, queue: mtl.Queue, sta
     cb.commit();
     cb.wait();
     if (cb.failure() != null) return error.GlmLoopGpuFailed;
+}
+
+pub const StageProfile = struct {
+    embed_norms_ms: f64 = 0,
+    attn_ms: f64 = 0,
+    dense_mlp_ms: f64 = 0,
+    moe_ms: f64 = 0,
+    lm_head_ms: f64 = 0,
+    total_ms: f64 = 0,
+};
+
+fn profNowNs() i128 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
+}
+
+/// Optional per-stage GPU profiler (gated by TF_GLM_LOOP_PROFILE=1 in check.zig; zero overhead normally).
+pub fn profileRun(
+    model: *wt.Model,
+    k: *const kn.Kernels,
+    queue: mtl.Queue,
+    state: *st.State,
+    sc: *rd.Scratch,
+    metas: []const kn.RowMeta,
+    ids: []const u32,
+    logits_mode: LogitsMode,
+    mode: PassMode,
+) !StageProfile {
+    const rows: u32 = @intCast(ids.len);
+    if (rows == 0 or rows > sc.max_rows or rows > state.limits.max_rows or metas.len != rows) return error.InvalidForwardRows;
+    const c = &model.c;
+    const allow_nax = (mode == .prefill);
+    var max_seq_pos: u32 = 0;
+    for (metas) |m| {
+        if (m.slot >= state.limits.slots or m.seq_pos >= state.limits.max_ctx) return error.ContextFull;
+        if (m.seq_pos > max_seq_pos) max_seq_pos = m.seq_pos;
+    }
+    @memcpy(sc.ids.slice(u32, rows), ids);
+    @memcpy(sc.row_meta.slice(kn.RowMeta, rows), metas);
+
+    var prof: StageProfile = .{};
+    const t_all = profNowNs();
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+
+    const flush = struct {
+        fn f(q: mtl.Queue, cb: *mtl.CommandBuffer, enc: *mtl.ComputeEncoder, open: *bool, acc_ms: *f64, t0: *i128) !void {
+            if (open.*) {
+                enc.end();
+                open.* = false;
+            }
+            cb.commit();
+            cb.wait();
+            if (cb.failure() != null) return error.GlmLoopGpuFailed;
+            const now = profNowNs();
+            acc_ms.* += @as(f64, @floatFromInt(now - t0.*)) * 1e-6;
+            t0.* = now;
+            cb.* = q.commandBufferUnretained();
+            enc.* = cb.compute(.concurrent);
+            open.* = true;
+        }
+    }.f;
+
+    var cb = queue.commandBufferUnretained();
+    var enc = cb.compute(.concurrent);
+    var enc_open = true;
+    errdefer if (enc_open) enc.end();
+    var t0 = profNowNs();
+
+    try k.encodeEmbed(enc, sc.ids, model.embed, sc.h, rows, c.hidden, c.vocab);
+    try flush(queue, &cb, &enc, &enc_open, &prof.embed_norms_ms, &t0);
+
+    const eff = c.effectiveLayers();
+    var has_res = false;
+    for (0..eff) |slot_us| {
+        const slot: u32 = @intCast(slot_us);
+        const phys = c.slotToPhysical(slot);
+        const lw = model.layers[phys];
+
+        if (c.regionBoundaryIndex(slot)) |region| {
+            const gate: ?wt.LoopGateW = if (region < c.loop_cycles) model.loop_gates[region] else null;
+            try k.encodeEnterRegion(enc, sc.h, sc.residual, sc.cycle_input, sc.beta, gate, rows, c.hidden, has_res, region > 0);
+            enc.barrier();
+            has_res = false;
+        }
+        try k.encodeAddRms(enc, sc.h, sc.residual, lw.in_norm, sc.x_norm, rows, c.hidden, c.eps, has_res);
+        try flush(queue, &cb, &enc, &enc_open, &prof.embed_norms_ms, &t0);
+
+        try encodeAttention(model, k, state, sc, enc, slot, phys, rows, max_seq_pos, allow_nax);
+        try flush(queue, &cb, &enc, &enc_open, &prof.attn_ms, &t0);
+
+        try k.encodeAddRms(enc, sc.h, sc.residual, lw.post_norm, sc.x_norm, rows, c.hidden, c.eps, true);
+        try flush(queue, &cb, &enc, &enc_open, &prof.embed_norms_ms, &t0);
+
+        switch (lw.mlp) {
+            .dense => |dm| {
+                try encodeDenseMlp(k, sc, enc, dm, sc.h, rows, allow_nax);
+                try flush(queue, &cb, &enc, &enc_open, &prof.dense_mlp_ms, &t0);
+            },
+            .moe => |mm| {
+                try runMoe(model, k, queue, sc, &cb, &enc, &enc_open, mm, phys, rows, allow_nax);
+                try flush(queue, &cb, &enc, &enc_open, &prof.moe_ms, &t0);
+            },
+        }
+        has_res = true;
+    }
+
+    if (c.firstCodaSlot() == eff) {
+        try k.encodeEnterRegion(enc, sc.h, sc.residual, sc.cycle_input, sc.beta, null, rows, c.hidden, has_res, true);
+        enc.barrier();
+        has_res = false;
+    }
+    try k.encodeAddRms(enc, sc.h, sc.residual, model.norm, sc.x_norm, rows, c.hidden, c.eps, has_res);
+    try flush(queue, &cb, &enc, &enc_open, &prof.embed_norms_ms, &t0);
+
+    switch (logits_mode) {
+        .none => {},
+        .last_row => {
+            const last_off: usize = @as(usize, rows - 1) * c.hidden * 2;
+            try k.encodeLinearF32Ex(enc, sc.x_norm, last_off, sc.exl3_scratch, model.lm_head, sc.logits, 1, false);
+            enc.barrier();
+            try k.encodeArgmax(enc, sc.logits, sc.tokens, c.vocab, 1);
+            try flush(queue, &cb, &enc, &enc_open, &prof.lm_head_ms, &t0);
+        },
+        .all_rows => {
+            try k.encodeLinearF32Ex(enc, sc.x_norm, 0, sc.exl3_scratch, model.lm_head, sc.logits, rows, false);
+            enc.barrier();
+            try k.encodeArgmax(enc, sc.logits, sc.tokens, c.vocab, rows);
+            try flush(queue, &cb, &enc, &enc_open, &prof.lm_head_ms, &t0);
+        },
+    }
+    if (enc_open) {
+        enc.end();
+        enc_open = false;
+    }
+    cb.commit();
+    cb.wait();
+    prof.total_ms = @as(f64, @floatFromInt(profNowNs() - t_all)) * 1e-6;
+    return prof;
+}
+
+/// Returns true when TF_GLM_LOOP_PROFILE is set to a non-zero truthy value.
+pub fn profileEnvEnabled() bool {
+    const raw = std.c.getenv("TF_GLM_LOOP_PROFILE") orelse return false;
+    const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+    if (s.len == 0) return false;
+    return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
 }

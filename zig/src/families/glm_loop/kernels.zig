@@ -120,6 +120,8 @@ pub const Kernels = struct {
     nax_mla_v_up_mx: ?mtl.Pipeline = null,
     nax_mla_q_abs_bf: ?mtl.Pipeline = null,
     nax_mla_v_up_bf: ?mtl.Pipeline = null,
+    nax_mla_q_abs_bf_m8: ?mtl.Pipeline = null,
+    nax_mla_v_up_bf_m8: ?mtl.Pipeline = null,
     exl3: ?x3_gl.Pipes = null,
 
     const table = .{
@@ -189,6 +191,8 @@ pub const Kernels = struct {
         k.nax_mla_v_up_mx = null;
         k.nax_mla_q_abs_bf = null;
         k.nax_mla_v_up_bf = null;
+        k.nax_mla_q_abs_bf_m8 = null;
+        k.nax_mla_v_up_bf_m8 = null;
         k.exl3 = null;
         if (k.use_nax) {
             k.nax_lin_mx = mtl.Pipeline.init(device, lib, "gl_nax_linear_mxfp8_bf16", false) catch null;
@@ -200,17 +204,21 @@ pub const Kernels = struct {
             k.nax_mla_v_up_mx = mtl.Pipeline.init(device, lib, "gl_nax_mla_v_up_mxfp8", false) catch null;
             k.nax_mla_q_abs_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_q_absorb_bf16", false) catch null;
             k.nax_mla_v_up_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_v_up_bf16", false) catch null;
+            k.nax_mla_q_abs_bf_m8 = mtl.Pipeline.init(device, lib, "gl_nax_mla_q_absorb_bf16_m8", false) catch null;
+            k.nax_mla_v_up_bf_m8 = mtl.Pipeline.init(device, lib, "gl_nax_mla_v_up_bf16_m8", false) catch null;
         }
         return k;
     }
 
-    pub fn initExl3(k: *Kernels, device: mtl.Device) !void {
+    pub fn initExl3(k: *Kernels, device: mtl.Device, lib: mtl.Library) !void {
         if (k.exl3 != null) return;
-        k.exl3 = try x3_gl.Pipes.load(device);
+        k.exl3 = try x3_gl.Pipes.loadWithLib(device, lib);
     }
 
     pub fn deinit(k: *Kernels) void {
         if (k.exl3) |*xp| xp.deinit();
+        if (k.nax_mla_v_up_bf_m8) |p| p.deinit();
+        if (k.nax_mla_q_abs_bf_m8) |p| p.deinit();
         if (k.nax_mla_v_up_bf) |p| p.deinit();
         if (k.nax_mla_q_abs_bf) |p| p.deinit();
         if (k.nax_lin_mx) |p| p.deinit();

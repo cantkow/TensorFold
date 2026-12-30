@@ -187,6 +187,38 @@ pub const Shards = struct {
         return buf;
     }
 
+    /// Release one shard's mmap + NoCopy MTLBuffer once all needed tensors have been copied/repacked.
+    /// Keeps the POSIX fd open so any later pread fallback still works.
+    pub fn releaseMapped(s: *Shards, file_idx: u16) void {
+        if (file_idx >= s.files.items.len) return;
+        const f = &s.files.items[file_idx];
+        if (f.buf) |b| {
+            b.deinit();
+            f.buf = null;
+        }
+        if (f.map) |m| {
+            m.deinit();
+            f.map = null;
+        }
+    }
+
+    /// Release every currently mapped shard not marked `true` in `keep_mapped` (zero RAM doubling).
+    pub fn releaseUnpinnedMapped(s: *Shards, keep_mapped: []const bool) void {
+        for (s.files.items, 0..) |*f, i| {
+            if (i < keep_mapped.len and keep_mapped[i]) continue;
+            if (f.buf != null or f.map != null) s.releaseMapped(@intCast(i));
+        }
+    }
+
+    /// Total bytes across currently mmap'd shards (0 when all weights are repacked/arena-owned).
+    pub fn mappedBytes(s: *const Shards) u64 {
+        var tot: u64 = 0;
+        for (s.files.items) |f| {
+            if (f.buf != null) tot += f.size;
+        }
+        return tot;
+    }
+
     /// Enable macOS F_NOCACHE on unmapped shard FDs so cold-expert pread never evicts mapped loop pages.
     pub fn setNoCache(s: *Shards, on: bool) void {
         if (builtin.os.tag != .macos) return;
