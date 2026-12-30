@@ -7,11 +7,29 @@ const config = @import("config.zig");
 const Quant = config.Quant;
 const cuts = @import("weights_cut.zig");
 const cuda_fitq2 = @import("cuda_fitq2.zig");
+const cuda_fitq2_dense = @import("cuda_fitq2_dense.zig");
 const Span = cuts.Span;
 const Tensor = core.checkpoint.Tensor;
 
-/// One projection in the format its checkpoint stores: a lane matmul view (bf16) or main's EXL3 arm.
-pub const Proj = cuda.qlinear.Weight;
+/// One projection in the format its checkpoint stores: a qlinear weight or a FITQ 2.0 dense projection.
+pub const Proj = union(enum) {
+    q: cuda.qlinear.Weight,
+    fitq2: cuda_fitq2_dense.Weight,
+
+    pub fn outputs(p: Proj) usize {
+        return switch (p) {
+            .q => |w| w.outputs(),
+            .fitq2 => |w| w.n,
+        };
+    }
+
+    pub fn inputs(p: Proj) usize {
+        return switch (p) {
+            .q => |w| w.inputs(),
+            .fitq2 => |w| w.k,
+        };
+    }
+};
 
 /// Gate, up and down: the dense MLP, the shared expert, and one bf16 routed expert (gate_up optional fused).
 pub const Mlp = struct { gate: Proj, up: Proj, down: Proj, gate_up: ?Proj = null };
@@ -144,11 +162,20 @@ pub const Reader = struct {
         if (k % cuda.qmmf.group != 0) return error.UnexpectedTensor;
         return switch (r.c.format(module)) {
             .bf16 => r.bf16(module, n, k),
-            .fp8_block128, .fitq2 => if (r.ck.has(try r.name(module, "weight_scale_inv"))) r.fp8Linear(module, n, k) else r.bf16(module, n, k),
+            .fp8_block128 => if (r.ck.has(try r.name(module, "weight_scale_inv"))) r.fp8Linear(module, n, k) else r.bf16(module, n, k),
+            .fitq2 => if (r.ck.fitq) |idx| (if (cuda_fitq2_dense.hasLinear(idx, module))
+                .{ .fitq2 = try cuda_fitq2_dense.loadLinear(r, module, n, k) }
+            else if (r.ck.has(try r.name(module, "weight_scale_inv")))
+                r.fp8Linear(module, n, k)
+            else
+                r.bf16(module, n, k)) else if (r.ck.has(try r.name(module, "weight_scale_inv")))
+                r.fp8Linear(module, n, k)
+            else
+                r.bf16(module, n, k),
             .nvfp4 => error.LingFormat,
             // EXL3 packs keep unquantized tensors (b_proj, kv_b_proj, head gate) as bf16 or fp8 weights
             .exl3 => if (r.ck.has(try r.name(module, "trellis")))
-                .{ .exl3 = try r.exl3Linear(module, n, k) }
+                .{ .q = .{ .exl3 = try r.exl3Linear(module, n, k) } }
             else if (r.ck.has(try r.name(module, "weight_scale_inv")))
                 r.fp8Linear(module, n, k)
             else
@@ -183,7 +210,7 @@ pub const Reader = struct {
         defer r.gpa.free(scales);
         cuda.fp8.packScalesAt(scales, scale_inv, rows, cols, row0, k0, n, k);
         const out_scales = try r.store.keep(std.mem.sliceAsBytes(scales), try r.name(module, "weight_scale_inv"));
-        return .{ .fp8g = cuda.fp8.weight(out_codes, out_scales, n, k) };
+        return .{ .q = .{ .fp8g = cuda.fp8.weight(out_codes, out_scales, n, k) } };
     }
 
     /// One EXL3 group as exl3_load admits it: trellis int16 [k/16][n/16][16 bits], fp16 suh [k], svh [n].
@@ -282,7 +309,7 @@ pub const Reader = struct {
         r.queued = true;
         try r.pack.bf16Lane(r.stream, src.ptr, out, n, k);
         try r.drain();
-        return .{ .bf16 = cuda.modelopt.bf16Weight(out, n, k) };
+        return .{ .q = .{ .bf16 = cuda.modelopt.bf16Weight(out, n, k) } };
     }
 
     /// Gate, up [width, dims] and down [dims, width] under `prefix` (`prefix`gate_proj and so on).

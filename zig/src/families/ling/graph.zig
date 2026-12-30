@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const glm = @import("glm_cuda");
 const weights = @import("weights.zig");
+const cuda_fitq2_dense = @import("cuda_fitq2_dense.zig");
 
 pub const glue = glm.glue;
 pub const kda = cuda.kda;
@@ -51,6 +52,12 @@ pub const Modules = struct {
     fq2_dn_any: cuda.Function,
     fq2_dn_epi: cuda.Function,
     fq2_combine: cuda.Function,
+    fq2_dense_rot_in: cuda.Function,
+    fq2_dense_fq4: cuda.Function,
+    fq2_dense_fq6: cuda.Function,
+    fq2_dense_any: cuda.Function,
+    fq2_dense_mma: cuda.Function,
+    fq2_dense_epi: cuda.Function,
     fp8_experts: cuda.experts.Fp8Experts,
     bf16_experts: cuda.experts.Bf16Experts,
     x3: *Exl3,
@@ -107,6 +114,12 @@ pub const Modules = struct {
         m.fq2_dn_any = try m.mods[4].function("tf_ling_fitq2_moe_dn_any");
         m.fq2_dn_epi = try m.mods[4].function("tf_ling_fitq2_moe_dn_epilogue");
         m.fq2_combine = try m.mods[4].function("tf_ling_fitq2_combine");
+        m.fq2_dense_rot_in = try m.mods[4].function("tf_ling_fitq2_dense_rot_in");
+        m.fq2_dense_fq4 = try m.mods[4].function("tf_ling_fitq2_dense_fq4");
+        m.fq2_dense_fq6 = try m.mods[4].function("tf_ling_fitq2_dense_fq6");
+        m.fq2_dense_any = try m.mods[4].function("tf_ling_fitq2_dense_any");
+        m.fq2_dense_mma = try m.mods[4].function("tf_ling_fitq2_dense_mma");
+        m.fq2_dense_epi = try m.mods[4].function("tf_ling_fitq2_dense_epilogue");
         m.ling = try ops.Kernels.load(d);
         errdefer m.ling.unload();
         m.lane = try cuda.qmmf.Lane.load(d, @intCast(try ctx.attribute(.compute_capability_major)));
@@ -180,6 +193,7 @@ pub const Ops = struct {
     nch_fix: usize = 0,
     // > 0: CSA score grid width in blocks (a graph's; unused blocks past n_complete return immediately)
     csa_blks_fix: usize = 0,
+    fq2_dense: cuda_fitq2_dense.Scratch = .{},
 
     pub fn set(o: Ops) glue.Set {
         return o.m.set();
@@ -187,13 +201,18 @@ pub const Ops = struct {
 
     /// out [rows][n] bf16 = x rows (`ldx` apart) through `w` in whatever format it loaded.
     pub fn mm(o: Ops, w: Proj, x: u64, ldx: usize, rows: usize, out: u64) !void {
-        const in: cuda.qlinear.Rows = .{ .x = x, .ldx = ldx, .part = o.part };
-        if (o.prompt) return o.m.promptLinear().prompt(o.s, w, in, out, rows) catch |err| switch (err) {
-            // a matrix the tiles refuse: 128-row blocks
-            error.CandidateFormat => o.m.linear().prompt(o.s, w, in, out, rows),
-            else => err,
-        };
-        return o.m.linear().decode(o.s, w, in, out, rows);
+        switch (w) {
+            .fitq2 => |fw| return cuda_fitq2_dense.forward(o, fw, o.fq2_dense, x, ldx, rows, out),
+            .q => |qw| {
+                const in: cuda.qlinear.Rows = .{ .x = x, .ldx = ldx, .part = o.part };
+                if (o.prompt) return o.m.promptLinear().prompt(o.s, qw, in, out, rows) catch |err| switch (err) {
+                    // a matrix the tiles refuse: 128-row blocks
+                    error.CandidateFormat => o.m.linear().prompt(o.s, qw, in, out, rows),
+                    else => err,
+                };
+                return o.m.linear().decode(o.s, qw, in, out, rows);
+            },
+        }
     }
 
     /// Bytes [rows][row_bytes] from rows `src_pitch` apart into rows `dst_pitch` apart, as they are.
@@ -409,13 +428,17 @@ fn absorbOf(gpa: std.mem.Allocator, store: *weights.Store, m: *const Modules, s:
     defer freeDrained(s, &x, pending);
     var y = try cuda.DeviceBuffer.alloc(store.d, lw * n * 2);
     defer freeDrained(s, &y, pending);
-    var part = try cuda.DeviceBuffer.alloc(store.d, @max(16, m.lane.partBytes(lw, switch (kv_b) {
+    const kv_b_q = switch (kv_b) {
+        .q => |qw| qw,
+        .fitq2 => return error.FormatNotBuilt,
+    };
+    var part = try cuda.DeviceBuffer.alloc(store.d, @max(16, m.lane.partBytes(lw, switch (kv_b_q) {
         .fp8g, .nvfp4, .fp8, .bf16 => |q| q,
         else => return error.FormatNotBuilt,
     })));
     defer freeDrained(s, &part, pending);
     pending = true;
-    try m.linear().decode(s, kv_b, .{ .x = x.ptr, .ldx = lw, .part = part.ptr }, y.ptr, lw);
+    try m.linear().decode(s, kv_b_q, .{ .x = x.ptr, .ldx = lw, .part = part.ptr }, y.ptr, lw);
     try s.synchronize();
     pending = false;
     const t = try gpa.alloc(u16, lw * n);

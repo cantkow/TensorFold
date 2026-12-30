@@ -18,6 +18,7 @@ pub const dspark_config = @import("native_dspark_config.zig");
 pub const dspark_weights = @import("cuda_dspark_weights.zig");
 pub const vision = @import("cuda_vision.zig");
 pub const fitq2 = @import("cuda_fitq2.zig");
+pub const fitq2_dense = @import("cuda_fitq2_dense.zig");
 pub const fake_driver = @import("fake_driver.zig");
 
 const Config = config.Config;
@@ -45,6 +46,7 @@ test {
     _ = @import("names_test.zig");
     _ = @import("synth.zig");
     _ = ops;
+    _ = fitq2_dense;
     std.testing.refAllDecls(weights); // the loader compiles on hosts without a GPU
     std.testing.refAllDecls(@import("weights_proj.zig"));
     std.testing.refAllDecls(forward); // the layer graph compiles on hosts without a GPU

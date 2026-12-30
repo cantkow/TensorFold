@@ -222,7 +222,10 @@ const Loader = struct {
         const qkv_name = try std.fmt.bufPrint(&b, "model.layers.{d}.attention.qkv_proj", .{i});
         const qkv = if (L.opts.world == 1) try L.r.linear(qkv_name, 3 * n, d) else try cuts.linear(&L.r, qkv_name, 3 * n, d, .{ .out = &sp });
         const w = switch (qkv) {
-            .exl3 => |x| x,
+            .q => |qw| switch (qw) {
+                .exl3 => |x| x,
+                else => return error.UnexpectedTensor,
+            },
             else => return error.UnexpectedTensor, // a bf16 pack keeps q, k and v apart (the other path)
         };
         const conv = try std.fmt.bufPrint(&b, "model.layers.{d}.attention.conv1d.weight", .{i});
@@ -232,9 +235,9 @@ const Loader = struct {
             return error.UnexpectedTensor;
         }
         if (L.opts.world > 1) return .{
-            .q = .{ .exl3 = try w.columns(0, @intCast(h)) },
-            .k = .{ .exl3 = try w.columns(@intCast(h), @intCast(h)) },
-            .v = .{ .exl3 = try w.columns(@intCast(2 * h), @intCast(h)) },
+            .q = .{ .q = .{ .exl3 = try w.columns(0, @intCast(h)) } },
+            .k = .{ .q = .{ .exl3 = try w.columns(@intCast(h), @intCast(h)) } },
+            .v = .{ .q = .{ .exl3 = try w.columns(@intCast(2 * h), @intCast(h)) } },
             .qkv = qkv,
             .b = try L.cutLin(i, .kda_b, true),
             .f = try L.cutLin(i, .kda_f, true),
@@ -249,9 +252,9 @@ const Loader = struct {
         defer host.deinit(L.r.gpa);
         try proj.append(L.r.gpa, &host, t, .f32);
         return .{
-            .q = .{ .exl3 = try w.columns(0, @intCast(n)) },
-            .k = .{ .exl3 = try w.columns(@intCast(n), @intCast(n)) },
-            .v = .{ .exl3 = try w.columns(@intCast(2 * n), @intCast(n)) },
+            .q = .{ .q = .{ .exl3 = try w.columns(0, @intCast(n)) } },
+            .k = .{ .q = .{ .exl3 = try w.columns(@intCast(n), @intCast(n)) } },
+            .v = .{ .q = .{ .exl3 = try w.columns(@intCast(2 * n), @intCast(n)) } },
             .qkv = qkv,
             .b = try L.lin(i, .kda_b),
             .f = try L.lin(i, .kda_f),

@@ -104,7 +104,8 @@ pub fn linear(r: *Reader, module: []const u8, n: usize, k: usize, cut: Cut) !Pro
     if (cut.out.len == 0 and cut.in == null) return r.linear(module, n, k);
     var b: [256]u8 = undefined;
     const trellis = try std.fmt.bufPrint(&b, "{s}.trellis", .{module});
-    if (r.c.quant == .exl3 and r.ck.has(trellis)) return .{ .exl3 = try exl3(r, module, n, k, cut) };
+    if (r.c.quant == .exl3 and r.ck.has(trellis)) return .{ .q = .{ .exl3 = try exl3(r, module, n, k, cut) } };
+    if (r.ck.fitq) |idx| if (@import("cuda_fitq2_dense.zig").hasLinear(idx, module)) return .{ .fitq2 = try @import("cuda_fitq2_dense.zig").loadLinearCut(r, module, n, k, cut) };
     const sc = try std.fmt.bufPrint(&b, "{s}.weight_scale_inv", .{module});
     if (r.ck.has(sc)) return fp8(r, module, n, k, cut);
     if (r.c.format(module) == .nvfp4) return error.TpFormat;

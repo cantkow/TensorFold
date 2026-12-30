@@ -8,6 +8,7 @@
 #include "ling_vision.cuh"
 #include "ling_fitq2.cuh"
 #include "ling_fitq2_mma.cuh"
+#include "ling_fitq2_dense.cuh"
 
 namespace ling_glue {
 __device__ __forceinline__ float bf(__nv_bfloat16 x) { return __bfloat162float(x); }

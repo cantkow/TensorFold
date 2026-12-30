@@ -24,6 +24,7 @@ pub fn fuseKind(ck: *core.Checkpoint, c: *const config.Config, modules: []const 
         if (c.format(m) == .nvfp4) return .none;
         const has_t = c.quant == .exl3 and ck.has(try std.fmt.bufPrint(&b, "{s}.trellis", .{m}));
         if (has_t) return .none;
+        if (ck.fitq) |idx| if (@import("cuda_fitq2_dense.zig").hasLinear(idx, m)) return .none;
         const cur: Kind = if (ck.has(try std.fmt.bufPrint(&b, "{s}.weight_scale_inv", .{m}))) .fp8 else .bf16;
         if (kind) |prev| {
             if (prev != cur) return .none;

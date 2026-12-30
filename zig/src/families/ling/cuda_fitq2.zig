@@ -105,7 +105,7 @@ fn checkRot(rot: usize, dim: usize) !u32 {
     return r;
 }
 
-const ValidRec = struct {
+pub const ValidRec = struct {
     code: u8,
     unit: f32,
     rot_in: u32,
@@ -116,7 +116,7 @@ const ValidRec = struct {
     sign_in_name: ?[]const u8,
 };
 
-fn validateRec(r: *const Record, n: usize, k: usize) !ValidRec {
+pub fn validateRec(r: *const Record, n: usize, k: usize) !ValidRec {
     if (r.rank != 2 or r.shape[0] != n or r.shape[1] != k) return error.BadFitqShape;
     if (n == 0 or k == 0 or n % 16 != 0 or k % 16 != 0) return error.BadFitqShape;
     if (!r.s_row_f32 or r.parts.s_row.len != n * 4) return error.BadFitqShape;
@@ -168,7 +168,7 @@ fn findRec(idx: Index, buf: *[192]u8, layer: u32, expert: usize, comptime p: []c
     return idx.find(name) orelse error.MissingTensor;
 }
 
-fn signBitsLen(idx: Index, name: []const u8, dim: usize) ![]const u8 {
+pub fn signBitsLen(idx: Index, name: []const u8, dim: usize) ![]const u8 {
     const sr = idx.find(name) orelse return error.MissingTensor;
     if (sr.kind != .signs) return error.BadFitqShape;
     const need = ((dim + 31) / 32) * 4;

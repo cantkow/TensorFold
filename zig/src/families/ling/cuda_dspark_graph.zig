@@ -66,7 +66,11 @@ pub fn maxPartBytes(m: *const graph.Modules, w: *const dsw.Weights, head: ?weigh
     var most: usize = 16;
     const one = struct {
         fn of(mo: *const graph.Modules, p: weights.Proj, rows: usize, best: *usize) void {
-            const q = switch (p) {
+            const qw = switch (p) {
+                .q => |v| v,
+                .fitq2 => return,
+            };
+            const q = switch (qw) {
                 .fp8g, .nvfp4, .fp8, .bf16 => |x| x,
                 else => return,
             };
@@ -112,10 +116,13 @@ pub const Graphs = struct {
 /// Stable device-address fingerprint for a target lm_head projection.
 pub fn headId(w: weights.Proj) u64 {
     return switch (w) {
-        .exl3 => |q| q.trellis,
-        .affine4 => |q| q.w,
-        .fp8g, .mxfp8, .nvfp4, .fp8, .bf16 => |q| q.codes,
-        .q8_0, .iq2xxs => |q| q.w,
+        .fitq2 => |fw| fw.w,
+        .q => |qw| switch (qw) {
+            .exl3 => |q| q.trellis,
+            .affine4 => |q| q.w,
+            .fp8g, .mxfp8, .nvfp4, .fp8, .bf16 => |q| q.codes,
+            .q8_0, .iq2xxs => |q| q.w,
+        },
     };
 }
 

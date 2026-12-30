@@ -53,7 +53,10 @@ pub fn attend(o: Ops, b: *const state.Buffers, a: weights.Mla, g: *const graph.G
     while (k0 < end) : (k0 += kb) {
         const n = @min(kb, end - k0);
         const rows_at = cache + k0 * kw * 2;
-        const kv_b = a.kv_b orelse return error.UnexpectedTensor;
+        const kv_b = switch (a.kv_b orelse return error.UnexpectedTensor) {
+            .q => |qw| qw,
+            .fitq2 => return error.FormatNotBuilt,
+        };
         // b.qa holds this block's n keys and values; the kernel zero-fills keys past n and masks rows past sg.rows
         var j: usize = 0; // kv_b on the decode lane, as the absorbed copies were made
         while (j < n) : (j += b.rows) try o.m.linear().decode(o.s, kv_b, .{ .x = rows_at + j * kw * 2, .ldx = kw, .part = o.part }, b.qa + j * H * 256 * 2, @min(b.rows, n - j));

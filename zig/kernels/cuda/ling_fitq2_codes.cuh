@@ -206,11 +206,50 @@ __device__ __forceinline__ uint4 decode_c7_words(uint32_t w_lo, uint32_t w_hi, i
                     nib(x3 * kK0[3]) + ((x3 * kK1[3]) & 0x0F0F0F0Fu));
 }
 
+// Coalesced zero-branch warp-shuffle fq4 (code 10: wc=16, ks=8, fbits=2, sc=1, delta=4, W=32) decoder.
+__device__ __forceinline__ uint4 decode_fq4_words(uint32_t w_cur, uint32_t f0, uint32_t rn, uint32_t half_base) {
+  const uint32_t w_prv = __shfl_sync(0xffffffffu, w_cur, (int)(half_base | ((rn + 15u) & 15u)));
+  const uint32_t x0 = __funnelshift_l(w_cur, w_prv, 8u);
+  const uint32_t x1 = __funnelshift_l(w_cur, w_prv, 16u);
+  const uint32_t x2 = __funnelshift_l(w_cur, w_prv, 24u);
+  const uint32_t c0 = nib(x0 * kK0[0]) + ((x0 * kK1[0]) & 0x0F0F0F0Fu);
+  const uint32_t c1 = nib(x1 * kK0[1]) + ((x1 * kK1[1]) & 0x0F0F0F0Fu);
+  const uint32_t c2 = nib(x2 * kK0[2]) + ((x2 * kK1[2]) & 0x0F0F0F0Fu);
+  const uint32_t c3 = nib(w_cur * kK0[3]) + ((w_cur * kK1[3]) & 0x0F0F0F0Fu);
+  return make_uint4(c0 + ((f0 & 0x03030303u) << 2), c1 + (((f0 >> 2) & 0x03030303u) << 2),
+                    c2 + (((f0 >> 4) & 0x03030303u) << 2), c3 + (((f0 >> 6) & 0x03030303u) << 2));
+}
+
+// Coalesced zero-branch warp-shuffle fq6 (code 14: wc=16, ks=8, fbits=4, sc=3, delta=4, W=48) decoder.
+__device__ __forceinline__ uint4 decode_fq6_words(uint32_t w_cur, uint32_t f0, uint32_t f1, uint32_t rn,
+                                                  uint32_t half_base) {
+  const uint32_t w_prv = __shfl_sync(0xffffffffu, w_cur, (int)(half_base | ((rn + 15u) & 15u)));
+  const uint32_t x0 = __funnelshift_l(w_cur, w_prv, 8u);
+  const uint32_t x1 = __funnelshift_l(w_cur, w_prv, 16u);
+  const uint32_t x2 = __funnelshift_l(w_cur, w_prv, 24u);
+  const uint32_t c0 = nib(x0 * kK0[0]) + nib(x0 * kK1[0]);
+  const uint32_t c1 = nib(x1 * kK0[1]) + nib(x1 * kK1[1]);
+  const uint32_t c2 = nib(x2 * kK0[2]) + nib(x2 * kK1[2]);
+  const uint32_t c3 = nib(w_cur * kK0[3]) + nib(w_cur * kK1[3]);
+  return make_uint4(3u * c0 + ((f0 & 0x0F0F0F0Fu) << 2), 3u * c1 + (((f0 >> 4) & 0x0F0F0F0Fu) << 2),
+                    3u * c2 + ((f1 & 0x0F0F0F0Fu) << 2), 3u * c3 + (((f1 >> 4) & 0x0F0F0F0Fu) << 2));
+}
+
 __device__ __forceinline__ uint4 load_row16_any(const uint8_t* wb, uint32_t code, uint32_t n_dim, uint32_t k_dim,
                                                 uint32_t tk, uint32_t tile_n, uint32_t tid) {
   const uint32_t rn = tid & 15u;
   if (code == 15u) {
     return *reinterpret_cast<const uint4*>(wb + ((size_t)((tile_n << 4) + rn) * k_dim + (size_t)tk * 16u));
+  }
+  if (code == 14u) {
+    const uint32_t half_base = tid & 16u;
+    const uint32_t* gt = reinterpret_cast<const uint32_t*>(wb) + ((size_t)tk * (n_dim >> 4) + tile_n) * 48u;
+    return decode_fq6_words(gt[rn], gt[16u + 2u * rn], gt[17u + 2u * rn], rn, half_base);
+  }
+  if (code == 10u) {
+    const uint32_t half_base = tid & 16u;
+    const uint32_t* gt = reinterpret_cast<const uint32_t*>(wb) + ((size_t)tk * (n_dim >> 4) + tile_n) * 32u;
+    return decode_fq4_words(gt[rn], gt[16u + rn], rn, half_base);
   }
   if (code == 7u) {
     const uint32_t half_base = tid & 16u;

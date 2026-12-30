@@ -4,6 +4,7 @@ const cuda = @import("cuda");
 const graph = @import("graph.zig");
 const weights = @import("weights.zig");
 const cuda_fitq2 = @import("cuda_fitq2.zig");
+const cuda_fitq2_dense = @import("cuda_fitq2_dense.zig");
 
 const kda = graph.kda;
 const latent = graph.latent;
@@ -52,6 +53,7 @@ pub const Att = struct {
     csa_tok_w: usize = 0,
     csa_max_blocks: usize = 0,
     fq2: cuda_fitq2.Scratch = .{},
+    fq2_dense: cuda_fitq2_dense.Scratch = .{},
 
     /// Sized once for the widest of `rows` (each sharing Buffers' rows) at `capacity`.
     pub fn init(d: *const cuda.Driver, w: *const weights.Weights, rows: []const usize, capacity: usize) !Att {
@@ -134,7 +136,11 @@ fn partBytes(m: *const graph.Modules, w: *const weights.Weights, rows: usize) us
     var most: usize = 16;
     const one = struct {
         fn of(mo: *const graph.Modules, p: weights.Proj, r: usize, best: *usize) void {
-            const q = switch (p) {
+            const qw = switch (p) {
+                .q => |v| v,
+                .fitq2 => return,
+            };
+            const q = switch (qw) {
                 .fp8g, .nvfp4, .fp8, .bf16 => |x| x,
                 else => return,
             };
@@ -222,6 +228,7 @@ pub const Buffers = struct {
     csa_tok_w: usize = 0,
     csa_max_blocks: usize = 0,
     fq2: cuda_fitq2.Scratch = .{},
+    fq2_dense: cuda_fitq2_dense.Scratch = .{},
 
     /// `att`: the engine's shared partials area (null: the scratch's own, as a check's standalone Buffers).
     pub fn init(d: *const cuda.Driver, m: *const graph.Modules, w: *const weights.Weights, rows: usize, prompt: bool, capacity: usize, att: ?*const Att) !Buffers {
@@ -244,14 +251,41 @@ pub const Buffers = struct {
         var lanes = false;
         var has_fq2 = false;
         var fq2_local_e: usize = @max(1, E / w.world);
-        for (w.layers) |l| if (l.ffn == .moe) {
-            if (l.ffn.moe.routed == .lanes) lanes = true;
-            if (l.ffn.moe.routed == .fitq2) {
-                has_fq2 = true;
-                fq2_local_e = @max(fq2_local_e, l.ffn.moe.routed.fitq2.local_experts);
+        var has_fq2_dense = false;
+        var fq2_dense_k: usize = 0;
+        var fq2_dense_n: usize = 0;
+        const trackDense = struct {
+            fn of(p: weights.Proj, has: *bool, mk: *usize, mn: *usize) void {
+                if (p != .fitq2) return;
+                has.* = true;
+                mk.* = @max(mk.*, p.fitq2.k);
+                mn.* = @max(mn.*, p.fitq2.n);
             }
         };
+        for (w.layers) |l| {
+            switch (l.mixer) {
+                .kda => |a| for ([_]weights.Proj{ a.q, a.k, a.v, a.b, a.f, a.g, a.o }) |pr| trackDense.of(pr, &has_fq2_dense, &fq2_dense_k, &fq2_dense_n),
+                .mla => |a| {
+                    for ([_]?weights.Proj{ a.q, a.q_a, a.q_b, a.kv_a, a.kv_b, a.gate, a.o }) |pr| if (pr) |x| trackDense.of(x, &has_fq2_dense, &fq2_dense_k, &fq2_dense_n);
+                    if (a.indexer) |idx| for ([_]?weights.Proj{ idx.wq_b, idx.wk, idx.weights_proj, idx.wk_gate }) |pr| if (pr) |x| trackDense.of(x, &has_fq2_dense, &fq2_dense_k, &fq2_dense_n);
+                },
+            }
+            switch (l.ffn) {
+                .dense => |d_mlp| for ([_]weights.Proj{ d_mlp.gate, d_mlp.up, d_mlp.down }) |pr| trackDense.of(pr, &has_fq2_dense, &fq2_dense_k, &fq2_dense_n),
+                .moe => |e_moe| {
+                    if (e_moe.shared) |sh| for ([_]weights.Proj{ sh.gate, sh.up, sh.down }) |pr| trackDense.of(pr, &has_fq2_dense, &fq2_dense_k, &fq2_dense_n);
+                    if (e_moe.routed == .lanes) lanes = true;
+                    if (e_moe.routed == .fitq2) {
+                        has_fq2 = true;
+                        fq2_local_e = @max(fq2_local_e, e_moe.routed.fitq2.local_experts);
+                    }
+                },
+            }
+        }
+        if (w.head) |hd| trackDense.of(hd, &has_fq2_dense, &fq2_dense_k, &fq2_dense_n);
         const fq2_sz: [6]usize = if (has_fq2) cuda_fitq2.scratchSizes(rows, c.topk, fq2_local_e, D, c.moe_inter) else .{ 16, 16, 16, 16, 16, 16 };
+        const fq2_d_xrot: usize = if (has_fq2_dense) rows * fq2_dense_k * 4 else 16;
+        const fq2_d_part: usize = if (has_fq2_dense) rows * fq2_dense_n * 4 else 16;
         const has_csa = c.hasCsaIndexer();
         const nch = chunksOf(c, capacity);
         const ar = attRows(rows, nch, HM);
@@ -281,7 +315,7 @@ pub const Buffers = struct {
             if (has_csa) rows * idx_d * 2 else 16,               if (has_csa) rows * idx_h * idx_d * 2 else 16, if (has_csa) rows * idx_h * 2 else 16,                                                   if (has_csa and att == null) cr * max_blocks * 4 else 16,
             if (has_csa and att == null) cr * tok_w * 4 else 16, if (has_csa and att == null) cr * 4 else 16,   fq2_sz[0],                                                                               fq2_sz[1],
             fq2_sz[2],                                           fq2_sz[3],                                     fq2_sz[4],                                                                               fq2_sz[5],
-            pairs * 4,
+            pairs * 4,                                           fq2_d_xrot,                                    fq2_d_part,
         };
         var p: [sizes.len]u64 = undefined;
         const a = try Arena.init(d, &sizes, &p);
@@ -349,6 +383,13 @@ pub const Buffers = struct {
                 .max_rows = rows,
                 .max_pairs = rows * c.topk,
                 .max_active = @min(rows * c.topk, fq2_local_e),
+            } else .{},
+            .fq2_dense = if (has_fq2_dense) .{
+                .xrot = p[61],
+                .part = p[62],
+                .max_rows = rows,
+                .max_k = fq2_dense_k,
+                .max_n = fq2_dense_n,
             } else .{},
         };
     }

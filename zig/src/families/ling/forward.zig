@@ -36,7 +36,7 @@ pub const Forward = struct {
     csa_blks_fix: usize = 0, // a graphed window's CSA score grid blocks (steps.zig); 0: each call's own
 
     pub fn ops(f: *const Forward) graph.Ops {
-        return .{ .m = f.m, .s = f.s, .prompt = f.b.prompt, .part = f.b.part, .kda_wide = f.kda_wide, .nch_fix = f.nch_fix, .csa_blks_fix = f.csa_blks_fix };
+        return .{ .m = f.m, .s = f.s, .prompt = f.b.prompt, .part = f.b.part, .kda_wide = f.kda_wide, .nch_fix = f.nch_fix, .csa_blks_fix = f.csa_blks_fix, .fq2_dense = f.b.fq2_dense };
     }
 
     /// Segments in row order from row 0, each on its own committed sequence with room (and scratch) for its rows.

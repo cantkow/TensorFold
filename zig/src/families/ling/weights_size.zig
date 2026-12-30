@@ -7,6 +7,7 @@ const names = @import("names.zig");
 const cuts = @import("weights_cut.zig");
 const fuse = @import("weights_fuse.zig");
 const cuda_fitq2 = @import("cuda_fitq2.zig");
+const cuda_fitq2_dense = @import("cuda_fitq2_dense.zig");
 
 const Config = config.Config;
 const Role = names.Role;
@@ -86,6 +87,10 @@ pub fn Walk(comptime Sink: type) type {
         /// Reader.linear: an EXL3 group, FP8 block-128 codes + scales, else bf16 lane weight padded to 128-row blocks.
         fn linear(w: *W, m: []const u8, n: usize, k: usize) !void {
             if (try w.group(m)) |g| return w.exl3Parts(m, .{ .trellis = g.bytes, .suh = k * 2, .svh = g.np * 2 });
+            if (w.ck.fitq) |idx| if (try cuda_fitq2_dense.linearBytes(idx, m, n, k)) |sz| {
+                try w.put(try std.fmt.bufPrint(&w.nbuf, "{s}.fq2", .{m}), sz.blob);
+                return;
+            };
             if (try w.isFp8(m)) return w.fp8Parts(m, n, k);
             try w.put(m, plain(n, k));
         }
@@ -96,6 +101,10 @@ pub fn Walk(comptime Sink: type) type {
             var rows: usize = 0;
             for (out) |s| rows += s.len();
             if (try w.group(m)) |g| return w.exl3Parts(m, if (in) |s| exl3Cut(k, g.np, g.tile, null, s.len()) else exl3Cut(k, g.np, g.tile, rows, null));
+            if (w.ck.fitq) |idx| if (try cuda_fitq2_dense.cutLinearBytes(idx, m, n, k, out, in)) |blob| {
+                try w.put(try std.fmt.bufPrint(&w.nbuf, "{s}.fq2", .{m}), blob);
+                return;
+            };
             if (try w.isFp8(m)) return if (in) |s| w.fp8Parts(m, n, s.len()) else w.fp8Parts(m, rows, k);
             if (in) |s| return w.put(m, plain(n, s.len()));
             try w.put(m, plain(rows, k));
