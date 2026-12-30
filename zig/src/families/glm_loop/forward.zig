@@ -155,8 +155,9 @@ fn encodeQAbsorb(
 ) void {
     const c = &model.c;
     if (lw.kv_b.s) |sref| {
-        const use_nax_q = k.use_nax and allow_nax and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_mx != null;
-        enc.setPipeline(if (use_nax_q) k.nax_mla_q_abs_mx.? else k.mla_q_abs_mx);
+        const use_nax_q = k.use_nax and allow_nax and rows > 8 and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_mx != null;
+        const use_nax_m8 = !use_nax_q and k.use_nax and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_mx_m8 != null;
+        enc.setPipeline(if (use_nax_q) k.nax_mla_q_abs_mx.? else if (use_nax_m8) k.nax_mla_q_abs_mx_m8.? else k.mla_q_abs_mx);
         enc.setBuffer(sc.q_b, 0, 0);
         enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
         enc.setBuffer(sref.buf, sref.off, 2);
@@ -168,6 +169,8 @@ fn encodeQAbsorb(
         enc.setValue(margs, 8);
         if (use_nax_q) {
             enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else if (use_nax_m8) {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 128, .height = 1, .depth = 1 });
         } else {
             enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 256), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
         }
@@ -205,8 +208,9 @@ fn encodeVUp(
 ) void {
     const c = &model.c;
     if (lw.kv_b.s) |sref| {
-        const use_nax_v = k.use_nax and allow_nax and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_mx != null;
-        enc.setPipeline(if (use_nax_v) k.nax_mla_v_up_mx.? else k.mla_v_up_mx);
+        const use_nax_v = k.use_nax and allow_nax and rows > 8 and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_mx != null;
+        const use_nax_m8 = !use_nax_v and k.use_nax and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_mx_m8 != null;
+        enc.setPipeline(if (use_nax_v) k.nax_mla_v_up_mx.? else if (use_nax_m8) k.nax_mla_v_up_mx_m8.? else k.mla_v_up_mx);
         enc.setBuffer(sc.o_lat, 0, 0);
         enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
         enc.setBuffer(sref.buf, sref.off, 2);
@@ -214,6 +218,8 @@ fn encodeVUp(
         enc.setValue(margs, 4);
         if (use_nax_v) {
             enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
+        } else if (use_nax_m8) {
+            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 128, .height = 1, .depth = 1 });
         } else {
             enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 8), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
         }
@@ -398,8 +404,9 @@ fn encodeFusedExl3QaQb(
     const qb_nr = lw.q_b.nax.?;
     const sb = sc.exl3_scratch.?;
 
+    const qa_ks: u32 = if (!allow_nax and rows <= 16 and qa_m.n <= 6144 and x3_gl.denseSkPipe(nm, qa_m) != null) 2 else 1;
     const rot_qa_b = x3_gl.align256(try x3_gl.x3.rotatedBytes(qa_m.k, rows));
-    const sum_qa_b = x3_gl.align256(try x3_gl.x3_nax.sumsBytes(qa_m.n, rows));
+    const sum_qa_b = x3_gl.align256(qa_ks * (try x3_gl.x3_nax.sumsBytes(qa_m.n, rows)));
     const rot_qb_b = x3_gl.align256(try x3_gl.x3.rotatedBytes(qb_m.k, rows));
     const sum_qb_b = x3_gl.align256(try x3_gl.x3_nax.sumsBytes(qb_m.n, rows));
     const qa_sum_off = @max(rot_qa_b, rot_qb_b);
@@ -428,31 +435,101 @@ fn encodeFusedExl3QaQb(
         .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_heads))),
     };
 
-    // Wave 1 (parallel): kv_a + q_a rotate_in (+ indexer wk, weights_proj when present)
-    try k.encodeLinear(enc, sc.x_norm, lw.kv_a, sc.kv_a, rows, allow_nax);
+    // Wave 1 (parallel): kv_a (Metal 4 NAX Split-K on BF16 decode!) + q_a rotate_in (+ indexer wk, weights_proj)
+    const kv_w = c.kv_lora + c.rope;
+    const kv_sk_off: usize = 0;
+    const wk_sk_off: usize = x3_gl.align256(@as(usize, 32) * 16 * kv_w * 4);
+    const wts_sk_off: usize = wk_sk_off + x3_gl.align256(@as(usize, 32) * 16 * c.i_dim * 4);
+    const kv_splits = if (!allow_nax and rows <= 16 and kv_mode == .bf16 and kv_w <= 640 and lw.kv_a.s == null and lw.kv_a.exl3 == null)
+        kn.Kernels.pickBf16SkSplits(lw.kv_a.in_dim, lw.kv_a.out_dim)
+    else
+        0;
+    const use_kv_sk = (kv_splits > 1) and
+        try k.encodeLinearBf16SkM8(enc, sc.x_norm, lw.kv_a.w, lw.kv_a.in_dim, lw.kv_a.out_dim, sc.sk_partial, kv_sk_off, rows, kv_splits);
+    if (!use_kv_sk) {
+        try k.encodeLinear(enc, sc.x_norm, lw.kv_a, sc.kv_a, rows, allow_nax);
+    }
     try x3_gl.x3_nax.encodeRotateIn(&xp.proj, enc, qa_m, .{ .buffer = sc.x_norm, .offset = 0 }, qa_rot, qa_rs);
+    var use_wk_sk = false;
+    var wk_splits: u32 = 0;
+    var use_wts_sk = false;
+    var wts_splits: u32 = 0;
     if (ix_opt) |ix| {
-        try k.encodeLinear(enc, sc.x_norm, ix.wk, sc.idx_wk, rows, allow_nax);
-        try k.encodeLinearBf16F32(enc, sc.x_norm, 0, ix.weights_proj, sc.idx_wts, rows, c.hidden, c.i_heads, allow_nax);
+        if (!allow_nax and rows <= 16 and ix.wk.s == null and ix.wk.exl3 == null) {
+            wk_splits = kn.Kernels.pickBf16SkSplits(ix.wk.in_dim, ix.wk.out_dim);
+            use_wk_sk = (wk_splits > 1) and
+                try k.encodeLinearBf16SkM8(enc, sc.x_norm, ix.wk.w, ix.wk.in_dim, ix.wk.out_dim, sc.sk_partial, wk_sk_off, rows, wk_splits);
+        }
+        if (!use_wk_sk) {
+            try k.encodeLinear(enc, sc.x_norm, ix.wk, sc.idx_wk, rows, allow_nax);
+        }
+        if (!allow_nax and rows <= 16) {
+            wts_splits = kn.Kernels.pickBf16SkSplits(c.hidden, c.i_heads);
+            use_wts_sk = (wts_splits > 1) and
+                try k.encodeLinearBf16SkM8(enc, sc.x_norm, ix.weights_proj, c.hidden, c.i_heads, sc.sk_partial, wts_sk_off, rows, wts_splits);
+        }
+        if (!use_wts_sk) {
+            try k.encodeLinearBf16F32(enc, sc.x_norm, 0, ix.weights_proj, sc.idx_wts, rows, c.hidden, c.i_heads, allow_nax);
+        }
     }
     enc.barrier();
 
-    // Wave 2 (parallel): mla_kv_store + q_a NAX matmul (+ index_key when present)
-    enc.setPipeline(store_pipe);
-    enc.setBuffer(sc.kv_a, 0, 0);
-    enc.setBuffer(lw.kv_a_norm.buf, lw.kv_a_norm.off, 1);
-    enc.setBuffer(model.inv_freq_buf, 0, 2);
-    enc.setBuffer(model.axis_map_buf, 0, 3);
-    enc.setBuffer(sc.row_meta, 0, 4);
-    enc.setBuffer(store_cache, 0, 5);
-    enc.setValue(margs, 6);
+    // Wave 2 (parallel): mla_kv_store (or fused mla_kv_store_sk) + q_a NAX matmul (+ indexer sk_reduce or index_key)
+    if (use_kv_sk) {
+        enc.setPipeline(k.mla_kv_store_sk);
+        enc.setBuffer(sc.sk_partial, kv_sk_off, 0);
+        enc.setBuffer(lw.kv_a_norm.buf, lw.kv_a_norm.off, 1);
+        enc.setBuffer(model.inv_freq_buf, 0, 2);
+        enc.setBuffer(model.axis_map_buf, 0, 3);
+        enc.setBuffer(sc.row_meta, 0, 4);
+        enc.setBuffer(store_cache, 0, 5);
+        enc.setValue(margs, 6);
+        enc.setValue(kv_splits, 7);
+    } else {
+        enc.setPipeline(store_pipe);
+        enc.setBuffer(sc.kv_a, 0, 0);
+        enc.setBuffer(lw.kv_a_norm.buf, lw.kv_a_norm.off, 1);
+        enc.setBuffer(model.inv_freq_buf, 0, 2);
+        enc.setBuffer(model.axis_map_buf, 0, 3);
+        enc.setBuffer(sc.row_meta, 0, 4);
+        enc.setBuffer(store_cache, 0, 5);
+        enc.setValue(margs, 6);
+    }
     enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-    try np.encodeMatmul(enc, qa_m, qa_nr.kind, qa_nr.buf, qa_nr.off, qa_rot, qa_sums, rows);
+    if (qa_ks > 1) {
+        _ = x3_gl.encodeDenseSk(nm, enc, qa_m, qa_nr, qa_rot, qa_sums, rows, qa_ks);
+    } else {
+        try np.encodeMatmul(enc, qa_m, qa_nr.kind, qa_nr.buf, qa_nr.off, qa_rot, qa_sums, rows);
+    }
     var idx_kv_opt: ?mtl.Buffer = null;
     if (ix_opt) |ix| {
         const idx_kv_idx = c.fullIndexerBank(phys) orelse return error.MissingFullIndexer;
         const idx_kv = state.index_kv[idx_kv_idx];
         idx_kv_opt = idx_kv;
+        if (use_wk_sk) {
+            k.encodeSkReduce(enc, sc.sk_partial, wk_sk_off, sc.idx_wk, rows, ix.wk.out_dim, wk_splits, false);
+        } else {
+            enc.setPipeline(if (kv_mode == .bf16) k.index_key else k.index_key_q8);
+            enc.setBuffer(sc.idx_wk, 0, 0);
+            enc.setBuffer(ix.k_norm_w.buf, ix.k_norm_w.off, 1);
+            enc.setBuffer(ix.k_norm_b.buf, ix.k_norm_b.off, 2);
+            enc.setBuffer(model.inv_freq_buf, 0, 3);
+            enc.setBuffer(model.axis_map_buf, 0, 4);
+            enc.setBuffer(sc.row_meta, 0, 5);
+            enc.setBuffer(idx_kv, 0, 6);
+            enc.setValue(iargs, 7);
+            enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        }
+        if (use_wts_sk) {
+            k.encodeSkReduce(enc, sc.sk_partial, wts_sk_off, sc.idx_wts, rows, c.i_heads, wts_splits, true);
+        }
+    }
+    enc.barrier();
+
+    // Wave 3 (parallel): fused q_a rot_out + q_a_layernorm + q_b rot_in (+ index_key when wk used Split-K)
+    x3_gl.encodeRotOutRmsRotInSk(nm, enc, qa_m, qb_m, lw.q_a_norm.buf, lw.q_a_norm.off, qa_sums, sc.q_a_norm, qb_rot, rows, c.eps, ix_opt != null, qa_ks);
+    if (use_wk_sk) if (ix_opt) |ix| {
+        const idx_kv = idx_kv_opt.?;
         enc.setPipeline(if (kv_mode == .bf16) k.index_key else k.index_key_q8);
         enc.setBuffer(sc.idx_wk, 0, 0);
         enc.setBuffer(ix.k_norm_w.buf, ix.k_norm_w.off, 1);
@@ -463,17 +540,16 @@ fn encodeFusedExl3QaQb(
         enc.setBuffer(idx_kv, 0, 6);
         enc.setValue(iargs, 7);
         enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
-    }
+    };
     enc.barrier();
 
-    // Wave 3: fused q_a rot_out + q_a_layernorm (+ optional q_a_norm write) + q_b rot_in
-    x3_gl.encodeRotOutRmsRotIn(nm, enc, qa_m, qb_m, lw.q_a_norm.buf, lw.q_a_norm.off, qa_sums, sc.q_a_norm, qb_rot, rows, c.eps, ix_opt != null);
-    enc.barrier();
-
-    // Wave 4 (parallel): q_b NAX matmul (+ indexer wq_b when present)
+    // Wave 4 (parallel): q_b NAX matmul (+ indexer wq_b via Metal 4 NAX m8 on BF16 decode!)
     try np.encodeMatmul(enc, qb_m, qb_nr.kind, qb_nr.buf, qb_nr.off, qb_rot, qb_sums, rows);
     if (ix_opt) |ix| {
-        try k.encodeLinear(enc, sc.q_a_norm, ix.wq_b, sc.idx_wqb, rows, allow_nax);
+        const did_wqb_nax = (!allow_nax and rows <= 16) and try k.encodeLinearBf16NaxM8(enc, sc.q_a_norm, ix.wq_b, sc.idx_wqb, rows);
+        if (!did_wqb_nax) {
+            try k.encodeLinear(enc, sc.q_a_norm, ix.wq_b, sc.idx_wqb, rows, allow_nax);
+        }
     }
     enc.barrier();
 
@@ -638,7 +714,10 @@ fn encodeAttention(
         }
     }
 
-    // Sparse MLA attend -> o_lat (Metal 4 NAX Flash-MLA during BF16 prefill; exact split-K + merge on decode)
+    // Sparse MLA attend -> o_lat:
+    // - Prefill (allow_nax, rows >= 16, BF16): Metal 4 NAX Flash-MLA single-pass
+    // - Decode (!allow_nax, BF16, kv_lora=512, rope=64): 1-SG/TG single-pass (0-ULP row-invariant, no mla_merge!)
+    // - Other (Q8/Q4 KV or non-512): exact 16/17 split-K + LSE merge
     if (allow_nax and rows >= 16 and kv_mode == .bf16 and c.kv_lora == 512 and c.rope == 64 and k.nax_mla_attend_bf != null) {
         enc.setPipeline(k.nax_mla_attend_bf.?);
         enc.setBuffer(sc.q_lat, 0, 0);
@@ -651,6 +730,19 @@ fn encodeAttention(
         enc.setBuffer(sc.o_lat, 0, 7);
         enc.setValue(margs, 8);
         enc.dispatchGroups(.{ .width = ceilDiv(c.heads, 16), .height = rows, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        enc.barrier();
+    } else if (!allow_nax and kv_mode == .bf16 and c.kv_lora == 512 and c.rope == 64) {
+        enc.setPipeline(k.mla_attend_1pass_bf);
+        enc.setBuffer(sc.q_lat, 0, 0);
+        enc.setBuffer(sc.q_rope, 0, 1);
+        enc.setBuffer(sc.row_meta, 0, 2);
+        enc.setBuffer(topk_bank.indices, 0, 3);
+        enc.setBuffer(topk_bank.nkeys, 0, 4);
+        enc.setBuffer(cache_a, 0, 5);
+        enc.setBuffer(cache_b, 0, 6);
+        enc.setBuffer(sc.o_lat, 0, 7);
+        enc.setValue(margs, 8);
+        enc.dispatchGroups(.{ .width = c.heads, .height = rows, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
         enc.barrier();
     } else {
         const n_splits: usize = if (is_later) 17 else 16;
@@ -696,17 +788,22 @@ fn encodeAttention(
         const op_m = lw.o_proj.exl3.?;
         const op_nr = lw.o_proj.nax.?;
         const sb = sc.exl3_scratch.?;
+        const op_ks: u32 = if (!allow_nax and rows <= 16 and x3_gl.denseSkPipe(nm, op_m) != null) 2 else 1;
         const rot_o_b = x3_gl.align256(try x3_gl.x3.rotatedBytes(op_m.k, rows));
-        const sum_o_b = x3_gl.align256(try x3_gl.x3_nax.sumsBytes(op_m.n, rows));
+        const sum_o_b = x3_gl.align256(op_ks * (try x3_gl.x3_nax.sumsBytes(op_m.n, rows)));
         if (rot_o_b + sum_o_b <= sb.length()) {
             const o_rot: x3_gl.View = .{ .buffer = sb, .offset = 0 };
             const o_sums: x3_gl.View = .{ .buffer = sb, .offset = rot_o_b };
             const o_rs: x3_gl.x3.Rows = .{ .count = rows, .x_stride = op_m.k, .y_stride = op_m.n, .output = .bf16 };
             try x3_gl.x3_nax.encodeRotateIn(&xp.proj, enc, op_m, .{ .buffer = sc.o_v, .offset = 0 }, o_rot, o_rs);
             enc.barrier();
-            try np.encodeMatmul(enc, op_m, op_nr.kind, op_nr.buf, op_nr.off, o_rot, o_sums, rows);
+            if (op_ks > 1) {
+                _ = x3_gl.encodeDenseSk(nm, enc, op_m, op_nr, o_rot, o_sums, rows, op_ks);
+            } else {
+                try np.encodeMatmul(enc, op_m, op_nr.kind, op_nr.buf, op_nr.off, o_rot, o_sums, rows);
+            }
             enc.barrier();
-            x3_gl.encodeRotOutAddRms(nm, enc, op_m, o_sums, sc.residual, pn.buf, pn.off, sc.x_norm, rows, c.eps);
+            x3_gl.encodeRotOutAddRmsSk(nm, enc, op_m, o_sums, sc.residual, pn.buf, pn.off, sc.x_norm, rows, c.eps, op_ks);
             enc.barrier();
             return true;
         }
@@ -1186,4 +1283,606 @@ pub fn profileEnvEnabled() bool {
     const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
     if (s.len == 0) return false;
     return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
+}
+
+pub fn profileEnvLevel() u32 {
+    const raw = std.c.getenv("TF_GLM_LOOP_PROFILE") orelse return 0;
+    const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+    return std.fmt.parseInt(u32, s, 10) catch if (profileEnvEnabled()) 1 else 0;
+}
+
+/// Zero-CB-distortion single-CB-per-component real-weight profiler across all 106 layers (TF_GLM_LOOP_PROFILE=2).
+pub fn profileDetailed(
+    model: *wt.Model,
+    k: *const kn.Kernels,
+    queue: mtl.Queue,
+    state: *st.State,
+    sc: *rd.Scratch,
+    metas: []const kn.RowMeta,
+    ids: []const u32,
+) !void {
+    const rows: u32 = @intCast(ids.len);
+    const c = &model.c;
+    const eff = c.effectiveLayers();
+    var max_seq_pos: u32 = 0;
+    for (metas) |m| if (m.seq_pos > max_seq_pos) {
+        max_seq_pos = m.seq_pos;
+    };
+
+    // Warmup + measure full unsplit median of 5 runs
+    try runWithTaps(model, k, queue, state, sc, metas, ids, .all_rows, null, .decode, null);
+    var unsplit_arr: [5]f64 = undefined;
+    for (0..5) |it| {
+        const t0 = profNowNs();
+        try runWithTaps(model, k, queue, state, sc, metas, ids, .all_rows, null, .decode, null);
+        unsplit_arr[it] = @as(f64, @floatFromInt(profNowNs() - t0)) * 1e-6;
+    }
+    std.mem.sort(f64, &unsplit_arr, {}, std.sort.asc(f64));
+    const unsplit_med = unsplit_arr[2];
+
+    @memcpy(sc.ids.slice(u32, rows), ids);
+    @memcpy(sc.row_meta.slice(kn.RowMeta, rows), metas);
+
+    // Measure average real active buckets/layer by running one pass with bucket inspection
+    var total_buckets: u64 = 0;
+    var moe_layers: u64 = 0;
+    var saved_picks: [cfg.max_effective_layers][128]u32 = undefined;
+    var saved_wts: [cfg.max_effective_layers][128]f32 = undefined;
+    const slots: usize = @as(usize, rows) * c.topk;
+    {
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        var has_res = false;
+        {
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            try k.encodeEmbed(enc, sc.ids, model.embed, sc.h, rows, c.hidden, c.vocab);
+            enc.end();
+            cb.commit();
+            cb.wait();
+        }
+        for (0..eff) |slot_us| {
+            const slot: u32 = @intCast(slot_us);
+            const phys = c.slotToPhysical(slot);
+            const lw = model.layers[phys];
+            const cb = queue.commandBufferUnretained();
+            var cb_v = cb;
+            var enc = cb_v.compute(.concurrent);
+            var open = true;
+            if (c.regionBoundaryIndex(slot)) |region| {
+                const gate: ?wt.LoopGateW = if (region < c.loop_cycles) model.loop_gates[region] else null;
+                try k.encodeEnterRegion(enc, sc.h, sc.residual, sc.cycle_input, sc.beta, gate, rows, c.hidden, has_res, region > 0);
+                enc.barrier();
+                has_res = false;
+            }
+            try k.encodeAddRms(enc, sc.h, sc.residual, lw.in_norm, sc.x_norm, rows, c.hidden, c.eps, has_res);
+            enc.barrier();
+            const fp = try encodeAttention(model, k, state, sc, enc, slot, phys, lw.post_norm, rows, max_seq_pos, false);
+            if (!fp) {
+                try k.encodeAddRms(enc, sc.h, sc.residual, lw.post_norm, sc.x_norm, rows, c.hidden, c.eps, true);
+                enc.barrier();
+            }
+            switch (lw.mlp) {
+                .dense => |dm| try encodeDenseMlp(k, sc, enc, dm, sc.h, rows, false),
+                .moe => |mm| try runMoe(model, k, queue, sc, &cb_v, &enc, &open, mm, phys, rows, false),
+            }
+            if (open) enc.end();
+            cb_v.commit();
+            cb_v.wait();
+            if (lw.mlp == .moe) {
+                total_buckets += x3_gl.readPlanBuckets(sc.exl3_scratch.?);
+                @memcpy(saved_picks[slot_us][0..slots], sc.moe_pick.slice(u32, slots));
+                @memcpy(saved_wts[slot_us][0..slots], sc.moe_wts.slice(f32, slots));
+                moe_layers += 1;
+            }
+            has_res = true;
+        }
+    }
+
+    const avg_buckets = if (moe_layers > 0) @as(f64, @floatFromInt(total_buckets)) / @as(f64, @floatFromInt(moe_layers)) else 0.0;
+    const kv_w = c.kv_lora + c.rope;
+    const kv_mode = state.limits.kv_mode;
+    const xp = &k.exl3.?;
+    const np = &xp.nax.?;
+    const nm = &xp.nax_moe.?;
+    const xe = &model.exl3_experts.?;
+    const sb = sc.exl3_scratch.?;
+
+    const timeCb = struct {
+        fn run(q: mtl.Queue, ctx: anytype, comptime body: fn (@TypeOf(ctx), mtl.ComputeEncoder) anyerror!void) !f64 {
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            // 1 warmup + 3 timed, return min
+            var best: f64 = std.math.inf(f64);
+            for (0..4) |rep| {
+                const t0 = profNowNs();
+                const cb = q.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                try body(ctx, enc);
+                enc.end();
+                cb.commit();
+                cb.wait();
+                if (cb.failure() != null) return error.GlmLoopGpuFailed;
+                const dt = @as(f64, @floatFromInt(profNowNs() - t0)) * 1e-6;
+                if (rep >= 1 and dt < best) best = dt;
+            }
+            return best;
+        }
+    }.run;
+
+    const Ctx = struct {
+        model: *wt.Model,
+        k: *const kn.Kernels,
+        state: *st.State,
+        sc: *rd.Scratch,
+        rows: u32,
+        max_seq_pos: u32,
+        kv_w: u32,
+        kv_mode: st.KvMode,
+        xp: *const x3_gl.Pipes,
+        np: *const x3_gl.x3_nax.Pipelines,
+        nm: *const x3_gl.NaxMoePipes,
+        xe: *const x3_gl.Experts,
+        sb: mtl.Buffer,
+        saved_picks: *const [cfg.max_effective_layers][128]u32,
+        saved_wts: *const [cfg.max_effective_layers][128]f32,
+        stage: x3_gl.MoeProfStage = .full,
+    };
+    const base_ctx: Ctx = .{
+        .model = model,
+        .k = k,
+        .state = state,
+        .sc = sc,
+        .rows = rows,
+        .max_seq_pos = max_seq_pos,
+        .kv_w = kv_w,
+        .kv_mode = kv_mode,
+        .xp = xp,
+        .np = np,
+        .nm = nm,
+        .xe = xe,
+        .sb = sb,
+        .saved_picks = &saved_picks,
+        .saved_wts = &saved_wts,
+    };
+
+    const in_norm_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            for (0..x.model.c.effectiveLayers()) |s| {
+                const lw = x.model.layers[x.model.c.slotToPhysical(@intCast(s))];
+                try x.k.encodeAddRms(enc, x.sc.h, x.sc.residual, lw.in_norm, x.sc.x_norm, x.rows, x.model.c.hidden, x.model.c.eps, true);
+                enc.barrier();
+            }
+        }
+    }.f);
+
+    const attn_all_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            for (0..x.model.c.effectiveLayers()) |s| {
+                const slot: u32 = @intCast(s);
+                const phys = x.model.c.slotToPhysical(slot);
+                const lw = x.model.layers[phys];
+                _ = try encodeAttention(x.model, x.k, x.state, x.sc, enc, slot, phys, lw.post_norm, x.rows, x.max_seq_pos, false);
+            }
+        }
+    }.f);
+
+    const qa_kva_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..cc.effectiveLayers()) |s| {
+                const slot: u32 = @intCast(s);
+                const phys = cc.slotToPhysical(slot);
+                const lw = x.model.layers[phys];
+                const is_later = cc.isLaterCycle(slot);
+                const qa_m = lw.q_a.exl3.?;
+                const qa_nr = lw.q_a.nax.?;
+                const qb_m = lw.q_b.exl3.?;
+                const rot_qa_b = x3_gl.align256(try x3_gl.x3.rotatedBytes(qa_m.k, x.rows));
+                const rot_qb_b = x3_gl.align256(try x3_gl.x3.rotatedBytes(qb_m.k, x.rows));
+                const qa_rot: x3_gl.View = .{ .buffer = x.sb, .offset = 0 };
+                const qa_sums: x3_gl.View = .{ .buffer = x.sb, .offset = @max(rot_qa_b, rot_qb_b) };
+                const qa_rs: x3_gl.x3.Rows = .{ .count = x.rows, .x_stride = qa_m.k, .y_stride = qa_m.n, .output = .bf16 };
+                const qa_ks: u32 = if (qa_m.n <= 6144 and x3_gl.denseSkPipe(x.nm, qa_m) != null) 2 else 1;
+                const kvs = kn.Kernels.pickBf16SkSplits(lw.kv_a.in_dim, lw.kv_a.out_dim);
+                const did_kv = (kvs > 1) and try x.k.encodeLinearBf16SkM8(enc, x.sc.x_norm, lw.kv_a.w, lw.kv_a.in_dim, lw.kv_a.out_dim, x.sc.sk_partial, 0, x.rows, kvs);
+                if (!did_kv) try x.k.encodeLinear(enc, x.sc.x_norm, lw.kv_a, x.sc.kv_a, x.rows, false);
+                try x3_gl.x3_nax.encodeRotateIn(&x.xp.proj, enc, qa_m, .{ .buffer = x.sc.x_norm, .offset = 0 }, qa_rot, qa_rs);
+                enc.barrier();
+                if (qa_ks > 1) {
+                    _ = x3_gl.encodeDenseSk(x.nm, enc, qa_m, qa_nr, qa_rot, qa_sums, x.rows, qa_ks);
+                } else {
+                    try x.np.encodeMatmul(enc, qa_m, qa_nr.kind, qa_nr.buf, qa_nr.off, qa_rot, qa_sums, x.rows);
+                }
+                enc.barrier();
+                x3_gl.encodeRotOutRmsRotInSk(x.nm, enc, qa_m, qb_m, lw.q_a_norm.buf, lw.q_a_norm.off, qa_sums, x.sc.q_a_norm, qa_rot, x.rows, cc.eps, !is_later and lw.indexer != null, qa_ks);
+                enc.barrier();
+            }
+        }
+    }.f);
+
+    const qb_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..cc.effectiveLayers()) |s| {
+                const lw = x.model.layers[cc.slotToPhysical(@intCast(s))];
+                const qb_m = lw.q_b.exl3.?;
+                const qb_nr = lw.q_b.nax.?;
+                const rot_qb_b = x3_gl.align256(try x3_gl.x3.rotatedBytes(qb_m.k, x.rows));
+                const qb_rot: x3_gl.View = .{ .buffer = x.sb, .offset = 0 };
+                const qb_sums: x3_gl.View = .{ .buffer = x.sb, .offset = rot_qb_b };
+                const qb_rs: x3_gl.x3.Rows = .{ .count = x.rows, .x_stride = qb_m.k, .y_stride = qb_m.n, .output = .bf16 };
+                try x.np.encodeMatmul(enc, qb_m, qb_nr.kind, qb_nr.buf, qb_nr.off, qb_rot, qb_sums, x.rows);
+                enc.barrier();
+                try x3_gl.x3_nax.encodeRotateOut(&x.xp.proj, enc, qb_m, qb_sums, .{ .buffer = x.sc.q_b, .offset = 0 }, qb_rs);
+                enc.barrier();
+            }
+        }
+    }.f);
+
+    const idx_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..cc.effectiveLayers()) |s| {
+                const slot: u32 = @intCast(s);
+                if (cc.isLaterCycle(slot)) continue;
+                const phys = cc.slotToPhysical(slot);
+                const lw = x.model.layers[phys];
+                if (lw.indexer) |ix| {
+                    try encodeIndexFull(x.model, x.k, x.state, x.sc, enc, ix, phys, x.sc.topk_banks[x.sc.anchor_bank[slot]], x.rows, x.max_seq_pos, false);
+                }
+            }
+        }
+    }.f);
+
+    const qabs_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..cc.effectiveLayers()) |s| {
+                const slot: u32 = @intCast(s);
+                const phys = cc.slotToPhysical(slot);
+                const lw = x.model.layers[phys];
+                const is_later = cc.isLaterCycle(slot);
+                const ma: kn.MlaArgs = .{
+                    .rows = x.rows,
+                    .heads = cc.heads,
+                    .nope = cc.nope,
+                    .rope = cc.rope,
+                    .v_dim = cc.v_dim,
+                    .kv_lora = cc.kv_lora,
+                    .kv_width = x.kv_w,
+                    .kvb_scale_cols = if (lw.kv_b.s != null) cc.kv_lora / 32 else 0,
+                    .max_ctx = x.state.limits.max_ctx,
+                    .swa_window = cc.loop_swa_window,
+                    .topk = cc.i_topk,
+                    .is_dual = @intFromBool(is_later),
+                    .is_swa_store = @intFromBool(is_later),
+                    .eps = cc.eps,
+                    .scale = cc.attnScale(),
+                    .swa_cap = st.State.swaCap(cc.*, x.state.limits),
+                };
+                encodeQAbsorb(x.model, x.k, x.sc, enc, lw, ma, x.rows, false);
+                enc.barrier();
+            }
+        }
+    }.f);
+
+    const attend_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..cc.effectiveLayers()) |s| {
+                const slot: u32 = @intCast(s);
+                const phys = cc.slotToPhysical(slot);
+                const is_later = cc.isLaterCycle(slot);
+                const cache_a = x.state.full_kv[phys];
+                const cache_b = if (cc.laterCycleIdx(slot)) |lc| x.state.swa_kv[lc] else cache_a;
+                const topk_bank = x.sc.topk_banks[x.sc.anchor_bank[slot]];
+                const ma: kn.MlaArgs = .{
+                    .rows = x.rows,
+                    .heads = cc.heads,
+                    .nope = cc.nope,
+                    .rope = cc.rope,
+                    .v_dim = cc.v_dim,
+                    .kv_lora = cc.kv_lora,
+                    .kv_width = x.kv_w,
+                    .kvb_scale_cols = 0,
+                    .max_ctx = x.state.limits.max_ctx,
+                    .swa_window = cc.loop_swa_window,
+                    .topk = cc.i_topk,
+                    .is_dual = @intFromBool(is_later),
+                    .is_swa_store = @intFromBool(is_later),
+                    .eps = cc.eps,
+                    .scale = cc.attnScale(),
+                    .swa_cap = st.State.swaCap(cc.*, x.state.limits),
+                };
+                enc.setPipeline(x.k.mla_attend_1pass_bf);
+                enc.setBuffer(x.sc.q_lat, 0, 0);
+                enc.setBuffer(x.sc.q_rope, 0, 1);
+                enc.setBuffer(x.sc.row_meta, 0, 2);
+                enc.setBuffer(topk_bank.indices, 0, 3);
+                enc.setBuffer(topk_bank.nkeys, 0, 4);
+                enc.setBuffer(cache_a, 0, 5);
+                enc.setBuffer(cache_b, 0, 6);
+                enc.setBuffer(x.sc.o_lat, 0, 7);
+                enc.setValue(ma, 8);
+                enc.dispatchGroups(.{ .width = cc.heads, .height = x.rows, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+                enc.barrier();
+            }
+        }
+    }.f);
+
+    const merge_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..cc.effectiveLayers()) |s| {
+                const slot: u32 = @intCast(s);
+                const is_later = cc.isLaterCycle(slot);
+                const ma: kn.MlaArgs = .{
+                    .rows = x.rows,
+                    .heads = cc.heads,
+                    .nope = cc.nope,
+                    .rope = cc.rope,
+                    .v_dim = cc.v_dim,
+                    .kv_lora = cc.kv_lora,
+                    .kv_width = x.kv_w,
+                    .kvb_scale_cols = 0,
+                    .max_ctx = x.state.limits.max_ctx,
+                    .swa_window = cc.loop_swa_window,
+                    .topk = cc.i_topk,
+                    .is_dual = @intFromBool(is_later),
+                    .is_swa_store = @intFromBool(is_later),
+                    .eps = cc.eps,
+                    .scale = cc.attnScale(),
+                    .swa_cap = st.State.swaCap(cc.*, x.state.limits),
+                };
+                enc.setPipeline(x.k.mla_merge);
+                enc.setBuffer(x.sc.mla_partial, 0, 0);
+                enc.setBuffer(x.sc.o_lat, 0, 1);
+                enc.setValue(ma, 2);
+                enc.dispatchGroups(.{ .width = cc.heads, .height = x.rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                enc.barrier();
+            }
+        }
+    }.f);
+
+    const vup_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..cc.effectiveLayers()) |s| {
+                const slot: u32 = @intCast(s);
+                const phys = cc.slotToPhysical(slot);
+                const lw = x.model.layers[phys];
+                const is_later = cc.isLaterCycle(slot);
+                const ma: kn.MlaArgs = .{
+                    .rows = x.rows,
+                    .heads = cc.heads,
+                    .nope = cc.nope,
+                    .rope = cc.rope,
+                    .v_dim = cc.v_dim,
+                    .kv_lora = cc.kv_lora,
+                    .kv_width = x.kv_w,
+                    .kvb_scale_cols = if (lw.kv_b.s != null) cc.kv_lora / 32 else 0,
+                    .max_ctx = x.state.limits.max_ctx,
+                    .swa_window = cc.loop_swa_window,
+                    .topk = cc.i_topk,
+                    .is_dual = @intFromBool(is_later),
+                    .is_swa_store = @intFromBool(is_later),
+                    .eps = cc.eps,
+                    .scale = cc.attnScale(),
+                    .swa_cap = st.State.swaCap(cc.*, x.state.limits),
+                };
+                encodeVUp(x.model, x.k, x.sc, enc, lw, ma, x.rows, false);
+                enc.barrier();
+            }
+        }
+    }.f);
+
+    const oproj_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..cc.effectiveLayers()) |s| {
+                const lw = x.model.layers[cc.slotToPhysical(@intCast(s))];
+                const op_m = lw.o_proj.exl3.?;
+                const op_nr = lw.o_proj.nax.?;
+                const op_ks: u32 = if (x3_gl.denseSkPipe(x.nm, op_m) != null) 2 else 1;
+                const rot_o_b = x3_gl.align256(try x3_gl.x3.rotatedBytes(op_m.k, x.rows));
+                const o_rot: x3_gl.View = .{ .buffer = x.sb, .offset = 0 };
+                const o_sums: x3_gl.View = .{ .buffer = x.sb, .offset = rot_o_b };
+                const o_rs: x3_gl.x3.Rows = .{ .count = x.rows, .x_stride = op_m.k, .y_stride = op_m.n, .output = .bf16 };
+                if (lw.kv_b.s == null) {
+                    try x3_gl.x3_nax.encodeRotateIn(&x.xp.proj, enc, op_m, .{ .buffer = x.sc.o_v, .offset = 0 }, o_rot, o_rs);
+                    enc.barrier();
+                }
+                if (op_ks > 1) {
+                    _ = x3_gl.encodeDenseSk(x.nm, enc, op_m, op_nr, o_rot, o_sums, x.rows, op_ks);
+                } else {
+                    try x.np.encodeMatmul(enc, op_m, op_nr.kind, op_nr.buf, op_nr.off, o_rot, o_sums, x.rows);
+                }
+                enc.barrier();
+                x3_gl.encodeRotOutAddRmsSk(x.nm, enc, op_m, o_sums, x.sc.residual, lw.post_norm.buf, lw.post_norm.off, x.sc.x_norm, x.rows, cc.eps, op_ks);
+                enc.barrier();
+            }
+        }
+    }.f);
+
+    // Measure MoE stages using real saved picks per layer (populate bucket_plan before routed stages)
+    // Build a small host-visible buffer containing all 103 layers' picks to avoid copying on CPU mid-CB.
+    const moe_all_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..cc.effectiveLayers()) |s| {
+                const phys = cc.slotToPhysical(@intCast(s));
+                const lw = x.model.layers[phys];
+                if (lw.mlp == .moe) {
+                    const mm = lw.mlp.moe;
+                    try x3_gl.encodeMoe(x.xp, enc, x.k, x.xe, phys, mm.router_w, mm.router_bias, mm.shared, x.sc.x_norm, x.sc.moe_logits, x.sc.moe_pick, x.sc.moe_wts, x.sc.mlp_g, x.sc.mlp_u, x.sc.mlp_act, x.sc.mlp_shared, x.sc.moe_act, x.sc.moe_routed, x.sc.h, x.sb, x.rows, cc, false);
+                    enc.barrier();
+                }
+            }
+        }
+    }.f);
+
+    const timeMoeStage = struct {
+        fn run(q: mtl.Queue, ctx_in: Ctx, stg: x3_gl.MoeProfStage, prep_plan: bool) !f64 {
+            var cx = ctx_in;
+            cx.stage = stg;
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            // Make a device buffer with all saved picks [eff, 128]
+            // Note: we can just use sc.moe_pick with saved_picks[0] OR run router_bucket once for each layer!
+            // Actually running with real layer activations: use saved_picks[slot] via a tiny staging buffer? No,
+            // even better: pass prep_plan to run route_bucket per layer and subtract router_bucket_ms!
+            _ = prep_plan;
+            var best: f64 = std.math.inf(f64);
+            for (0..4) |rep| {
+                const t0 = profNowNs();
+                const cb = q.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                const cc = &cx.model.c;
+                for (0..cc.effectiveLayers()) |s| {
+                    const phys = cc.slotToPhysical(@intCast(s));
+                    const lw = cx.model.layers[phys];
+                    if (lw.mlp == .moe) {
+                        const mm = lw.mlp.moe;
+                        try x3_gl.encodeMoeNaxStage(cx.xp, cx.nm, enc, cx.k, cx.xe.layers[phys], mm.router_w, mm.router_bias, mm.shared, cx.sc.x_norm, cx.sc.moe_logits, cx.sc.moe_pick, cx.sc.moe_wts, cx.sc.mlp_shared, cx.sc.h, cx.sb, cx.rows, cc, cx.stage);
+                    }
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                if (cb.failure() != null) return error.GlmLoopGpuFailed;
+                const dt = @as(f64, @floatFromInt(profNowNs() - t0)) * 1e-6;
+                if (rep >= 1 and dt < best) best = dt;
+            }
+            return best;
+        }
+    }.run;
+
+    // Seed sc.moe_pick and scratch plan with a representative layer (layer 40) that matches avg_buckets
+    var best_s: usize = 3;
+    var best_diff: f64 = 1e9;
+    for (0..eff) |s| {
+        const phys = c.slotToPhysical(@intCast(s));
+        if (model.layers[phys].mlp != .moe) continue;
+        // Count unique in saved_picks[s]
+        var seen: [256]bool = @splat(false);
+        var uniq: u32 = 0;
+        for (saved_picks[s][0..slots]) |e| {
+            if (e < 256 and !seen[e]) {
+                seen[e] = true;
+                uniq += 1;
+            }
+        }
+        const diff = @abs(@as(f64, @floatFromInt(uniq)) - avg_buckets);
+        if (diff < best_diff) {
+            best_diff = diff;
+            best_s = s;
+        }
+    }
+    @memcpy(sc.moe_pick.slice(u32, slots), saved_picks[best_s][0..slots]);
+    @memcpy(sc.moe_wts.slice(f32, slots), saved_wts[best_s][0..slots]);
+    // Run bucket_plan once for best_s so lay.plan has real buckets matching avg_buckets
+    {
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        const phys = c.slotToPhysical(@intCast(best_s));
+        const ml = xe.layers[phys];
+        const lay_slots: usize = slots;
+        const plan_args: x3_gl.NaxMoeArgs = .{
+            .rows = rows,
+            .hidden = c.hidden,
+            .moe_inter = c.moe_inter,
+            .num_experts = ml.count,
+            .top_k = c.topk,
+            .bmax = 8,
+            .has_shared = 1,
+            .routed_scale = c.routed_scale,
+        };
+        const plan_b = x3_gl.align256(@sizeOf(x3_gl.NaxPlan));
+        const pair_b = x3_gl.align256(lay_slots * 4);
+        enc.setPipeline(nm.bucket_plan);
+        enc.setBuffer(sc.moe_pick, 0, 0);
+        enc.setBuffer(ml.gateView().buffer, ml.gateView().offset, 1);
+        enc.setBuffer(ml.upView().buffer, ml.upView().offset, 2);
+        enc.setBuffer(ml.downView().buffer, ml.downView().offset, 3);
+        enc.setBuffer(sb, 0, 4);
+        enc.setBuffer(sb, plan_b, 5);
+        enc.setBuffer(sb, plan_b + pair_b, 6);
+        enc.setValue(plan_args, 7);
+        enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
+        enc.end();
+        cb.commit();
+        cb.wait();
+    }
+    const seed_buckets = x3_gl.readPlanBuckets(sb);
+
+    const router_ms = try timeMoeStage(queue, base_ctx, .router_bucket, false);
+    const shared_ms = try timeMoeStage(queue, base_ctx, .shared_only, false);
+    // Re-seed plan with best_s before routed stages (router_bucket overwrote lay.plan)
+    {
+        @memcpy(sc.moe_pick.slice(u32, slots), saved_picks[best_s][0..slots]);
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        const phys = c.slotToPhysical(@intCast(best_s));
+        const ml = xe.layers[phys];
+        const plan_args: x3_gl.NaxMoeArgs = .{
+            .rows = rows,
+            .hidden = c.hidden,
+            .moe_inter = c.moe_inter,
+            .num_experts = ml.count,
+            .top_k = c.topk,
+            .bmax = 8,
+            .has_shared = 1,
+            .routed_scale = c.routed_scale,
+        };
+        const plan_b = x3_gl.align256(@sizeOf(x3_gl.NaxPlan));
+        const pair_b = x3_gl.align256(slots * 4);
+        enc.setPipeline(nm.bucket_plan);
+        enc.setBuffer(sc.moe_pick, 0, 0);
+        enc.setBuffer(ml.gateView().buffer, ml.gateView().offset, 1);
+        enc.setBuffer(ml.upView().buffer, ml.upView().offset, 2);
+        enc.setBuffer(ml.downView().buffer, ml.downView().offset, 3);
+        enc.setBuffer(sb, 0, 4);
+        enc.setBuffer(sb, plan_b, 5);
+        enc.setBuffer(sb, plan_b + pair_b, 6);
+        enc.setValue(plan_args, 7);
+        enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
+        enc.end();
+        cb.commit();
+        cb.wait();
+    }
+    const rot_in_gu_ms = try timeMoeStage(queue, base_ctx, .rot_in_gu, false);
+    const routed_gu_ms = try timeMoeStage(queue, base_ctx, .routed_gu, false);
+    const swiglu_ms = try timeMoeStage(queue, base_ctx, .swiglu_rot, false);
+    const routed_dn_ms = try timeMoeStage(queue, base_ctx, .routed_down, false);
+    const combine_ms = try timeMoeStage(queue, base_ctx, .combine, false);
+
+    const lm_ms = try timeCb(queue, base_ctx, struct {
+        fn f(x: Ctx, enc: mtl.ComputeEncoder) !void {
+            try x.k.encodeLinearF32Ex(enc, x.sc.x_norm, 0, x.sc.exl3_scratch, x.model.lm_head, x.sc.logits, x.rows, false);
+            enc.barrier();
+            try x.k.encodeArgmax(enc, x.sc.logits, x.sc.tokens, x.model.c.vocab, x.rows);
+        }
+    }.f);
+
+    const gu_gb = @as(f64, @floatFromInt(moe_layers)) * @as(f64, @floatFromInt(seed_buckets)) * 2.0 * @as(f64, @floatFromInt(c.hidden)) * @as(f64, @floatFromInt(c.moe_inter)) * 2.5 / 8.0 / 1e9;
+    const dn_gb = gu_gb * 0.5;
+    std.debug.print(
+        \\DETAILED_PROFILE rows={d} seq_pos={d} unsplit_med={d:.2}ms (avg_buckets={d:.1} seed_buckets={d})
+        \\  ATTN_ALL={d:.2}ms | in_norm={d:.2} qa_kva={d:.2} qb={d:.2} idx21={d:.2} q_abs={d:.2} attend={d:.2} merge={d:.2} v_up={d:.2} o_proj={d:.2}
+        \\  MOE_ALL={d:.2}ms  | router_bkt={d:.2} shared={d:.2} rot_gu={d:.2} routed_gu={d:.2} ({d:.0}GB/s) swiglu={d:.2} routed_dn={d:.2} ({d:.0}GB/s) combine={d:.2}
+        \\  LM_HEAD={d:.2}ms  | sum(in_norm+attn+moe+lm)={d:.2}ms
+        \\
+    , .{
+        rows,                         max_seq_pos,                                   unsplit_med,  avg_buckets,                  seed_buckets,
+        attn_all_ms,                  in_norm_ms,                                    qa_kva_ms,    qb_ms,                        idx_ms,
+        qabs_ms,                      attend_ms,                                     merge_ms,     vup_ms,                       oproj_ms,
+        moe_all_ms,                   router_ms,                                     shared_ms,    rot_in_gu_ms,                 routed_gu_ms,
+        gu_gb / (routed_gu_ms / 1e3), swiglu_ms,                                     routed_dn_ms, dn_gb / (routed_dn_ms / 1e3), combine_ms,
+        lm_ms,                        in_norm_ms + attn_all_ms + moe_all_ms + lm_ms,
+    });
 }

@@ -341,6 +341,122 @@ inline void gl_nax_build_plan_from_counts(
   }
 }
 
+// Fused Split-K router partial reduction (8-SG parallel into TG SRAM, zero stack spills) + top-k routing + NAX bucketer.
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_exl3_nax_route_bucket_sk(
+    const device float* logits_sk [[buffer(0)]],
+    const device float* bias [[buffer(1)]],
+    device uint* picks [[buffer(2)]],
+    device float* wts [[buffer(3)]],
+    const device GlExl3Expert* desc_g [[buffer(4)]],
+    const device GlExl3Expert* desc_u [[buffer(5)]],
+    const device GlExl3Expert* desc_d [[buffer(6)]],
+    device GlExl3NaxPlan* plan [[buffer(7)]],
+    device uint* bucket_pairs [[buffer(8)]],
+    device uint* pair_to_slot [[buffer(9)]],
+    constant GlExl3NaxMoeArgs& a [[buffer(10)]],
+    constant uint& k_splits [[buffer(11)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup GlNaxPlanTg s;
+  threadgroup uint tg_picks[128];
+  threadgroup float tg_logits[8 * 512];
+
+  const uint ne = min(a.num_experts, 512u);
+  const uint pairs = a.rows * a.top_k;
+  for (uint e = tid; e < ne; e += 256u) atomic_store_explicit(&s.counts[e], 0u, memory_order_relaxed);
+  if (a.rows <= 8u && k_splits > 0u) {
+    const ulong ks_stride = ulong(a.rows) * a.num_experts;
+    for (uint r = 0u; r < a.rows; ++r) {
+      const ulong r_off = ulong(r) * a.num_experts;
+      for (uint e = tid; e < ne; e += 256u) {
+        const device float* p = logits_sk + r_off + e;
+        float lv = 0.0f;
+        uint ks = 0u;
+        for (; ks + 3u < k_splits; ks += 4u) {
+          const float v0 = p[ulong(ks + 0u) * ks_stride];
+          const float v1 = p[ulong(ks + 1u) * ks_stride];
+          const float v2 = p[ulong(ks + 2u) * ks_stride];
+          const float v3 = p[ulong(ks + 3u) * ks_stride];
+          lv = (((lv + v0) + v1) + v2) + v3;
+        }
+        for (; ks < k_splits; ++ks) lv += p[ulong(ks) * ks_stride];
+        tg_logits[r * ne + e] = lv;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg < a.rows && a.rows <= 8u && a.top_k > 0u && a.top_k <= 16u && ne >= a.top_k && k_splits > 0u) {
+    const uint slots_e = (ne + 31u) >> 5;
+    const threadgroup float* rlog = tg_logits + sg * ne;
+    float s_sig[16], s_rk[16];
+    ushort alive = 0u;
+    for (uint j = 0u; j < slots_e; ++j) {
+      const uint idx = lane + j * 32u;
+      if (idx < ne) {
+        const float sig = gl_sigmoid(rlog[idx]);
+        const float rk = sig + bias[idx];
+        s_sig[j] = sig;
+        s_rk[j] = isnan(rk) ? -INFINITY : rk;
+        alive |= ushort(1u << j);
+      } else {
+        s_sig[j] = 0.0f;
+        s_rk[j] = -INFINITY;
+      }
+    }
+    uint out_e[16];
+    float out_s[16];
+    for (uint k = 0u; k < a.top_k; ++k) {
+      float best_v = -INFINITY;
+      uint best_e = 0xFFFFFFFFu;
+      float best_s = 0.0f;
+      for (uint j = 0u; j < slots_e; ++j) {
+        if ((alive & ushort(1u << j)) == 0u) continue;
+        const uint e = lane + j * 32u;
+        const float v = s_rk[j];
+        if (best_e == 0xFFFFFFFFu || v > best_v || (v == best_v && e < best_e)) {
+          best_v = v; best_e = e; best_s = s_sig[j];
+        }
+      }
+      _Pragma("clang loop unroll(full)") for (ushort off = 16u; off > 0u; off >>= 1u) {
+        const float ov = simd_shuffle_xor(best_v, off);
+        const uint oe = simd_shuffle_xor(best_e, off);
+        const float os = simd_shuffle_xor(best_s, off);
+        if (oe != 0xFFFFFFFFu && (best_e == 0xFFFFFFFFu || ov > best_v || (ov == best_v && oe < best_e))) {
+          best_v = ov; best_e = oe; best_s = os;
+        }
+      }
+      out_e[k] = best_e;
+      out_s[k] = best_s;
+      if (best_e < ne && (best_e & 31u) == lane) alive &= ushort(~(1u << (best_e >> 5)));
+    }
+    if (lane == 0u) {
+      float wsum = 0.0f;
+      for (uint k = 0u; k < a.top_k; ++k) wsum += out_s[k];
+      const float inv = a.routed_scale / (wsum + 1e-20f);
+      const uint base = sg * a.top_k;
+      for (uint k = 0u; k < a.top_k; ++k) {
+        const uint e = out_e[k];
+        picks[base + k] = e;
+        wts[base + k] = out_s[k] * inv;
+        tg_picks[base + k] = e;
+        if (e < ne) atomic_fetch_add_explicit(&s.counts[e], 1u, memory_order_relaxed);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  gl_nax_build_plan_from_counts(s, desc_g, desc_u, desc_d, plan, a, tid, sg, lane);
+  for (uint p = tid; p < pairs; p += 256u) {
+    const uint e = tg_picks[p];
+    if (e < ne) {
+      const uint slot = atomic_fetch_add_explicit(&s.cursors[e], 1u, memory_order_relaxed);
+      bucket_pairs[slot] = p;
+      pair_to_slot[p] = slot;
+    }
+  }
+}
+
 // Bucket-contiguous Hadamard input rotation for gate (tg.z == 0) and up (tg.z == 1) (32 thr = 1 block/TG).
 [[kernel, max_total_threads_per_threadgroup(32)]] void gl_exl3_nax_rot_in_gu(
     const device ushort* x_norm [[buffer(0)]],
@@ -491,6 +607,75 @@ inline void gl_nax_build_plan_from_counts(
   }
 }
 
+// Fused routed down output Hadamard + ascending-expert combine + shared down output Hadamard -> BF16 out_h (0-ULP).
+[[kernel, max_total_threads_per_threadgroup(32)]] void gl_exl3_nax_combine_sh(
+    const device float* sums_d [[buffer(0)]],
+    const device float* shared_sums [[buffer(1)]],
+    const device ushort* sh_sv [[buffer(2)]],
+    const device half* sh_bias [[buffer(3)]],
+    const device uint* picks [[buffer(4)]],
+    const device uint* pair_to_slot [[buffer(5)]],
+    const device GlExl3Expert* desc_d [[buffer(6)]],
+    device bfloat* out_h [[buffer(7)]],
+    constant GlExl3NaxMoeArgs& a [[buffer(8)]],
+    constant uint2& sh_meta [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tg.y;
+  const uint base = tg.x * 128u;
+  if (row >= a.rows || base >= a.hidden) return;
+  const uint tk = min(a.top_k, 16u);
+  uint ex[16], sl[16];
+  const uint p0 = row * a.top_k;
+  for (uint k = 0u; k < tk; ++k) {
+    ex[k] = picks[p0 + k];
+    sl[k] = pair_to_slot[p0 + k];
+  }
+  for (uint i = 1u; i < tk; ++i) {
+    const uint ke = ex[i], ks = sl[i];
+    uint j = i;
+    while (j > 0u && ex[j - 1u] > ke) {
+      ex[j] = ex[j - 1u];
+      sl[j] = sl[j - 1u];
+      --j;
+    }
+    ex[j] = ke;
+    sl[j] = ks;
+  }
+
+  float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+  for (uint k = 0u; k < tk; ++k) {
+    const uint e = ex[k];
+    if (e >= a.num_experts) continue;
+    const device GlExl3Expert* dd = desc_d + e;
+    const ulong sbase = ulong(sl[k]) * a.hidden + base + lane;
+    float v[4];
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) v[j] = sums_d[sbase + 32u * j];
+    gl_nax_fwht128(v, lane);
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      const uint col = base + lane + 32u * j;
+      float o = (v[j] * 0.08838834764831845f) * gl_nax_exl3_scale(dd->sv, col, dd->sv_signs);
+      if (dd->has_bias != 0u) o += float(dd->bias[col]);
+      acc[j] += float(bfloat(o));
+    }
+  }
+  const ulong obase = ulong(row) * a.hidden + base + lane;
+  if (a.has_shared != 0u) {
+    float sv[4];
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) sv[j] = shared_sums[obase + 32u * j];
+    gl_nax_fwht128(sv, lane);
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      const uint col = base + lane + 32u * j;
+      float o = (sv[j] * 0.08838834764831845f) * gl_nax_exl3_scale(sh_sv, col, sh_meta.x);
+      if (sh_meta.y != 0u) o += float(sh_bias[col]);
+      acc[j] += float(bfloat(o));
+    }
+  }
+  _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+    out_h[obase + 32u * j] = bfloat(acc[j]);
+  }
+}
+
 // Fused dense/shared EXL3: gate rot_out + up rot_out + BF16 SiLU-mul + down rot_in -> rot_d (32 thr/TG, 0-ULP).
 [[kernel, max_total_threads_per_threadgroup(32)]] void gl_exl3_rot_out_silu_rot_in(
     const device float* sums_g [[buffer(0)]],
@@ -511,6 +696,53 @@ inline void gl_nax_build_plan_from_counts(
   _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
     vg[j] = sums_g[rb + 32u * j];
     vu[j] = sums_u[rb + 32u * j];
+  }
+  gl_nax_fwht128(vg, lane);
+  gl_nax_fwht128(vu, lane);
+  float v[4];
+  _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+    const uint col = base + lane + 32u * j;
+    float go = (vg[j] * 0.08838834764831845f) * gl_nax_exl3_scale(sv_g, col, a.sv_g_signs);
+    if (a.has_bias_g != 0u) go += float(bias_g[col]);
+    const float g = float(bfloat(go));
+    float uo = (vu[j] * 0.08838834764831845f) * gl_nax_exl3_scale(sv_u, col, a.sv_u_signs);
+    if (a.has_bias_u != 0u) uo += float(bias_u[col]);
+    const float u = float(bfloat(uo));
+    const float act = float(bfloat(gl_silu(g) * u));
+    v[j] = act * gl_nax_exl3_scale(su_d, col, a.su_d_signs);
+  }
+  gl_nax_fwht128(v, lane);
+  _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+    rot_d[rb + 32u * j] = half(v[j] * 0.08838834764831845f);
+  }
+}
+
+// Split-K variant of gl_exl3_rot_out_silu_rot_in (a.pad0 = k_splits): sums FP32 partials [k_splits, rows, dim] in-register.
+[[kernel, max_total_threads_per_threadgroup(32)]] void gl_exl3_rot_out_silu_rot_in_sk(
+    const device float* sums_g [[buffer(0)]],
+    const device float* sums_u [[buffer(1)]],
+    const device ushort* sv_g [[buffer(2)]],
+    const device ushort* sv_u [[buffer(3)]],
+    const device ushort* su_d [[buffer(4)]],
+    const device half* bias_g [[buffer(5)]],
+    const device half* bias_u [[buffer(6)]],
+    device half* rot_d [[buffer(7)]],
+    constant GlExl3FuseArgs& a [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tg.y, base = tg.x * 128u;
+  if (row >= a.rows || base >= a.dim) return;
+  const uint k_splits = max(a.pad0, 1u);
+  const ulong ks_stride = ulong(a.rows) * a.dim;
+  const ulong rb = ulong(row) * a.dim + base + lane;
+  float vg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+  float vu[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+  for (uint ks = 0u; ks < k_splits; ++ks) {
+    const ulong pb = ulong(ks) * ks_stride + rb;
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      vg[j] += sums_g[pb + 32u * j];
+      vu[j] += sums_u[pb + 32u * j];
+    }
   }
   gl_nax_fwht128(vg, lane);
   gl_nax_fwht128(vu, lane);
@@ -636,6 +868,123 @@ inline void gl_nax_build_plan_from_counts(
     _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
       const uint col = base + lane + 32u * j;
       dst[col] = bfloat(float(res[col]) * rstd * float(norm_w[col]));
+    }
+  }
+}
+
+// Split-K variant of gl_exl3_rot_out_add_rms (a.pad0 = k_splits): sums FP32 partials [k_splits, rows, dim] in-register.
+[[kernel, max_total_threads_per_threadgroup(512)]] void gl_exl3_rot_out_add_rms_sk(
+    const device float* sums_sk [[buffer(0)]],
+    const device ushort* sv_o [[buffer(1)]],
+    const device half* bias_o [[buffer(2)]],
+    device bfloat* residual [[buffer(3)]],
+    const device bfloat* norm_w [[buffer(4)]],
+    device bfloat* x_norm [[buffer(5)]],
+    constant GlExl3FuseArgs& a [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  if (row >= a.rows) return;
+  const uint nblk = a.dim >> 7;
+  const uint k_splits = max(a.pad0, 1u);
+  const ulong ks_stride = ulong(a.rows) * a.dim;
+  threadgroup float part[16];
+  const ulong rbase = ulong(row) * a.dim;
+  device bfloat* res = residual + rbase;
+  device bfloat* dst = x_norm + rbase;
+  float ss = 0.0f;
+  for (uint blk = sg; blk < nblk; blk += 16u) {
+    const uint base = blk * 128u;
+    float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint ks = 0u; ks < k_splits; ++ks) {
+      const ulong pbase = ulong(ks) * ks_stride + rbase + base + lane;
+      _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) v[j] += sums_sk[pbase + 32u * j];
+    }
+    gl_nax_fwht128(v, lane);
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      const uint col = base + lane + 32u * j;
+      float o = (v[j] * 0.08838834764831845f) * gl_nax_exl3_scale(sv_o, col, a.sv_g_signs);
+      if (a.has_bias_g != 0u) o += float(bias_o[col]);
+      const float sum_v = float(bfloat(float(bfloat(o)) + float(res[col])));
+      res[col] = bfloat(sum_v);
+      ss = fma(sum_v, sum_v, ss);
+    }
+  }
+  ss = gl_simd_sum(ss);
+  if (lane == 0u) part[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float tot = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7])) +
+                    ((part[8] + part[9]) + (part[10] + part[11])) + ((part[12] + part[13]) + (part[14] + part[15]));
+  const float rstd = precise::rsqrt(tot / float(a.dim) + a.eps);
+  for (uint blk = sg; blk < nblk; blk += 16u) {
+    const uint base = blk * 128u;
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      const uint col = base + lane + 32u * j;
+      dst[col] = bfloat(float(res[col]) * rstd * float(norm_w[col]));
+    }
+  }
+}
+
+// Split-K variant of gl_exl3_rot_out_rms_rot_in (a.pad0 = k_splits): sums FP32 partials [k_splits, rows, dim] in-register.
+[[kernel, max_total_threads_per_threadgroup(512)]] void gl_exl3_rot_out_rms_rot_in_sk(
+    const device float* sums_sk [[buffer(0)]],
+    const device ushort* sv_qa [[buffer(1)]],
+    const device half* bias_qa [[buffer(2)]],
+    const device bfloat* norm_w [[buffer(3)]],
+    const device ushort* su_qb [[buffer(4)]],
+    device bfloat* q_a_norm [[buffer(5)]],
+    device half* q_b_rot [[buffer(6)]],
+    constant GlExl3FuseArgs& a [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  if (row >= a.rows) return;
+  const uint nblk = a.dim >> 7;
+  const uint k_splits = max(a.pad0, 1u);
+  const ulong ks_stride = ulong(a.rows) * a.dim;
+  threadgroup float part[16];
+  float vals[2][4];
+  float ss = 0.0f;
+  const ulong rbase = ulong(row) * a.dim;
+  for (uint bi = 0u; bi < 2u; ++bi) {
+    const uint blk = sg + bi * 16u;
+    if (blk >= nblk) break;
+    const uint base = blk * 128u;
+    float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint ks = 0u; ks < k_splits; ++ks) {
+      const ulong pbase = ulong(ks) * ks_stride + rbase + base + lane;
+      _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) v[j] += sums_sk[pbase + 32u * j];
+    }
+    gl_nax_fwht128(v, lane);
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      const uint col = base + lane + 32u * j;
+      float o = (v[j] * 0.08838834764831845f) * gl_nax_exl3_scale(sv_qa, col, a.sv_g_signs);
+      if (a.has_bias_g != 0u) o += float(bias_qa[col]);
+      const float bv = float(bfloat(o));
+      vals[bi][j] = bv;
+      ss = fma(bv, bv, ss);
+    }
+  }
+  ss = gl_simd_sum(ss);
+  if (lane == 0u) part[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float tot = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7])) +
+                    ((part[8] + part[9]) + (part[10] + part[11])) + ((part[12] + part[13]) + (part[14] + part[15]));
+  const float rstd = precise::rsqrt(tot / float(a.dim) + a.eps);
+  for (uint bi = 0u; bi < 2u; ++bi) {
+    const uint blk = sg + bi * 16u;
+    if (blk >= nblk) break;
+    const uint base = blk * 128u;
+    float v[4];
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      const uint col = base + lane + 32u * j;
+      const float nw = float(bfloat(vals[bi][j] * rstd * float(norm_w[col])));
+      if (a.write_norm != 0u) q_a_norm[rbase + col] = bfloat(nw);
+      v[j] = nw * gl_nax_exl3_scale(su_qb, col, a.su_d_signs);
+    }
+    gl_nax_fwht128(v, lane);
+    _Pragma("clang loop unroll(full)") for (uint j = 0u; j < 4u; ++j) {
+      q_b_rot[rbase + base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
     }
   }
 }
@@ -880,6 +1229,131 @@ GL_NAX_MOE_FAMILY(h5_mcg, 5u, true)
 GL_NAX_MOE_FAMILY(h6_mcg, 6u, true)
 GL_NAX_MOE_FAMILY(h8_mcg, 8u, true)
 
+// Split-K dense Metal 4 NAX EXL3 kernel (grid=(N/32, k_splits, ceil(rows/8))) -> FP32 partials [k_splits, rows, N].
+// Eliminates wave tails on o_proj (N=6144 -> 192 TGs = 2.4 waves on 80 cores) and q_a (N=2048 -> 64 TGs < 80 cores!).
+// 0-ULP row-invariant across rows=1..16 (r0 = tg.z * 8; k_splits depends only on (K, N), never on rows).
+struct GlExl3DenseSkArgs {
+  uint rows, k, n, k_splits;
+};
+
+template <uint HALVES, bool IS_MCG, uint SK>
+inline void gl_exl3_nax_dense_sk_impl(
+    const device half* X,
+    const device uchar* trellis_k,
+    device float* partials,
+    constant GlExl3DenseSkArgs& a,
+    uint3 tg,
+    ushort sg,
+    ushort lane,
+    threadgroup uint* smem,
+    threadgroup float* part) {
+  constexpr uint W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1;
+  constexpr uint TILE_B = 32u * HALVES, U4P = 4u * HALVES, U4S = 2u * HALVES;
+  const uint w0 = 32u * tg.x, ks = tg.y, r0 = tg.z * 8u;
+  if (w0 >= a.n || ks >= a.k_splits || r0 >= a.rows) return;
+  const uint K = a.k, k_tiles = K >> 4;
+  const uint ks_t0 = (k_tiles * ks) / a.k_splits;
+  const uint ks_t1 = (k_tiles * (ks + 1u)) / a.k_splits;
+  const uint ks_n = ks_t1 - ks_t0;
+  const uint kt0 = ks_t0 + (ks_n * uint(sg)) / SK;
+  const uint kt1 = ks_t0 + (ks_n * (uint(sg) + 1u)) / SK;
+  const uint steps = kt1 - kt0;
+  const uint nr = min(8u, a.rows - r0);
+
+  const short2 home = gl_nax_frag_home(lane);
+  const uint hx = uint(home.x), hy = uint(home.y);
+  const uint p0 = (4u * hy + ((hx & 4u) >> 1)) * 8u + 2u * (hx >> 3);
+  const uint start0 = ((p0 >> 1) * HALVES + E0 + RING - 16u) % RING;
+  const uint s0 = start0 >> 5, rs = 32u - (start0 & 31u);
+  const uint s1 = (s0 + 1u == W32) ? 0u : (s0 + 1u);
+  const uint s2 = (s1 + 1u == W32) ? 0u : (s1 + 1u);
+  const uint s3 = (s2 + 1u == W32) ? 0u : (s2 + 1u);
+
+  const ulong n_stride = ulong(k_tiles) * ulong(TILE_B);
+  const device uchar* r_ptr = trellis_k + ulong(tg.x) * n_stride + ulong(kt0) * ulong(TILE_B);
+  const bool live0 = hy < nr;
+  const device half* x0 = X + ulong(r0 + (live0 ? hy : 0u)) * K + hx + 16u * kt0;
+  threadgroup uint* st = smem + uint(sg) * (4u * W32);
+
+  using namespace mpp::tensor_ops;
+  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<shape, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<half, half, float>();
+  auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+  auto acc = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+  _Pragma("clang loop unroll(full)") for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
+  left[4] = half(0.0); left[5] = half(0.0); left[6] = half(0.0); left[7] = half(0.0);
+
+  const uint pairs = steps & ~1u;
+  if (pairs > 0u) {
+    const device uint4* rp = reinterpret_cast<const device uint4*>(r_ptr);
+    uint4 reg0 = (U4P >= 32u || lane < U4P) ? rp[lane] : uint4(0u);
+    r_ptr += 2u * TILE_B;
+    for (uint step = 0u; step < pairs; step += 2u) {
+      threadgroup uint4* sp = reinterpret_cast<threadgroup uint4*>(st);
+      if (U4P >= 32u || lane < U4P) sp[lane] = reg0;
+      if (step + 2u < pairs) {
+        const device uint4* nrp = reinterpret_cast<const device uint4*>(r_ptr);
+        if (U4P >= 32u || lane < U4P) reg0 = nrp[lane];
+        r_ptr += 2u * TILE_B;
+      }
+      const half4 lx0 = live0 ? *(const device half4*)x0 : half4(half(0.0));
+      const half4 lx1 = live0 ? *(const device half4*)(x0 + 16u) : half4(half(0.0));
+      x0 += 32u;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      gl_exl3_nax_decode_tg<HALVES, IS_MCG>(st, W32, s0, s1, s2, s3, rs, right);
+      left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
+      op.run(left, right, acc);
+      gl_exl3_nax_decode_tg<HALVES, IS_MCG>(st + 2u * W32, W32, s0, s1, s2, s3, rs, right);
+      left[0] = lx1[0]; left[1] = lx1[1]; left[2] = lx1[2]; left[3] = lx1[3];
+      op.run(left, right, acc);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  if ((steps & 1u) != 0u) {
+    const device uint4* rp = reinterpret_cast<const device uint4*>(r_ptr);
+    threadgroup uint4* sp = reinterpret_cast<threadgroup uint4*>(st);
+    if (U4S >= 32u || lane < U4S) sp[lane] = rp[lane];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    gl_exl3_nax_decode_tg<HALVES, IS_MCG>(st, W32, s0, s1, s2, s3, rs, right);
+    const half4 lx0 = live0 ? *(const device half4*)x0 : half4(half(0.0));
+    left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
+    op.run(left, right, acc);
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (live0) {
+    const uint pb = (uint(sg) * 8u + hy) * 32u + hx;
+    _Pragma("clang loop unroll(full)") for (short e = 0; e < 4; ++e) {
+      part[pb + uint(e)] = acc[e];
+      part[pb + 16u + uint(e)] = acc[8 + e];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const ulong ks_off = ulong(ks) * ulong(a.rows) * ulong(a.n);
+  for (uint r = uint(sg); r < nr; r += SK) {
+    float v = part[r * 32u + lane];
+    _Pragma("clang loop unroll(full)") for (uint o = 1u; o < SK; ++o) v += part[(o * 8u + r) * 32u + lane];
+    partials[ks_off + ulong(r0 + r) * a.n + w0 + lane] = v;
+  }
+}
+
+#define GL_NAX_DENSE_SK(NAME, H, MCG, SK) \
+[[kernel, max_total_threads_per_threadgroup((SK) * 32)]] void NAME( \
+    const device half* X [[buffer(0)]], const device uchar* trellis_k [[buffer(1)]], \
+    device float* partials [[buffer(2)]], constant GlExl3DenseSkArgs& a [[buffer(3)]], \
+    uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) { \
+  threadgroup union { uint smem[(SK) * 16u * (H)]; float part[(SK) * 8u * 32u]; } u; \
+  gl_exl3_nax_dense_sk_impl<H, MCG, SK>(X, trellis_k, partials, a, tg, sg, lane, u.smem, u.part); \
+}
+
+GL_NAX_DENSE_SK(gl_exl3_nax_dense_sk8_m8_h8_mul1, 8u, false, 8u)
+GL_NAX_DENSE_SK(gl_exl3_nax_dense_sk8_m8_h6_mul1, 6u, false, 8u)
+GL_NAX_DENSE_SK(gl_exl3_nax_dense_sk8_m8_h8_mcg, 8u, true, 8u)
+GL_NAX_DENSE_SK(gl_exl3_nax_dense_sk8_m8_h6_mcg, 6u, true, 8u)
+
+#undef GL_NAX_DENSE_SK
 #undef GL_NAX_MOE_FAMILY
 #undef GL_NAX_MOE_U4
 #endif

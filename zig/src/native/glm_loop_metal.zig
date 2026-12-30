@@ -202,6 +202,10 @@ fn resolveExl3NaxMoe() bool {
     return parseBoolEnv(platform.getenv("TF_GLM_LOOP_EXL3_NAX_MOE"), true);
 }
 
+fn resolveKvbMxfp8() bool {
+    return parseBoolEnv(platform.getenv("TF_GLM_LOOP_KVB_MXFP8"), true);
+}
+
 fn resolveWiredGib() !?u64 {
     return parseWiredGib(platform.getenv("TF_GLM_LOOP_WIRED_GIB"));
 }
@@ -333,11 +337,16 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
             want_nax_moe,
         );
         const xe = h.model.?.exl3_experts.?;
-        std.log.info("glm_loop: EXL3 ready (nax_dense={d:.2} GiB, nax_moe={d}/{d} layers {d:.2} GiB, mapped_shards={d:.2} GiB, resident={d:.2} GiB)", .{
+        const kvb_mx_b: u64 = if (resolveKvbMxfp8() and gpu.device.tensorUnits())
+            try h.model.?.quantizeKvbMxfp8(gpu.device, gpu.queue, gpu.k.quant_bf16_mxfp8)
+        else
+            0;
+        std.log.info("glm_loop: EXL3 ready (nax_dense={d:.2} GiB, nax_moe={d}/{d} layers {d:.2} GiB, kvb_mxfp8={d:.2} GiB, mapped_shards={d:.2} GiB, resident={d:.2} GiB)", .{
             @as(f64, @floatFromInt(if (h.model.?.nax_slab) |b| b.length() else 0)) / @as(f64, GiB),
             xe.nax_layers_count,
             c.layers - c.dense_layers + c.mtp,
             @as(f64, @floatFromInt(xe.total_nax_bytes)) / @as(f64, GiB),
+            @as(f64, @floatFromInt(kvb_mx_b)) / @as(f64, GiB),
             @as(f64, @floatFromInt(h.shards.?.mappedBytes())) / @as(f64, GiB),
             @as(f64, @floatFromInt(h.model.?.residentBytes())) / @as(f64, GiB),
         });

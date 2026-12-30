@@ -157,6 +157,72 @@ inline void gl_linear_bf16_impl(
   gl_linear_bf16_impl<float>(x, w, y, a, tg, sg, lane);
 }
 
+// 1-SG/TG 8-row BF16 linear (grid (N, ceil(rows/8)), tg 32 -> 256 TGs for router, 576 TGs for kv_a, 0-ULP to 4-SG).
+template <typename OutT>
+inline void gl_linear_bf16_1sg_impl(
+    device const bfloat* x, device const bfloat* w, device OutT* y, constant LinearArgs& a,
+    uint2 tg, uint lane) {
+  const uint n = tg.x, r0 = tg.y * 8u;
+  if (n >= a.N || r0 >= a.rows) return;
+  const uint nr = min(8u, a.rows - r0);
+  device const bfloat* wr = w + ulong(n) * a.K;
+  device const bfloat* xr0 = x + ulong(r0) * a.x_stride;
+  const ulong xs = a.x_stride;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  const uint n16 = a.K >> 4;
+  if (nr == 1u) {
+    for (uint g = lane; g < n16; g += 32u) {
+      device const uchar* wp = reinterpret_cast<device const uchar*>(wr + (g << 4));
+      device const uchar* xp = reinterpret_cast<device const uchar*>(xr0 + (g << 4));
+      a0 = gl_bf16x16_dot(gl_load_u32x4(wp), gl_load_u32x4(wp + 16u), gl_load_u32x4(xp), gl_load_u32x4(xp + 16u), a0);
+    }
+    a0 = gl_simd_sum(a0);
+    if (lane == 0u) y[ulong(r0) * a.y_stride + n] = OutT(a0);
+    return;
+  }
+  for (uint g = lane; g < n16; g += 32u) {
+    device const uchar* wp = reinterpret_cast<device const uchar*>(wr + (g << 4));
+    const uint4 w0 = gl_load_u32x4(wp), w1 = gl_load_u32x4(wp + 16u);
+    device const uchar* xp0 = reinterpret_cast<device const uchar*>(xr0 + (g << 4));
+    a0 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0), gl_load_u32x4(xp0 + 16u), a0);
+    if (nr > 1u) a1 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 2u), gl_load_u32x4(xp0 + xs * 2u + 16u), a1);
+    if (nr > 2u) a2 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 4u), gl_load_u32x4(xp0 + xs * 4u + 16u), a2);
+    if (nr > 3u) a3 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 6u), gl_load_u32x4(xp0 + xs * 6u + 16u), a3);
+    if (nr > 4u) a4 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 8u), gl_load_u32x4(xp0 + xs * 8u + 16u), a4);
+    if (nr > 5u) a5 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 10u), gl_load_u32x4(xp0 + xs * 10u + 16u), a5);
+    if (nr > 6u) a6 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 12u), gl_load_u32x4(xp0 + xs * 12u + 16u), a6);
+    if (nr > 7u) a7 = gl_bf16x16_dot(w0, w1, gl_load_u32x4(xp0 + xs * 14u), gl_load_u32x4(xp0 + xs * 14u + 16u), a7);
+  }
+  a0 = gl_simd_sum(a0);
+  if (nr > 1u) a1 = gl_simd_sum(a1); if (nr > 2u) a2 = gl_simd_sum(a2); if (nr > 3u) a3 = gl_simd_sum(a3);
+  if (nr > 4u) a4 = gl_simd_sum(a4); if (nr > 5u) a5 = gl_simd_sum(a5); if (nr > 6u) a6 = gl_simd_sum(a6);
+  if (nr > 7u) a7 = gl_simd_sum(a7);
+  if (lane == 0u) {
+    y[ulong(r0) * a.y_stride + n] = OutT(a0);
+    if (nr > 1u) y[ulong(r0 + 1u) * a.y_stride + n] = OutT(a1);
+    if (nr > 2u) y[ulong(r0 + 2u) * a.y_stride + n] = OutT(a2);
+    if (nr > 3u) y[ulong(r0 + 3u) * a.y_stride + n] = OutT(a3);
+    if (nr > 4u) y[ulong(r0 + 4u) * a.y_stride + n] = OutT(a4);
+    if (nr > 5u) y[ulong(r0 + 5u) * a.y_stride + n] = OutT(a5);
+    if (nr > 6u) y[ulong(r0 + 6u) * a.y_stride + n] = OutT(a6);
+    if (nr > 7u) y[ulong(r0 + 7u) * a.y_stride + n] = OutT(a7);
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(32)]] void gl_linear_bf16_1sg_bf16(
+    device const bfloat* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]], constant LinearArgs& a [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  gl_linear_bf16_1sg_impl<bfloat>(x, w, y, a, tg, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(32)]] void gl_linear_bf16_1sg_f32(
+    device const bfloat* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
+    device float* y [[buffer(2)]], constant LinearArgs& a [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  gl_linear_bf16_1sg_impl<float>(x, w, y, a, tg, lane);
+}
+
 // 4-SG 32B/lane grouped MXFP8 MoE gate+up+SwiGLU (grid (ceil(inter/4), num_jobs), tg 128).
 [[kernel, max_total_threads_per_threadgroup(128)]] void gl_moe_mxfp8_gu_silu(
     device const bfloat* x [[buffer(0)]], device const MoeJob* jobs [[buffer(1)]],

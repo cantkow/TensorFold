@@ -31,18 +31,32 @@ pub const verify_window_costs = [_]lanes.config.Cost{
     .{ .width = 16, .ms = 325.0 },
 };
 
-/// Calibrated GLM-5.4 EXL3 1x M5 Ultra NAX MoE target verify costs (ms) for widths 1..8 and 16.
+/// Calibrated GLM-5.4 EXL3 2.5bpw+ 1x M5 Ultra NAX MoE target verify costs (ms) for widths 1..8 and 16.
 pub const exl3_verify_window_costs = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 58.0 },
-    .{ .width = 2, .ms = 66.0 },
-    .{ .width = 3, .ms = 74.0 },
-    .{ .width = 4, .ms = 81.0 },
-    .{ .width = 5, .ms = 88.0 },
-    .{ .width = 6, .ms = 95.0 },
-    .{ .width = 7, .ms = 102.0 },
-    .{ .width = 8, .ms = 108.0 },
-    .{ .width = 12, .ms = 140.0 },
-    .{ .width = 16, .ms = 172.0 },
+    .{ .width = 1, .ms = 55.9 },
+    .{ .width = 2, .ms = 62.5 },
+    .{ .width = 3, .ms = 69.2 },
+    .{ .width = 4, .ms = 75.9 },
+    .{ .width = 5, .ms = 81.5 },
+    .{ .width = 6, .ms = 87.0 },
+    .{ .width = 7, .ms = 92.2 },
+    .{ .width = 8, .ms = 97.5 },
+    .{ .width = 12, .ms = 122.0 },
+    .{ .width = 16, .ms = 148.0 },
+};
+
+/// Calibrated GLM-5.4 EXL3 2.0bpw+dense3bpw mcg 1x M5 Ultra target verify costs (ms) for widths 1..8 and 16.
+pub const exl3_2bpw_verify_window_costs = [_]lanes.config.Cost{
+    .{ .width = 1, .ms = 48.5 },
+    .{ .width = 2, .ms = 53.5 },
+    .{ .width = 3, .ms = 58.2 },
+    .{ .width = 4, .ms = 62.8 },
+    .{ .width = 5, .ms = 67.0 },
+    .{ .width = 6, .ms = 71.0 },
+    .{ .width = 7, .ms = 74.9 },
+    .{ .width = 8, .ms = 78.7 },
+    .{ .width = 12, .ms = 95.0 },
+    .{ .width = 16, .ms = 112.0 },
 };
 
 /// Prior acceptance curve for 7-slot DFlash2 drafting (GSM8K/HumanEval/MT-Bench midpoint).
@@ -234,8 +248,12 @@ pub const Drafter = struct {
         const d = cast(ptr);
         const c = &d.loaded.config;
         const depth = c.depth();
+        const exl3_nax_b: u64 = if (d.target.exl3_experts) |ex| ex.total_nax_bytes else 0;
         const costs: []const lanes.config.Cost = if (d.target.c.quant == .exl3)
-            &exl3_verify_window_costs
+            (if (exl3_nax_b > 0 and exl3_nax_b < (190 * @as(u64, 1 << 30)))
+                &exl3_2bpw_verify_window_costs
+            else
+                &exl3_verify_window_costs)
         else
             &verify_window_costs;
         return .{

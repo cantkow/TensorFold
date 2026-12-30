@@ -32,6 +32,7 @@ pub const Scratch = struct {
     q_lat: mtl.Buffer,
     q_rope: mtl.Buffer,
     mla_partial: mtl.Buffer,
+    sk_partial: mtl.Buffer,
     o_lat: mtl.Buffer,
     o_v: mtl.Buffer,
     idx_wqb: mtl.Buffer,
@@ -163,6 +164,8 @@ pub const Scratch = struct {
         errdefer q_rope.deinit();
         const mla_partial = try device.buffer(@max(mr * c.heads * 17 * pstride * 4, 256), opt);
         errdefer mla_partial.deinit();
+        const sk_partial = try device.buffer(@max(@as(usize, 32) * 16 * @max(c.kv_lora + c.rope, @max(c.experts, c.i_dim)) * 4, 2 << 20), opt);
+        errdefer sk_partial.deinit();
         const o_lat = try device.buffer(@max(mr * c.heads * c.kv_lora * 4, 256), opt);
         errdefer o_lat.deinit();
         const o_v = try device.buffer(@max(mr * c.heads * c.v_dim * 2, 256), opt);
@@ -242,6 +245,7 @@ pub const Scratch = struct {
             .q_lat = q_lat,
             .q_rope = q_rope,
             .mla_partial = mla_partial,
+            .sk_partial = sk_partial,
             .o_lat = o_lat,
             .o_v = o_v,
             .idx_wqb = idx_wqb,
@@ -311,6 +315,7 @@ pub const Scratch = struct {
         self.idx_wqb.deinit();
         self.o_v.deinit();
         self.o_lat.deinit();
+        self.sk_partial.deinit();
         self.mla_partial.deinit();
         self.q_rope.deinit();
         self.q_lat.deinit();

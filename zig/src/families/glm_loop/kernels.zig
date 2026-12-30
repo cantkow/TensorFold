@@ -12,6 +12,8 @@ pub const SiluArgs = extern struct { rows: u32, inter: u32, gate_stride: u32, up
 pub const RouteArgs = extern struct { rows: u32, experts: u32, topk: u32, pad0: u32 = 0, routed_scale: f32, pad1: u32 = 0, pad2: u32 = 0, pad3: u32 = 0 };
 pub const CombineArgs = extern struct { rows: u32, hidden: u32, topk: u32, has_shared: u32 };
 pub const ArgmaxArgs = extern struct { vocab: u32, rows: u32, stride: u32, chunks: u32 = 1 };
+pub const SkReduceArgs = extern struct { rows: u32, N: u32, k_splits: u32, pad0: u32 = 0 };
+pub const MxQuantArgs = extern struct { rows: u32, K: u32, scale_cols: u32, pad0: u32 = 0 };
 pub const LinearArgs = extern struct { rows: u32, K: u32, N: u32, x_stride: u32, y_stride: u32, scale_cols: u32, pad0: u32 = 0, pad1: u32 = 0 };
 pub const MoeArgs = extern struct {
     num_jobs: u32,
@@ -81,6 +83,9 @@ pub const Kernels = struct {
     lin_mxfp8: mtl.Pipeline,
     lin_bf16: mtl.Pipeline,
     lin_bf16_f32: mtl.Pipeline,
+    lin_bf16_1sg: mtl.Pipeline,
+    lin_bf16_1sg_f32: mtl.Pipeline,
+    quant_bf16_mxfp8: mtl.Pipeline,
     moe_mxfp8_gu: mtl.Pipeline,
     moe_mxfp8_dn: mtl.Pipeline,
     moe_bf16_gu: mtl.Pipeline,
@@ -94,16 +99,20 @@ pub const Kernels = struct {
     index_topk: mtl.Pipeline,
     index_topk_off: mtl.Pipeline,
     mla_kv_store: mtl.Pipeline,
+    mla_kv_store_sk: mtl.Pipeline,
     mla_kv_store_q8: mtl.Pipeline,
     mla_kv_store_q4: mtl.Pipeline,
     mla_q_abs_mx: mtl.Pipeline,
     mla_q_abs_bf: mtl.Pipeline,
     mla_attend: mtl.Pipeline,
+    mla_attend_1pass_bf: mtl.Pipeline,
     mla_attend_q8: mtl.Pipeline,
     mla_attend_q4: mtl.Pipeline,
     mla_merge: mtl.Pipeline,
     mla_v_up_mx: mtl.Pipeline,
     mla_v_up_bf: mtl.Pipeline,
+    sk_reduce_bf16: mtl.Pipeline,
+    sk_reduce_f32: mtl.Pipeline,
     vis_linear: mtl.Pipeline,
     vis_ln: mtl.Pipeline,
     vis_qkv: mtl.Pipeline,
@@ -114,10 +123,14 @@ pub const Kernels = struct {
     nax_lin_mx: ?mtl.Pipeline = null,
     nax_lin_bf: ?mtl.Pipeline = null,
     nax_lin_bf_f32: ?mtl.Pipeline = null,
+    nax_lin_bf_m8: ?mtl.Pipeline = null,
+    nax_lin_bf_sk_m8: ?mtl.Pipeline = null,
     nax_moe_mx_gu: ?mtl.Pipeline = null,
     nax_moe_mx_dn: ?mtl.Pipeline = null,
     nax_mla_q_abs_mx: ?mtl.Pipeline = null,
     nax_mla_v_up_mx: ?mtl.Pipeline = null,
+    nax_mla_q_abs_mx_m8: ?mtl.Pipeline = null,
+    nax_mla_v_up_mx_m8: ?mtl.Pipeline = null,
     nax_mla_q_abs_bf: ?mtl.Pipeline = null,
     nax_mla_v_up_bf: ?mtl.Pipeline = null,
     nax_mla_q_abs_bf_m8: ?mtl.Pipeline = null,
@@ -140,6 +153,9 @@ pub const Kernels = struct {
         .{ "lin_mxfp8", "gl_linear_mxfp8_bf16" },
         .{ "lin_bf16", "gl_linear_bf16_bf16" },
         .{ "lin_bf16_f32", "gl_linear_bf16_f32" },
+        .{ "lin_bf16_1sg", "gl_linear_bf16_1sg_bf16" },
+        .{ "lin_bf16_1sg_f32", "gl_linear_bf16_1sg_f32" },
+        .{ "quant_bf16_mxfp8", "gl_quant_bf16_to_mxfp8" },
         .{ "moe_mxfp8_gu", "gl_moe_mxfp8_gu_silu" },
         .{ "moe_mxfp8_dn", "gl_moe_mxfp8_down" },
         .{ "moe_bf16_gu", "gl_moe_bf16_gu_silu" },
@@ -153,16 +169,20 @@ pub const Kernels = struct {
         .{ "index_topk", "gl_index_topk" },
         .{ "index_topk_off", "gl_index_topk_off" },
         .{ "mla_kv_store", "gl_mla_kv_store" },
+        .{ "mla_kv_store_sk", "gl_mla_kv_store_sk" },
         .{ "mla_kv_store_q8", "gl_mla_kv_store_q8" },
         .{ "mla_kv_store_q4", "gl_mla_kv_store_q4" },
         .{ "mla_q_abs_mx", "gl_mla_q_absorb_mxfp8" },
         .{ "mla_q_abs_bf", "gl_mla_q_absorb_bf16" },
         .{ "mla_attend", "gl_mla_attend" },
+        .{ "mla_attend_1pass_bf", "gl_mla_attend_1pass_bf16" },
         .{ "mla_attend_q8", "gl_mla_attend_q8" },
         .{ "mla_attend_q4", "gl_mla_attend_q4" },
         .{ "mla_merge", "gl_mla_merge" },
         .{ "mla_v_up_mx", "gl_mla_v_up_mxfp8" },
         .{ "mla_v_up_bf", "gl_mla_v_up_bf16" },
+        .{ "sk_reduce_bf16", "gl_sk_reduce_bf16" },
+        .{ "sk_reduce_f32", "gl_sk_reduce_f32" },
         .{ "vis_linear", "glv_linear_bf16" },
         .{ "vis_ln", "glv_layer_norm_bf16" },
         .{ "vis_qkv", "glv_qkv_norm_rope" },
@@ -186,10 +206,14 @@ pub const Kernels = struct {
         k.nax_lin_mx = null;
         k.nax_lin_bf = null;
         k.nax_lin_bf_f32 = null;
+        k.nax_lin_bf_m8 = null;
+        k.nax_lin_bf_sk_m8 = null;
         k.nax_moe_mx_gu = null;
         k.nax_moe_mx_dn = null;
         k.nax_mla_q_abs_mx = null;
         k.nax_mla_v_up_mx = null;
+        k.nax_mla_q_abs_mx_m8 = null;
+        k.nax_mla_v_up_mx_m8 = null;
         k.nax_mla_q_abs_bf = null;
         k.nax_mla_v_up_bf = null;
         k.nax_mla_q_abs_bf_m8 = null;
@@ -200,10 +224,14 @@ pub const Kernels = struct {
             k.nax_lin_mx = mtl.Pipeline.init(device, lib, "gl_nax_linear_mxfp8_bf16", false) catch null;
             k.nax_lin_bf = mtl.Pipeline.init(device, lib, "gl_nax_linear_bf16_bf16", false) catch null;
             k.nax_lin_bf_f32 = mtl.Pipeline.init(device, lib, "gl_nax_linear_bf16_f32", false) catch null;
+            k.nax_lin_bf_m8 = mtl.Pipeline.init(device, lib, "gl_nax_linear_bf16_m8", false) catch null;
+            k.nax_lin_bf_sk_m8 = mtl.Pipeline.init(device, lib, "gl_nax_linear_bf16_sk_m8", false) catch null;
             k.nax_moe_mx_gu = mtl.Pipeline.init(device, lib, "gl_nax_moe_mxfp8_gu_silu", false) catch null;
             k.nax_moe_mx_dn = mtl.Pipeline.init(device, lib, "gl_nax_moe_mxfp8_down", false) catch null;
             k.nax_mla_q_abs_mx = mtl.Pipeline.init(device, lib, "gl_nax_mla_q_absorb_mxfp8", false) catch null;
             k.nax_mla_v_up_mx = mtl.Pipeline.init(device, lib, "gl_nax_mla_v_up_mxfp8", false) catch null;
+            k.nax_mla_q_abs_mx_m8 = mtl.Pipeline.init(device, lib, "gl_nax_mla_q_absorb_mxfp8_m8", false) catch null;
+            k.nax_mla_v_up_mx_m8 = mtl.Pipeline.init(device, lib, "gl_nax_mla_v_up_mxfp8_m8", false) catch null;
             k.nax_mla_q_abs_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_q_absorb_bf16", false) catch null;
             k.nax_mla_v_up_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_v_up_bf16", false) catch null;
             k.nax_mla_q_abs_bf_m8 = mtl.Pipeline.init(device, lib, "gl_nax_mla_q_absorb_bf16_m8", false) catch null;
@@ -227,10 +255,14 @@ pub const Kernels = struct {
         if (k.nax_mla_q_abs_bf) |p| p.deinit();
         if (k.nax_lin_mx) |p| p.deinit();
         if (k.nax_lin_bf) |p| p.deinit();
+        if (k.nax_lin_bf_sk_m8) |p| p.deinit();
+        if (k.nax_lin_bf_m8) |p| p.deinit();
         if (k.nax_lin_bf_f32) |p| p.deinit();
         if (k.nax_moe_mx_gu) |p| p.deinit();
         if (k.nax_moe_mx_dn) |p| p.deinit();
         if (k.nax_mla_q_abs_mx) |p| p.deinit();
+        if (k.nax_mla_v_up_mx_m8) |p| p.deinit();
+        if (k.nax_mla_q_abs_mx_m8) |p| p.deinit();
         if (k.nax_mla_v_up_mx) |p| p.deinit();
         inline for (table) |item| @field(k.*, item[0]).deinit();
     }
@@ -375,6 +407,72 @@ pub const Kernels = struct {
                 enc.dispatchGroups(.{ .width = ceilDiv(w.out_dim, 4), .height = ceilDiv(rows, 8), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             }
         }
+    }
+
+    /// Pick deterministic row-invariant Split-K factor for narrow-N BF16 Metal 4 NAX decode linears.
+    pub fn pickBf16SkSplits(in_dim: u32, out_dim: u32) u32 {
+        if ((in_dim % 32) != 0 or (out_dim % 32) != 0) return 0;
+        const groups = in_dim / 32;
+        const n_tiles = out_dim / 32;
+        if (groups == 0 or n_tiles == 0) return 0;
+        if (n_tiles >= 128) return 1;
+        for ([_]u32{ 1, 2, 4, 6, 8, 12, 16, 24, 32 }) |s| {
+            if (s <= groups and s * n_tiles >= 192) return s;
+        }
+        return @min(groups, 32);
+    }
+
+    /// Metal 4 NAX 8x32x32 BF16 linear -> BF16 (k_splits=1, 0-ULP row-invariant across rows=1..16).
+    pub fn encodeLinearBf16NaxM8(k: *const Kernels, enc: mtl.ComputeEncoder, x: mtl.Buffer, w: wt.LinearW, y: mtl.Buffer, rows: u32) !bool {
+        const pipe = k.nax_lin_bf_m8 orelse return false;
+        if (!k.use_nax or w.s != null or w.exl3 != null or rows == 0 or (w.in_dim % 32) != 0) return false;
+        try checkBuf(x, 0, @as(usize, rows) * w.in_dim * 2);
+        try checkBuf(w.w.buf, w.w.off, @as(usize, w.out_dim) * w.in_dim * 2);
+        try checkBuf(y, 0, @as(usize, rows) * w.out_dim * 2);
+        enc.setPipeline(pipe);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(w.w.buf, w.w.off, 1);
+        enc.setBuffer(y, 0, 2);
+        enc.setValue(LinearArgs{ .rows = rows, .K = w.in_dim, .N = w.out_dim, .x_stride = w.in_dim, .y_stride = w.out_dim, .scale_cols = 0, .pad0 = 1 }, 3);
+        enc.dispatchGroups(.{ .width = ceilDiv(w.out_dim, 32), .height = ceilDiv(rows, 8), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        return true;
+    }
+
+    /// Metal 4 NAX 8x32x32 Split-K BF16 linear -> FP32 partials [k_splits, rows, N] (0-ULP row-invariant).
+    pub fn encodeLinearBf16SkM8(
+        k: *const Kernels,
+        enc: mtl.ComputeEncoder,
+        x: mtl.Buffer,
+        w_ref: wt.Ref,
+        in_dim: u32,
+        out_dim: u32,
+        partial_buf: mtl.Buffer,
+        partial_off: usize,
+        rows: u32,
+        k_splits: u32,
+    ) !bool {
+        const pipe = k.nax_lin_bf_sk_m8 orelse return false;
+        if (!k.use_nax or rows == 0 or k_splits == 0 or (in_dim % 32) != 0 or (out_dim % 32) != 0) return false;
+        if (k_splits > in_dim / 32) return false;
+        const p_bytes = try std.math.mul(usize, try std.math.mul(usize, k_splits, rows), @as(usize, out_dim) * 4);
+        if (partial_off + p_bytes > partial_buf.length()) return false;
+        try checkBuf(x, 0, @as(usize, rows) * in_dim * 2);
+        try checkBuf(w_ref.buf, w_ref.off, @as(usize, out_dim) * in_dim * 2);
+        enc.setPipeline(pipe);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(w_ref.buf, w_ref.off, 1);
+        enc.setBuffer(partial_buf, partial_off, 2);
+        enc.setValue(LinearArgs{ .rows = rows, .K = in_dim, .N = out_dim, .x_stride = in_dim, .y_stride = out_dim, .scale_cols = 0, .pad0 = k_splits }, 3);
+        enc.dispatchGroups(.{ .width = ceilDiv(out_dim, 32), .height = ceilDiv(rows, 8), .depth = k_splits }, .{ .width = 128, .height = 1, .depth = 1 });
+        return true;
+    }
+
+    pub fn encodeSkReduce(k: *const Kernels, enc: mtl.ComputeEncoder, partial_buf: mtl.Buffer, partial_off: usize, out: mtl.Buffer, rows: u32, n: u32, k_splits: u32, f32_out: bool) void {
+        enc.setPipeline(if (f32_out) k.sk_reduce_f32 else k.sk_reduce_bf16);
+        enc.setBuffer(partial_buf, partial_off, 0);
+        enc.setBuffer(out, 0, 1);
+        enc.setValue(SkReduceArgs{ .rows = rows, .N = n, .k_splits = k_splits }, 2);
+        enc.dispatchGroups(.{ .width = ceilDiv(n, 256), .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
     }
 
     pub fn encodeLinearEx(

@@ -787,6 +787,7 @@ pub const Model = struct {
     experts: ec.ExpertCache,
     exl3_experts: ?x3_gl.Experts = null,
     nax_slab: ?mtl.Buffer = null,
+    kvb_mxfp8_buf: ?mtl.Buffer = null,
     remote_moe: ?*rdma.Client = null,
     vision: ?VisionW = null,
     inv_freq_buf: mtl.Buffer,
@@ -1179,6 +1180,7 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         if (self.remote_moe) |rm| rm.deinit();
+        if (self.kvb_mxfp8_buf) |b| b.deinit();
         if (self.nax_slab) |b| b.deinit();
         if (self.exl3_experts) |*xe| xe.deinit();
         self.experts.deinit();
@@ -1193,10 +1195,82 @@ pub const Model = struct {
         return x3_gl.repackDenseModel(device, queue, xp, self);
     }
 
+    /// One-shot GPU conversion of verbatim BF16 kv_b_proj weights to exact OCP MXFP8 (E4M3FN + UE8M0 1x32),
+    /// matching the official upstream MXFP8 checkpoint format and halving kv_b DRAM bandwidth (3.11 -> 1.60 GB/step).
+    pub fn quantizeKvbMxfp8(self: *Model, device: mtl.Device, queue: mtl.Queue, quant_pipe: mtl.Pipeline) !u64 {
+        const MxQuantArgs = extern struct { rows: u32, K: u32, scale_cols: u32, pad0: u32 = 0 };
+        var total: usize = 0;
+        const addNeed = struct {
+            fn f(tot: *usize, lin: LinearW) void {
+                if (lin.exl3 != null or lin.s != null or (lin.in_dim % 32) != 0) return;
+                tot.* += x3_gl.align256(@as(usize, lin.out_dim) * lin.in_dim);
+                tot.* += x3_gl.align256(@as(usize, lin.out_dim) * (lin.in_dim / 32));
+            }
+        }.f;
+        for (self.layers) |lw| addNeed(&total, lw.kv_b);
+        if (self.mtp) |mw| addNeed(&total, mw.layer.kv_b);
+        if (total == 0) return 0;
+
+        const buf = try device.buffer(total, mtl.ResourceOptions.shared_untracked);
+        errdefer buf.deinit();
+
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cmd = queue.commandBufferUnretained();
+        const enc = cmd.compute(.concurrent);
+        var cur: usize = 0;
+
+        const Item = struct { lin: *LinearW, w_off: usize, s_off: usize };
+        var items: std.ArrayListUnmanaged(Item) = .empty;
+        defer items.deinit(self.gpa);
+
+        const queueOne = struct {
+            fn f(
+                gpa: std.mem.Allocator,
+                list: *std.ArrayListUnmanaged(Item),
+                e: mtl.ComputeEncoder,
+                pipe: mtl.Pipeline,
+                dst_buf: mtl.Buffer,
+                off: *usize,
+                lin: *LinearW,
+            ) !void {
+                if (lin.exl3 != null or lin.s != null or (lin.in_dim % 32) != 0) return;
+                const sc: u32 = lin.in_dim / 32;
+                const w_off = off.*;
+                off.* += x3_gl.align256(@as(usize, lin.out_dim) * lin.in_dim);
+                const s_off = off.*;
+                off.* += x3_gl.align256(@as(usize, lin.out_dim) * sc);
+                e.setPipeline(pipe);
+                e.setBuffer(lin.w.buf, lin.w.off, 0);
+                e.setBuffer(dst_buf, w_off, 1);
+                e.setBuffer(dst_buf, s_off, 2);
+                e.setValue(MxQuantArgs{ .rows = lin.out_dim, .K = lin.in_dim, .scale_cols = sc }, 3);
+                e.dispatchGroups(.{ .width = (@as(usize, sc) + 7) / 8, .height = lin.out_dim, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                try list.append(gpa, .{ .lin = lin, .w_off = w_off, .s_off = s_off });
+            }
+        }.f;
+
+        for (self.layers) |*lw| try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &lw.kv_b);
+        if (self.mtp) |*mw| try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &mw.layer.kv_b);
+        enc.end();
+        cmd.commit();
+        cmd.wait();
+        if (cmd.failure()) |_| return error.MetalCommandFailed;
+
+        for (items.items) |it| {
+            it.lin.w = .{ .buf = buf, .off = it.w_off };
+            it.lin.s = .{ .buf = buf, .off = it.s_off };
+        }
+        if (self.kvb_mxfp8_buf) |old| old.deinit();
+        self.kvb_mxfp8_buf = buf;
+        return @intCast(cur);
+    }
+
     pub fn residentBytes(self: *const Model) u64 {
         var tot = self.arena.total_bytes + self.experts.total_gpu_bytes;
         if (self.exl3_experts) |xe| tot += xe.total_table_bytes + xe.total_nax_bytes + self.experts.shards.mappedBytes();
         if (self.nax_slab) |b| tot += b.length();
+        if (self.kvb_mxfp8_buf) |b| tot += b.length();
         if (self.vision) |v| tot += v.buf.length();
         return tot;
     }
@@ -1204,6 +1278,7 @@ pub const Model = struct {
     pub fn collectResidentBuffers(self: *const Model, gpa: std.mem.Allocator, out: *std.ArrayList(mtl.Buffer)) !void {
         for (self.arena.slabs.items) |b| try out.append(gpa, b);
         if (self.nax_slab) |b| try out.append(gpa, b);
+        if (self.kvb_mxfp8_buf) |b| try out.append(gpa, b);
         if (self.vision) |v| try out.append(gpa, v.buf);
         try out.append(gpa, self.inv_freq_buf);
         try out.append(gpa, self.axis_map_buf);

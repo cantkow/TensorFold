@@ -3292,3 +3292,918 @@ test "glm_loop exl3_fusions: 0-ULP parity and 106-layer attention+dense benchmar
         });
     }
 }
+
+test "glm_loop step1_bench: router 1-SG vs 4-SG vs NAX SK and MXFP8 kv_b m8 parity+speed" {
+    const t = std.testing;
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    const device = mtl.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    if (!device.tensorUnits()) return error.SkipZigTest;
+    const queue = device.queue4() catch try device.queue();
+    defer queue.deinit();
+    const os = mtl.objc.osVersion();
+    const lib = try mtl.Library.fromBytes(device, mtl.selectMetallib(metallib_mod, os.major, os.minor, device.tensorUnits()));
+    defer lib.deinit();
+    var k = try gl.kernels.Kernels.init(device, lib);
+    defer k.deinit();
+
+    const opt = mtl.ResourceOptions.shared;
+    const H: u32 = 6144;
+    const N_r: u32 = 256;
+    const N_kv: u32 = 576;
+    // Allocate 32 distinct weight slabs (~100MB for router, ~226MB for kv_a -> exceeds L2 cache!)
+    const n_slabs: usize = 32;
+    const x_buf = try device.buffer(8 * H * 2, opt);
+    defer x_buf.deinit();
+    const w_r = try device.buffer(n_slabs * N_r * H * 2, opt);
+    defer w_r.deinit();
+    const y_r = try device.buffer(8 * N_r * 4, opt);
+    defer y_r.deinit();
+    const p_buf = try device.buffer(32 * 8 * N_kv * 4, opt);
+    defer p_buf.deinit();
+
+    const fillB = struct {
+        fn f(buf: mtl.Buffer, n: usize, seed: u64, scale: f32) void {
+            var s = seed;
+            const dst = buf.slice(u16, n);
+            for (dst) |*d| {
+                s = s *% 6364136223846793005 +% 1442695040888963407;
+                const u: f32 = (@as(f32, @floatFromInt((s >> 40) & 0xFFFF)) / 32768.0 - 1.0) * scale;
+                d.* = @truncate(@as(u32, @bitCast(u)) >> 16);
+            }
+        }
+    }.f;
+    fillB(x_buf, 8 * H, 101, 0.5);
+    fillB(w_r, n_slabs * N_r * H, 202, 0.1);
+
+    // 1) Verify 1-SG vs 4-SG 0-ULP parity on router
+    {
+        const y_ref = try device.buffer(8 * N_r * 4, opt);
+        defer y_ref.deinit();
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        try k.encodeLinearBf16F32(enc, x_buf, 0, .{ .buf = w_r, .off = 0 }, y_ref, 8, H, N_r, false);
+        enc.setPipeline(k.lin_bf16_1sg_f32);
+        enc.setBuffer(x_buf, 0, 0);
+        enc.setBuffer(w_r, 0, 1);
+        enc.setBuffer(y_r, 0, 2);
+        enc.setValue(gl.kernels.LinearArgs{ .rows = 8, .K = H, .N = N_r, .x_stride = H, .y_stride = N_r, .scale_cols = 0 }, 3);
+        enc.dispatchGroups(.{ .width = N_r, .height = 1, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+        enc.end();
+        cb.commit();
+        cb.wait();
+        const a = y_ref.slice(f32, 8 * N_r);
+        const b = y_r.slice(f32, 8 * N_r);
+        for (a, b) |av, bv| try t.expectEqual(@as(u32, @bitCast(av)), @as(u32, @bitCast(bv)));
+    }
+
+    // 2) Verify gl_quant_bf16_to_mxfp8 + gl_nax_mla_q_absorb_mxfp8_m8 + v_up_mxfp8_m8 parity (rows=1 vs rows=8)
+    const heads: u32 = 64;
+    const nope: u32 = 192;
+    const rope: u32 = 64;
+    const v_dim: u32 = 256;
+    const kv_lora: u32 = 512;
+    const kvb_rows: u32 = heads * (nope + v_dim);
+    const kvb_bf = try device.buffer(@as(usize, kvb_rows) * kv_lora * 2, opt);
+    defer kvb_bf.deinit();
+    const kvb_mx_w = try device.buffer(@as(usize, kvb_rows) * kv_lora, opt);
+    defer kvb_mx_w.deinit();
+    const kvb_mx_s = try device.buffer(@as(usize, kvb_rows) * (kv_lora / 32), opt);
+    defer kvb_mx_s.deinit();
+    fillB(kvb_bf, @as(usize, kvb_rows) * kv_lora, 303, 0.25);
+
+    {
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        enc.setPipeline(k.quant_bf16_mxfp8);
+        enc.setBuffer(kvb_bf, 0, 0);
+        enc.setBuffer(kvb_mx_w, 0, 1);
+        enc.setBuffer(kvb_mx_s, 0, 2);
+        enc.setValue(gl.kernels.MxQuantArgs{ .rows = kvb_rows, .K = kv_lora, .scale_cols = kv_lora / 32 }, 3);
+        enc.dispatchGroups(.{ .width = (kv_lora / 32 + 7) / 8, .height = kvb_rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.end();
+        cb.commit();
+        cb.wait();
+        try t.expect(cb.failure() == null);
+    }
+
+    // Check MXFP8 quantization error vs BF16 + 0-ULP rows=1 vs rows=8 parity for q_abs & v_up MXFP8 m8
+    const q_in = try device.buffer(8 * heads * (nope + rope) * 2, opt);
+    defer q_in.deinit();
+    const o_lat = try device.buffer(8 * heads * kv_lora * 4, opt);
+    defer o_lat.deinit();
+    const q_lat1 = try device.buffer(8 * heads * kv_lora * 4, opt);
+    defer q_lat1.deinit();
+    const q_lat8 = try device.buffer(8 * heads * kv_lora * 4, opt);
+    defer q_lat8.deinit();
+    const q_rope1 = try device.buffer(8 * heads * rope * 4, opt);
+    defer q_rope1.deinit();
+    const q_rope8 = try device.buffer(8 * heads * rope * 4, opt);
+    defer q_rope8.deinit();
+    const o_v1 = try device.buffer(8 * heads * v_dim * 2, opt);
+    defer o_v1.deinit();
+    const o_v8 = try device.buffer(8 * heads * v_dim * 2, opt);
+    defer o_v8.deinit();
+    const inv_f = try device.buffer(32 * 4, opt);
+    defer inv_f.deinit();
+    const axis = try device.buffer(32 * 4, opt);
+    defer axis.deinit();
+    const metas = try device.buffer(8 * @sizeOf(gl.kernels.RowMeta), opt);
+    defer metas.deinit();
+    fillB(q_in, 8 * heads * (nope + rope), 404, 0.3);
+    for (o_lat.slice(f32, 8 * heads * kv_lora), 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.05;
+    for (inv_f.slice(f32, 32), 0..) |*v, i| v.* = 1.0 / std.math.pow(f32, 10000.0, @as(f32, @floatFromInt(2 * i)) / 64.0);
+    @memset(axis.slice(u32, 32), 0);
+    for (metas.slice(gl.kernels.RowMeta, 8), 0..) |*m, i| m.* = .{ .slot = 0, .seq_pos = @intCast(10 + i), .pos_t = @intCast(10 + i), .pos_h = @intCast(10 + i), .pos_w = @intCast(10 + i) };
+
+    {
+        const ma1: gl.kernels.MlaArgs = .{ .rows = 1, .heads = heads, .nope = nope, .rope = rope, .v_dim = v_dim, .kv_lora = kv_lora, .kv_width = kv_lora + rope, .kvb_scale_cols = kv_lora / 32, .max_ctx = 64, .swa_window = 128, .topk = 2048, .is_dual = 0, .is_swa_store = 0, .eps = 1e-6, .scale = 0.08, .swa_cap = 128 };
+        var ma8 = ma1;
+        ma8.rows = 8;
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        enc.setPipeline(k.nax_mla_q_abs_mx_m8.?);
+        enc.setBuffer(q_in, 0, 0);
+        enc.setBuffer(kvb_mx_w, 0, 1);
+        enc.setBuffer(kvb_mx_s, 0, 2);
+        enc.setBuffer(inv_f, 0, 3);
+        enc.setBuffer(axis, 0, 4);
+        enc.setBuffer(metas, 0, 5);
+        enc.setBuffer(q_lat1, 0, 6);
+        enc.setBuffer(q_rope1, 0, 7);
+        enc.setValue(ma1, 8);
+        enc.dispatchGroups(.{ .width = kv_lora / 64, .height = heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        enc.setPipeline(k.nax_mla_q_abs_mx_m8.?);
+        enc.setBuffer(q_in, 0, 0);
+        enc.setBuffer(kvb_mx_w, 0, 1);
+        enc.setBuffer(kvb_mx_s, 0, 2);
+        enc.setBuffer(inv_f, 0, 3);
+        enc.setBuffer(axis, 0, 4);
+        enc.setBuffer(metas, 0, 5);
+        enc.setBuffer(q_lat8, 0, 6);
+        enc.setBuffer(q_rope8, 0, 7);
+        enc.setValue(ma8, 8);
+        enc.dispatchGroups(.{ .width = kv_lora / 64, .height = heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        enc.setPipeline(k.nax_mla_v_up_mx_m8.?);
+        enc.setBuffer(o_lat, 0, 0);
+        enc.setBuffer(kvb_mx_w, 0, 1);
+        enc.setBuffer(kvb_mx_s, 0, 2);
+        enc.setBuffer(o_v1, 0, 3);
+        enc.setValue(ma1, 4);
+        enc.dispatchGroups(.{ .width = v_dim / 64, .height = heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        enc.setPipeline(k.nax_mla_v_up_mx_m8.?);
+        enc.setBuffer(o_lat, 0, 0);
+        enc.setBuffer(kvb_mx_w, 0, 1);
+        enc.setBuffer(kvb_mx_s, 0, 2);
+        enc.setBuffer(o_v8, 0, 3);
+        enc.setValue(ma8, 4);
+        enc.dispatchGroups(.{ .width = v_dim / 64, .height = heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        enc.end();
+        cb.commit();
+        cb.wait();
+        try t.expect(cb.failure() == null);
+        for (q_lat1.slice(u32, heads * kv_lora), q_lat8.slice(u32, heads * kv_lora)) |a, b| try t.expectEqual(a, b);
+        for (o_v1.slice(u16, heads * v_dim), o_v8.slice(u16, heads * v_dim)) |a, b| try t.expectEqual(a, b);
+    }
+
+    var exl3_p = try gl.exl3.Pipes.loadWithLib(device, lib);
+    defer exl3_p.deinit();
+
+    // 2B) Unconditional parity + 0-ULP row-invariance for Split-K dense NAX (h=6 3.0bpw & h=8 4.0bpw)
+    if (exl3_p.nax != null and exl3_p.nax_moe != null) {
+        const dnp = &exl3_p.nax.?;
+        const dnm = &exl3_p.nax_moe.?;
+        const dk: u32 = 1024;
+        const dn: u32 = 512;
+        const dx = try device.buffer(16 * @as(usize, dk) * 2, opt);
+        defer dx.deinit();
+        const dsv = try device.buffer(dn * 2, opt);
+        defer dsv.deinit();
+        const dres = try device.buffer(16 * @as(usize, dn) * 2, opt);
+        defer dres.deinit();
+        const dnw = try device.buffer(dn * 2, opt);
+        defer dnw.deinit();
+        const dxn1 = try device.buffer(16 * @as(usize, dn) * 2, opt);
+        defer dxn1.deinit();
+        const dxn16 = try device.buffer(16 * @as(usize, dn) * 2, opt);
+        defer dxn16.deinit();
+        const dpart = try device.buffer(2 * 16 * @as(usize, dn) * 4, opt);
+        defer dpart.deinit();
+        const dref = try device.buffer(16 * @as(usize, dn) * 4, opt);
+        defer dref.deinit();
+        fillB(dx, 16 * dk, 707, 0.25);
+        @memset(dsv.slice(u16, dn), 0x3C00);
+        @memset(dnw.slice(u16, dn), f32ToBf16(1.0));
+        for ([_]struct { h: u16, cb: gl.exl3.x3_fmt.Codebook, kind: gl.exl3.x3_nax.FastKind }{
+            .{ .h = 6, .cb = .mul1, .kind = .mul1_6 },
+            .{ .h = 8, .cb = .mul1, .kind = .mul1_8 },
+            .{ .h = 6, .cb = .mcg, .kind = .mcg_6 },
+            .{ .h = 8, .cb = .mcg, .kind = .mcg_8 },
+        }) |case| {
+            const wb: usize = (dk / 16) * (dn / 16) * @as(usize, case.h) * 16;
+            const dw = try device.buffer(wb, opt);
+            defer dw.deinit();
+            for (dw.contents()[0..wb], 0..) |*b, i| b.* = @truncate((i * 131 + 37) & 0xFF);
+            const dm: gl.exl3.Matrix = .{
+                .trellis = .{ .buffer = dw, .offset = 0 },
+                .suh = .{ .buffer = dsv, .offset = 0 },
+                .svh = .{ .buffer = dsv, .offset = 0 },
+                .k = dk,
+                .n = dn,
+                .width = .{ .halves = case.h },
+                .codebook = case.cb,
+                .suh_format = .f16,
+                .svh_format = .f16,
+            };
+            const dnr: gl.exl3.NaxRepack = .{ .buf = dw, .off = 0, .kind = case.kind };
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.serial);
+            try dnp.encodeMatmul(enc, dm, case.kind, dw, 0, .{ .buffer = dx, .offset = 0 }, .{ .buffer = dref, .offset = 0 }, 8);
+            try t.expect(gl.exl3.encodeDenseSk(dnm, enc, dm, dnr, .{ .buffer = dx, .offset = 0 }, .{ .buffer = dpart, .offset = 0 }, 8, 2));
+            enc.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+            const rs = dref.slice(f32, 8 * dn);
+            const ps = dpart.slice(f32, 2 * 8 * dn);
+            var max_e: f32 = 0;
+            for (0..8 * dn) |i| {
+                const e = @abs((ps[i] + ps[8 * dn + i]) - rs[i]);
+                if (e > max_e) max_e = e;
+            }
+            try t.expect(max_e < 1e-3);
+
+            @memset(dres.slice(u16, 16 * dn), f32ToBf16(0.25));
+            const cb1 = queue.commandBufferUnretained();
+            const e1 = cb1.compute(.serial);
+            try t.expect(gl.exl3.encodeDenseSk(dnm, e1, dm, dnr, .{ .buffer = dx, .offset = 0 }, .{ .buffer = dpart, .offset = 0 }, 1, 2));
+            gl.exl3.encodeRotOutAddRmsSk(dnm, e1, dm, .{ .buffer = dpart, .offset = 0 }, dres, dnw, 0, dxn1, 1, 1e-6, 2);
+            e1.end();
+            cb1.commit();
+            cb1.wait();
+            @memset(dres.slice(u16, 16 * dn), f32ToBf16(0.25));
+            const cb16 = queue.commandBufferUnretained();
+            const e16 = cb16.compute(.serial);
+            try t.expect(gl.exl3.encodeDenseSk(dnm, e16, dm, dnr, .{ .buffer = dx, .offset = 0 }, .{ .buffer = dpart, .offset = 0 }, 16, 2));
+            gl.exl3.encodeRotOutAddRmsSk(dnm, e16, dm, .{ .buffer = dpart, .offset = 0 }, dres, dnw, 0, dxn16, 16, 1e-6, 2);
+            e16.end();
+            cb16.commit();
+            cb16.wait();
+            for (dxn1.slice(u16, dn), dxn16.slice(u16, dn)) |a, b| try t.expectEqual(a, b);
+        }
+    }
+
+    if (std.c.getenv("TF_GLM_LOOP_BENCH") == null) return;
+
+    // 3) Benchmark router (103L, 103 distinct slabs = 324MB > L2!) across 4-SG, 1-SG, NAX SK, and route_bucket_sk
+    const slab_b = @as(usize, N_r) * H * 2;
+    const w_r_full = try device.buffer(103 * slab_b, opt);
+    defer w_r_full.deinit();
+    const nm = &exl3_p.nax_moe.?;
+    const r_bias = try device.buffer(N_r * 4, opt);
+    defer r_bias.deinit();
+    @memset(r_bias.slice(f32, N_r), 0.0);
+    const r_pick = try device.buffer(8 * 8 * 4, opt);
+    defer r_pick.deinit();
+    const r_wts = try device.buffer(8 * 8 * 4, opt);
+    defer r_wts.deinit();
+    const r_desc = try device.buffer(N_r * @sizeOf(gl.exl3.Descriptor), opt);
+    defer r_desc.deinit();
+    for (r_desc.slice(gl.exl3.Descriptor, N_r)) |*dd| {
+        dd.* = std.mem.zeroes(gl.exl3.Descriptor);
+        dd.halves = 5;
+        dd.codebook = 2;
+    }
+    const r_plan = try device.buffer(1024 * 1024, opt);
+    defer r_plan.deinit();
+
+    for ([_]u32{ 1, 4, 8 }) |rows| {
+        const iters: usize = 5;
+        const t_4sg = blk: {
+            var best: f64 = 1e9;
+            for (0..iters) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                for (0..103) |l| {
+                    try k.encodeLinearBf16F32(enc, x_buf, 0, .{ .buf = w_r_full, .off = l * slab_b }, y_r, rows, H, N_r, false);
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < best) best = dt;
+            }
+            break :blk best;
+        };
+        const t_sk24 = blk: {
+            var best: f64 = 1e9;
+            for (0..iters) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                for (0..103) |l| {
+                    _ = try k.encodeLinearBf16SkM8(enc, x_buf, .{ .buf = w_r_full, .off = l * slab_b }, H, N_r, p_buf, 0, rows, 24);
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < best) best = dt;
+            }
+            break :blk best;
+        };
+        const args_rb: gl.exl3.NaxMoeArgs = .{ .rows = rows, .hidden = H, .moe_inter = 2048, .num_experts = N_r, .top_k = 8, .bmax = 8, .has_shared = 1, .routed_scale = 2.5 };
+        const t_rb_plain = blk: {
+            var best: f64 = 1e9;
+            for (0..iters) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                for (0..103) |_| {
+                    enc.setPipeline(nm.route_bucket);
+                    enc.setBuffer(y_r, 0, 0);
+                    enc.setBuffer(r_bias, 0, 1);
+                    enc.setBuffer(r_pick, 0, 2);
+                    enc.setBuffer(r_wts, 0, 3);
+                    enc.setBuffer(r_desc, 0, 4);
+                    enc.setBuffer(r_desc, 0, 5);
+                    enc.setBuffer(r_desc, 0, 6);
+                    enc.setBuffer(r_plan, 0, 7);
+                    enc.setBuffer(r_plan, 65536, 8);
+                    enc.setBuffer(r_plan, 65536 + 4096, 9);
+                    enc.setValue(args_rb, 10);
+                    enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < best) best = dt;
+            }
+            break :blk best;
+        };
+        const t_rb_sk = blk: {
+            var best: f64 = 1e9;
+            const ks24: u32 = 24;
+            for (0..iters) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                for (0..103) |_| {
+                    enc.setPipeline(nm.route_bucket_sk);
+                    enc.setBuffer(p_buf, 0, 0);
+                    enc.setBuffer(r_bias, 0, 1);
+                    enc.setBuffer(r_pick, 0, 2);
+                    enc.setBuffer(r_wts, 0, 3);
+                    enc.setBuffer(r_desc, 0, 4);
+                    enc.setBuffer(r_desc, 0, 5);
+                    enc.setBuffer(r_desc, 0, 6);
+                    enc.setBuffer(r_plan, 0, 7);
+                    enc.setBuffer(r_plan, 65536, 8);
+                    enc.setBuffer(r_plan, 65536 + 4096, 9);
+                    enc.setValue(args_rb, 10);
+                    enc.setValue(ks24, 11);
+                    enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < best) best = dt;
+            }
+            break :blk best;
+        };
+        std.debug.print("ROUTER_324MB r={d}: 4sg={d:.2}ms | nax_sk24={d:.2}ms | rb_plain={d:.2}ms | rb_sk24={d:.2}ms | sum_sk={d:.2}ms\n", .{
+            rows, t_4sg, t_sk24, t_rb_plain, t_rb_sk, t_sk24 + t_rb_sk,
+        });
+    }
+
+    // 4) Benchmark kv_b Q_abs + V_up (106L): BF16 m8 vs MXFP8 m8 (with 8 slabs > 235MB > L2!)
+    const kv_slabs: usize = 8;
+    const kvb_bf_big = try device.buffer(kv_slabs * @as(usize, kvb_rows) * kv_lora * 2, opt);
+    defer kvb_bf_big.deinit();
+    const kvb_mx_big_w = try device.buffer(kv_slabs * @as(usize, kvb_rows) * kv_lora, opt);
+    defer kvb_mx_big_w.deinit();
+    const kvb_mx_big_s = try device.buffer(kv_slabs * @as(usize, kvb_rows) * (kv_lora / 32), opt);
+    defer kvb_mx_big_s.deinit();
+    for ([_]u32{ 1, 8 }) |rows| {
+        const ma: gl.kernels.MlaArgs = .{ .rows = rows, .heads = heads, .nope = nope, .rope = rope, .v_dim = v_dim, .kv_lora = kv_lora, .kv_width = kv_lora + rope, .kvb_scale_cols = kv_lora / 32, .max_ctx = 64, .swa_window = 128, .topk = 2048, .is_dual = 0, .is_swa_store = 0, .eps = 1e-6, .scale = 0.08, .swa_cap = 128 };
+        const bf_s = @as(usize, kvb_rows) * kv_lora * 2;
+        const mx_ws = @as(usize, kvb_rows) * kv_lora;
+        const mx_ss = @as(usize, kvb_rows) * (kv_lora / 32);
+        var best_bf: f64 = 1e9;
+        var best_mx: f64 = 1e9;
+        for (0..5) |rep| {
+            const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            for (0..106) |l| {
+                const off = (l % kv_slabs) * bf_s;
+                enc.setPipeline(k.nax_mla_q_abs_bf_m8.?);
+                enc.setBuffer(q_in, 0, 0);
+                enc.setBuffer(kvb_bf_big, off, 1);
+                enc.setBuffer(inv_f, 0, 2);
+                enc.setBuffer(axis, 0, 3);
+                enc.setBuffer(metas, 0, 4);
+                enc.setBuffer(q_lat8, 0, 5);
+                enc.setBuffer(q_rope8, 0, 6);
+                enc.setValue(ma, 7);
+                enc.dispatchGroups(.{ .width = kv_lora / 64, .height = heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.barrier();
+                enc.setPipeline(k.nax_mla_v_up_bf_m8.?);
+                enc.setBuffer(o_lat, 0, 0);
+                enc.setBuffer(kvb_bf_big, off, 1);
+                enc.setBuffer(o_v8, 0, 2);
+                enc.setValue(ma, 3);
+                enc.dispatchGroups(.{ .width = v_dim / 64, .height = heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.barrier();
+            }
+            enc.end();
+            cb.commit();
+            cb.wait();
+            const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+            if (rep >= 1 and dt < best_bf) best_bf = dt;
+        }
+        for (0..5) |rep| {
+            const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            for (0..106) |l| {
+                const woff = (l % kv_slabs) * mx_ws;
+                const soff = (l % kv_slabs) * mx_ss;
+                enc.setPipeline(k.nax_mla_q_abs_mx_m8.?);
+                enc.setBuffer(q_in, 0, 0);
+                enc.setBuffer(kvb_mx_big_w, woff, 1);
+                enc.setBuffer(kvb_mx_big_s, soff, 2);
+                enc.setBuffer(inv_f, 0, 3);
+                enc.setBuffer(axis, 0, 4);
+                enc.setBuffer(metas, 0, 5);
+                enc.setBuffer(q_lat8, 0, 6);
+                enc.setBuffer(q_rope8, 0, 7);
+                enc.setValue(ma, 8);
+                enc.dispatchGroups(.{ .width = kv_lora / 64, .height = heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.barrier();
+                enc.setPipeline(k.nax_mla_v_up_mx_m8.?);
+                enc.setBuffer(o_lat, 0, 0);
+                enc.setBuffer(kvb_mx_big_w, woff, 1);
+                enc.setBuffer(kvb_mx_big_s, soff, 2);
+                enc.setBuffer(o_v8, 0, 3);
+                enc.setValue(ma, 4);
+                enc.dispatchGroups(.{ .width = v_dim / 64, .height = heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                enc.barrier();
+            }
+            enc.end();
+            cb.commit();
+            cb.wait();
+            const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+            if (rep >= 1 and dt < best_mx) best_mx = dt;
+        }
+        std.debug.print("KVB_106L r={d}: bf16_m8={d:.2}ms -> mxfp8_m8={d:.2}ms (save={d:.2}ms, {d:.2}x)\n", .{
+            rows, best_bf, best_mx, best_bf - best_mx, best_bf / best_mx,
+        });
+    }
+
+    // 5) Wave C benchmarks: router ks=10/12/24 + sk_reduce, o_proj & q_a Split-K cold DRAM, combine_sh_add_rms, routed_dn SK2/4/8
+    for ([_]u32{ 1, 8 }) |rows| {
+        const args_rb: gl.exl3.NaxMoeArgs = .{ .rows = rows, .hidden = H, .moe_inter = 2048, .num_experts = N_r, .top_k = 8, .bmax = 8, .has_shared = 1, .routed_scale = 2.5 };
+        for ([_]u32{ 10, 12, 24 }) |ks| {
+            var t_sk: f64 = 1e9;
+            var t_rbsk: f64 = 1e9;
+            var t_red_rb: f64 = 1e9;
+            for (0..5) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                for (0..103) |l| {
+                    _ = try k.encodeLinearBf16SkM8(enc, x_buf, .{ .buf = w_r_full, .off = l * slab_b }, H, N_r, p_buf, 0, rows, ks);
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < t_sk) t_sk = dt;
+            }
+            for (0..5) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                for (0..103) |_| {
+                    enc.setPipeline(nm.route_bucket_sk);
+                    enc.setBuffer(p_buf, 0, 0);
+                    enc.setBuffer(r_bias, 0, 1);
+                    enc.setBuffer(r_pick, 0, 2);
+                    enc.setBuffer(r_wts, 0, 3);
+                    enc.setBuffer(r_desc, 0, 4);
+                    enc.setBuffer(r_desc, 0, 5);
+                    enc.setBuffer(r_desc, 0, 6);
+                    enc.setBuffer(r_plan, 0, 7);
+                    enc.setBuffer(r_plan, 65536, 8);
+                    enc.setBuffer(r_plan, 65536 + 4096, 9);
+                    enc.setValue(args_rb, 10);
+                    enc.setValue(ks, 11);
+                    enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < t_rbsk) t_rbsk = dt;
+            }
+            for (0..5) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                for (0..103) |_| {
+                    k.encodeSkReduce(enc, p_buf, 0, y_r, rows, N_r, ks, true);
+                    enc.barrier();
+                    enc.setPipeline(nm.route_bucket);
+                    enc.setBuffer(y_r, 0, 0);
+                    enc.setBuffer(r_bias, 0, 1);
+                    enc.setBuffer(r_pick, 0, 2);
+                    enc.setBuffer(r_wts, 0, 3);
+                    enc.setBuffer(r_desc, 0, 4);
+                    enc.setBuffer(r_desc, 0, 5);
+                    enc.setBuffer(r_desc, 0, 6);
+                    enc.setBuffer(r_plan, 0, 7);
+                    enc.setBuffer(r_plan, 65536, 8);
+                    enc.setBuffer(r_plan, 65536 + 4096, 9);
+                    enc.setValue(args_rb, 10);
+                    enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < t_red_rb) t_red_rb = dt;
+            }
+            std.debug.print("ROUTER_TUNING r={d} ks={d}: nax_sk={d:.2}ms | rb_sk={d:.2}ms (tot={d:.2}) | red+rb={d:.2}ms (tot={d:.2})\n", .{
+                rows, ks, t_sk, t_rbsk, t_sk + t_rbsk, t_red_rb, t_sk + t_red_rb,
+            });
+        }
+    }
+
+    // 6) Cold-DRAM o_proj (16384->6144, 8 slabs = 402MB > L2) & q_a (6144->2048, 32 slabs = 201MB): ks=1 vs ks=2 parity+speed
+    const op_k: u32 = 16384;
+    const op_n: u32 = 6144;
+    const op_slab_b: usize = (op_k / 16) * (op_n / 16) * 8 * 16; // 50.33 MB
+    const op_slabs: usize = 8;
+    const op_w = try device.buffer(op_slabs * op_slab_b, opt);
+    defer op_w.deinit();
+    const op_x = try device.buffer(16 * @as(usize, op_k) * 2, opt);
+    defer op_x.deinit();
+    const op_sv = try device.buffer(op_n * 2, opt);
+    defer op_sv.deinit();
+    const op_res = try device.buffer(16 * @as(usize, op_n) * 2, opt);
+    defer op_res.deinit();
+    const op_nw = try device.buffer(op_n * 2, opt);
+    defer op_nw.deinit();
+    const op_xn1 = try device.buffer(16 * @as(usize, op_n) * 2, opt);
+    defer op_xn1.deinit();
+    const op_xn16 = try device.buffer(16 * @as(usize, op_n) * 2, opt);
+    defer op_xn16.deinit();
+    const op_part = try device.buffer(2 * 16 * @as(usize, op_n) * 4, opt);
+    defer op_part.deinit();
+    const op_ref_sums = try device.buffer(16 * @as(usize, op_n) * 4, opt);
+    defer op_ref_sums.deinit();
+    @memset(op_w.contents()[0..@min(op_slab_b, 65536)], 0x37);
+    fillB(op_x, 16 * op_k, 505, 0.2);
+    @memset(op_sv.slice(u16, op_n), 0x3C00);
+    @memset(op_nw.slice(u16, op_n), f32ToBf16(1.0));
+    const np = &exl3_p.nax.?;
+    const op_m_dummy: gl.exl3.Matrix = .{
+        .trellis = .{ .buffer = op_w, .offset = 0 },
+        .suh = .{ .buffer = op_sv, .offset = 0 },
+        .svh = .{ .buffer = op_sv, .offset = 0 },
+        .k = op_k,
+        .n = op_n,
+        .width = .{ .halves = 8 },
+        .codebook = .mul1,
+        .suh_format = .f16,
+        .svh_format = .f16,
+    };
+    const op_nr: gl.exl3.NaxRepack = .{ .buf = op_w, .off = 0, .kind = .mul1_8 };
+    // Verify cosine=1.0 vs tf_exl3_nax_mul1_8_m8 AND 0-ULP exact row-invariance between rows=1 and rows=16!
+    {
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.serial);
+        try np.encodeMatmul(enc, op_m_dummy, .mul1_8, op_w, 0, .{ .buffer = op_x, .offset = 0 }, .{ .buffer = op_ref_sums, .offset = 0 }, 8);
+        try t.expect(gl.exl3.encodeDenseSk(nm, enc, op_m_dummy, op_nr, .{ .buffer = op_x, .offset = 0 }, .{ .buffer = op_part, .offset = 0 }, 8, 2));
+        enc.end();
+        cb.commit();
+        cb.wait();
+        try t.expect(cb.failure() == null);
+        const ref_s = op_ref_sums.slice(f32, 8 * op_n);
+        const ps = op_part.slice(f32, 2 * 8 * op_n);
+        var max_err: f32 = 0;
+        for (0..8 * op_n) |i| {
+            const e = @abs((ps[i] + ps[8 * op_n + i]) - ref_s[i]);
+            if (e > max_err) max_err = e;
+        }
+        try t.expect(max_err < 1e-3);
+
+        // 0-ULP row-invariance: rows=1 vs rows=16 through encodeDenseSk + encodeRotOutAddRmsSk
+        @memset(op_res.slice(u16, 16 * op_n), f32ToBf16(0.25));
+        const cb1 = queue.commandBufferUnretained();
+        const e1 = cb1.compute(.serial);
+        try t.expect(gl.exl3.encodeDenseSk(nm, e1, op_m_dummy, op_nr, .{ .buffer = op_x, .offset = 0 }, .{ .buffer = op_part, .offset = 0 }, 1, 2));
+        gl.exl3.encodeRotOutAddRmsSk(nm, e1, op_m_dummy, .{ .buffer = op_part, .offset = 0 }, op_res, op_nw, 0, op_xn1, 1, 1e-6, 2);
+        e1.end();
+        cb1.commit();
+        cb1.wait();
+        @memset(op_res.slice(u16, 16 * op_n), f32ToBf16(0.25));
+        const cb16 = queue.commandBufferUnretained();
+        const e16 = cb16.compute(.serial);
+        try t.expect(gl.exl3.encodeDenseSk(nm, e16, op_m_dummy, op_nr, .{ .buffer = op_x, .offset = 0 }, .{ .buffer = op_part, .offset = 0 }, 16, 2));
+        gl.exl3.encodeRotOutAddRmsSk(nm, e16, op_m_dummy, .{ .buffer = op_part, .offset = 0 }, op_res, op_nw, 0, op_xn16, 16, 1e-6, 2);
+        e16.end();
+        cb16.commit();
+        cb16.wait();
+        for (op_xn1.slice(u16, op_n), op_xn16.slice(u16, op_n)) |a, b| try t.expectEqual(a, b);
+    }
+
+    for ([_]u32{ 1, 8 }) |rows| {
+        var t_base: f64 = 1e9;
+        var t_sk2: f64 = 1e9;
+        for (0..4) |rep| {
+            const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            for (0..106) |l| {
+                try np.encodeMatmul(enc, op_m_dummy, .mul1_8, op_w, (l % op_slabs) * op_slab_b, .{ .buffer = op_x, .offset = 0 }, .{ .buffer = op_ref_sums, .offset = 0 }, rows);
+                enc.barrier();
+                gl.exl3.encodeRotOutAddRms(nm, enc, op_m_dummy, .{ .buffer = op_ref_sums, .offset = 0 }, op_res, op_nw, 0, op_xn1, rows, 1e-6);
+                enc.barrier();
+            }
+            enc.end();
+            cb.commit();
+            cb.wait();
+            const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+            if (rep >= 1 and dt < t_base) t_base = dt;
+        }
+        for (0..4) |rep| {
+            const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            for (0..106) |l| {
+                const nr_l: gl.exl3.NaxRepack = .{ .buf = op_w, .off = (l % op_slabs) * op_slab_b, .kind = .mul1_8 };
+                _ = gl.exl3.encodeDenseSk(nm, enc, op_m_dummy, nr_l, .{ .buffer = op_x, .offset = 0 }, .{ .buffer = op_part, .offset = 0 }, rows, 2);
+                enc.barrier();
+                gl.exl3.encodeRotOutAddRmsSk(nm, enc, op_m_dummy, .{ .buffer = op_part, .offset = 0 }, op_res, op_nw, 0, op_xn1, rows, 1e-6, 2);
+                enc.barrier();
+            }
+            enc.end();
+            cb.commit();
+            cb.wait();
+            const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+            if (rep >= 1 and dt < t_sk2) t_sk2 = dt;
+        }
+        std.debug.print("OPROJ_COLD_106L r={d}: base_ks1={d:.2}ms ({d:.0}GB/s) -> sk8_ks2={d:.2}ms ({d:.0}GB/s, save={d:.2}ms)\n", .{
+            rows, t_base, 5.335 / (t_base / 1e3), t_sk2, 5.335 / (t_sk2 / 1e3), t_base - t_sk2,
+        });
+    }
+
+    // 7) Cold-DRAM h6_mul1 (3.0bpw dense) o_proj (16384->6144) & q_a (6144->2048): ks=1 vs ks=2 vs ks=4
+    {
+        const h6_ok: u32 = 16384;
+        const h6_on: u32 = 6144;
+        const h6_slab_b: usize = (h6_ok / 16) * (h6_on / 16) * 6 * 16; // 37.75 MB
+        const h6_slabs: usize = 8;
+        const h6_w = try device.buffer(h6_slabs * h6_slab_b, opt);
+        defer h6_w.deinit();
+        const h6_part = try device.buffer(4 * 16 * @as(usize, h6_on) * 4, opt);
+        defer h6_part.deinit();
+        @memset(h6_w.contents()[0..@min(h6_slab_b, 65536)], 0x5A);
+        const h6_om: gl.exl3.Matrix = .{
+            .trellis = .{ .buffer = h6_w, .offset = 0 },
+            .suh = .{ .buffer = op_sv, .offset = 0 },
+            .svh = .{ .buffer = op_sv, .offset = 0 },
+            .k = h6_ok,
+            .n = h6_on,
+            .width = .{ .halves = 6 },
+            .codebook = .mul1,
+            .suh_format = .f16,
+            .svh_format = .f16,
+        };
+        for ([_]u32{ 1, 8 }) |rows| {
+            var t1: f64 = 1e9;
+            var t2: f64 = 1e9;
+            var t4: f64 = 1e9;
+            for (0..4) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                for (0..106) |l| {
+                    try np.encodeMatmul(enc, h6_om, .mul1_6, h6_w, (l % h6_slabs) * h6_slab_b, .{ .buffer = op_x, .offset = 0 }, .{ .buffer = op_ref_sums, .offset = 0 }, rows);
+                    enc.barrier();
+                    gl.exl3.encodeRotOutAddRms(nm, enc, h6_om, .{ .buffer = op_ref_sums, .offset = 0 }, op_res, op_nw, 0, op_xn1, rows, 1e-6);
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < t1) t1 = dt;
+            }
+            for ([_]struct { ks: u32, dst: *f64 }{ .{ .ks = 2, .dst = &t2 }, .{ .ks = 4, .dst = &t4 } }) |c_ks| {
+                for (0..4) |rep| {
+                    const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                    const cb = queue.commandBufferUnretained();
+                    const enc = cb.compute(.concurrent);
+                    for (0..106) |l| {
+                        const nr_l: gl.exl3.NaxRepack = .{ .buf = h6_w, .off = (l % h6_slabs) * h6_slab_b, .kind = .mul1_6 };
+                        _ = gl.exl3.encodeDenseSk(nm, enc, h6_om, nr_l, .{ .buffer = op_x, .offset = 0 }, .{ .buffer = h6_part, .offset = 0 }, rows, c_ks.ks);
+                        enc.barrier();
+                        gl.exl3.encodeRotOutAddRmsSk(nm, enc, h6_om, .{ .buffer = h6_part, .offset = 0 }, op_res, op_nw, 0, op_xn1, rows, 1e-6, c_ks.ks);
+                        enc.barrier();
+                    }
+                    enc.end();
+                    cb.commit();
+                    cb.wait();
+                    const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                    if (rep >= 1 and dt < c_ks.dst.*) c_ks.dst.* = dt;
+                }
+            }
+            std.debug.print("OPROJ_H6_106L r={d}: ks1={d:.2}ms ({d:.0}GB/s) | ks2={d:.2}ms ({d:.0}GB/s) | ks4={d:.2}ms ({d:.0}GB/s)\n", .{
+                rows, t1, 4.001 / (t1 / 1e3), t2, 4.001 / (t2 / 1e3), t4, 4.001 / (t4 / 1e3),
+            });
+            var h6_mcg_m = h6_om;
+            h6_mcg_m.codebook = .mcg;
+            var tm1: f64 = 1e9;
+            var tm2: f64 = 1e9;
+            for (0..4) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                for (0..106) |l| {
+                    try np.encodeMatmul(enc, h6_mcg_m, .mcg_6, h6_w, (l % h6_slabs) * h6_slab_b, .{ .buffer = op_x, .offset = 0 }, .{ .buffer = op_ref_sums, .offset = 0 }, rows);
+                    enc.barrier();
+                    gl.exl3.encodeRotOutAddRms(nm, enc, h6_mcg_m, .{ .buffer = op_ref_sums, .offset = 0 }, op_res, op_nw, 0, op_xn1, rows, 1e-6);
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < tm1) tm1 = dt;
+            }
+            for (0..4) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                for (0..106) |l| {
+                    const nr_l: gl.exl3.NaxRepack = .{ .buf = h6_w, .off = (l % h6_slabs) * h6_slab_b, .kind = .mcg_6 };
+                    _ = gl.exl3.encodeDenseSk(nm, enc, h6_mcg_m, nr_l, .{ .buffer = op_x, .offset = 0 }, .{ .buffer = h6_part, .offset = 0 }, rows, 2);
+                    enc.barrier();
+                    gl.exl3.encodeRotOutAddRmsSk(nm, enc, h6_mcg_m, .{ .buffer = h6_part, .offset = 0 }, op_res, op_nw, 0, op_xn1, rows, 1e-6, 2);
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < tm2) tm2 = dt;
+            }
+            std.debug.print("OPROJ_H6_MCG_106L r={d}: ks1={d:.2}ms ({d:.0}GB/s) | ks2={d:.2}ms ({d:.0}GB/s)\n", .{
+                rows, tm1, 4.001 / (tm1 / 1e3), tm2, 4.001 / (tm2 / 1e3),
+            });
+        }
+    }
+
+    // 8) Cold-DRAM uniform 2.0bpw (h4_mul1) routed MoE (32 buckets, 8 slabs = 805MB > L2): gu (SK=8) & dn (SK=4 vs SK=8)
+    {
+        const m_h: u32 = 6144;
+        const m_i: u32 = 2048;
+        const nb: u32 = 32;
+        const exp_b: usize = (m_h / 16) * (m_i / 16) * 4 * 16; // 3.1457 MB per matrix (h4)
+        const m_slabs: usize = 8; // 8 * 32 = 256 experts -> 805 MB (> L2!)
+        const w_gu = try device.buffer(m_slabs * nb * exp_b, opt);
+        defer w_gu.deinit();
+        const desc_buf = try device.buffer(m_slabs * nb * @sizeOf(gl.exl3.Descriptor), opt);
+        defer desc_buf.deinit();
+        const plan_buf = try device.buffer(@sizeOf(gl.exl3.NaxPlan), opt);
+        defer plan_buf.deinit();
+        const mx_in = try device.buffer(64 * @as(usize, m_h) * 2, opt);
+        defer mx_in.deinit();
+        const ms_out_g = try device.buffer(64 * @as(usize, m_h) * 4, opt);
+        defer ms_out_g.deinit();
+        const ms_out_u = try device.buffer(64 * @as(usize, m_h) * 4, opt);
+        defer ms_out_u.deinit();
+        @memset(w_gu.contents()[0..@min(w_gu.length(), 65536)], 0x5A);
+        fillB(mx_in, 64 * m_h, 808, 0.2);
+
+        const descs_gu = desc_buf.slice(gl.exl3.Descriptor, m_slabs * nb);
+        for (0..m_slabs * nb) |ei| {
+            descs_gu[ei] = .{
+                .trellis = w_gu.gpuAddress() + ei * exp_b,
+                .suh = 0,
+                .svh = 0,
+                .bias = 0,
+                .tile_k_stride = 0,
+                .tile_n_stride = (m_h / 16) * 32 * 4,
+                .halves = 4,
+                .codebook = 2,
+                .suh_signs = 0,
+                .svh_signs = 0,
+                .has_bias = 0,
+                .reserved = 0,
+            };
+        }
+        const pl = &plan_buf.slice(gl.exl3.NaxPlan, 1)[0];
+        @memset(std.mem.asBytes(pl), 0);
+        pl.total_buckets = nb;
+        pl.pairs = 64;
+        pl.bmax = 8;
+        pl.ind_g[0] = .{ m_i / 32, nb, 1, 0 };
+        pl.ind_d[0] = .{ m_h / 32, nb, 1, 0 };
+        for (0..nb) |bi| {
+            pl.buckets[bi] = .{ .expert = @intCast(bi), .offset = @intCast(bi * 2), .count = 2, .pad = 0 };
+            pl.bidx_g[0][bi] = @intCast(bi);
+            pl.bidx_d[0][bi] = @intCast(bi);
+        }
+
+        // Benchmark routed_gu (K=6144, N=2048, 32 buckets x 2 projections x 103 layers = 20.74 GB)
+        var t_gu_sk8: f64 = 1e9;
+        var t_gu_mcg: f64 = 1e9;
+        for ([_]struct { pipe: mtl.Pipeline, thr: usize, dst: *f64 }{
+            .{ .pipe = nm.m8[0], .thr = 256, .dst = &t_gu_sk8 },
+            .{ .pipe = nm.m8[4], .thr = 256, .dst = &t_gu_mcg },
+        }) |cfg_gu| {
+            for (0..4) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                enc.useResource(w_gu, mtl.ResourceUsage.read);
+                const kn_v: [2]u32 = .{ m_h, m_i };
+                for (0..103) |l| {
+                    const sl = l % m_slabs;
+                    const d_off = sl * nb * @sizeOf(gl.exl3.Descriptor);
+                    enc.setPipeline(cfg_gu.pipe);
+                    enc.setBuffer(mx_in, 0, 0);
+                    enc.setBuffer(desc_buf, d_off, 1);
+                    enc.setBuffer(plan_buf, 0, 2);
+                    enc.setBuffer(plan_buf, @offsetOf(gl.exl3.NaxPlan, "bidx_g"), 3);
+                    enc.setBuffer(ms_out_g, 0, 4);
+                    enc.setValue(kn_v, 5);
+                    enc.dispatchIndirect(plan_buf, @offsetOf(gl.exl3.NaxPlan, "ind_g"), .{ .width = cfg_gu.thr });
+                    enc.setBuffer(ms_out_u, 0, 4);
+                    enc.dispatchIndirect(plan_buf, @offsetOf(gl.exl3.NaxPlan, "ind_g"), .{ .width = cfg_gu.thr });
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < cfg_gu.dst.*) cfg_gu.dst.* = dt;
+            }
+        }
+        // Reconfigure descriptors for routed_dn (K=2048, N=6144, tile_n_stride = (2048/16)*128)
+        for (0..m_slabs * nb) |ei| {
+            descs_gu[ei].tile_n_stride = (m_i / 16) * 32 * 4;
+        }
+        var t_dn_sk4: f64 = 1e9;
+        var t_dn_mcg: f64 = 1e9;
+        for ([_]struct { pipe: mtl.Pipeline, thr: usize, dst: *f64 }{
+            .{ .pipe = nm.m8_sk4[0], .thr = 128, .dst = &t_dn_sk4 },
+            .{ .pipe = nm.m8_sk4[4], .thr = 128, .dst = &t_dn_mcg },
+        }) |cfg_dn| {
+            for (0..4) |rep| {
+                const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                const cb = queue.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                enc.useResource(w_gu, mtl.ResourceUsage.read);
+                const kn_v: [2]u32 = .{ m_i, m_h };
+                for (0..103) |l| {
+                    const sl = l % m_slabs;
+                    const d_off = sl * nb * @sizeOf(gl.exl3.Descriptor);
+                    enc.setPipeline(cfg_dn.pipe);
+                    enc.setBuffer(mx_in, 0, 0);
+                    enc.setBuffer(desc_buf, d_off, 1);
+                    enc.setBuffer(plan_buf, 0, 2);
+                    enc.setBuffer(plan_buf, @offsetOf(gl.exl3.NaxPlan, "bidx_d"), 3);
+                    enc.setBuffer(ms_out_g, 0, 4);
+                    enc.setValue(kn_v, 5);
+                    enc.dispatchIndirect(plan_buf, @offsetOf(gl.exl3.NaxPlan, "ind_d"), .{ .width = cfg_dn.thr });
+                    enc.barrier();
+                }
+                enc.end();
+                cb.commit();
+                cb.wait();
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                if (rep >= 1 and dt < cfg_dn.dst.*) cfg_dn.dst.* = dt;
+            }
+        }
+        std.debug.print("MOE_H4_COLD_103L (32bkt): gu mul1={d:.2}ms ({d:.0}GB/s) mcg={d:.2}ms ({d:.0}GB/s) | dn mul1={d:.2}ms ({d:.0}GB/s) mcg={d:.2}ms ({d:.0}GB/s)\n", .{
+            t_gu_sk8, 20.737 / (t_gu_sk8 / 1e3), t_gu_mcg, 20.737 / (t_gu_mcg / 1e3),
+            t_dn_sk4, 10.369 / (t_dn_sk4 / 1e3), t_dn_mcg, 10.369 / (t_dn_mcg / 1e3),
+        });
+    }
+}

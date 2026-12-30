@@ -453,3 +453,77 @@ struct PackArgs {
     out_jobs[t].count = 0u;
   }
 }
+
+struct SkReduceArgs {
+  uint rows, N, k_splits, pad0;
+};
+
+// Reduce Split-K FP32 partials [k_splits, rows, N] -> BF16 [rows, N] (grid (ceil(N/256), rows), tg 256).
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_sk_reduce_bf16(
+    device const float* partial [[buffer(0)]],
+    device bfloat* out [[buffer(1)]],
+    constant SkReduceArgs& a [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]]) {
+  const uint c = tg.x * 256u + t, r = tg.y;
+  if (r >= a.rows || c >= a.N) return;
+  const ulong ks_stride = ulong(a.rows) * a.N;
+  const ulong off = ulong(r) * a.N + c;
+  float s = 0.0f;
+  for (uint ks = 0u; ks < a.k_splits; ++ks) s += partial[ulong(ks) * ks_stride + off];
+  out[off] = bfloat(s);
+}
+
+// Reduce Split-K FP32 partials [k_splits, rows, N] -> FP32 [rows, N] (grid (ceil(N/256), rows), tg 256).
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_sk_reduce_f32(
+    device const float* partial [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant SkReduceArgs& a [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]]) {
+  const uint c = tg.x * 256u + t, r = tg.y;
+  if (r >= a.rows || c >= a.N) return;
+  const ulong ks_stride = ulong(a.rows) * a.N;
+  const ulong off = ulong(r) * a.N + c;
+  float s = 0.0f;
+  for (uint ks = 0u; ks < a.k_splits; ++ks) s += partial[ulong(ks) * ks_stride + off];
+  out[off] = s;
+}
+
+struct MxQuantArgs {
+  uint rows, K, scale_cols, pad0;
+};
+
+// GPU load-time exact OCP MXFP8 (E4M3FN + UE8M0 per-32) quantizer: BF16 [rows, K] -> uchar [rows, K] + uchar [rows, K/32].
+// Grid (ceil(scale_cols/8), rows, 1), tg 256 (8 SGs x 32 lanes = 8 blocks of 32 weights per TG).
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_quant_bf16_to_mxfp8(
+    device const bfloat* src [[buffer(0)]],
+    device uchar* dst_w [[buffer(1)]],
+    device uchar* dst_s [[buffer(2)]],
+    constant MxQuantArgs& a [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint r = tg.y;
+  const uint blk = tg.x * 8u + sg;
+  if (r >= a.rows || blk >= a.scale_cols) return;
+  const ulong off = ulong(r) * a.K + (ulong(blk) << 5) + lane;
+  const float v = float(src[off]);
+  const float av = abs(v);
+  const float amax = simd_max(av);
+  uchar sc = 127u;
+  uchar q = 0u;
+  if (amax > 0.0f && isfinite(amax)) {
+    const uint bits = as_type<uint>(amax * (1.0f / 448.0f));
+    uint e = (bits >> 23) & 0xFFu;
+    if ((bits & 0x007FFFFFu) != 0u) e += 1u;
+    sc = uchar(clamp(int(e), 1, 246));
+    const float inv_s = as_type<float>(uint(254u - uint(sc)) << 23);
+    const float ax = min(av * inv_s, 448.0f);
+    const uint h = uint(as_type<ushort>(half(ax * (1.0f / 256.0f))));
+    const uint code = min((h + 0x3Fu + ((h >> 7) & 1u)) >> 7, 0x7Eu);
+    q = uchar(((v < 0.0f) ? 0x80u : 0x00u) | code);
+  }
+  dst_w[off] = q;
+  if (lane == 0u) dst_s[ulong(r) * a.scale_cols + blk] = sc;
+}

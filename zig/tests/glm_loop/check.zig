@@ -216,12 +216,16 @@ pub fn main(init: std.process.Init) !void {
     var model = if (c.quant == .exl3) blk: {
         const want_dense = envOn("TF_GLM_LOOP_EXL3_NAX_DENSE", true) and device.tensorUnits();
         const want_moe = envOn("TF_GLM_LOOP_EXL3_NAX_MOE", true) and device.tensorUnits();
-        const m = try gl.weights.Model.loadExl3Streaming(gpa, device, queue, &shards, c, false, &k.exl3.?, want_dense, want_moe);
+        const want_kvb_mx = envOn("TF_GLM_LOOP_KVB_MXFP8", true) and device.tensorUnits();
+        var m = try gl.weights.Model.loadExl3Streaming(gpa, device, queue, &shards, c, false, &k.exl3.?, want_dense, want_moe);
+        errdefer m.deinit();
+        const kvb_mx_b: u64 = if (want_kvb_mx) try m.quantizeKvbMxfp8(device, queue, k.quant_bf16_mxfp8) else 0;
         const xe = m.exl3_experts.?;
-        std.debug.print("repacked_exl3_nax dense={d:.2}GiB moe={d}_layers/{d:.2}GiB mapped_shards={d:.2}GiB\n", .{
+        std.debug.print("repacked_exl3_nax dense={d:.2}GiB moe={d}_layers/{d:.2}GiB kvb_mxfp8={d:.2}GiB mapped_shards={d:.2}GiB\n", .{
             @as(f64, @floatFromInt(if (m.nax_slab) |b| b.length() else 0)) / (1024.0 * 1024.0 * 1024.0),
             xe.nax_layers_count,
             @as(f64, @floatFromInt(xe.total_nax_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(kvb_mx_b)) / (1024.0 * 1024.0 * 1024.0),
             @as(f64, @floatFromInt(shards.mappedBytes())) / (1024.0 * 1024.0 * 1024.0),
         });
         break :blk m;
@@ -499,7 +503,28 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (gl.forward.profileEnvEnabled()) {
+    if (gl.forward.profileEnvLevel() >= 2) {
+        // Generate 16 real tokens first so rows=4 and rows=8 have realistic distinct tokens and expert routing.
+        var cur_p = last_tok;
+        var real_toks: [16]u32 = undefined;
+        var p_pos: u32 = @intCast(ids.len);
+        for (0..16) |step| {
+            real_toks[step] = cur_p;
+            const m1 = [1]gl.kernels.RowMeta{.{ .slot = 0, .seq_pos = p_pos, .pos_t = p_pos, .pos_h = p_pos, .pos_w = p_pos }};
+            try gl.forward.run(&model, &k, queue, &state, &sc, &m1, &.{cur_p}, .last_row, null, .decode);
+            cur_p = sc.tokens.slice(u32, 1)[0];
+            p_pos += 1;
+        }
+        for ([_]u32{ 1, 4, 8 }) |r_cnt| {
+            if (r_cnt > max_rows or p_pos + r_cnt >= max_ctx) continue;
+            var rm: [8]gl.kernels.RowMeta = undefined;
+            for (0..r_cnt) |j| {
+                const pj = p_pos + @as(u32, @intCast(j));
+                rm[j] = .{ .slot = 0, .seq_pos = pj, .pos_t = pj, .pos_h = pj, .pos_w = pj };
+            }
+            try gl.forward.profileDetailed(&model, &k, queue, &state, &sc, rm[0..r_cnt], real_toks[0..r_cnt]);
+        }
+    } else if (gl.forward.profileEnvEnabled()) {
         const p_pos: u32 = @intCast(ids.len);
         const p1_meta = [1]gl.kernels.RowMeta{.{ .slot = 0, .seq_pos = p_pos, .pos_t = p_pos, .pos_h = p_pos, .pos_w = p_pos }};
         const p1_ids = [1]u32{last_tok};

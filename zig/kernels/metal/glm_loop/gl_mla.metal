@@ -287,6 +287,123 @@ inline uint gl_f32_to_ord(float v) {
   }
 }
 
+// Fused Split-K partial reduction + kv_a_layernorm + MRoPE -> BF16 kv_cache (0-ULP identical to reduce + kv_store).
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_mla_kv_store_sk(
+    device const float* kv_partial [[buffer(0)]], device const bfloat* kv_norm_w [[buffer(1)]],
+    device const float* inv_freq [[buffer(2)]], device const uint* axis_map [[buffer(3)]],
+    device const RowMeta* rows [[buffer(4)]], device bfloat* kv_cache [[buffer(5)]],
+    constant MlaArgs& a [[buffer(6)]], constant uint& k_splits [[buffer(7)]],
+    uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  if (r >= a.rows || k_splits == 0u) return;
+  threadgroup float part[8];
+  threadgroup float kv_red[640]; // covers kv_lora (512) + rope (64) = 576
+  const ulong ks_stride = ulong(a.rows) * a.kv_width;
+  const ulong r_off = ulong(r) * a.kv_width;
+  for (uint d = t; d < a.kv_width; d += 256u) {
+    float s = 0.0f;
+    for (uint ks = 0u; ks < k_splits; ++ks) s += kv_partial[ulong(ks) * ks_stride + r_off + d];
+    kv_red[d] = float(bfloat(s));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float ss = 0.0f;
+  for (uint d = t; d < a.kv_lora; d += 256u) {
+    const float v = kv_red[d];
+    ss = fma(v, v, ss);
+  }
+  ss = gl_simd_sum(ss);
+  if (lane == 0u) part[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float tot = (part[0] + part[1] + part[2] + part[3]) + (part[4] + part[5] + part[6] + part[7]);
+  const float rstd = precise::rsqrt(tot / float(a.kv_lora) + a.eps);
+  const RowMeta rm = rows[r];
+  const uint slot_keys = a.is_swa_store ? a.swa_cap : a.max_ctx;
+  const uint cache_pos = a.is_swa_store ? (rm.seq_pos % a.swa_cap) : rm.seq_pos;
+  device bfloat* dst = kv_cache + (ulong(rm.slot) * slot_keys + cache_pos) * a.kv_width;
+  for (uint d = t; d < a.kv_lora; d += 256u) {
+    dst[d] = bfloat(kv_red[d] * rstd * float(kv_norm_w[d]));
+  }
+  const uint half_r = a.rope >> 1;
+  if (t < half_r) {
+    const float2 rot = gl_mrope(kv_red[a.kv_lora + 2u * t], kv_red[a.kv_lora + 2u * t + 1u],
+                                rm, inv_freq, axis_map, t);
+    dst[a.kv_lora + 2u * t] = bfloat(rot.x);
+    dst[a.kv_lora + 2u * t + 1u] = bfloat(rot.y);
+  }
+}
+
+// Single-pass 1-SG/TG BF16 MLA attend directly into o_lat (grid (heads, rows, 1), tg 32).
+// Eliminates mla_partial traffic, mla_merge dispatch, and 106 GPU barriers on decode; 100% 0-ULP row-invariant.
+[[kernel, max_total_threads_per_threadgroup(32)]] void gl_mla_attend_1pass_bf16(
+    device const float* q_lat [[buffer(0)]], device const float* q_rope [[buffer(1)]],
+    device const RowMeta* rows [[buffer(2)]], device const uint* keys_a [[buffer(3)]],
+    device const uint* nkeys_a [[buffer(4)]], device const bfloat* cache_a [[buffer(5)]],
+    device const bfloat* cache_b [[buffer(6)]], device float* o_lat [[buffer(7)]], constant MlaArgs& a [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint h = tg.x, r = tg.y;
+  if (h >= a.heads || r >= a.rows) return;
+  const RowMeta rm = rows[r];
+  const uint n_a = nkeys_a[r];
+  const uint n_b = a.is_dual ? min(rm.seq_pos + 1u, a.swa_window) : 0u;
+  const uint start_b = (rm.seq_pos + 1u > a.swa_window) ? (rm.seq_pos + 1u - a.swa_window) : 0u;
+  device const bfloat* base_a = cache_a + ulong(rm.slot) * a.max_ctx * a.kv_width;
+  device const bfloat* base_b = cache_b + ulong(rm.slot) * a.swa_cap * a.kv_width;
+  device const uint* ka = keys_a + ulong(r) * a.topk;
+  device const float* qp = q_lat + (ulong(r) * a.heads + h) * 512u + lane * 4u;
+  device const float* qrp = q_rope + (ulong(r) * a.heads + h) * 64u;
+  const float4 q0 = *reinterpret_cast<device const packed_float4*>(qp);
+  const float4 q1 = *reinterpret_cast<device const packed_float4*>(qp + 128u);
+  const float4 q2 = *reinterpret_cast<device const packed_float4*>(qp + 256u);
+  const float4 q3 = *reinterpret_cast<device const packed_float4*>(qp + 384u);
+  const float qr0 = qrp[lane], qr1 = qrp[32u + lane];
+  float m = -INFINITY, l = 0.0f;
+  float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f), o3 = float4(0.0f);
+  for (uint idx = 0u; idx < n_a; ++idx) {
+    device const bfloat* kv = base_a + ulong(ka[idx]) * 576u;
+    const float4 k0 = gl_load_bf4(kv + lane * 4u), k1 = gl_load_bf4(kv + 128u + lane * 4u);
+    const float4 k2 = gl_load_bf4(kv + 256u + lane * 4u), k3 = gl_load_bf4(kv + 384u + lane * 4u);
+    const float4 dp = fma(q3, k3, fma(q2, k2, fma(q1, k1, q0 * k0)));
+    float p = (dp.x + dp.y) + (dp.z + dp.w);
+    p = fma(qr0, float(kv[512u + lane]), p);
+    p = fma(qr1, float(kv[544u + lane]), p);
+    const float sc = gl_simd_sum(p) * a.scale;
+    const float mn = max(m, sc);
+    const float corr = precise::exp(m - mn), e = precise::exp(sc - mn);
+    l = fma(l, corr, e);
+    o0 = fma(float4(e), k0, o0 * corr); o1 = fma(float4(e), k1, o1 * corr);
+    o2 = fma(float4(e), k2, o2 * corr); o3 = fma(float4(e), k3, o3 * corr);
+    m = mn;
+  }
+  for (uint idx = 0u; idx < n_b; ++idx) {
+    device const bfloat* kv = base_b + ulong((start_b + idx) % a.swa_cap) * 576u;
+    const float4 k0 = gl_load_bf4(kv + lane * 4u), k1 = gl_load_bf4(kv + 128u + lane * 4u);
+    const float4 k2 = gl_load_bf4(kv + 256u + lane * 4u), k3 = gl_load_bf4(kv + 384u + lane * 4u);
+    const float4 dp = fma(q3, k3, fma(q2, k2, fma(q1, k1, q0 * k0)));
+    float p = (dp.x + dp.y) + (dp.z + dp.w);
+    p = fma(qr0, float(kv[512u + lane]), p);
+    p = fma(qr1, float(kv[544u + lane]), p);
+    const float sc = gl_simd_sum(p) * a.scale;
+    const float mn = max(m, sc);
+    const float corr = precise::exp(m - mn), e = precise::exp(sc - mn);
+    l = fma(l, corr, e);
+    o0 = fma(float4(e), k0, o0 * corr); o1 = fma(float4(e), k1, o1 * corr);
+    o2 = fma(float4(e), k2, o2 * corr); o3 = fma(float4(e), k3, o3 * corr);
+    m = mn;
+  }
+  device float* dst = o_lat + (ulong(r) * a.heads + h) * 512u + lane * 4u;
+  auto store4 = [&](device float* p, float4 v) {
+    if (l > 0.0f) {
+      p[0] = float(bfloat(precise::divide(v.x, l)));
+      p[1] = float(bfloat(precise::divide(v.y, l)));
+      p[2] = float(bfloat(precise::divide(v.z, l)));
+      p[3] = float(bfloat(precise::divide(v.w, l)));
+    } else {
+      *reinterpret_cast<device packed_float4*>(p) = float4(0.0f);
+    }
+  };
+  store4(dst, o0); store4(dst + 128u, o1); store4(dst + 256u, o2); store4(dst + 384u, o3);
+}
+
 // Q absorb (MXFP8 kv_b_proj) + MRoPE -> q_lat, q_rope (8-row tile, grid (ceil(kv_lora/256), heads, ceil(rows/8))).
 [[kernel, max_total_threads_per_threadgroup(256)]] void gl_mla_q_absorb_mxfp8(
     device const bfloat* q_b_out [[buffer(0)]], device const uchar* kvb_w [[buffer(1)]],
