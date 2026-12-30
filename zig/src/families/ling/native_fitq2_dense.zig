@@ -184,8 +184,10 @@ pub const Pipes = struct {
     splitk_fq6: mtl.Pipeline,
     reduce_bf16: mtl.Pipeline,
     nax_part_16: ?mtl.Pipeline = null,
+    nax_part_16_fq4: ?mtl.Pipeline = null,
     nax_part_16_fq6: ?mtl.Pipeline = null,
     nax_part_128: ?mtl.Pipeline = null,
+    nax_part_128_fq4: ?mtl.Pipeline = null,
     nax_part_128_fq6: ?mtl.Pipeline = null,
 
     pub fn load(device: mtl.Device, metal4_kernels: bool) !Pipes {
@@ -214,16 +216,20 @@ pub const Pipes = struct {
             .splitk_fq6 = splitk_fq6,
             .reduce_bf16 = reduce_bf16,
             .nax_part_16 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_16", false) catch null else null,
+            .nax_part_16_fq4 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_16_fq4", false) catch null else null,
             .nax_part_16_fq6 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_16_fq6", false) catch null else null,
             .nax_part_128 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_128", false) catch null else null,
+            .nax_part_128_fq4 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_128_fq4", false) catch null else null,
             .nax_part_128_fq6 = if (use_m4) mtl.Pipeline.initOptional(device, lib, "tf_ling_nax_fitq2_dense_part_128_fq6", false) catch null else null,
         };
     }
 
     pub fn deinit(p: *Pipes) void {
         if (p.nax_part_128_fq6) |*x| x.deinit();
+        if (p.nax_part_128_fq4) |*x| x.deinit();
         if (p.nax_part_128) |*x| x.deinit();
         if (p.nax_part_16_fq6) |*x| x.deinit();
+        if (p.nax_part_16_fq4) |*x| x.deinit();
         if (p.nax_part_16) |*x| x.deinit();
         inline for (.{
             "reduce_bf16",       "splitk_fq6",     "splitk",
@@ -233,8 +239,8 @@ pub const Pipes = struct {
 
     /// True if a single dense FITQ 2.0 part can run 3-stage zero-extra-barrier overlap beside routed MoE.
     pub fn canOverlap(p: *const Pipes, part: *const Part, rows_n: u32) bool {
-        return rows_n > 0 and rows_n <= 16 and p.nax_part_16 != null and p.nax_part_16_fq6 != null and
-            validPartDispatch(rows_n, part, part.k, part.n);
+        return rows_n > 0 and rows_n <= 16 and p.nax_part_16 != null and p.nax_part_16_fq4 != null and
+            p.nax_part_16_fq6 != null and validPartDispatch(rows_n, part, part.k, part.n);
     }
 
     pub fn overlapRotIn(p: *const Pipes, e: anytype, part: *const Part, x: Ref, scratch: Ref, rows_n: u32) void {
@@ -260,7 +266,11 @@ pub const Pipes = struct {
             .unit = part.unit,
             .k_splits = ks,
         };
-        e.setPipeline(if (part.code == 14) p.nax_part_16_fq6.? else p.nax_part_16.?);
+        e.setPipeline(switch (part.code) {
+            10 => p.nax_part_16_fq4.?,
+            14 => p.nax_part_16_fq6.?,
+            else => p.nax_part_16.?,
+        });
         bind(e, .{ part.w, scratch, scratch.at(rot_b) });
         e.setValue(args, 3);
         e.dispatchGroups(mtl.Size.of((part.n + 63) / 64, (rows_n + 15) / 16, ks), mtl.Size.of(128, 1, 1));
@@ -315,8 +325,8 @@ pub const Pipes = struct {
         trailing_barrier: bool,
     ) void {
         if (items.len == 0 or rows_n == 0) return;
-        const has_nax16 = p.nax_part_16 != null and p.nax_part_16_fq6 != null;
-        const has_nax128 = p.nax_part_128 != null and p.nax_part_128_fq6 != null;
+        const has_nax16 = p.nax_part_16 != null and p.nax_part_16_fq4 != null and p.nax_part_16_fq6 != null;
+        const has_nax128 = p.nax_part_128 != null and p.nax_part_128_fq4 != null and p.nax_part_128_fq6 != null;
 
         // Metal 3 fused decode path: single-launch zero-scratch for rows 1..16 when all parts are fused-eligible.
         if (!has_nax16 and rows_n <= 16) {
@@ -460,12 +470,20 @@ pub const Pipes = struct {
                     .k_splits = ks,
                 };
                 if (use_nax16) {
-                    e.setPipeline(if (it.part.code == 14) p.nax_part_16_fq6.? else p.nax_part_16.?);
+                    e.setPipeline(switch (it.part.code) {
+                        10 => p.nax_part_16_fq4.?,
+                        14 => p.nax_part_16_fq6.?,
+                        else => p.nax_part_16.?,
+                    });
                     bind(e, .{ it.part.w, x_rot, partials });
                     e.setValue(args, 3);
                     e.dispatchGroups(mtl.Size.of((it.part.n + 63) / 64, (rows_n + 15) / 16, ks), mtl.Size.of(128, 1, 1));
                 } else if (use_nax128) {
-                    e.setPipeline(if (it.part.code == 14) p.nax_part_128_fq6.? else p.nax_part_128.?);
+                    e.setPipeline(switch (it.part.code) {
+                        10 => p.nax_part_128_fq4.?,
+                        14 => p.nax_part_128_fq6.?,
+                        else => p.nax_part_128.?,
+                    });
                     bind(e, .{ it.part.w, x_rot, partials });
                     e.setValue(args, 3);
                     e.dispatchGroups(mtl.Size.of((it.part.n + 63) / 64, (rows_n + 127) / 128, 1), mtl.Size.of(256, 1, 1));
