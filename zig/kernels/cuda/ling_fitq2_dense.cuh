@@ -36,7 +36,7 @@ extern "C" __global__ void __launch_bounds__(128)
   for (uint32_t j = tid; j < (uint32_t)rot_in; j += 128u) y[ybase + j] = sm[j] * inv_r;
 }
 
-// 6B. Dense Stage 1 (specialized fq4/fq6 + generic 16-code): grid (N / 32, ceil(rows / 4)), block (256).
+// 6B. Dense Stage 1 (specialized fq4/fq6 + generic 16-code): grid (N / 32, ceil(rows / 6)), block (256).
 template <int SpecCode>
 __device__ __forceinline__ void ling_fq2_dense_stage1_body(const uint8_t* __restrict__ wb,
                                                            const float* __restrict__ x_rot,
@@ -45,9 +45,9 @@ __device__ __forceinline__ void ling_fq2_dense_stage1_body(const uint8_t* __rest
   using namespace ling_fitq2;
   const uint32_t tid = threadIdx.x;
   const uint32_t tile_n0 = blockIdx.x << 1;
-  const uint32_t r0 = blockIdx.y * 4u;
+  const uint32_t r0 = blockIdx.y * 6u;
   if ((int)(tile_n0 << 4) >= N || (int)r0 >= rows || code < 0 || code > 15) return;
-  const uint32_t nm = ((uint32_t)rows - r0 < 4u) ? ((uint32_t)rows - r0) : 4u;
+  const uint32_t nm = ((uint32_t)rows - r0 < 6u) ? ((uint32_t)rows - r0) : 6u;
   const uint32_t k_lane = tid >> 5;
   const uint32_t lane = tid & 31u;
   const uint32_t n_sub = lane >> 4;
@@ -64,7 +64,9 @@ __device__ __forceinline__ void ling_fq2_dense_stage1_body(const uint8_t* __rest
   const float* xp1 = (nm > 1u) ? (x_rot + (size_t)(r0 + 1u) * K) : xp0;
   const float* xp2 = (nm > 2u) ? (x_rot + (size_t)(r0 + 2u) * K) : xp0;
   const float* xp3 = (nm > 3u) ? (x_rot + (size_t)(r0 + 3u) * K) : xp0;
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  const float* xp4 = (nm > 4u) ? (x_rot + (size_t)(r0 + 4u) * K) : xp0;
+  const float* xp5 = (nm > 5u) ? (x_rot + (size_t)(r0 + 5u) * K) : xp0;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f;
   if constexpr (SpecCode == 14) {
     const size_t k_step = n_tiles * 48u * 8u;
     const uint32_t* gt = reinterpret_cast<const uint32_t*>(wb) + ((size_t)k_lane * n_tiles + tile_n) * 48u;
@@ -83,6 +85,8 @@ __device__ __forceinline__ void ling_fq2_dense_stage1_body(const uint8_t* __rest
       if (nm > 1u) a1 = dot16_f32(q, 120.0f, xp1 + ko, a1);
       if (nm > 2u) a2 = dot16_f32(q, 120.0f, xp2 + ko, a2);
       if (nm > 3u) a3 = dot16_f32(q, 120.0f, xp3 + ko, a3);
+      if (nm > 4u) a4 = dot16_f32(q, 120.0f, xp4 + ko, a4);
+      if (nm > 5u) a5 = dot16_f32(q, 120.0f, xp5 + ko, a5);
       w_c = w_n;
       f0_c = f0_n;
       f1_c = f1_n;
@@ -104,6 +108,8 @@ __device__ __forceinline__ void ling_fq2_dense_stage1_body(const uint8_t* __rest
       if (nm > 1u) a1 = dot16_f32(q, 28.5f, xp1 + ko, a1);
       if (nm > 2u) a2 = dot16_f32(q, 28.5f, xp2 + ko, a2);
       if (nm > 3u) a3 = dot16_f32(q, 28.5f, xp3 + ko, a3);
+      if (nm > 4u) a4 = dot16_f32(q, 28.5f, xp4 + ko, a4);
+      if (nm > 5u) a5 = dot16_f32(q, 28.5f, xp5 + ko, a5);
       w_c = w_n;
       f0_c = f0_n;
       gt = gt_n;
@@ -116,10 +122,12 @@ __device__ __forceinline__ void ling_fq2_dense_stage1_body(const uint8_t* __rest
       if (nm > 1u) a1 = dot16_f32(q, centre, xp1 + ko, a1);
       if (nm > 2u) a2 = dot16_f32(q, centre, xp2 + ko, a2);
       if (nm > 3u) a3 = dot16_f32(q, centre, xp3 + ko, a3);
+      if (nm > 4u) a4 = dot16_f32(q, centre, xp4 + ko, a4);
+      if (nm > 5u) a5 = dot16_f32(q, centre, xp5 + ko, a5);
     }
   }
   for (uint32_t m = 0u; m < nm; ++m) {
-    const float v = (m == 0u) ? a0 : ((m == 1u) ? a1 : ((m == 2u) ? a2 : a3));
+    const float v = (m == 0u) ? a0 : ((m == 1u) ? a1 : ((m == 2u) ? a2 : ((m == 3u) ? a3 : ((m == 4u) ? a4 : a5))));
     red[k_lane][lane] = v;
     __syncthreads();
     if (k_lane == 0u) {

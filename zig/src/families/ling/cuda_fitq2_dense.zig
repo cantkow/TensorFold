@@ -339,7 +339,7 @@ pub fn forward(o: graph.Ops, w: Weight, sc: Scratch, x: u64, ldx: usize, rows: u
                 14 => o.m.fq2_dense_fq6,
                 else => o.m.fq2_dense_any,
             };
-            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(w.n / 32), .y = cdiv(rows, 4) }, .block = .{ .x = 256 } }, o.s, &a);
+            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(w.n / 32), .y = cdiv(rows, 6) }, .block = .{ .x = 256 } }, o.s, &a);
         }
     }
     // 3. Epilogue: scale + rot_out FWHT + out_signs -> BF16 out[rows][N].
