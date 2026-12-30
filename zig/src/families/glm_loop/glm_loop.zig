@@ -4,6 +4,7 @@ pub const shards = @import("shards.zig");
 pub const expert_cache = @import("expert_cache.zig");
 pub const ep_split = @import("ep_split.zig");
 pub const exl3 = @import("exl3.zig");
+pub const fitq2 = @import("fitq2.zig");
 pub const weights = @import("weights.zig");
 pub const kernels = @import("kernels.zig");
 pub const state = @import("state.zig");

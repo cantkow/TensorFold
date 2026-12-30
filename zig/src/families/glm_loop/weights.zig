@@ -6,6 +6,7 @@ const cfg = @import("config.zig");
 const sh = @import("shards.zig");
 const ec = @import("expert_cache.zig");
 const x3_gl = @import("exl3.zig");
+const fq2_gl = @import("fitq2.zig");
 const ep_split = @import("ep_split.zig");
 const rdma = @import("rdma_moe.zig");
 
@@ -19,6 +20,7 @@ pub const LinearW = struct {
     s: ?Ref = null, // non-null for MXFP8 (1x32 UE8M0)
     exl3: ?x3_gl.Matrix = null, // non-null for EXL3 trellis
     nax: ?x3_gl.NaxRepack = null, // optional K-repacked Metal 4 NAX dense view (0-ULP m8..m64)
+    fitq2: ?fq2_gl.Linear = null, // non-null for FITQ 2.0 K-repacked dense view
     out_dim: u32,
     in_dim: u32,
 };
@@ -774,6 +776,386 @@ fn loadMoeLayerStream(
     ex_out.nax_layers_count += 1;
 }
 
+fn flushFitq2RepackBatch(
+    queue: mtl.Queue,
+    fp: *const fq2_gl.Pipes,
+    shards: *sh.Shards,
+    batch: *std.ArrayListUnmanaged(fq2_gl.RepackItem),
+    shard_refs: []u32,
+    keep_mapped: []const bool,
+) !void {
+    if (batch.items.len == 0) return;
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    const cmd = queue.commandBufferUnretained();
+    const enc = cmd.compute(.serial);
+    for (batch.items) |it| fq2_gl.encodeRepack(fp, enc, it);
+    enc.end();
+    cmd.commit();
+    cmd.wait();
+    if (cmd.failure()) |_| return error.MetalCommandFailed;
+    for (batch.items) |it| {
+        if (it.file_idx < shard_refs.len and shard_refs[it.file_idx] > 0) {
+            shard_refs[it.file_idx] -= 1;
+            if (shard_refs[it.file_idx] == 0 and !keep_mapped[it.file_idx]) {
+                shards.releaseMapped(it.file_idx);
+            }
+        }
+    }
+    batch.clearRetainingCapacity();
+}
+
+fn scanFitq2Linear(
+    manifest: *const fq2_gl.Manifest,
+    shards: *const sh.Shards,
+    base_name: []const u8,
+    out_dim: u32,
+    in_dim: u32,
+    shard_refs: []u32,
+    total_nax_bytes: *usize,
+) !void {
+    var wb: [256]u8 = undefined;
+    const wn = try std.fmt.bufPrint(&wb, "{s}.weight", .{base_name});
+    const rec = manifest.get(wn) orelse return;
+    if (rec.kind == .exact) return;
+    if (rec.kind != .@"packed" and rec.kind != .plain8) return error.BadFitqManifest;
+    const p_loc = shards.lookup(rec.payload_st) orelse return error.MissingTensor;
+    shard_refs[p_loc.file_idx] += 1;
+    const rep_b = try fq2_gl.repackedBytes(in_dim, out_dim, rec.code);
+    total_nax_bytes.* += fq2_gl.align256(rep_b);
+}
+
+fn scanFitq2Layer(
+    manifest: *const fq2_gl.Manifest,
+    shards: *const sh.Shards,
+    c: cfg.Config,
+    root_pfx: []const u8,
+    l: u32,
+    has_indexer: bool,
+    is_moe: bool,
+    shard_refs: []u32,
+    total_nax_bytes: *usize,
+) !void {
+    var nb: [256]u8 = undefined;
+    var bp: [256]u8 = undefined;
+    const lpfx = try std.fmt.bufPrint(&nb, "{s}.layers.{d}", .{ root_pfx, l });
+    const qk_dim = c.nope + c.rope;
+    const kvb_out = c.heads * (c.nope + c.v_dim);
+    try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.q_a_proj", .{lpfx}), c.q_lora, c.hidden, shard_refs, total_nax_bytes);
+    try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.q_b_proj", .{lpfx}), c.heads * qk_dim, c.q_lora, shard_refs, total_nax_bytes);
+    try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.kv_a_proj_with_mqa", .{lpfx}), c.kv_lora + c.rope, c.hidden, shard_refs, total_nax_bytes);
+    try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.kv_b_proj", .{lpfx}), kvb_out, c.kv_lora, shard_refs, total_nax_bytes);
+    try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.o_proj", .{lpfx}), c.hidden, c.heads * c.v_dim, shard_refs, total_nax_bytes);
+    if (has_indexer) {
+        try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.indexer.wq_b", .{lpfx}), c.i_heads * c.i_dim, c.q_lora, shard_refs, total_nax_bytes);
+        try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.indexer.wk", .{lpfx}), c.i_dim, c.hidden, shard_refs, total_nax_bytes);
+    }
+    if (!is_moe) {
+        try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.mlp.gate_proj", .{lpfx}), c.dense_inter, c.hidden, shard_refs, total_nax_bytes);
+        try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.mlp.up_proj", .{lpfx}), c.dense_inter, c.hidden, shard_refs, total_nax_bytes);
+        try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.mlp.down_proj", .{lpfx}), c.hidden, c.dense_inter, shard_refs, total_nax_bytes);
+    } else if (c.shared_experts > 0) {
+        const sinter = c.moe_inter * c.shared_experts;
+        try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.mlp.shared_experts.gate_proj", .{lpfx}), sinter, c.hidden, shard_refs, total_nax_bytes);
+        try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.mlp.shared_experts.up_proj", .{lpfx}), sinter, c.hidden, shard_refs, total_nax_bytes);
+        try scanFitq2Linear(manifest, shards, try std.fmt.bufPrint(&bp, "{s}.mlp.shared_experts.down_proj", .{lpfx}), c.hidden, sinter, shard_refs, total_nax_bytes);
+    }
+}
+
+fn loadFitq2Sign(
+    gpa: std.mem.Allocator,
+    arena: *Arena,
+    shards: *const sh.Shards,
+    manifest: *const fq2_gl.Manifest,
+    sign_cache: *std.StringHashMapUnmanaged(Ref),
+    sign_name: []const u8,
+) !Ref {
+    if (sign_cache.get(sign_name)) |cached| return cached;
+    const srec = manifest.get(sign_name) orelse return error.MissingTensor;
+    if (srec.kind != .signs) return error.BadFitqManifest;
+    const loc = shards.lookup(srec.bits_st) orelse return error.MissingTensor;
+    const ref = try arena.loadRaw(shards, loc);
+    try sign_cache.put(gpa, sign_name, ref);
+    return ref;
+}
+
+fn loadFitq2LinearStream(
+    gpa: std.mem.Allocator,
+    arena: *Arena,
+    shards: *sh.Shards,
+    manifest: *const fq2_gl.Manifest,
+    sign_cache: *std.StringHashMapUnmanaged(Ref),
+    base_name: []const u8,
+    out_dim: u32,
+    in_dim: u32,
+    nax_slab: ?mtl.Buffer,
+    nax_cur: *usize,
+    batch: *std.ArrayListUnmanaged(fq2_gl.RepackItem),
+) !LinearW {
+    var wb: [256]u8 = undefined;
+    const wn = try std.fmt.bufPrint(&wb, "{s}.weight", .{base_name});
+    if (manifest.get(wn)) |rec| {
+        if (rec.kind == .@"packed" or rec.kind == .plain8) {
+            const slab = nax_slab orelse return error.UnsupportedFitq2Shape;
+            const p_loc = shards.lookup(rec.payload_st) orelse return error.MissingTensor;
+            const s_loc = shards.lookup(rec.s_row_st) orelse return error.MissingTensor;
+            try s_loc.expect(.f32, &.{out_dim});
+            const s_ref = try arena.loadRaw(shards, s_loc);
+            const si_ref = if (rec.rot_in > 1)
+                try loadFitq2Sign(gpa, arena, shards, manifest, sign_cache, rec.sign_in_name orelse return error.BadFitqManifest)
+            else
+                s_ref;
+            const so_ref = if (rec.rot_out > 1)
+                try arena.loadRaw(shards, shards.lookup(rec.out_signs_st) orelse return error.MissingTensor)
+            else
+                s_ref;
+
+            const src_buf = try shards.ensureMapped(arena.device, p_loc.file_idx);
+            const rep_b = try fq2_gl.repackedBytes(in_dim, out_dim, rec.code);
+            const dst_off = nax_cur.*;
+            nax_cur.* += fq2_gl.align256(rep_b);
+            try batch.append(gpa, .{
+                .src_buf = src_buf,
+                .src_off = @intCast(p_loc.file_offset),
+                .dst_buf = slab,
+                .dst_off = dst_off,
+                .k = in_dim,
+                .n = out_dim,
+                .code = rec.code,
+                .file_idx = p_loc.file_idx,
+            });
+            return .{
+                .w = .{ .buf = slab, .off = dst_off },
+                .s = null,
+                .fitq2 = .{
+                    .w_k = .{ .buf = slab, .off = dst_off },
+                    .s_row = .{ .buf = s_ref.buf, .off = s_ref.off },
+                    .sign_in = .{ .buf = si_ref.buf, .off = si_ref.off },
+                    .sign_out = .{ .buf = so_ref.buf, .off = so_ref.off },
+                    .code = rec.code,
+                    .rot_in = rec.rot_in,
+                    .rot_out = rec.rot_out,
+                    .unit = rec.unit,
+                    .k = in_dim,
+                    .n = out_dim,
+                },
+                .out_dim = out_dim,
+                .in_dim = in_dim,
+            };
+        }
+    }
+    const wloc = try shards.get(wn, .bf16, &.{ out_dim, in_dim });
+    return .{ .w = try arena.loadRaw(shards, wloc), .s = null, .fitq2 = null, .out_dim = out_dim, .in_dim = in_dim };
+}
+
+fn loadFitq2LayerStream(
+    gpa: std.mem.Allocator,
+    arena: *Arena,
+    shards: *sh.Shards,
+    manifest: *const fq2_gl.Manifest,
+    sign_cache: *std.StringHashMapUnmanaged(Ref),
+    c: cfg.Config,
+    root_pfx: []const u8,
+    l: u32,
+    has_indexer: bool,
+    is_moe: bool,
+    nax_slab: ?mtl.Buffer,
+    nax_cur: *usize,
+    batch: *std.ArrayListUnmanaged(fq2_gl.RepackItem),
+) !LayerW {
+    var nb: [256]u8 = undefined;
+    var bp: [256]u8 = undefined;
+    const lpfx = try std.fmt.bufPrint(&nb, "{s}.layers.{d}", .{ root_pfx, l });
+    const qk_dim = c.nope + c.rope;
+    const kvb_out = c.heads * (c.nope + c.v_dim);
+    var indexer: ?IndexerW = null;
+    if (has_indexer) {
+        indexer = .{
+            .wq_b = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.self_attn.indexer.wq_b", .{lpfx}), c.i_heads * c.i_dim, c.q_lora, nax_slab, nax_cur, batch),
+            .wk = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.self_attn.indexer.wk", .{lpfx}), c.i_dim, c.hidden, nax_slab, nax_cur, batch),
+            .k_norm_w = try loadBf16(arena, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.indexer.k_norm.weight", .{lpfx}), &.{c.i_dim}),
+            .k_norm_b = try loadBf16(arena, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.indexer.k_norm.bias", .{lpfx}), &.{c.i_dim}),
+            .weights_proj = try loadBf16(arena, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.indexer.weights_proj.weight", .{lpfx}), &.{ c.i_heads, c.hidden }),
+        };
+    }
+    const mlp: MlpW = if (!is_moe) .{ .dense = .{
+        .gate = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.mlp.gate_proj", .{lpfx}), c.dense_inter, c.hidden, nax_slab, nax_cur, batch),
+        .up = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.mlp.up_proj", .{lpfx}), c.dense_inter, c.hidden, nax_slab, nax_cur, batch),
+        .down = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.mlp.down_proj", .{lpfx}), c.hidden, c.dense_inter, nax_slab, nax_cur, batch),
+    } } else blk: {
+        const rw = try loadBf16(arena, shards, try std.fmt.bufPrint(&bp, "{s}.mlp.gate.weight", .{lpfx}), &.{ c.experts, c.hidden });
+        const rb_loc = shards.lookup(try std.fmt.bufPrint(&bp, "{s}.mlp.gate.e_score_correction_bias", .{lpfx})) orelse return error.MissingTensor;
+        try rb_loc.expectAny(&.{c.experts});
+        const rb = try arena.loadAsF32(shards, rb_loc, c.experts);
+        var sh_w: ?DenseMlpW = null;
+        if (c.shared_experts > 0) {
+            const sinter = c.moe_inter * c.shared_experts;
+            sh_w = .{
+                .gate = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.mlp.shared_experts.gate_proj", .{lpfx}), sinter, c.hidden, nax_slab, nax_cur, batch),
+                .up = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.mlp.shared_experts.up_proj", .{lpfx}), sinter, c.hidden, nax_slab, nax_cur, batch),
+                .down = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.mlp.shared_experts.down_proj", .{lpfx}), c.hidden, sinter, nax_slab, nax_cur, batch),
+            };
+        }
+        break :blk .{ .moe = .{ .router_w = rw, .router_bias = rb, .shared = sh_w } };
+    };
+    return .{
+        .in_norm = try loadBf16(arena, shards, try std.fmt.bufPrint(&bp, "{s}.input_layernorm.weight", .{lpfx}), &.{c.hidden}),
+        .post_norm = try loadBf16(arena, shards, try std.fmt.bufPrint(&bp, "{s}.post_attention_layernorm.weight", .{lpfx}), &.{c.hidden}),
+        .q_a = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.self_attn.q_a_proj", .{lpfx}), c.q_lora, c.hidden, nax_slab, nax_cur, batch),
+        .q_a_norm = try loadBf16(arena, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.q_a_layernorm.weight", .{lpfx}), &.{c.q_lora}),
+        .q_b = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.self_attn.q_b_proj", .{lpfx}), c.heads * qk_dim, c.q_lora, nax_slab, nax_cur, batch),
+        .kv_a = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.self_attn.kv_a_proj_with_mqa", .{lpfx}), c.kv_lora + c.rope, c.hidden, nax_slab, nax_cur, batch),
+        .kv_a_norm = try loadBf16(arena, shards, try std.fmt.bufPrint(&bp, "{s}.self_attn.kv_a_layernorm.weight", .{lpfx}), &.{c.kv_lora}),
+        .kv_b = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.self_attn.kv_b_proj", .{lpfx}), kvb_out, c.kv_lora, nax_slab, nax_cur, batch),
+        .o_proj = try loadFitq2LinearStream(gpa, arena, shards, manifest, sign_cache, try std.fmt.bufPrint(&bp, "{s}.self_attn.o_proj", .{lpfx}), c.hidden, c.heads * c.v_dim, nax_slab, nax_cur, batch),
+        .indexer = indexer,
+        .mlp = mlp,
+    };
+}
+
+fn loadFitq2MoeLayerStream(
+    gpa: std.mem.Allocator,
+    device: mtl.Device,
+    shards: *sh.Shards,
+    manifest: *const fq2_gl.Manifest,
+    root_pfx: []const u8,
+    l: u32,
+    c: cfg.Config,
+    batch: *std.ArrayListUnmanaged(fq2_gl.RepackItem),
+    fe_out: *fq2_gl.Experts,
+) !void {
+    var pb: [256]u8 = undefined;
+    const probe = try std.fmt.bufPrint(&pb, "{s}.layers.{d}.mlp.experts.0.gate_proj.weight", .{ root_pfx, l });
+    if (manifest.get(probe) == null) {
+        if (l >= c.layers) return;
+        return error.MissingTensor;
+    }
+    const ne: usize = c.experts;
+    const ItemSpec = struct {
+        rec: fq2_gl.ManifestRec,
+        p_loc: sh.TensorLoc,
+        s_loc: sh.TensorLoc,
+        os_loc: ?sh.TensorLoc,
+        k: u32,
+        n: u32,
+        rep_b: usize,
+    };
+    const specs = try gpa.alloc(ItemSpec, 3 * ne);
+    defer gpa.free(specs);
+
+    var gu_si_name: ?[]const u8 = null;
+    var dn_si_name: ?[]const u8 = null;
+    var total_b: usize = 0;
+
+    for (0..ne) |ex_us| {
+        const ex: u32 = @intCast(ex_us);
+        const roles = [3]struct { suffix: []const u8, k: u32, n: u32, idx: usize }{
+            .{ .suffix = "gate_proj.weight", .k = c.hidden, .n = c.moe_inter, .idx = ex_us },
+            .{ .suffix = "up_proj.weight", .k = c.hidden, .n = c.moe_inter, .idx = ne + ex_us },
+            .{ .suffix = "down_proj.weight", .k = c.moe_inter, .n = c.hidden, .idx = 2 * ne + ex_us },
+        };
+        for (roles) |role| {
+            const nm = try std.fmt.bufPrint(&pb, "{s}.layers.{d}.mlp.experts.{d}.{s}", .{ root_pfx, l, ex, role.suffix });
+            const rec = manifest.get(nm) orelse return error.MissingTensor;
+            if (rec.kind != .@"packed" and rec.kind != .plain8) return error.BadFitqManifest;
+            if (rec.rot_in != 128) return error.UnsupportedFitq2Shape;
+            const sname = rec.sign_in_name orelse return error.BadFitqManifest;
+            if (role.idx < 2 * ne) {
+                if (gu_si_name) |prev| {
+                    if (!std.mem.eql(u8, prev, sname)) return error.UnsupportedFitq2Shape;
+                } else gu_si_name = sname;
+            } else {
+                if (dn_si_name) |prev| {
+                    if (!std.mem.eql(u8, prev, sname)) return error.UnsupportedFitq2Shape;
+                } else dn_si_name = sname;
+            }
+            const p_loc = shards.lookup(rec.payload_st) orelse return error.MissingTensor;
+            const s_loc = shards.lookup(rec.s_row_st) orelse return error.MissingTensor;
+            try s_loc.expect(.f32, &.{role.n});
+            const os_loc = if (rec.rot_out > 1) (shards.lookup(rec.out_signs_st) orelse return error.MissingTensor) else null;
+            const rep_b = try fq2_gl.repackedBytes(role.k, role.n, rec.code);
+            total_b += fq2_gl.align256(rep_b) + fq2_gl.align256(@intCast(s_loc.byte_len));
+            if (os_loc) |ol| total_b += fq2_gl.align256(@intCast(ol.byte_len));
+            specs[role.idx] = .{ .rec = rec, .p_loc = p_loc, .s_loc = s_loc, .os_loc = os_loc, .k = role.k, .n = role.n, .rep_b = rep_b };
+        }
+    }
+
+    const gu_srec = manifest.get(gu_si_name orelse return error.BadFitqManifest) orelse return error.MissingTensor;
+    const dn_srec = manifest.get(dn_si_name orelse return error.BadFitqManifest) orelse return error.MissingTensor;
+    if (gu_srec.kind != .signs or dn_srec.kind != .signs) return error.BadFitqManifest;
+    const gu_si_loc = shards.lookup(gu_srec.bits_st) orelse return error.MissingTensor;
+    const dn_si_loc = shards.lookup(dn_srec.bits_st) orelse return error.MissingTensor;
+    total_b += fq2_gl.align256(@intCast(gu_si_loc.byte_len)) + fq2_gl.align256(@intCast(dn_si_loc.byte_len));
+
+    const tbytes = 3 * ne * @sizeOf(fq2_gl.Expert);
+    const table = try device.buffer(@max(tbytes, 256), mtl.ResourceOptions.shared_untracked);
+    errdefer table.deinit();
+    const descs = table.slice(fq2_gl.Expert, 3 * ne);
+
+    const layer_buf = try device.buffer(@max(total_b, 256), mtl.ResourceOptions.shared_untracked);
+    errdefer layer_buf.deinit();
+    const base_ptr = layer_buf.contents();
+    var off: usize = 0;
+
+    const gu_si_off = off;
+    const gu_si_len: usize = @intCast(gu_si_loc.byte_len);
+    try shards.readExact(gu_si_loc, base_ptr[gu_si_off .. gu_si_off + gu_si_len]);
+    off += fq2_gl.align256(gu_si_len);
+
+    const dn_si_off = off;
+    const dn_si_len: usize = @intCast(dn_si_loc.byte_len);
+    try shards.readExact(dn_si_loc, base_ptr[dn_si_off .. dn_si_off + dn_si_len]);
+    off += fq2_gl.align256(dn_si_len);
+
+    var gmask: u8 = 0;
+    var umask: u8 = 0;
+    var dmask: u8 = 0;
+    for (specs, 0..) |sp, idx| {
+        const w_off = off;
+        off += fq2_gl.align256(sp.rep_b);
+        const s_off = off;
+        const s_len: usize = @intCast(sp.s_loc.byte_len);
+        try shards.readExact(sp.s_loc, base_ptr[s_off .. s_off + s_len]);
+        off += fq2_gl.align256(s_len);
+        var os_off = s_off;
+        if (sp.os_loc) |ol| {
+            os_off = off;
+            const os_len: usize = @intCast(ol.byte_len);
+            try shards.readExact(ol, base_ptr[os_off .. os_off + os_len]);
+            off += fq2_gl.align256(os_len);
+        }
+        const src_buf = try shards.ensureMapped(device, sp.p_loc.file_idx);
+        try batch.append(gpa, .{
+            .src_buf = src_buf,
+            .src_off = @intCast(sp.p_loc.file_offset),
+            .dst_buf = layer_buf,
+            .dst_off = w_off,
+            .k = sp.k,
+            .n = sp.n,
+            .code = sp.rec.code,
+            .file_idx = sp.p_loc.file_idx,
+        });
+        descs[idx] = fq2_gl.makeExpertDesc(layer_buf, w_off, s_off, os_off, sp.k, sp.rec.code, sp.rec.rot_out, sp.rec.unit);
+        const cls: u3 = if (sp.rec.code == 6) 0 else 1;
+        const bit: u8 = @as(u8, 1) << cls;
+        if (idx < ne) gmask |= bit else if (idx < 2 * ne) umask |= bit else dmask |= bit;
+    }
+
+    fe_out.layers[l] = .{
+        .table = table,
+        .nax_buf = layer_buf,
+        .gu_sign_in = .{ .buf = layer_buf, .off = gu_si_off },
+        .down_sign_in = .{ .buf = layer_buf, .off = dn_si_off },
+        .count = c.experts,
+        .gate_cls_mask = gmask,
+        .up_cls_mask = umask,
+        .down_cls_mask = dmask,
+    };
+    fe_out.total_table_bytes += table.length();
+    fe_out.total_nax_bytes += layer_buf.length();
+    fe_out.nax_layers_count += 1;
+}
+
 pub const Model = struct {
     gpa: std.mem.Allocator,
     c: cfg.Config,
@@ -786,6 +1168,7 @@ pub const Model = struct {
     mtp: ?MtpW = null,
     experts: ec.ExpertCache,
     exl3_experts: ?x3_gl.Experts = null,
+    fitq2_experts: ?fq2_gl.Experts = null,
     nax_slab: ?mtl.Buffer = null,
     kvb_mxfp8_buf: ?mtl.Buffer = null,
     remote_moe: ?*rdma.Client = null,
@@ -1046,6 +1429,186 @@ pub const Model = struct {
         };
     }
 
+    /// Zero-RAM-doubling streaming FITQ 2.0 loader: repacks dense/shared/lm_head and routed MoE layers on GPU
+    /// layer by layer into K-contiguous N=32 Metal 4 NAX buffers and unmaps each shard as soon as repacked.
+    pub fn loadFitq2Streaming(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        device: mtl.Device,
+        queue: mtl.Queue,
+        shards: *sh.Shards,
+        dir: []const u8,
+        c: cfg.Config,
+        include_vision: bool,
+        fp: *const fq2_gl.Pipes,
+    ) !Model {
+        var manifest = try fq2_gl.Manifest.load(gpa, io, dir);
+        defer manifest.deinit();
+
+        const root_pfx = if (c.multimodal) "model.language_model" else "model";
+        const total_layers: usize = c.layers + c.mtp;
+        const nfiles = shards.files.items.len;
+
+        const keep_mapped = try gpa.alloc(bool, nfiles);
+        defer gpa.free(keep_mapped);
+        @memset(keep_mapped, false);
+        const shard_refs = try gpa.alloc(u32, nfiles);
+        defer gpa.free(shard_refs);
+        @memset(shard_refs, 0);
+
+        // Pass 1 (zero mmap): count per-shard payload refs and compute exact dense NAX slab size.
+        var total_dense_nax: usize = 0;
+        var nb: [256]u8 = undefined;
+        try scanFitq2Linear(&manifest, shards, "lm_head", c.vocab, c.hidden, shard_refs, &total_dense_nax);
+        for (0..c.layers) |l_us| {
+            const l: u32 = @intCast(l_us);
+            try scanFitq2Layer(&manifest, shards, c, root_pfx, l, c.full_indexer.isSet(l), c.isMoe(l), shard_refs, &total_dense_nax);
+        }
+        var has_mtp = false;
+        if (c.mtp > 0) {
+            const mtp_l = c.layers;
+            const p_wt = try std.fmt.bufPrint(&nb, "{s}.layers.{d}.eh_proj.weight", .{ root_pfx, mtp_l });
+            if (manifest.get(p_wt) != null or shards.lookup(p_wt) != null) {
+                has_mtp = true;
+                var bp: [256]u8 = undefined;
+                try scanFitq2Linear(&manifest, shards, try std.fmt.bufPrint(&bp, "{s}.layers.{d}.eh_proj", .{ root_pfx, mtp_l }), c.hidden, c.hidden * 2, shard_refs, &total_dense_nax);
+                try scanFitq2Layer(&manifest, shards, c, root_pfx, mtp_l, true, true, shard_refs, &total_dense_nax);
+            }
+        }
+        for (c.dense_layers..total_layers) |l_us| {
+            const l: u32 = @intCast(l_us);
+            const probe = try std.fmt.bufPrint(&nb, "{s}.layers.{d}.mlp.experts.0.gate_proj.weight", .{ root_pfx, l });
+            if (manifest.get(probe) == null) {
+                if (l >= c.layers) continue;
+                return error.MissingTensor;
+            }
+            for (0..c.experts) |ex_us| {
+                const ex: u32 = @intCast(ex_us);
+                for ([_][]const u8{ "gate_proj.weight", "up_proj.weight", "down_proj.weight" }) |suf| {
+                    const nm = try std.fmt.bufPrint(&nb, "{s}.layers.{d}.mlp.experts.{d}.{s}", .{ root_pfx, l, ex, suf });
+                    const rec = manifest.get(nm) orelse return error.MissingTensor;
+                    const p_loc = shards.lookup(rec.payload_st) orelse return error.MissingTensor;
+                    shard_refs[p_loc.file_idx] += 1;
+                }
+            }
+        }
+
+        // Pass 2: streaming load + GPU K-repack + immediate shard unmap on zero remaining refs.
+        var arena: Arena = .{ .gpa = gpa, .device = device };
+        errdefer arena.deinit();
+        const nax_slab: ?mtl.Buffer = if (total_dense_nax > 0)
+            try device.buffer(total_dense_nax, mtl.ResourceOptions.shared_untracked)
+        else
+            null;
+        errdefer if (nax_slab) |b| b.deinit();
+        var nax_cur: usize = 0;
+
+        var sign_cache: std.StringHashMapUnmanaged(Ref) = .empty;
+        defer sign_cache.deinit(gpa);
+        var batch: std.ArrayListUnmanaged(fq2_gl.RepackItem) = .empty;
+        defer batch.deinit(gpa);
+
+        const embed = try loadBf16(&arena, shards, try std.fmt.bufPrint(&nb, "{s}.embed_tokens.weight", .{root_pfx}), &.{ c.vocab, c.hidden });
+        const lm_head = try loadFitq2LinearStream(gpa, &arena, shards, &manifest, &sign_cache, "lm_head", c.vocab, c.hidden, nax_slab, &nax_cur, &batch);
+        try flushFitq2RepackBatch(queue, fp, shards, &batch, shard_refs, keep_mapped);
+        const norm = try loadBf16(&arena, shards, try std.fmt.bufPrint(&nb, "{s}.norm.weight", .{root_pfx}), &.{c.hidden});
+
+        var loop_gates: [cfg.max_cycles]LoopGateW = undefined;
+        for (0..c.loop_cycles) |r| {
+            const wn_root = try std.fmt.bufPrint(&nb, "loop_region_gate_1_{d}.weight", .{r});
+            const wloc = shards.lookup(wn_root) orelse
+                shards.lookup(try std.fmt.bufPrint(&nb, "{s}.loop_region_gate_1_{d}.weight", .{ root_pfx, r })) orelse
+                return error.MissingTensor;
+            try wloc.expect(.bf16, &.{ 1, c.hidden });
+            const bn_root = try std.fmt.bufPrint(&nb, "loop_region_gate_1_{d}.bias", .{r});
+            const bloc = shards.lookup(bn_root) orelse
+                shards.lookup(try std.fmt.bufPrint(&nb, "{s}.loop_region_gate_1_{d}.bias", .{ root_pfx, r })) orelse
+                return error.MissingTensor;
+            try bloc.expect(.bf16, &.{1});
+            loop_gates[r] = .{
+                .weight = try arena.loadRaw(shards, wloc),
+                .bias = try arena.loadRaw(shards, bloc),
+            };
+        }
+
+        const layers = try gpa.alloc(LayerW, c.layers);
+        errdefer gpa.free(layers);
+        var fitq2_experts = try fq2_gl.Experts.initEmpty(gpa, total_layers);
+        errdefer fitq2_experts.deinit();
+
+        for (0..c.layers) |l_us| {
+            const l: u32 = @intCast(l_us);
+            layers[l] = try loadFitq2LayerStream(gpa, &arena, shards, &manifest, &sign_cache, c, root_pfx, l, c.full_indexer.isSet(l), c.isMoe(l), nax_slab, &nax_cur, &batch);
+            if (c.isMoe(l)) {
+                try loadFitq2MoeLayerStream(gpa, device, shards, &manifest, root_pfx, l, c, &batch, &fitq2_experts);
+            }
+            try flushFitq2RepackBatch(queue, fp, shards, &batch, shard_refs, keep_mapped);
+        }
+
+        var mtp_w: ?MtpW = null;
+        if (has_mtp) {
+            const mtp_l = c.layers;
+            var bp: [256]u8 = undefined;
+            const lpfx = try std.fmt.bufPrint(&nb, "{s}.layers.{d}", .{ root_pfx, mtp_l });
+            mtp_w = .{
+                .enorm = try loadBf16(&arena, shards, try std.fmt.bufPrint(&bp, "{s}.enorm.weight", .{lpfx}), &.{c.hidden}),
+                .hnorm = try loadBf16(&arena, shards, try std.fmt.bufPrint(&bp, "{s}.hnorm.weight", .{lpfx}), &.{c.hidden}),
+                .eh_proj = try loadFitq2LinearStream(gpa, &arena, shards, &manifest, &sign_cache, try std.fmt.bufPrint(&bp, "{s}.eh_proj", .{lpfx}), c.hidden, c.hidden * 2, nax_slab, &nax_cur, &batch),
+                .shared_head_norm = try loadBf16(&arena, shards, try std.fmt.bufPrint(&bp, "{s}.shared_head.norm.weight", .{lpfx}), &.{c.hidden}),
+                .layer = try loadFitq2LayerStream(gpa, &arena, shards, &manifest, &sign_cache, c, root_pfx, mtp_l, true, true, nax_slab, &nax_cur, &batch),
+            };
+            try loadFitq2MoeLayerStream(gpa, device, shards, &manifest, root_pfx, mtp_l, c, &batch, &fitq2_experts);
+            try flushFitq2RepackBatch(queue, fp, shards, &batch, shard_refs, keep_mapped);
+        }
+
+        shards.releaseUnpinnedMapped(keep_mapped);
+        fitq2_experts.mapped_shards_bytes = shards.mappedBytes();
+
+        var vis: ?VisionW = null;
+        if (include_vision) if (c.vision) |vc| {
+            vis = try loadVision(gpa, device, shards, vc);
+        };
+        errdefer if (vis) |*v| v.deinit(gpa);
+
+        const pairs = c.rope / 2;
+        const inv_buf = try device.buffer(@as(usize, pairs) * 4, mtl.ResourceOptions.shared);
+        errdefer inv_buf.deinit();
+        const inv_slice = inv_buf.slice(f32, pairs);
+        for (0..pairs) |i| {
+            const exp = @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(c.rope));
+            inv_slice[i] = @floatCast(1.0 / std.math.pow(f64, c.rope_theta, exp));
+        }
+        const axis_map = try c.buildMropeAxisMap();
+        const axis_buf = try device.buffer(@as(usize, pairs) * 4, mtl.ResourceOptions.shared);
+        errdefer axis_buf.deinit();
+        @memcpy(axis_buf.slice(u32, pairs), axis_map[0..pairs]);
+
+        const experts: ec.ExpertCache = .{
+            .gpa = gpa,
+            .c = c,
+            .layout = .{ .quant = .fitq2, .hidden = c.hidden, .inter = c.moe_inter, .gate_w_off = 0, .gate_s_off = 0, .up_w_off = 0, .up_s_off = 0, .down_w_off = 0, .down_s_off = 0, .slot_bytes = 0 },
+            .shards = shards,
+        };
+
+        return .{
+            .gpa = gpa,
+            .c = c,
+            .arena = arena,
+            .embed = embed,
+            .lm_head = lm_head,
+            .norm = norm,
+            .loop_gates = loop_gates,
+            .layers = layers,
+            .mtp = mtp_w,
+            .experts = experts,
+            .fitq2_experts = fitq2_experts,
+            .nax_slab = nax_slab,
+            .vision = vis,
+            .inv_freq_buf = inv_buf,
+            .axis_map_buf = axis_buf,
+        };
+    }
+
     fn loadEx(
         gpa: std.mem.Allocator,
         device: mtl.Device,
@@ -1182,6 +1745,7 @@ pub const Model = struct {
         if (self.remote_moe) |rm| rm.deinit();
         if (self.kvb_mxfp8_buf) |b| b.deinit();
         if (self.nax_slab) |b| b.deinit();
+        if (self.fitq2_experts) |*fe| fe.deinit();
         if (self.exl3_experts) |*xe| xe.deinit();
         self.experts.deinit();
         self.axis_map_buf.deinit();
@@ -1195,20 +1759,34 @@ pub const Model = struct {
         return x3_gl.repackDenseModel(device, queue, xp, self);
     }
 
-    /// One-shot GPU conversion of verbatim BF16 kv_b_proj weights to exact OCP MXFP8 (E4M3FN + UE8M0 1x32),
-    /// matching the official upstream MXFP8 checkpoint format and halving kv_b DRAM bandwidth (3.11 -> 1.60 GB/step).
+    /// One-shot GPU conversion of verbatim BF16 MLA/indexer projections (kv_b, kv_a, indexer.wq_b, indexer.wk)
+    /// to exact OCP MXFP8 (E4M3FN + UE8M0 1x32), halving their DRAM bandwidth and resident footprint.
     pub fn quantizeKvbMxfp8(self: *Model, device: mtl.Device, queue: mtl.Queue, quant_pipe: mtl.Pipeline) !u64 {
         const MxQuantArgs = extern struct { rows: u32, K: u32, scale_cols: u32, pad0: u32 = 0 };
         var total: usize = 0;
         const addNeed = struct {
             fn f(tot: *usize, lin: LinearW) void {
-                if (lin.exl3 != null or lin.s != null or (lin.in_dim % 32) != 0) return;
+                if (lin.exl3 != null or lin.fitq2 != null or lin.s != null or (lin.in_dim % 32) != 0 or (lin.out_dim % 16) != 0) return;
                 tot.* += x3_gl.align256(@as(usize, lin.out_dim) * lin.in_dim);
                 tot.* += x3_gl.align256(@as(usize, lin.out_dim) * (lin.in_dim / 32));
             }
         }.f;
-        for (self.layers) |lw| addNeed(&total, lw.kv_b);
-        if (self.mtp) |mw| addNeed(&total, mw.layer.kv_b);
+        for (self.layers) |lw| {
+            addNeed(&total, lw.kv_b);
+            addNeed(&total, lw.kv_a);
+            if (lw.indexer) |ix| {
+                addNeed(&total, ix.wq_b);
+                addNeed(&total, ix.wk);
+            }
+        }
+        if (self.mtp) |mw| {
+            addNeed(&total, mw.layer.kv_b);
+            addNeed(&total, mw.layer.kv_a);
+            if (mw.layer.indexer) |ix| {
+                addNeed(&total, ix.wq_b);
+                addNeed(&total, ix.wk);
+            }
+        }
         if (total == 0) return 0;
 
         const buf = try device.buffer(total, mtl.ResourceOptions.shared_untracked);
@@ -1234,7 +1812,7 @@ pub const Model = struct {
                 off: *usize,
                 lin: *LinearW,
             ) !void {
-                if (lin.exl3 != null or lin.s != null or (lin.in_dim % 32) != 0) return;
+                if (lin.exl3 != null or lin.fitq2 != null or lin.s != null or (lin.in_dim % 32) != 0 or (lin.out_dim % 16) != 0) return;
                 const sc: u32 = lin.in_dim / 32;
                 const w_off = off.*;
                 off.* += x3_gl.align256(@as(usize, lin.out_dim) * lin.in_dim);
@@ -1250,8 +1828,22 @@ pub const Model = struct {
             }
         }.f;
 
-        for (self.layers) |*lw| try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &lw.kv_b);
-        if (self.mtp) |*mw| try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &mw.layer.kv_b);
+        for (self.layers) |*lw| {
+            try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &lw.kv_b);
+            try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &lw.kv_a);
+            if (lw.indexer) |*ix| {
+                try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &ix.wq_b);
+                try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &ix.wk);
+            }
+        }
+        if (self.mtp) |*mw| {
+            try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &mw.layer.kv_b);
+            try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &mw.layer.kv_a);
+            if (mw.layer.indexer) |*ix| {
+                try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &ix.wq_b);
+                try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &ix.wk);
+            }
+        }
         enc.end();
         cmd.commit();
         cmd.wait();
@@ -1269,6 +1861,7 @@ pub const Model = struct {
     pub fn residentBytes(self: *const Model) u64 {
         var tot = self.arena.total_bytes + self.experts.total_gpu_bytes;
         if (self.exl3_experts) |xe| tot += xe.total_table_bytes + xe.total_nax_bytes + self.experts.shards.mappedBytes();
+        if (self.fitq2_experts) |fe| tot += fe.total_table_bytes + fe.total_nax_bytes + self.experts.shards.mappedBytes();
         if (self.nax_slab) |b| tot += b.length();
         if (self.kvb_mxfp8_buf) |b| tot += b.length();
         if (self.vision) |v| tot += v.buf.length();
@@ -1286,6 +1879,10 @@ pub const Model = struct {
         for (self.experts.slabs) |mb| if (mb) |b| try out.append(gpa, b);
         for (self.experts.pinned) |pl| if (pl.jobs_buf) |b| try out.append(gpa, b);
         if (self.exl3_experts) |xe| for (xe.layers) |ml| {
+            if (ml.table) |b| try out.append(gpa, b);
+            if (ml.nax_buf) |b| try out.append(gpa, b);
+        };
+        if (self.fitq2_experts) |fe| for (fe.layers) |ml| {
             if (ml.table) |b| try out.append(gpa, b);
             if (ml.nax_buf) |b| try out.append(gpa, b);
         };

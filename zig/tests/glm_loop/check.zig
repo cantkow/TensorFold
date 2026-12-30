@@ -205,6 +205,7 @@ pub fn main(init: std.process.Init) !void {
         if (!ep_mode) range = .{ .lo = 0, .hi = split_layer };
     }
     if (c.quant == .exl3) try k.initExl3(device, lib);
+    if (c.quant == .fitq2) try k.initFitq2(device, lib);
     const envOn = struct {
         fn f(name: [:0]const u8, def: bool) bool {
             const raw = std.c.getenv(name) orelse return def;
@@ -229,6 +230,20 @@ pub fn main(init: std.process.Init) !void {
             @as(f64, @floatFromInt(shards.mappedBytes())) / (1024.0 * 1024.0 * 1024.0),
         });
         break :blk m;
+    } else if (c.quant == .fitq2) blk: {
+        const want_kvb_mx = envOn("TF_GLM_LOOP_KVB_MXFP8", true) and device.tensorUnits();
+        var m = try gl.weights.Model.loadFitq2Streaming(gpa, io, device, queue, &shards, dir, c, false, &k.fitq2.?);
+        errdefer m.deinit();
+        const kvb_mx_b: u64 = if (want_kvb_mx) try m.quantizeKvbMxfp8(device, queue, k.quant_bf16_mxfp8) else 0;
+        const fe = m.fitq2_experts.?;
+        std.debug.print("repacked_fitq2_nax dense={d:.2}GiB moe={d}_layers/{d:.2}GiB kvb_mxfp8={d:.2}GiB mapped_shards={d:.2}GiB\n", .{
+            @as(f64, @floatFromInt(if (m.nax_slab) |b| b.length() else 0)) / (1024.0 * 1024.0 * 1024.0),
+            fe.nax_layers_count,
+            @as(f64, @floatFromInt(fe.total_nax_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(kvb_mx_b)) / (1024.0 * 1024.0 * 1024.0),
+            @as(f64, @floatFromInt(shards.mappedBytes())) / (1024.0 * 1024.0 * 1024.0),
+        });
+        break :blk m;
     } else if (ep_mode and rdma_client != null)
         try gl.weights.Model.loadEpRank0(gpa, device, &shards, c, false)
     else
@@ -239,7 +254,7 @@ pub fn main(init: std.process.Init) !void {
     var res_list: std.ArrayList(mtl.Buffer) = .empty;
     defer res_list.deinit(gpa);
     try model.collectResidentBuffers(gpa, &res_list);
-    const res_cap: ?u64 = if (model.remote_moe != null or c.quant == .exl3) @as(u64, 420) << 30 else null;
+    const res_cap: ?u64 = if (model.remote_moe != null or c.quant == .exl3 or c.quant == .fitq2) @as(u64, 420) << 30 else null;
     var resident = try mtl.resident.Resident.holdUnder(gpa, io, device, queue, res_list.items, "glm_loop", res_cap);
     defer if (resident) |*r| r.deinit();
     if (resident) |*r| {

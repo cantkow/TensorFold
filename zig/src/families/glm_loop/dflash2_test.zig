@@ -63,6 +63,9 @@ test "glm_loop dflash2: host refusal rejects malformed dims, modes, and OOB buff
     try t.expectError(error.InvalidDispatchDims, p.encodeConv(enc, ref, ref, ref, ref, .{ .rows = 8, .width = 64, .block = 8, .groups = 4, .side = 2, .taps = 2, .add_res = 0 }));
     try t.expectError(error.InvalidDispatchDims, p.encodeConv(enc, ref, ref, ref, ref, .{ .rows = 8, .width = 64, .block = 8, .groups = 4, .side = 0, .taps = 5, .add_res = 0 }));
     try t.expectError(error.BufferOutOfBounds, p.encodeConv(enc, ref, ref, ref, ref, .{ .rows = 8, .width = 64, .block = 8, .groups = 4, .side = 0, .taps = 2, .add_res = 0 }));
+    try t.expectError(error.InvalidDispatchDims, p.encodeConvAddRms(enc, ref, ref, ref, ref, ref, ref, .{ .rows = 1, .width = 64, .block = 8, .groups = 4, .side = 1, .taps = 2, .skip_row0 = 1, .eps = 1e-5 }));
+    try t.expectError(error.InvalidDispatchDims, p.encodeConvAddRms(enc, ref, ref, ref, ref, ref, ref, .{ .rows = 8, .width = 64, .block = 8, .groups = 4, .side = 1, .taps = 2, .skip_row0 = 0, .eps = 0.0 }));
+    try t.expectError(error.BufferOutOfBounds, p.encodeConvAddRms(enc, ref, ref, ref, ref, ref, ref, .{ .rows = 8, .width = 64, .block = 8, .groups = 4, .side = 1, .taps = 2, .skip_row0 = 0, .eps = 1e-5 }));
 
     // QK-RoPE refusals.
     try t.expectError(error.InvalidDispatchDims, p.encodeQkRopeKv(enc, ref, ref, ref, ref, ref, tiny, tiny, tiny, .{ .rows = 1, .heads = 4, .kv_heads = 2, .head_dim = 96, .pos0 = 0, .ring = 16, .mode = 1, .eps = 1e-5 }));
@@ -146,6 +149,67 @@ test "glm_loop dflash2: Metal 3.2 vs Metal 4 NAX linear parity and fused round v
     try t.expect(cos >= 0.99999);
     for (y_m3.slice(u16, @as(usize, rows) * N), y_m4.slice(u16, @as(usize, rows) * N)) |a, b| {
         try t.expect(@abs(bf16ToF32(a) - bf16ToF32(b)) <= 0.05);
+    }
+
+    // 1b) Fused gl_df2_conv_add_rms 0-byte bit-exact parity vs separate gl_df2_conv + gl_df2_rms_norm (skip_row0=0 and skip_row0=1).
+    {
+        const cr: u32 = 8;
+        const cw: u32 = 512;
+        const cg: u32 = 16;
+        const ct: u32 = 2;
+        const c_in = try device.buffer(@as(usize, cr) * cw * 2, opt);
+        defer c_in.deinit();
+        const c_dyn = try device.buffer(@as(usize, cr) * 2 * ct * cg * 2, opt);
+        defer c_dyn.deinit();
+        const c_base = try device.buffer(2 * @as(usize, ct) * cw * 2, opt);
+        defer c_base.deinit();
+        const c_nw = try device.buffer(@as(usize, cw) * 2, opt);
+        defer c_nw.deinit();
+        const c_res_ref = try device.buffer(@as(usize, cr) * cw * 2, opt);
+        defer c_res_ref.deinit();
+        const c_res_fus = try device.buffer(@as(usize, cr) * cw * 2, opt);
+        defer c_res_fus.deinit();
+        const c_xn_ref = try device.buffer(@as(usize, cr) * cw * 2, opt);
+        defer c_xn_ref.deinit();
+        const c_xn_fus = try device.buffer(@as(usize, cr) * cw * 2, opt);
+        defer c_xn_fus.deinit();
+        fillBf16(c_in, @as(usize, cr) * cw, 0xDF210, 0.4);
+        fillBf16(c_dyn, @as(usize, cr) * 2 * ct * cg, 0xDF211, 0.3);
+        fillBf16(c_base, 2 * @as(usize, ct) * cw, 0xDF212, 0.2);
+        fillBf16(c_nw, cw, 0xDF213, 1.0);
+        for ([_]u32{ 0, 1 }) |sk0| {
+            fillBf16(c_res_ref, @as(usize, cr) * cw, 0xDF214 + sk0, 0.5);
+            @memcpy(c_res_fus.contents()[0..c_res_fus.length()], c_res_ref.contents()[0..c_res_ref.length()]);
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.serial);
+            try p.encodeConv(enc, .{ .buf = c_in }, .{ .buf = c_dyn }, .{ .buf = c_base }, .{ .buf = c_res_ref }, .{
+                .rows = cr,
+                .width = cw,
+                .block = cr,
+                .groups = cg,
+                .side = 1,
+                .taps = ct,
+                .add_res = 1,
+            });
+            try p.encodeRms(enc, .{ .buf = c_res_ref, .off = @as(usize, sk0) * cw * 2 }, .{ .buf = c_nw }, .{ .buf = c_xn_ref }, cr - sk0, cw, 1e-5);
+            try p.encodeConvAddRms(enc, .{ .buf = c_in }, .{ .buf = c_dyn }, .{ .buf = c_base }, .{ .buf = c_res_fus }, .{ .buf = c_nw }, .{ .buf = c_xn_fus }, .{
+                .rows = cr,
+                .width = cw,
+                .block = cr,
+                .groups = cg,
+                .side = 1,
+                .taps = ct,
+                .skip_row0 = sk0,
+                .eps = 1e-5,
+            });
+            enc.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+            try t.expectEqualSlices(u8, c_res_ref.contents()[0..c_res_ref.length()], c_res_fus.contents()[0..c_res_fus.length()]);
+            const xn_b = @as(usize, cr - sk0) * cw * 2;
+            try t.expectEqualSlices(u8, c_xn_ref.contents()[0..xn_b], c_xn_fus.contents()[0..xn_b]);
+        }
     }
 
     // 2) Synthetic 2-layer DFlash2 fused encodeRound vs separate absorbRows + encodeBlock bit-parity.
@@ -1255,6 +1319,9 @@ test "glm_loop dflash2: q8/q4 host refusals, GPU quantizeWeights parity, and M5 
             const m_q8_m3 = bench(queue, p.lin_q8, x, w_q8, s_q8, y, la, (sh.n + 3) / 4, 1, 128, iters);
             const m_q8_sk2 = bench(queue, p.nax_lin_q8_m8.?, x, w_q8, s_q8, y, la, (sh.n + 15) / 16, 1, 64, iters);
             const m_q8_sk4 = bench(queue, p.nax_lin_q8_m8_sk4.?, x, w_q8, s_q8, y, la, (sh.n + 15) / 16, 1, 128, iters);
+            const m_q8_k32 = bench(queue, p.nax_lin_q8_m8_sk4_k32.?, x, w_q8, s_q8, y, la, (sh.n + 15) / 16, 1, 128, iters);
+            const m_q8_sk8 = bench(queue, p.nax_lin_q8_m8_sk8_k32.?, x, w_q8, s_q8, y, la, (sh.n + 15) / 16, 1, 256, iters);
+            const m_q8_n32 = bench(queue, p.nax_lin_q8_m8_n32_sk4_k32.?, x, w_q8, s_q8, y, la, (sh.n + 31) / 32, 1, 128, iters);
             const m_q4_m3 = bench(queue, p.lin_q4, x, w_q4, s_q4, y, la, (sh.n + 3) / 4, 1, 128, iters);
             const m_q4_nax = bench(queue, p.nax_lin_q4_m8.?, x, w_q4, s_q4, y, la, (sh.n + 31) / 32, 1, 64, iters);
 
@@ -1263,17 +1330,18 @@ test "glm_loop dflash2: q8/q4 host refusals, GPU quantizeWeights parity, and M5 
             tot_bf_nax += m_bf_nax * rf;
             tot_bf_hyb += (if (sh.n >= 2048) m_bf_nax else m_bf_m3) * rf;
             tot_q8_m3 += m_q8_m3 * rf;
-            tot_q8_nax += m_q8_sk2 * rf;
-            tot_q8_hyb += @min(m_q8_m3, @min(m_q8_sk2, m_q8_sk4)) * rf;
+            tot_q8_nax += m_q8_sk4 * rf;
+            tot_q8_hyb += @min(@min(@min(m_q8_m3, m_q8_sk4), @min(m_q8_k32, m_q8_sk8)), m_q8_n32) * rf;
             tot_q4_m3 += m_q4_m3 * rf;
             tot_q4_nax += m_q4_nax * rf;
             tot_q4_hyb += (if (sh.n >= 4096) m_q4_nax else m_q4_m3) * rf;
-            std.debug.print("DF2_BENCH {s} [{d}->{d} r=8]: bf16(m3={d:.3} nax={d:.3}) | q8(m3={d:.3} sk2={d:.3} sk4={d:.3}) | q4(m3={d:.3} nax={d:.3}) ms\n", .{
-                sh.name, sh.k, sh.n, m_bf_m3, m_bf_nax, m_q8_m3, m_q8_sk2, m_q8_sk4, m_q4_m3, m_q4_nax,
+            std.debug.print("DF2_BENCH {s} [{d}->{d} r=8]: q8(sk4_k64={d:.3} sk4_k32={d:.3} sk8_k32={d:.3} n32_sk4={d:.3}) ms\n", .{
+                sh.name, sh.k, sh.n, m_q8_sk4, m_q8_k32, m_q8_sk8, m_q8_n32,
             });
+            _ = m_q8_sk2;
         }
-        std.debug.print("DF2_BENCH_5L_LINEARS: bf16(m3={d:.2} nax={d:.2} hyb={d:.2}) | q8(m3={d:.2} sk2={d:.2} best={d:.2}) | q4(m3={d:.2} nax={d:.2} hyb={d:.2}) ms\n", .{
-            tot_bf_m3, tot_bf_nax, tot_bf_hyb, tot_q8_m3, tot_q8_nax, tot_q8_hyb, tot_q4_m3, tot_q4_nax, tot_q4_hyb,
+        std.debug.print("DF2_BENCH_5L_LINEARS: bf16(hyb={d:.2}) | q8(m3={d:.2} sk4_k64={d:.2} best={d:.2}) | q4(hyb={d:.2}) ms\n", .{
+            tot_bf_hyb, tot_q8_m3, tot_q8_nax, tot_q8_hyb, tot_q4_hyb,
         });
     }
 }

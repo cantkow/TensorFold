@@ -350,6 +350,37 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
             @as(f64, @floatFromInt(h.shards.?.mappedBytes())) / @as(f64, GiB),
             @as(f64, @floatFromInt(h.model.?.residentBytes())) / @as(f64, GiB),
         });
+    } else if (c.quant == .fitq2) {
+        var total_shards_b: u64 = 0;
+        for (h.shards.?.files.items) |f| total_shards_b += f.size;
+        const est_weights = total_shards_b + df2_est_bytes + (6 * GiB);
+        try checkMemoryHeadroom(wired_limit, est_weights, kv_bytes, scratch_bytes, vision_bytes, 8 * GiB);
+        try gpu.k.initFitq2(gpu.device, gpu.lib);
+        h.model = try family.weights.Model.loadFitq2Streaming(
+            gpa,
+            io,
+            gpu.device,
+            gpu.queue,
+            &h.shards.?,
+            o.dir,
+            c,
+            load_vision,
+            &gpu.k.fitq2.?,
+        );
+        const fe = h.model.?.fitq2_experts.?;
+        const kvb_mx_b: u64 = if (resolveKvbMxfp8() and gpu.device.tensorUnits())
+            try h.model.?.quantizeKvbMxfp8(gpu.device, gpu.queue, gpu.k.quant_bf16_mxfp8)
+        else
+            0;
+        std.log.info("glm_loop: FITQ2 ready (nax_dense={d:.2} GiB, nax_moe={d}/{d} layers {d:.2} GiB, kvb_mxfp8={d:.2} GiB, mapped_shards={d:.2} GiB, resident={d:.2} GiB)", .{
+            @as(f64, @floatFromInt(if (h.model.?.nax_slab) |b| b.length() else 0)) / @as(f64, GiB),
+            fe.nax_layers_count,
+            c.layers - c.dense_layers + c.mtp,
+            @as(f64, @floatFromInt(fe.total_nax_bytes)) / @as(f64, GiB),
+            @as(f64, @floatFromInt(kvb_mx_b)) / @as(f64, GiB),
+            @as(f64, @floatFromInt(h.shards.?.mappedBytes())) / @as(f64, GiB),
+            @as(f64, @floatFromInt(h.model.?.residentBytes())) / @as(f64, GiB),
+        });
     } else {
         try checkMemoryHeadroom(wired_limit, 26 * GiB + df2_est_bytes, kv_bytes, scratch_bytes, vision_bytes, 8 * GiB);
         const anon_cap: u64 = @min(ram / 5, @as(u64, 88) * GiB);
@@ -430,7 +461,15 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         };
     };
 
-    const policy = if (c.quant == .exl3 and use_dflash2) switch (kv_mode) {
+    const policy = if (c.quant == .fitq2 and use_dflash2) switch (kv_mode) {
+        .bf16 => "GLM-5.4 native Metal FITQ 2.0 (LoopLM 106-slot dual-bank SWA MLA, BF16 KV, DFlash2)",
+        .q8 => "GLM-5.4 native Metal FITQ 2.0 (LoopLM 106-slot dual-bank SWA MLA, Q8 KV, DFlash2)",
+        .q4 => "GLM-5.4 native Metal FITQ 2.0 (LoopLM 106-slot dual-bank SWA MLA, Q4 WHT-32 KV, DFlash2)",
+    } else if (c.quant == .fitq2) switch (kv_mode) {
+        .bf16 => "GLM-5.4 native Metal FITQ 2.0 (LoopLM 106-slot dual-bank SWA MLA, BF16 KV, Metal 4 NAX)",
+        .q8 => "GLM-5.4 native Metal FITQ 2.0 (LoopLM 106-slot dual-bank SWA MLA, Q8 KV, Metal 4 NAX)",
+        .q4 => "GLM-5.4 native Metal FITQ 2.0 (LoopLM 106-slot dual-bank SWA MLA, Q4 WHT-32 KV, Metal 4 NAX)",
+    } else if (c.quant == .exl3 and use_dflash2) switch (kv_mode) {
         .bf16 => "GLM-5.4 native Metal EXL3 (LoopLM 106-slot dual-bank SWA MLA, BF16 KV, DFlash2)",
         .q8 => "GLM-5.4 native Metal EXL3 (LoopLM 106-slot dual-bank SWA MLA, Q8 KV, DFlash2)",
         .q4 => "GLM-5.4 native Metal EXL3 (LoopLM 106-slot dual-bank SWA MLA, Q4 WHT-32 KV, DFlash2)",
@@ -471,7 +510,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     defer res_list.deinit(gpa);
     try h.model.?.collectResidentBuffers(gpa, &res_list);
     if (h.dflash2) |df| try df.collectBuffers(gpa, &res_list);
-    const res_cap: ?u64 = wired_override orelse if (c.quant == .exl3)
+    const res_cap: ?u64 = wired_override orelse if (c.quant == .exl3 or c.quant == .fitq2)
         @min(420 * GiB, wired_limit -| (kv_bytes + scratch_bytes + df2_est_bytes + 12 * GiB))
     else if (h.model.?.remote_moe != null)
         420 * GiB
@@ -497,7 +536,7 @@ fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.InvalidGlmLoopKvMode => "GLM-5.4: TF_GLM_LOOP_KV_MODE must be one of bf16, q8, q4",
         error.InvalidGlmLoopDFlash2Quant => "GLM-5.4: TF_GLM_LOOP_DFLASH2_QUANT must be one of bf16, q8, q4",
         error.InvalidGlmLoopWiredGib => "GLM-5.4: TF_GLM_LOOP_WIRED_GIB must be an integer between 1 and 4096",
-        error.UnsupportedGlmLoopQuantization => "GLM-5.4: Metal supports official MXFP8 (1x32 UE8M0), BF16, and EXL3 checkpoints only",
+        error.UnsupportedGlmLoopQuantization => "GLM-5.4: Metal supports official MXFP8 (1x32 UE8M0), BF16, EXL3, and FITQ 2.0 checkpoints only",
         error.InsufficientExpertCacheBudget => "GLM-5.4: insufficient Metal memory headroom for the minimum 1-layer expert cache",
         error.NotGlmLoopDFlash2 => "GLM-5.4: --drafter directory is not a valid DFlash2DraftModel checkpoint",
         error.UnsupportedGlmLoopDFlash2 => "GLM-5.4: --drafter geometry or tap boundaries do not match this GLM-5.4 target",

@@ -11,6 +11,7 @@ pub const QuantKind = enum {
     bf16,
     mxfp8,
     exl3,
+    fitq2,
 };
 
 pub const VisionConfig = struct {
@@ -231,6 +232,13 @@ fn parseQuant(root: std.json.ObjectMap, text: std.json.ObjectMap) Error!QuantKin
     const qo = qv.object;
     const method = qo.get("quant_method") orelse return error.UnsupportedGlmLoopQuantization;
     if (method != .string) return error.UnsupportedGlmLoopQuantization;
+    if (std.mem.eql(u8, method.string, "fitq")) {
+        const mf = qo.get("manifest") orelse return error.UnsupportedGlmLoopQuantization;
+        if (mf != .string or !std.mem.eql(u8, mf.string, "fitq_manifest.json")) return error.UnsupportedGlmLoopQuantization;
+        if (qo.get("format_version")) |fv| if (fv != .integer or fv.integer != 2) return error.UnsupportedGlmLoopQuantization;
+        if (qo.get("tile_order")) |to| if (to != .string or !std.mem.eql(u8, to.string, "input_major")) return error.UnsupportedGlmLoopQuantization;
+        return .fitq2;
+    }
     if (std.mem.eql(u8, method.string, "exl3")) {
         if (qo.get("codebook")) |cb| {
             if (cb != .string) return error.UnsupportedGlmLoopQuantization;

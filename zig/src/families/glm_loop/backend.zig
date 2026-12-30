@@ -136,7 +136,7 @@ pub const Metal = struct {
             .speculate = false,
         };
         if (m.model.mtp != null) {
-            const is_exl3 = m.model.c.quant == .exl3;
+            const is_quant = m.model.c.quant == .exl3 or m.model.c.quant == .fitq2;
             return .{
                 .exact_width = window,
                 .hidden_rows = true,
@@ -150,8 +150,8 @@ pub const Metal = struct {
                 .plain_guard = false,
                 .draft_streams = true,
                 .drafts = max_mtp_drafts,
-                .mtp_step_ms = if (is_exl3) 1.5 else 5.5,
-                .window_costs = if (is_exl3) &mtp.exl3_window_costs else &mtp.window_costs,
+                .mtp_step_ms = if (is_quant) 1.5 else 5.5,
+                .window_costs = if (is_quant) &mtp.exl3_window_costs else &mtp.window_costs,
                 .draft_prior = &mtp.prior,
             };
         }

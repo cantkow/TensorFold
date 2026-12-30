@@ -490,6 +490,34 @@ struct SkReduceArgs {
   out[off] = s;
 }
 
+// Reduce transposed Split-K-4 FP32 partials [rows, N, 4] -> BF16 [rows, N] via single coalesced float4 load.
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_sk4_reduce_bf16(
+    device const float* partial [[buffer(0)]],
+    device bfloat* out [[buffer(1)]],
+    constant SkReduceArgs& a [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]]) {
+  const uint c = tg.x * 256u + t, r = tg.y;
+  if (r >= a.rows || c >= a.N) return;
+  const ulong off = ulong(r) * a.N + c;
+  const float4 v = *reinterpret_cast<device const float4*>(partial + off * 4u);
+  out[off] = bfloat((v.x + v.y) + (v.z + v.w));
+}
+
+// Reduce transposed Split-K-4 FP32 partials [rows, N, 4] -> FP32 [rows, N] via single coalesced float4 load.
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_sk4_reduce_f32(
+    device const float* partial [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant SkReduceArgs& a [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]]) {
+  const uint c = tg.x * 256u + t, r = tg.y;
+  if (r >= a.rows || c >= a.N) return;
+  const ulong off = ulong(r) * a.N + c;
+  const float4 v = *reinterpret_cast<device const float4*>(partial + off * 4u);
+  out[off] = (v.x + v.y) + (v.z + v.w);
+}
+
 struct MxQuantArgs {
   uint rows, K, scale_cols, pad0;
 };

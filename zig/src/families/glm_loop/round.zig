@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const cfg = @import("config.zig");
 const ec = @import("expert_cache.zig");
 const x3_gl = @import("exl3.zig");
+const fq2_gl = @import("fitq2.zig");
 const kn = @import("kernels.zig");
 
 pub const max_topk_banks: usize = 32; // covers 1 common + all retained Cycle-0 indexer anchors
@@ -81,13 +82,15 @@ pub const Scratch = struct {
         tot += sr * score_stride * 4; // idx_scores
         tot += mr * c.heads * 17 * pstride * 4; // mla_partial
         tot += mr * c.vocab * 4; // logits
-        tot += mr * c.heads * (qk_dim * 2 + c.kv_lora * 8 + c.rope * 4 + c.v_dim * 2);
+        tot += mr * c.heads * (qk_dim * 2 + c.kv_lora * 4 + c.rope * 2 + c.v_dim * 2);
         tot += mr * c.topk * (c.moe_inter * 2 + c.hidden * 2);
         tot += mr * max_inter * 6;
         tot += mr * c.hidden * 24;
         tot += 16 * mr * c.i_topk * 4; // topk banks upper estimate
         if (c.quant == .exl3) {
             tot += (x3_gl.scratchBytes(c) catch (64 << 20)) + (600 << 20);
+        } else if (c.quant == .fitq2) {
+            tot += fq2_gl.scratchBytes(c) + (600 << 20);
         }
         return tot;
     }
@@ -158,15 +161,15 @@ pub const Scratch = struct {
         errdefer q_b.deinit();
         const kv_a = try device.buffer(@max(mr * (c.kv_lora + c.rope) * 2, 256), opt);
         errdefer kv_a.deinit();
-        const q_lat = try device.buffer(@max(mr * c.heads * c.kv_lora * 4, 256), opt);
+        const q_lat = try device.buffer(@max(mr * c.heads * c.kv_lora * 2, 256), opt);
         errdefer q_lat.deinit();
-        const q_rope = try device.buffer(@max(mr * c.heads * c.rope * 4, 256), opt);
+        const q_rope = try device.buffer(@max(mr * c.heads * c.rope * 2, 256), opt);
         errdefer q_rope.deinit();
         const mla_partial = try device.buffer(@max(mr * c.heads * 17 * pstride * 4, 256), opt);
         errdefer mla_partial.deinit();
         const sk_partial = try device.buffer(@max(@as(usize, 32) * 16 * @max(c.kv_lora + c.rope, @max(c.experts, c.i_dim)) * 4, 2 << 20), opt);
         errdefer sk_partial.deinit();
-        const o_lat = try device.buffer(@max(mr * c.heads * c.kv_lora * 4, 256), opt);
+        const o_lat = try device.buffer(@max(mr * c.heads * c.kv_lora * 2, 256), opt);
         errdefer o_lat.deinit();
         const o_v = try device.buffer(@max(mr * c.heads * c.v_dim * 2, 256), opt);
         errdefer o_v.deinit();
@@ -188,7 +191,12 @@ pub const Scratch = struct {
         errdefer moe_wts.deinit();
         const moe_jobs = try device.buffer(@max(@as(usize, c.experts) * @sizeOf(ec.MoeJob), 256), opt);
         errdefer moe_jobs.deinit();
-        const exl3_scratch: ?mtl.Buffer = if (c.quant == .exl3) try device.buffer(@max(try x3_gl.scratchBytes(c), 256), opt) else null;
+        const exl3_scratch: ?mtl.Buffer = if (c.quant == .exl3)
+            try device.buffer(@max(try x3_gl.scratchBytes(c), 256), opt)
+        else if (c.quant == .fitq2)
+            try device.buffer(@max(fq2_gl.scratchBytes(c), 256), opt)
+        else
+            null;
         errdefer if (exl3_scratch) |b| b.deinit();
         const moe_pairs = try device.buffer(@max(mr * c.topk * 4, 256), opt);
         errdefer moe_pairs.deinit();

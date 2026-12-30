@@ -121,7 +121,7 @@ fn encodeAbsorbBody(
     enc_ptr.barrier();
 
     try k.encodeLinearEx(enc_ptr.*, xn_out, sc.exl3_scratch, m.layer.kv_a, sc.kv_a, rows, false);
-    if (m.layer.kv_a.exl3 != null and ix.wk.exl3 != null) enc_ptr.barrier();
+    if ((m.layer.kv_a.exl3 != null or m.layer.kv_a.fitq2 != null) and (ix.wk.exl3 != null or ix.wk.fitq2 != null)) enc_ptr.barrier();
     try k.encodeLinearEx(enc_ptr.*, xn_out, sc.exl3_scratch, ix.wk, sc.idx_wk, rows, false);
     enc_ptr.barrier();
 
@@ -221,7 +221,7 @@ fn encodeFinishAndDraft(
     enc_ptr.barrier();
 
     try k.encodeLinearEx(enc_ptr.*, sc.q_a_norm, sc.exl3_scratch, ix.wq_b, sc.idx_wqb, 1, false);
-    if (ix.wq_b.exl3 != null and lw.q_b.exl3 != null) enc_ptr.barrier();
+    if ((ix.wq_b.exl3 != null or ix.wq_b.fitq2 != null) and (lw.q_b.exl3 != null or lw.q_b.fitq2 != null)) enc_ptr.barrier();
     try k.encodeLinearEx(enc_ptr.*, sc.q_a_norm, sc.exl3_scratch, lw.q_b, sc.q_b, 1, false);
     enc_ptr.barrier();
 

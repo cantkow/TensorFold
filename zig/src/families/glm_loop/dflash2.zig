@@ -5,6 +5,7 @@ const lanes = @import("lanes");
 const wt = @import("weights.zig");
 const kn = @import("kernels.zig");
 const x3_gl = @import("exl3.zig");
+const fq2_gl = @import("fitq2.zig");
 const cfg = @import("dflash2_config.zig");
 const dw = @import("dflash2_weights.zig");
 const dk = @import("dflash2_kernels.zig");
@@ -45,18 +46,18 @@ pub const exl3_verify_window_costs = [_]lanes.config.Cost{
     .{ .width = 16, .ms = 148.0 },
 };
 
-/// Calibrated GLM-5.4 EXL3 2.0bpw+dense3bpw mcg 1x M5 Ultra target verify costs (ms) for widths 1..8 and 16.
+/// Calibrated GLM-5.4 2.0bpw+dense3bpw 1x M5 Ultra concave MoE target verify costs (ms) for widths 1..8 and 16.
 pub const exl3_2bpw_verify_window_costs = [_]lanes.config.Cost{
-    .{ .width = 1, .ms = 48.5 },
-    .{ .width = 2, .ms = 53.5 },
-    .{ .width = 3, .ms = 58.2 },
-    .{ .width = 4, .ms = 62.8 },
-    .{ .width = 5, .ms = 67.0 },
-    .{ .width = 6, .ms = 71.0 },
-    .{ .width = 7, .ms = 74.9 },
-    .{ .width = 8, .ms = 78.7 },
-    .{ .width = 12, .ms = 95.0 },
-    .{ .width = 16, .ms = 112.0 },
+    .{ .width = 1, .ms = 42.2 },
+    .{ .width = 2, .ms = 49.2 },
+    .{ .width = 3, .ms = 55.7 },
+    .{ .width = 4, .ms = 61.7 },
+    .{ .width = 5, .ms = 67.2 },
+    .{ .width = 6, .ms = 72.4 },
+    .{ .width = 7, .ms = 77.4 },
+    .{ .width = 8, .ms = 82.2 },
+    .{ .width = 12, .ms = 102.0 },
+    .{ .width = 16, .ms = 122.0 },
 };
 
 /// Prior acceptance curve for 7-slot DFlash2 drafting (GSM8K/HumanEval/MT-Bench midpoint).
@@ -133,7 +134,9 @@ pub const Drafter = struct {
         errdefer loaded.deinit();
         var scratch = try dfwd.Scratch.init(device, &loaded.config, max_ctx);
         errdefer scratch.deinit();
-        const exl3_scratch: ?mtl.Buffer = if (target.lm_head.exl3) |xm|
+        const exl3_scratch: ?mtl.Buffer = if (target.lm_head.fitq2) |fm|
+            try device.buffer(@max(fq2_gl.headScratchBytes(fm.k, fm.n, loaded.config.depth()), 256), mtl.ResourceOptions.shared)
+        else if (target.lm_head.exl3) |xm|
             try device.buffer(@max(try exl3HeadScratchBytes(xm, loaded.config.depth()), 256), mtl.ResourceOptions.shared)
         else
             null;
@@ -149,6 +152,12 @@ pub const Drafter = struct {
         if (target.lm_head.exl3) |xm| {
             try bufs.append(gpa, xm.suh.buffer);
             try bufs.append(gpa, xm.svh.buffer);
+        }
+        if (target.lm_head.fitq2) |fm| {
+            try bufs.append(gpa, fm.w_k.buf);
+            try bufs.append(gpa, fm.s_row.buf);
+            try bufs.append(gpa, fm.sign_in.buf);
+            try bufs.append(gpa, fm.sign_out.buf);
         }
         const resident = device.residencySet(bufs.items.len + 32) catch null;
         errdefer if (resident) |r| r.deinit();
@@ -184,7 +193,7 @@ pub const Drafter = struct {
             d.loaded.config.head_dim,
             d.loaded.config.block,
             d.loaded.config.boundarySlice(),
-            target.lm_head.exl3 != null,
+            target.lm_head.exl3 != null or target.lm_head.fitq2 != null,
             d.pipes.nax_lin_bf16 != null,
             d.block_ms,
         });
@@ -249,7 +258,9 @@ pub const Drafter = struct {
         const c = &d.loaded.config;
         const depth = c.depth();
         const exl3_nax_b: u64 = if (d.target.exl3_experts) |ex| ex.total_nax_bytes else 0;
-        const costs: []const lanes.config.Cost = if (d.target.c.quant == .exl3)
+        const costs: []const lanes.config.Cost = if (d.target.c.quant == .fitq2)
+            &exl3_2bpw_verify_window_costs
+        else if (d.target.c.quant == .exl3)
             (if (exl3_nax_b > 0 and exl3_nax_b < (190 * @as(u64, 1 << 30)))
                 &exl3_2bpw_verify_window_costs
             else
@@ -264,7 +275,7 @@ pub const Drafter = struct {
             .plain_guard = false,
             .chances = true,
             .slack = depth,
-            .copy_first = false,
+            .copy_first = true,
             .stream_bytes = @intCast(dfwd.Lane.streamBytes(c, d.max_ctx)),
             .window_costs = costs,
             .lane_costs = costs,
@@ -352,9 +363,15 @@ pub const Drafter = struct {
         const d = cast(ptr);
         const l = d.lanes_map.get(s) orelse return false;
         if (l.held_len == 0 or !l.probs_valid or out.len > l.held_len) return false;
+        const is_greedy = if (s.sampling) |sp| !(std.math.isFinite(sp.temperature) and sp.temperature > 0) else true;
+        // Parallel DFlash2 mask probabilities slightly overestimate joint survival on MoE verify rows;
+        // exponent 1.6 trims low-probability tail rows on greedy decode while leaving sampled decode exact.
+        const greedy_pow: f64 = 1.6;
         var reach: f64 = 1.0;
         for (out, l.probs[0..out.len]) |*o, p| {
-            reach *= @as(f64, p);
+            const pf = std.math.clamp(@as(f64, p), 0.0, 1.0);
+            const adj = if (is_greedy) std.math.pow(f64, pf, greedy_pow) else pf;
+            reach *= adj;
             o.* = reach;
         }
         return true;
@@ -392,6 +409,13 @@ pub const Drafter = struct {
         }
     }
 
+    fn isContiguousRows(rows: []const u32) bool {
+        if (rows.len == 0) return false;
+        const base = rows[0];
+        for (rows, 0..) |r, j| if (r != base + @as(u32, @intCast(j))) return false;
+        return true;
+    }
+
     fn gatherRows(dst_buf: mtl.Buffer, src_buf: mtl.Buffer, src_off: usize, src_rows: u32, row_bytes: usize, rows: []const u32) void {
         const src = src_buf.slice(u8, src_off + @as(usize, src_rows) * row_bytes);
         const dst = dst_buf.slice(u8, rows.len * row_bytes);
@@ -413,8 +437,13 @@ pub const Drafter = struct {
             if (l.end >= end and l.from <= it.start) continue;
             if (it.start > l.end or l.end == 0) l.from = it.start;
             if (it.rows) |rs| {
-                gatherRows(d.scratch.tap_gather, src, f.offset, f.rows, row_bytes, rs);
-                try dfwd.absorbRows(d.runCtx(), e, l, at(d.scratch.tap_gather, 0), it.start, n_rows);
+                const taps_ref = if (isContiguousRows(rs))
+                    at(src, f.offset + @as(usize, rs[0]) * row_bytes)
+                else blk: {
+                    gatherRows(d.scratch.tap_gather, src, f.offset, f.rows, row_bytes, rs);
+                    break :blk at(d.scratch.tap_gather, 0);
+                };
+                try dfwd.absorbRows(d.runCtx(), e, l, taps_ref, it.start, n_rows);
             } else {
                 var keep_from = if (it.prompt) @max(it.start, it.stream.prompt_len -| keep_window) else it.start;
                 if (l.end > keep_from and l.end < end and l.from <= keep_from) keep_from = l.end;
@@ -518,6 +547,7 @@ pub const Drafter = struct {
             const src = mtl.Buffer{ .id = @ptrFromInt(a0.features.buffer) };
             const taps_ref = if (a0.rows) |rs| blk: {
                 const rb: usize = @as(usize, d.loaded.config.tapWidth()) * 2;
+                if (isContiguousRows(rs)) break :blk at(src, a0.features.offset + @as(usize, rs[0]) * rb);
                 gatherRows(d.scratch.tap_gather, src, a0.features.offset, a0.features.rows, rb, rs);
                 break :blk at(d.scratch.tap_gather, 0);
             } else at(src, a0.features.offset);

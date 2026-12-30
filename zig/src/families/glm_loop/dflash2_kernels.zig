@@ -36,6 +36,21 @@ pub const ConvArgs = extern struct {
     pad0: u32 = 0,
 };
 
+pub const ConvRmsArgs = extern struct {
+    rows: u32,
+    width: u32,
+    block: u32,
+    groups: u32,
+    side: u32,
+    taps: u32,
+    skip_row0: u32,
+    pad0: u32 = 0,
+    eps: f32,
+    pad1: u32 = 0,
+    pad2: u32 = 0,
+    pad3: u32 = 0,
+};
+
 pub const QkRopeArgs = extern struct {
     rows: u32,
     heads: u32,
@@ -121,6 +136,7 @@ pub const Pipelines = struct {
     tap: mtl.Pipeline,
     rms: mtl.Pipeline,
     conv: mtl.Pipeline,
+    conv_add_rms: mtl.Pipeline,
     qk_rope_kv: mtl.Pipeline,
     attn: mtl.Pipeline,
     attn_merge: mtl.Pipeline,
@@ -140,12 +156,16 @@ pub const Pipelines = struct {
     nax_lin_q4_pf: ?mtl.Pipeline = null,
     nax_lin_q8_m8: ?mtl.Pipeline = null,
     nax_lin_q8_m8_sk4: ?mtl.Pipeline = null,
+    nax_lin_q8_m8_sk4_k32: ?mtl.Pipeline = null,
+    nax_lin_q8_m8_sk8_k32: ?mtl.Pipeline = null,
+    nax_lin_q8_m8_n32_sk4_k32: ?mtl.Pipeline = null,
     nax_lin_q4_m8: ?mtl.Pipeline = null,
 
     const required = .{
         .{ "tap", "gl_df2_tap" },
         .{ "rms", "gl_df2_rms_norm" },
         .{ "conv", "gl_df2_conv" },
+        .{ "conv_add_rms", "gl_df2_conv_add_rms" },
         .{ "qk_rope_kv", "gl_df2_qk_rope_kv" },
         .{ "attn", "gl_df2_attn" },
         .{ "attn_merge", "gl_df2_attn_merge" },
@@ -177,6 +197,9 @@ pub const Pipelines = struct {
         p.nax_lin_q4_pf = null;
         p.nax_lin_q8_m8 = null;
         p.nax_lin_q8_m8_sk4 = null;
+        p.nax_lin_q8_m8_sk4_k32 = null;
+        p.nax_lin_q8_m8_sk8_k32 = null;
+        p.nax_lin_q8_m8_n32_sk4_k32 = null;
         p.nax_lin_q4_m8 = null;
         if (p.use_nax) {
             p.nax_lin_bf16 = mtl.Pipeline.init(device, lib, "gl_df2_nax_linear_bf16", false) catch null;
@@ -185,6 +208,9 @@ pub const Pipelines = struct {
             p.nax_lin_q4_pf = mtl.Pipeline.init(device, lib, "gl_df2_nax_linear_q4_pf", false) catch null;
             p.nax_lin_q8_m8 = mtl.Pipeline.init(device, lib, "gl_df2_nax_linear_q8_m8", false) catch null;
             p.nax_lin_q8_m8_sk4 = mtl.Pipeline.init(device, lib, "gl_df2_nax_linear_q8_m8_sk4", false) catch null;
+            p.nax_lin_q8_m8_sk4_k32 = mtl.Pipeline.init(device, lib, "gl_df2_nax_linear_q8_m8_sk4_k32", false) catch null;
+            p.nax_lin_q8_m8_sk8_k32 = mtl.Pipeline.init(device, lib, "gl_df2_nax_linear_q8_m8_sk8_k32", false) catch null;
+            p.nax_lin_q8_m8_n32_sk4_k32 = mtl.Pipeline.init(device, lib, "gl_df2_nax_linear_q8_m8_n32_sk4_k32", false) catch null;
             p.nax_lin_q4_m8 = mtl.Pipeline.init(device, lib, "gl_df2_nax_linear_q4_m8", false) catch null;
         }
         return p;
@@ -192,6 +218,9 @@ pub const Pipelines = struct {
 
     pub fn deinit(p: *Pipelines) void {
         if (p.nax_lin_q4_m8) |pl| pl.deinit();
+        if (p.nax_lin_q8_m8_n32_sk4_k32) |pl| pl.deinit();
+        if (p.nax_lin_q8_m8_sk8_k32) |pl| pl.deinit();
+        if (p.nax_lin_q8_m8_sk4_k32) |pl| pl.deinit();
         if (p.nax_lin_q8_m8_sk4) |pl| pl.deinit();
         if (p.nax_lin_q8_m8) |pl| pl.deinit();
         if (p.nax_lin_q4_pf) |pl| pl.deinit();
@@ -251,6 +280,44 @@ pub const Pipelines = struct {
         e.setBuffer(out.buf, out.off, 3);
         e.setValue(a, 4);
         e.dispatchGroups(.{ .width = ceilDiv(a.width, 256), .height = a.rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+    }
+
+    pub fn encodeConvAddRms(
+        p: *const Pipelines,
+        e: mtl.ComputeEncoder,
+        x_in: Ref,
+        dyn: Ref,
+        base: Ref,
+        res: Ref,
+        norm_w: Ref,
+        norm_out: Ref,
+        a: ConvRmsArgs,
+    ) !void {
+        if (a.rows == 0 or a.width == 0 or a.block == 0 or a.groups == 0 or a.taps == 0 or a.taps > 4)
+            return error.InvalidDispatchDims;
+        if (a.side > 1 or a.skip_row0 > 1 or (a.width % a.groups) != 0) return error.InvalidDispatchDims;
+        if (a.skip_row0 >= a.rows or !std.math.isFinite(a.eps) or a.eps <= 0) return error.InvalidDispatchDims;
+        const x_bytes = try mulUsize(try mulUsize(a.rows, a.width), 2);
+        const out_rows = a.rows - a.skip_row0;
+        const out_bytes = try mulUsize(try mulUsize(out_rows, a.width), 2);
+        const dyn_w = try mulUsize(try mulUsize(2, a.taps), a.groups);
+        const dyn_bytes = try mulUsize(try mulUsize(a.rows, dyn_w), 2);
+        const base_bytes = try mulUsize(try mulUsize(try mulUsize(2, a.taps), a.width), 2);
+        try checkBuf(x_in.buf, x_in.off, x_bytes);
+        try checkBuf(dyn.buf, dyn.off, dyn_bytes);
+        try checkBuf(base.buf, base.off, base_bytes);
+        try checkBuf(res.buf, res.off, x_bytes);
+        try checkBuf(norm_w.buf, norm_w.off, try mulUsize(a.width, 2));
+        try checkBuf(norm_out.buf, norm_out.off, out_bytes);
+        e.setPipeline(p.conv_add_rms);
+        e.setBuffer(x_in.buf, x_in.off, 0);
+        e.setBuffer(dyn.buf, dyn.off, 1);
+        e.setBuffer(base.buf, base.off, 2);
+        e.setBuffer(res.buf, res.off, 3);
+        e.setBuffer(norm_w.buf, norm_w.off, 4);
+        e.setBuffer(norm_out.buf, norm_out.off, 5);
+        e.setValue(a, 6);
+        e.dispatchGroups(.{ .width = a.rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
     }
 
     pub fn encodeQkRopeKv(
@@ -451,6 +518,36 @@ pub const Pipelines = struct {
             e.setBuffer(y.buf, y.off, 3);
             e.setValue(a, 4);
             e.dispatchGroups(.{ .width = ceilDiv(out_dim, 64), .height = ceilDiv(rows, 64), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            return;
+        }
+        if (p.use_nax and allow_nax and (out_dim <= 2048 or (in_dim >= 16384 and in_dim < 24576 and out_dim <= 6144)) and p.nax_lin_q8_m8_sk8_k32 != null) {
+            e.setPipeline(p.nax_lin_q8_m8_sk8_k32.?);
+            e.setBuffer(x.buf, x.off, 0);
+            e.setBuffer(q.buf, q.off, 1);
+            e.setBuffer(s.buf, s.off, 2);
+            e.setBuffer(y.buf, y.off, 3);
+            e.setValue(a, 4);
+            e.dispatchGroups(.{ .width = ceilDiv(out_dim, 16), .height = ceilDiv(rows, 8), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            return;
+        }
+        if (p.use_nax and allow_nax and (in_dim >= 24576 or out_dim >= 8192) and p.nax_lin_q8_m8_n32_sk4_k32 != null) {
+            e.setPipeline(p.nax_lin_q8_m8_n32_sk4_k32.?);
+            e.setBuffer(x.buf, x.off, 0);
+            e.setBuffer(q.buf, q.off, 1);
+            e.setBuffer(s.buf, s.off, 2);
+            e.setBuffer(y.buf, y.off, 3);
+            e.setValue(a, 4);
+            e.dispatchGroups(.{ .width = ceilDiv(out_dim, 32), .height = ceilDiv(rows, 8), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            return;
+        }
+        if (p.use_nax and allow_nax and p.nax_lin_q8_m8_sk4_k32 != null) {
+            e.setPipeline(p.nax_lin_q8_m8_sk4_k32.?);
+            e.setBuffer(x.buf, x.off, 0);
+            e.setBuffer(q.buf, q.off, 1);
+            e.setBuffer(s.buf, s.off, 2);
+            e.setBuffer(y.buf, y.off, 3);
+            e.setValue(a, 4);
+            e.dispatchGroups(.{ .width = ceilDiv(out_dim, 16), .height = ceilDiv(rows, 8), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
             return;
         }
         if (p.use_nax and allow_nax and (in_dim % 64) == 0 and p.nax_lin_q8_m8_sk4 != null) {
@@ -691,6 +788,7 @@ test "glm_loop dflash2_kernels: ABI struct sizes match Metal shader layouts" {
     try t.expectEqual(@as(usize, 16), @sizeOf(TapArgs));
     try t.expectEqual(@as(usize, 32), @sizeOf(NormArgs));
     try t.expectEqual(@as(usize, 32), @sizeOf(ConvArgs));
+    try t.expectEqual(@as(usize, 48), @sizeOf(ConvRmsArgs));
     try t.expectEqual(@as(usize, 32), @sizeOf(QkRopeArgs));
     try t.expectEqual(@as(usize, 56), @sizeOf(AttnArgs));
     try t.expectEqual(@as(usize, 32), @sizeOf(LinearArgs));

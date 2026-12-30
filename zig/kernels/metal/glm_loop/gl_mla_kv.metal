@@ -353,7 +353,7 @@ inline uint glk_f32_to_ord(float v) {
 
 // Split-K MLA attend for Q8 Bank A (672 B/tok) + BF16 SWA Bank B; writes unrotated FP32 partials for gl_mla_merge.
 [[kernel, max_total_threads_per_threadgroup(128)]] void gl_mla_attend_q8(
-    device const float* q_lat [[buffer(0)]], device const float* q_rope [[buffer(1)]],
+    device const bfloat* q_lat [[buffer(0)]], device const bfloat* q_rope [[buffer(1)]],
     device const KvRowMeta* rows [[buffer(2)]], device const uint* keys_a [[buffer(3)]],
     device const uint* nkeys_a [[buffer(4)]], device const uchar* cache_a [[buffer(5)]],
     device const bfloat* cache_b [[buffer(6)]], device float* partial [[buffer(7)]], constant KvMlaArgs& a [[buffer(8)]],
@@ -371,11 +371,11 @@ inline uint glk_f32_to_ord(float v) {
   if (is_bank_b) { if (!a.is_dual) return; k_end = min(rm.seq_pos + 1u, a.swa_window); }
   else { const uint2 sp = glk_split_span(nkeys_a[r], s); k_begin = sp.x; k_end = sp.y; }
   if (k_begin >= k_end) { if (lane == 0u) { out[0] = -INFINITY; out[1] = 0.0f; } return; }
-  device const float* qp = q_lat + (ulong(r) * a.heads + h) * 512u;
-  device const float* qrp = q_rope + (ulong(r) * a.heads + h) * 64u;
+  device const bfloat* qp = q_lat + (ulong(r) * a.heads + h) * 512u;
+  device const bfloat* qrp = q_rope + (ulong(r) * a.heads + h) * 64u;
   float qv[16], ov[16];
-  _Pragma("clang loop unroll(full)") for (uint g = 0u; g < 16u; ++g) { qv[g] = qp[g * 32u + lane]; ov[g] = 0.0f; }
-  const float qr0 = qrp[lane], qr1 = qrp[32u + lane];
+  _Pragma("clang loop unroll(full)") for (uint g = 0u; g < 16u; ++g) { qv[g] = float(qp[g * 32u + lane]); ov[g] = 0.0f; }
+  const float qr0 = float(qrp[lane]), qr1 = float(qrp[32u + lane]);
   float m = -INFINITY, l = 0.0f;
   if (is_bank_b) {
     const uint start_b = (rm.seq_pos + 1u > a.swa_window) ? (rm.seq_pos + 1u - a.swa_window) : 0u;
@@ -422,7 +422,7 @@ inline uint glk_f32_to_ord(float v) {
 
 // Split-K MLA attend for Q4 WHT-32 Bank A (416 B/tok) + BF16 SWA Bank B; unrotates once before gl_mla_merge.
 [[kernel, max_total_threads_per_threadgroup(128)]] void gl_mla_attend_q4(
-    device const float* q_lat [[buffer(0)]], device const float* q_rope [[buffer(1)]],
+    device const bfloat* q_lat [[buffer(0)]], device const bfloat* q_rope [[buffer(1)]],
     device const KvRowMeta* rows [[buffer(2)]], device const uint* keys_a [[buffer(3)]],
     device const uint* nkeys_a [[buffer(4)]], device const uchar* cache_a [[buffer(5)]],
     device const bfloat* cache_b [[buffer(6)]], device float* partial [[buffer(7)]], constant KvMlaArgs& a [[buffer(8)]],
@@ -440,11 +440,11 @@ inline uint glk_f32_to_ord(float v) {
   if (is_bank_b) { if (!a.is_dual) return; k_end = min(rm.seq_pos + 1u, a.swa_window); }
   else { const uint2 sp = glk_split_span(nkeys_a[r], s); k_begin = sp.x; k_end = sp.y; }
   if (k_begin >= k_end) { if (lane == 0u) { out[0] = -INFINITY; out[1] = 0.0f; } return; }
-  device const float* qp = q_lat + (ulong(r) * a.heads + h) * 512u;
-  device const float* qrp = q_rope + (ulong(r) * a.heads + h) * 64u;
+  device const bfloat* qp = q_lat + (ulong(r) * a.heads + h) * 512u;
+  device const bfloat* qrp = q_rope + (ulong(r) * a.heads + h) * 64u;
   float qv[16], ov[16];
-  _Pragma("clang loop unroll(full)") for (uint g = 0u; g < 16u; ++g) { qv[g] = qp[g * 32u + lane]; ov[g] = 0.0f; }
-  const float qr0 = qrp[lane], qr1 = qrp[32u + lane];
+  _Pragma("clang loop unroll(full)") for (uint g = 0u; g < 16u; ++g) { qv[g] = float(qp[g * 32u + lane]); ov[g] = 0.0f; }
+  const float qr0 = float(qrp[lane]), qr1 = float(qrp[32u + lane]);
   float m = -INFINITY, l = 0.0f;
   if (is_bank_b) {
     const uint start_b = (rm.seq_pos + 1u > a.swa_window) ? (rm.seq_pos + 1u - a.swa_window) : 0u;
