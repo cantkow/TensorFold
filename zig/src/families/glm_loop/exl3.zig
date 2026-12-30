@@ -28,7 +28,22 @@ pub const NaxMoeArgs = extern struct {
     top_k: u32,
     bmax: u32,
     has_shared: u32,
+    routed_scale: f32 = 1.0,
+};
+
+pub const FuseArgs = extern struct {
+    rows: u32,
+    dim: u32,
+    sv_g_signs: u32,
+    sv_u_signs: u32,
+    su_d_signs: u32,
+    has_bias_g: u32,
+    has_bias_u: u32,
+    write_norm: u32,
+    eps: f32,
     pad0: u32 = 0,
+    pad1: u32 = 0,
+    pad2: u32 = 0,
 };
 
 pub const NaxBucket = extern struct {
@@ -54,6 +69,7 @@ pub const NaxPlan = extern struct {
 
 comptime {
     if (@sizeOf(NaxMoeArgs) != 32) @compileError("NaxMoeArgs ABI mismatch");
+    if (@sizeOf(FuseArgs) != 48) @compileError("FuseArgs ABI mismatch");
     if (@sizeOf(NaxBucket) != 16) @compileError("NaxBucket ABI mismatch");
     if (@offsetOf(NaxPlan, "ind_u") != 128 or
         @offsetOf(NaxPlan, "ind_d") != 256 or
@@ -358,12 +374,19 @@ pub fn bindLinear(
 
 pub const NaxMoePipes = struct {
     bucket_plan: mtl.Pipeline,
+    route_bucket: mtl.Pipeline,
     rot_in_gu: mtl.Pipeline,
     swiglu_rot: mtl.Pipeline,
     combine: mtl.Pipeline,
+    rot_out_silu_rot_in: mtl.Pipeline,
+    rot_out_rms_rot_in: mtl.Pipeline,
+    rot_out_add_rms: mtl.Pipeline,
     m1: [nax_num_cls]mtl.Pipeline,
     m8: [nax_num_cls]mtl.Pipeline,
     m16: [nax_num_cls]mtl.Pipeline,
+    m1_sk4: [nax_num_cls]mtl.Pipeline,
+    m8_sk4: [nax_num_cls]mtl.Pipeline,
+    m16_sk4: [nax_num_cls]mtl.Pipeline,
 
     const cls_tags = [nax_num_cls][]const u8{
         "h4_mul1", "h5_mul1", "h6_mul1", "h8_mul1",
@@ -371,9 +394,12 @@ pub const NaxMoePipes = struct {
     };
 
     const groups = .{
-        .{ "m1", "gl_exl3_nax_moe_sk4_m1_" },
-        .{ "m8", "gl_exl3_nax_moe_sk4_m8_" },
-        .{ "m16", "gl_exl3_nax_moe_sk4_m16_" },
+        .{ "m1", "gl_exl3_nax_moe_sk8_m1_" },
+        .{ "m8", "gl_exl3_nax_moe_sk8_m8_" },
+        .{ "m16", "gl_exl3_nax_moe_sk8_m16_" },
+        .{ "m1_sk4", "gl_exl3_nax_moe_sk4_m1_" },
+        .{ "m8_sk4", "gl_exl3_nax_moe_sk4_m8_" },
+        .{ "m16_sk4", "gl_exl3_nax_moe_sk4_m16_" },
     };
 
     pub fn load(device: mtl.Device, lib: mtl.Library) !NaxMoePipes {
@@ -381,12 +407,20 @@ pub const NaxMoePipes = struct {
         var out: NaxMoePipes = undefined;
         out.bucket_plan = try mtl.Pipeline.init(device, lib, "gl_exl3_nax_bucket_plan", false);
         errdefer out.bucket_plan.deinit();
+        out.route_bucket = try mtl.Pipeline.init(device, lib, "gl_exl3_nax_route_bucket", false);
+        errdefer out.route_bucket.deinit();
         out.rot_in_gu = try mtl.Pipeline.init(device, lib, "gl_exl3_nax_rot_in_gu", false);
         errdefer out.rot_in_gu.deinit();
         out.swiglu_rot = try mtl.Pipeline.init(device, lib, "gl_exl3_nax_swiglu_rot", false);
         errdefer out.swiglu_rot.deinit();
         out.combine = try mtl.Pipeline.init(device, lib, "gl_exl3_nax_combine", false);
         errdefer out.combine.deinit();
+        out.rot_out_silu_rot_in = try mtl.Pipeline.init(device, lib, "gl_exl3_rot_out_silu_rot_in", false);
+        errdefer out.rot_out_silu_rot_in.deinit();
+        out.rot_out_rms_rot_in = try mtl.Pipeline.init(device, lib, "gl_exl3_rot_out_rms_rot_in", false);
+        errdefer out.rot_out_rms_rot_in.deinit();
+        out.rot_out_add_rms = try mtl.Pipeline.init(device, lib, "gl_exl3_rot_out_add_rms", false);
+        errdefer out.rot_out_add_rms.deinit();
 
         var built: usize = 0;
         errdefer {
@@ -415,9 +449,13 @@ pub const NaxMoePipes = struct {
         inline for (groups) |g| {
             for (&@field(self.*, g[0])) |p| p.deinit();
         }
+        self.rot_out_add_rms.deinit();
+        self.rot_out_rms_rot_in.deinit();
+        self.rot_out_silu_rot_in.deinit();
         self.combine.deinit();
         self.swiglu_rot.deinit();
         self.rot_in_gu.deinit();
+        self.route_bucket.deinit();
         self.bucket_plan.deinit();
     }
 };
@@ -620,13 +658,13 @@ pub fn naxMoeScratchBytes(hidden: usize, moe_inter: usize, slots: usize) usize {
     return plan_b + 2 * pair_b + rot_gu_or_dn_b + 2 * sum_g_b + act_b;
 }
 
-/// Scratch bytes needed for EXL3 decode/fallback linear, NAX prefill, and overlapped MoE launches.
+/// Scratch bytes needed for EXL3 decode/fallback linear, 512-row NAX prefill, and overlapped MoE launches.
 pub fn scratchBytes(c: *const cfg.Config) !usize {
     const max_dense_k: usize = @max(@as(usize, c.heads) * c.v_dim, @max(c.dense_inter, c.hidden * 2));
     const max_dense_n: usize = @max(@as(usize, c.heads) * (c.nope + c.rope), @max(c.dense_inter, c.hidden));
     // Cover 16-row dense fallback (including Split-K partials up to 4x) and 16-row lm_head.
     const dense_16 = (try x3_fast.partialsOffset(max_dense_k, max_dense_n, 16)) + 4 * 16 * max_dense_n * 4;
-    const dense_256 = try x3.scratchBytes(max_dense_k, max_dense_n, 256);
+    const dense_512 = try x3.scratchBytes(max_dense_k, max_dense_n, 512);
     const head_16 = @max(
         try x3.scratchBytes(c.hidden, c.vocab, 16),
         try x3_fast.partialsOffset(c.hidden, c.vocab, 16),
@@ -638,10 +676,10 @@ pub fn scratchBytes(c: *const cfg.Config) !usize {
         x3_fast.align16(8 * sh_inter * 4) * 2 +
         (try x3.scratchBytes(c.hidden, sh_inter, 8)) +
         x3_fast.align16(8 * c.hidden * 4) + 65536;
-    const nax_moe_256 = naxMoeScratchBytes(c.hidden, c.moe_inter, 256 * @as(usize, c.topk));
+    const nax_moe_512 = naxMoeScratchBytes(c.hidden, c.moe_inter, 512 * @as(usize, c.topk));
     const nax_moe_8_sh = naxMoeScratchBytes(c.hidden, c.moe_inter, fast_slots) +
         align256(8 * c.hidden * 2) * 2 + align256(8 * sh_inter * 4) * 2 + 65536;
-    return @max(@max(@max(dense_16, dense_256), head_16), @max(@max(wave_2, fast_moe), @max(nax_moe_256, nax_moe_8_sh)));
+    return @max(@max(@max(dense_16, dense_512), head_16), @max(@max(wave_2, fast_moe), @max(nax_moe_512, nax_moe_8_sh)));
 }
 
 fn viewBuf(buf: mtl.Buffer, off: usize) View {
@@ -687,7 +725,7 @@ pub fn encodeLinearNax(
     // K-contiguous Metal 4 NAX path: handles ALL row counts without touching raw un-repacked disk trellises.
     // Decode/verify (!allow_nax) stays in <=16-row chunks (0-ULP SK=8 m8/m16); prefill uses m8..m64 + seq_128x64.
     if (nax_opt) |nr| if (p.nax) |*np| {
-        var cap: u32 = if (allow_nax) @min(rows, 256) else @min(rows, 16);
+        var cap: u32 = if (allow_nax) @min(rows, 512) else @min(rows, 16);
         while (cap > 1 and (try x3.scratchBytes(m.k, m.n, cap)) > scratch.length()) {
             cap = @max(1, cap / 2);
         }
@@ -754,6 +792,119 @@ pub fn encodeLinearNax(
     }
 }
 
+/// Fused dense/shared gate+up rot_out -> BF16 SiLU-mul -> down rot_in (no trailing barrier, 0-ULP).
+pub fn encodeRotOutSiluRotIn(
+    nm: *const NaxMoePipes,
+    enc: mtl.ComputeEncoder,
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+    sums_g: View,
+    sums_u: View,
+    rot_d: View,
+    rows: u32,
+) void {
+    const bg = gate.bias orelse gate.svh;
+    const bu = up.bias orelse up.svh;
+    const fa: FuseArgs = .{
+        .rows = rows,
+        .dim = @intCast(gate.n),
+        .sv_g_signs = @intFromBool(gate.svh_format == .packed_signs),
+        .sv_u_signs = @intFromBool(up.svh_format == .packed_signs),
+        .su_d_signs = @intFromBool(down.suh_format == .packed_signs),
+        .has_bias_g = @intFromBool(gate.bias != null),
+        .has_bias_u = @intFromBool(up.bias != null),
+        .write_norm = 0,
+        .eps = 0.0,
+    };
+    enc.setPipeline(nm.rot_out_silu_rot_in);
+    enc.setBuffer(sums_g.buffer, sums_g.offset, 0);
+    enc.setBuffer(sums_u.buffer, sums_u.offset, 1);
+    enc.setBuffer(gate.svh.buffer, gate.svh.offset, 2);
+    enc.setBuffer(up.svh.buffer, up.svh.offset, 3);
+    enc.setBuffer(down.suh.buffer, down.suh.offset, 4);
+    enc.setBuffer(bg.buffer, bg.offset, 5);
+    enc.setBuffer(bu.buffer, bu.offset, 6);
+    enc.setBuffer(rot_d.buffer, rot_d.offset, 7);
+    enc.setValue(fa, 8);
+    enc.dispatchGroups(.{ .width = gate.n / 128, .height = rows, .depth = 1 }, .{ .width = 32 });
+}
+
+/// Fused q_a rot_out + q_a_layernorm (+ optional q_a_norm write) + q_b rot_in (no trailing barrier, 0-ULP).
+pub fn encodeRotOutRmsRotIn(
+    nm: *const NaxMoePipes,
+    enc: mtl.ComputeEncoder,
+    q_a: Matrix,
+    q_b: Matrix,
+    norm_w_buf: mtl.Buffer,
+    norm_w_off: usize,
+    sums_qa: View,
+    q_a_norm: mtl.Buffer,
+    q_b_rot: View,
+    rows: u32,
+    eps: f32,
+    write_norm: bool,
+) void {
+    const bg = q_a.bias orelse q_a.svh;
+    const fa: FuseArgs = .{
+        .rows = rows,
+        .dim = @intCast(q_a.n),
+        .sv_g_signs = @intFromBool(q_a.svh_format == .packed_signs),
+        .sv_u_signs = 0,
+        .su_d_signs = @intFromBool(q_b.suh_format == .packed_signs),
+        .has_bias_g = @intFromBool(q_a.bias != null),
+        .has_bias_u = 0,
+        .write_norm = @intFromBool(write_norm),
+        .eps = eps,
+    };
+    enc.setPipeline(nm.rot_out_rms_rot_in);
+    enc.setBuffer(sums_qa.buffer, sums_qa.offset, 0);
+    enc.setBuffer(q_a.svh.buffer, q_a.svh.offset, 1);
+    enc.setBuffer(bg.buffer, bg.offset, 2);
+    enc.setBuffer(norm_w_buf, norm_w_off, 3);
+    enc.setBuffer(q_b.suh.buffer, q_b.suh.offset, 4);
+    enc.setBuffer(q_a_norm, 0, 5);
+    enc.setBuffer(q_b_rot.buffer, q_b_rot.offset, 6);
+    enc.setValue(fa, 7);
+    enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 512 });
+}
+
+/// Fused o_proj rot_out + residual += bf16(o_proj) + post_norm RMSNorm -> x_norm (no trailing barrier, 0-ULP).
+pub fn encodeRotOutAddRms(
+    nm: *const NaxMoePipes,
+    enc: mtl.ComputeEncoder,
+    o_proj: Matrix,
+    sums_o: View,
+    residual: mtl.Buffer,
+    norm_w_buf: mtl.Buffer,
+    norm_w_off: usize,
+    x_norm: mtl.Buffer,
+    rows: u32,
+    eps: f32,
+) void {
+    const bg = o_proj.bias orelse o_proj.svh;
+    const fa: FuseArgs = .{
+        .rows = rows,
+        .dim = @intCast(o_proj.n),
+        .sv_g_signs = @intFromBool(o_proj.svh_format == .packed_signs),
+        .sv_u_signs = 0,
+        .su_d_signs = 0,
+        .has_bias_g = @intFromBool(o_proj.bias != null),
+        .has_bias_u = 0,
+        .write_norm = 0,
+        .eps = eps,
+    };
+    enc.setPipeline(nm.rot_out_add_rms);
+    enc.setBuffer(sums_o.buffer, sums_o.offset, 0);
+    enc.setBuffer(o_proj.svh.buffer, o_proj.svh.offset, 1);
+    enc.setBuffer(bg.buffer, bg.offset, 2);
+    enc.setBuffer(residual, 0, 3);
+    enc.setBuffer(norm_w_buf, norm_w_off, 4);
+    enc.setBuffer(x_norm, 0, 5);
+    enc.setValue(fa, 6);
+    enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 512 });
+}
+
 /// Encode an EXL3 dense MLP (gate + up, unclamped BF16 SiLU-mul, down) with optional NAX repacks.
 pub fn encodeDenseMlp(
     p: *const Pipes,
@@ -775,10 +926,43 @@ pub fn encodeDenseMlp(
     allow_nax: bool,
 ) !void {
     if (rows == 0) return;
-    // Overlap gate + up K-repacked NAX stages in parallel when rows <= 64 (0-ULP identical, half the barriers).
+    // Overlap gate + up K-repacked NAX stages (+ fused rot_out_silu_rot_in when down is NAX) for rows <= 64.
     if (gate_nax != null and up_nax != null and p.nax != null and rows <= (if (allow_nax) @as(u32, 64) else @as(u32, 16))) {
         const rot_b = align256(try x3.rotatedBytes(gate.k, rows));
         const sum_b = align256(try x3_nax.sumsBytes(gate.n, rows));
+        if (down_nax != null and p.nax_moe != null and gate.n == up.n and gate.n == down.k and (gate.n % 128) == 0) {
+            const rot_d_b = align256(try x3.rotatedBytes(down.k, rows));
+            const sum_d_b = align256(try x3_nax.sumsBytes(down.n, rows));
+            const base_s = @max(2 * rot_b, rot_d_b);
+            if (@max(base_s + 2 * sum_b, rot_d_b + sum_d_b) <= scratch.length()) {
+                const np = &p.nax.?;
+                const nm = &p.nax_moe.?;
+                const nr_g = gate_nax.?;
+                const nr_u = up_nax.?;
+                const nr_d = down_nax.?;
+                const rs_gu: x3.Rows = .{ .count = rows, .x_stride = gate.k, .y_stride = gate.n, .output = .bf16 };
+                const rs_dn: x3.Rows = .{ .count = rows, .x_stride = down.k, .y_stride = down.n, .output = .bf16 };
+                const rg = viewBuf(scratch, 0);
+                const ru = viewBuf(scratch, rot_b);
+                const sg = viewBuf(scratch, base_s);
+                const su = viewBuf(scratch, base_s + sum_b);
+                const rd = viewBuf(scratch, 0);
+                const sd = viewBuf(scratch, rot_d_b);
+                try x3_nax.encodeRotateIn(&p.proj, enc, gate, viewBuf(x, 0), rg, rs_gu);
+                try x3_nax.encodeRotateIn(&p.proj, enc, up, viewBuf(x, 0), ru, rs_gu);
+                enc.barrier();
+                try np.encodeMatmul(enc, gate, nr_g.kind, nr_g.buf, nr_g.off, rg, sg, rows);
+                try np.encodeMatmul(enc, up, nr_u.kind, nr_u.buf, nr_u.off, ru, su, rows);
+                enc.barrier();
+                encodeRotOutSiluRotIn(nm, enc, gate, up, down, sg, su, rd, rows);
+                enc.barrier();
+                try np.encodeMatmul(enc, down, nr_d.kind, nr_d.buf, nr_d.off, rd, sd, rows);
+                enc.barrier();
+                try x3_nax.encodeRotateOut(&p.proj, enc, down, sd, viewBuf(out, 0), rs_dn);
+                enc.barrier();
+                return;
+            }
+        }
         if (2 * (rot_b + sum_b) <= scratch.length()) {
             const np = &p.nax.?;
             const nr_g = gate_nax.?;
@@ -1172,6 +1356,7 @@ fn naxScratchLayout(scratch: mtl.Buffer, hidden: usize, moe_inter: usize, slots:
 fn dispatchNaxProj(
     enc: mtl.ComputeEncoder,
     pipes: *const [nax_num_cls]mtl.Pipeline,
+    tg_threads: usize,
     cls_mask: u8,
     x_rot: View,
     desc: View,
@@ -1192,13 +1377,13 @@ fn dispatchNaxProj(
             enc.setBuffer(plan.buffer, plan.offset + bidx_base_off + ci * (nax_max_buckets * 4), 3);
             enc.setBuffer(sums.buffer, sums.offset, 4);
             enc.setValue(kn_val, 5);
-            enc.dispatchIndirect(plan.buffer, plan.offset + ind_base_off + ci * 16, .{ .width = 128 });
+            enc.dispatchIndirect(plan.buffer, plan.offset + ind_base_off + ci * 16, .{ .width = tg_threads });
         }
     }
 }
 
-/// Standalone K-contiguous Metal 4 NAX routed MoE chunk (double-buffered uint4 TG-SRAM, SK=4).
-/// 0-ULP bit-exact across m1 (rows=1), m8 (rows=2..64), and m16 (rows=65..256).
+/// Standalone K-contiguous Metal 4 NAX routed MoE chunk (double-buffered uint4 TG-SRAM: SK=8 gu, SK=4 down).
+/// 0-ULP bit-exact across m1 (rows=1), m8 (rows=2..64), and m16 (rows=65..512).
 pub fn encodeRoutedNaxChunk(
     nm: *const NaxMoePipes,
     enc: mtl.ComputeEncoder,
@@ -1232,9 +1417,10 @@ pub fn encodeRoutedNaxChunk(
     const gate_desc = ml.gateView();
     const up_desc = ml.upView();
     const down_desc = ml.downView();
-    const pipes: *const [nax_num_cls]mtl.Pipeline = if (rows == 1) &nm.m1 else if (rows <= 64) &nm.m8 else &nm.m16;
+    const pipes_gu: *const [nax_num_cls]mtl.Pipeline = if (rows == 1) &nm.m1 else if (rows <= 64) &nm.m8 else &nm.m16;
+    const pipes_dn: *const [nax_num_cls]mtl.Pipeline = if (rows == 1) &nm.m1_sk4 else if (rows <= 64) &nm.m8_sk4 else &nm.m16_sk4;
 
-    // 1) Parallel 256-thread bucketer + mixed-BPW indirect dispatch plan
+    // 1) Parallel 256-thread bucketer + mixed-BPW indirect dispatch plan (TG-resident, zero device RAW)
     enc.setPipeline(nm.bucket_plan);
     enc.setBuffer(picks.buffer, picks.offset, 0);
     enc.setBuffer(gate_desc.buffer, gate_desc.offset, 1);
@@ -1247,7 +1433,7 @@ pub fn encodeRoutedNaxChunk(
     enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
     enc.barrier();
 
-    // 2) Bucket-contiguous Hadamard input rotation for gate (z=0) and up (z=1)
+    // 2) Bucket-contiguous Hadamard input rotation for gate (z=0) and up (z=1) (32 thr/block)
     enc.setPipeline(nm.rot_in_gu);
     enc.setBuffer(x.buffer, x.offset, 0);
     enc.setBuffer(picks.buffer, picks.offset, 1);
@@ -1257,15 +1443,15 @@ pub fn encodeRoutedNaxChunk(
     enc.setBuffer(lay.x_rot_g.buffer, lay.x_rot_g.offset, 5);
     enc.setBuffer(lay.x_rot_u.buffer, lay.x_rot_u.offset, 6);
     enc.setValue(args, 7);
-    enc.dispatchGroups(.{ .width = (hidden / 128 + 3) / 4, .height = slots, .depth = 2 }, .{ .width = 128 });
+    enc.dispatchGroups(.{ .width = hidden / 128, .height = slots, .depth = 2 }, .{ .width = 32 });
     enc.barrier();
 
-    // 3) Routed gate + up concurrently across all active mixed-BPW classes
-    dispatchNaxProj(enc, pipes, ml.gate_cls_mask, lay.x_rot_g, gate_desc, lay.plan, @offsetOf(NaxPlan, "ind_g"), @offsetOf(NaxPlan, "bidx_g"), lay.sums_g, hidden, inter);
-    dispatchNaxProj(enc, pipes, ml.up_cls_mask, lay.x_rot_u, up_desc, lay.plan, @offsetOf(NaxPlan, "ind_u"), @offsetOf(NaxPlan, "bidx_u"), lay.sums_u, hidden, inter);
+    // 3) Routed gate + up concurrently across all active mixed-BPW classes -> sums_g, sums_u (SK=8, 256 thr/TG)
+    dispatchNaxProj(enc, pipes_gu, 256, ml.gate_cls_mask, lay.x_rot_g, gate_desc, lay.plan, @offsetOf(NaxPlan, "ind_g"), @offsetOf(NaxPlan, "bidx_g"), lay.sums_g, hidden, inter);
+    dispatchNaxProj(enc, pipes_gu, 256, ml.up_cls_mask, lay.x_rot_u, up_desc, lay.plan, @offsetOf(NaxPlan, "ind_u"), @offsetOf(NaxPlan, "bidx_u"), lay.sums_u, hidden, inter);
     enc.barrier();
 
-    // 4) Fused gate/up output Hadamard + weighted BF16 SwiGLU + down input Hadamard -> act_rot
+    // 4) Fused gate/up output Hadamard + weighted BF16 SwiGLU + down input Hadamard -> act_rot (32 thr/block)
     enc.setPipeline(nm.swiglu_rot);
     enc.setBuffer(lay.sums_g.buffer, lay.sums_g.offset, 0);
     enc.setBuffer(lay.sums_u.buffer, lay.sums_u.offset, 1);
@@ -1277,14 +1463,14 @@ pub fn encodeRoutedNaxChunk(
     enc.setBuffer(down_desc.buffer, down_desc.offset, 7);
     enc.setBuffer(lay.act_rot.buffer, lay.act_rot.offset, 8);
     enc.setValue(args, 9);
-    enc.dispatchGroups(.{ .width = (inter / 128 + 3) / 4, .height = slots, .depth = 1 }, .{ .width = 128 });
+    enc.dispatchGroups(.{ .width = inter / 128, .height = slots, .depth = 1 }, .{ .width = 32 });
     enc.barrier();
 
-    // 5) Routed down across all active mixed-BPW classes -> sums_d
-    dispatchNaxProj(enc, pipes, ml.down_cls_mask, lay.act_rot, down_desc, lay.plan, @offsetOf(NaxPlan, "ind_d"), @offsetOf(NaxPlan, "bidx_d"), lay.sums_d, inter, hidden);
+    // 5) Routed down across all active mixed-BPW classes -> sums_d (SK=4, 128 thr/TG)
+    dispatchNaxProj(enc, pipes_dn, 128, ml.down_cls_mask, lay.act_rot, down_desc, lay.plan, @offsetOf(NaxPlan, "ind_d"), @offsetOf(NaxPlan, "bidx_d"), lay.sums_d, inter, hidden);
     enc.barrier();
 
-    // 6) Fused down output Hadamard + ascending-expert combine + shared add -> BF16 out
+    // 6) Fused down output Hadamard + ascending-expert combine + shared add -> BF16 out (32 thr/block)
     enc.setPipeline(nm.combine);
     enc.setBuffer(lay.sums_d.buffer, lay.sums_d.offset, 0);
     enc.setBuffer(shared_down.buffer, shared_down.offset, 1);
@@ -1293,7 +1479,7 @@ pub fn encodeRoutedNaxChunk(
     enc.setBuffer(down_desc.buffer, down_desc.offset, 4);
     enc.setBuffer(out.buffer, out.offset, 5);
     enc.setValue(args, 6);
-    enc.dispatchGroups(.{ .width = (hidden / 128 + 3) / 4, .height = rows, .depth = 1 }, .{ .width = 128 });
+    enc.dispatchGroups(.{ .width = hidden / 128, .height = rows, .depth = 1 }, .{ .width = 32 });
     enc.barrier();
 }
 
@@ -1324,8 +1510,9 @@ pub fn encodeMoeNax(
     const has_shared = shared_opt != null;
     if (ml.nax_buf) |nb| enc.useResource(nb, mtl.ResourceUsage.read);
 
-    // 1) Overlapped 8-wave decode/verify path (rows <= 8) hiding shared NAX expert behind routed NAX MoE.
-    if (rows <= 8 and has_shared and p.nax != null) {
+    // 1) Overlapped 7-wave decode/verify path (rows <= 8) hiding 100% of shared NAX expert behind routed NAX MoE.
+    // Fuses moe_route + bucket_plan (Wave 2) and shared gate/up rot_out + SiLU + down rot_in (Wave 3).
+    if (rows <= 8 and has_shared and p.nax != null and ml.count <= 512 and c.topk <= 16) {
         const sh_w = shared_opt.?;
         if (sh_w.gate.exl3 != null and sh_w.up.exl3 != null and sh_w.down.exl3 != null and
             sh_w.gate.nax != null and sh_w.up.nax != null and sh_w.down.nax != null)
@@ -1334,117 +1521,119 @@ pub fn encodeMoeNax(
             const w3 = sh_w.up.exl3.?;
             const w2 = sh_w.down.exl3.?;
             const slots: usize = @as(usize, rows) * c.topk;
-            if (naxScratchLayout(scratch, c.hidden, c.moe_inter, slots)) |lay| {
-                const rot_h = align256(@as(usize, rows) * w1.k * 2);
-                const rot_i = align256(@as(usize, rows) * w2.k * 2);
-                const gu_stride = align256(@as(usize, rows) * w1.n * 4);
-                const dn_stride = align256(@as(usize, rows) * w2.n * 4);
-                const shared_need = @max(2 * rot_h + 2 * gu_stride, rot_i + dn_stride);
-                if (lay.tail + shared_need <= scratch.length()) {
-                    const np = &p.nax.?;
-                    const rot_g = viewBuf(scratch, lay.tail);
-                    const rot_u = viewBuf(scratch, lay.tail + rot_h);
-                    const sg = viewBuf(scratch, lay.tail + 2 * rot_h);
-                    const su = viewBuf(scratch, lay.tail + 2 * rot_h + gu_stride);
-                    const rot_d = viewBuf(scratch, lay.tail);
-                    const sd = viewBuf(scratch, lay.tail + rot_i);
-                    const r_gu: x3.Rows = .{ .count = rows, .x_stride = w1.k, .y_stride = w1.n, .output = .bf16 };
-                    const r_dn: x3.Rows = .{ .count = rows, .x_stride = w2.k, .y_stride = w2.n, .output = .bf16 };
-                    const gate_desc = ml.gateView();
-                    const up_desc = ml.upView();
-                    const down_desc = ml.downView();
-                    const pipes: *const [nax_num_cls]mtl.Pipeline = if (rows == 1) &nm.m1 else &nm.m8;
-                    const args: NaxMoeArgs = .{
-                        .rows = rows,
-                        .hidden = c.hidden,
-                        .moe_inter = c.moe_inter,
-                        .num_experts = ml.count,
-                        .top_k = c.topk,
-                        .bmax = 8,
-                        .has_shared = 1,
-                    };
+            if (w1.n == w3.n and w1.n == w2.k and (w1.n % 128) == 0) {
+                if (naxScratchLayout(scratch, c.hidden, c.moe_inter, slots)) |lay| {
+                    const rot_h = align256(@as(usize, rows) * w1.k * 2);
+                    const rot_i = align256(@as(usize, rows) * w2.k * 2);
+                    const gu_stride = align256(@as(usize, rows) * w1.n * 4);
+                    const dn_stride = align256(@as(usize, rows) * w2.n * 4);
+                    const sh_s_base = @max(2 * rot_h, rot_i);
+                    const shared_need = @max(sh_s_base + 2 * gu_stride, rot_i + dn_stride);
+                    if (lay.tail + shared_need <= scratch.length()) {
+                        const np = &p.nax.?;
+                        const rot_g = viewBuf(scratch, lay.tail);
+                        const rot_u = viewBuf(scratch, lay.tail + rot_h);
+                        const sg = viewBuf(scratch, lay.tail + sh_s_base);
+                        const su = viewBuf(scratch, lay.tail + sh_s_base + gu_stride);
+                        const rot_d = viewBuf(scratch, lay.tail);
+                        const sd = viewBuf(scratch, lay.tail + rot_i);
+                        const r_gu: x3.Rows = .{ .count = rows, .x_stride = w1.k, .y_stride = w1.n, .output = .bf16 };
+                        const r_dn: x3.Rows = .{ .count = rows, .x_stride = w2.k, .y_stride = w2.n, .output = .bf16 };
+                        const gate_desc = ml.gateView();
+                        const up_desc = ml.upView();
+                        const down_desc = ml.downView();
+                        const pipes_gu: *const [nax_num_cls]mtl.Pipeline = if (rows == 1) &nm.m1 else &nm.m8;
+                        const pipes_dn: *const [nax_num_cls]mtl.Pipeline = if (rows == 1) &nm.m1_sk4 else &nm.m8_sk4;
+                        const args: NaxMoeArgs = .{
+                            .rows = rows,
+                            .hidden = c.hidden,
+                            .moe_inter = c.moe_inter,
+                            .num_experts = ml.count,
+                            .top_k = c.topk,
+                            .bmax = 8,
+                            .has_shared = 1,
+                            .routed_scale = c.routed_scale,
+                        };
 
-                    // Wave 1 (parallel): router + shared gate/up rotate_in
-                    try k.encodeLinearBf16F32(enc, x_norm, 0, router_w, moe_logits, rows, c.hidden, c.experts, false);
-                    try x3_nax.encodeRotateIn(&p.proj, enc, w1, viewBuf(x_norm, 0), rot_g, r_gu);
-                    try x3_nax.encodeRotateIn(&p.proj, enc, w3, viewBuf(x_norm, 0), rot_u, r_gu);
-                    enc.barrier();
+                        // Wave 1 (parallel): router + shared gate/up rotate_in
+                        try k.encodeLinearBf16F32(enc, x_norm, 0, router_w, moe_logits, rows, c.hidden, c.experts, false);
+                        try x3_nax.encodeRotateIn(&p.proj, enc, w1, viewBuf(x_norm, 0), rot_g, r_gu);
+                        try x3_nax.encodeRotateIn(&p.proj, enc, w3, viewBuf(x_norm, 0), rot_u, r_gu);
+                        enc.barrier();
 
-                    // Wave 2 (parallel): moe_route + shared gate/up NAX m8
-                    try k.encodeMoeRoute(enc, moe_logits, router_bias, moe_pick, moe_wts, rows, c.experts, c.topk, c.routed_scale);
-                    try np.encodeMatmul(enc, w1, sh_w.gate.nax.?.kind, sh_w.gate.nax.?.buf, sh_w.gate.nax.?.off, rot_g, sg, rows);
-                    try np.encodeMatmul(enc, w3, sh_w.up.nax.?.kind, sh_w.up.nax.?.buf, sh_w.up.nax.?.off, rot_u, su, rows);
-                    enc.barrier();
+                        // Wave 2 (parallel): fused parallel route+bucket_plan + shared gate/up NAX m8
+                        enc.setPipeline(nm.route_bucket);
+                        enc.setBuffer(moe_logits, 0, 0);
+                        enc.setBuffer(router_bias.buf, router_bias.off, 1);
+                        enc.setBuffer(moe_pick, 0, 2);
+                        enc.setBuffer(moe_wts, 0, 3);
+                        enc.setBuffer(gate_desc.buffer, gate_desc.offset, 4);
+                        enc.setBuffer(up_desc.buffer, up_desc.offset, 5);
+                        enc.setBuffer(down_desc.buffer, down_desc.offset, 6);
+                        enc.setBuffer(lay.plan.buffer, lay.plan.offset, 7);
+                        enc.setBuffer(lay.bucket_pairs.buffer, lay.bucket_pairs.offset, 8);
+                        enc.setBuffer(lay.pair_to_slot.buffer, lay.pair_to_slot.offset, 9);
+                        enc.setValue(args, 10);
+                        enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
+                        try np.encodeMatmul(enc, w1, sh_w.gate.nax.?.kind, sh_w.gate.nax.?.buf, sh_w.gate.nax.?.off, rot_g, sg, rows);
+                        try np.encodeMatmul(enc, w3, sh_w.up.nax.?.kind, sh_w.up.nax.?.buf, sh_w.up.nax.?.off, rot_u, su, rows);
+                        enc.barrier();
 
-                    // Wave 3 (parallel): bucketer + shared gate/up rotate_out
-                    enc.setPipeline(nm.bucket_plan);
-                    enc.setBuffer(moe_pick, 0, 0);
-                    enc.setBuffer(gate_desc.buffer, gate_desc.offset, 1);
-                    enc.setBuffer(up_desc.buffer, up_desc.offset, 2);
-                    enc.setBuffer(down_desc.buffer, down_desc.offset, 3);
-                    enc.setBuffer(lay.plan.buffer, lay.plan.offset, 4);
-                    enc.setBuffer(lay.bucket_pairs.buffer, lay.bucket_pairs.offset, 5);
-                    enc.setBuffer(lay.pair_to_slot.buffer, lay.pair_to_slot.offset, 6);
-                    enc.setValue(args, 7);
-                    enc.dispatchGroups(.{ .width = 1 }, .{ .width = 256 });
-                    try x3_nax.encodeRotateOut(&p.proj, enc, w1, sg, viewBuf(mlp_g, 0), r_gu);
-                    try x3_nax.encodeRotateOut(&p.proj, enc, w3, su, viewBuf(mlp_u, 0), r_gu);
-                    enc.barrier();
+                        // Wave 3 (parallel): routed rot_in_gu + fused shared gate/up rot_out -> SiLU -> rot_in
+                        enc.setPipeline(nm.rot_in_gu);
+                        enc.setBuffer(x_norm, 0, 0);
+                        enc.setBuffer(moe_pick, 0, 1);
+                        enc.setBuffer(lay.bucket_pairs.buffer, lay.bucket_pairs.offset, 2);
+                        enc.setBuffer(gate_desc.buffer, gate_desc.offset, 3);
+                        enc.setBuffer(up_desc.buffer, up_desc.offset, 4);
+                        enc.setBuffer(lay.x_rot_g.buffer, lay.x_rot_g.offset, 5);
+                        enc.setBuffer(lay.x_rot_u.buffer, lay.x_rot_u.offset, 6);
+                        enc.setValue(args, 7);
+                        enc.dispatchGroups(.{ .width = c.hidden / 128, .height = slots, .depth = 2 }, .{ .width = 32 });
+                        encodeRotOutSiluRotIn(nm, enc, w1, w3, w2, sg, su, rot_d, rows);
+                        enc.barrier();
 
-                    // Wave 4 (parallel): routed bucket-contiguous rot_in_gu + shared SiLU-mul
-                    enc.setPipeline(nm.rot_in_gu);
-                    enc.setBuffer(x_norm, 0, 0);
-                    enc.setBuffer(moe_pick, 0, 1);
-                    enc.setBuffer(lay.bucket_pairs.buffer, lay.bucket_pairs.offset, 2);
-                    enc.setBuffer(gate_desc.buffer, gate_desc.offset, 3);
-                    enc.setBuffer(up_desc.buffer, up_desc.offset, 4);
-                    enc.setBuffer(lay.x_rot_g.buffer, lay.x_rot_g.offset, 5);
-                    enc.setBuffer(lay.x_rot_u.buffer, lay.x_rot_u.offset, 6);
-                    enc.setValue(args, 7);
-                    enc.dispatchGroups(.{ .width = (c.hidden / 128 + 3) / 4, .height = slots, .depth = 2 }, .{ .width = 128 });
-                    try k.encodeSiluMul(enc, mlp_g, mlp_u, mlp_act, rows, @intCast(w1.n));
-                    enc.barrier();
+                        // Wave 4 (parallel): routed NAX gate + up (SK=8) + shared down NAX m8
+                        dispatchNaxProj(enc, pipes_gu, 256, ml.gate_cls_mask, lay.x_rot_g, gate_desc, lay.plan, @offsetOf(NaxPlan, "ind_g"), @offsetOf(NaxPlan, "bidx_g"), lay.sums_g, c.hidden, c.moe_inter);
+                        dispatchNaxProj(enc, pipes_gu, 256, ml.up_cls_mask, lay.x_rot_u, up_desc, lay.plan, @offsetOf(NaxPlan, "ind_u"), @offsetOf(NaxPlan, "bidx_u"), lay.sums_u, c.hidden, c.moe_inter);
+                        try np.encodeMatmul(enc, w2, sh_w.down.nax.?.kind, sh_w.down.nax.?.buf, sh_w.down.nax.?.off, rot_d, sd, rows);
+                        enc.barrier();
 
-                    // Wave 5 (parallel): routed NAX gate + up + shared down rotate_in
-                    dispatchNaxProj(enc, pipes, ml.gate_cls_mask, lay.x_rot_g, gate_desc, lay.plan, @offsetOf(NaxPlan, "ind_g"), @offsetOf(NaxPlan, "bidx_g"), lay.sums_g, c.hidden, c.moe_inter);
-                    dispatchNaxProj(enc, pipes, ml.up_cls_mask, lay.x_rot_u, up_desc, lay.plan, @offsetOf(NaxPlan, "ind_u"), @offsetOf(NaxPlan, "bidx_u"), lay.sums_u, c.hidden, c.moe_inter);
-                    try x3_nax.encodeRotateIn(&p.proj, enc, w2, viewBuf(mlp_act, 0), rot_d, r_dn);
-                    enc.barrier();
+                        // Wave 5 (parallel): fused routed SwiGLU + down rot_in + shared down rotate_out
+                        enc.setPipeline(nm.swiglu_rot);
+                        enc.setBuffer(lay.sums_g.buffer, lay.sums_g.offset, 0);
+                        enc.setBuffer(lay.sums_u.buffer, lay.sums_u.offset, 1);
+                        enc.setBuffer(moe_wts, 0, 2);
+                        enc.setBuffer(moe_pick, 0, 3);
+                        enc.setBuffer(lay.bucket_pairs.buffer, lay.bucket_pairs.offset, 4);
+                        enc.setBuffer(gate_desc.buffer, gate_desc.offset, 5);
+                        enc.setBuffer(up_desc.buffer, up_desc.offset, 6);
+                        enc.setBuffer(down_desc.buffer, down_desc.offset, 7);
+                        enc.setBuffer(lay.act_rot.buffer, lay.act_rot.offset, 8);
+                        enc.setValue(args, 9);
+                        enc.dispatchGroups(.{ .width = c.moe_inter / 128, .height = slots, .depth = 1 }, .{ .width = 32 });
+                        try x3_nax.encodeRotateOut(&p.proj, enc, w2, sd, viewBuf(mlp_shared, 0), r_dn);
+                        enc.barrier();
 
-                    // Wave 6 (parallel): fused routed SwiGLU + down rot_in + shared down NAX m8
-                    enc.setPipeline(nm.swiglu_rot);
-                    enc.setBuffer(lay.sums_g.buffer, lay.sums_g.offset, 0);
-                    enc.setBuffer(lay.sums_u.buffer, lay.sums_u.offset, 1);
-                    enc.setBuffer(moe_wts, 0, 2);
-                    enc.setBuffer(moe_pick, 0, 3);
-                    enc.setBuffer(lay.bucket_pairs.buffer, lay.bucket_pairs.offset, 4);
-                    enc.setBuffer(gate_desc.buffer, gate_desc.offset, 5);
-                    enc.setBuffer(up_desc.buffer, up_desc.offset, 6);
-                    enc.setBuffer(down_desc.buffer, down_desc.offset, 7);
-                    enc.setBuffer(lay.act_rot.buffer, lay.act_rot.offset, 8);
-                    enc.setValue(args, 9);
-                    enc.dispatchGroups(.{ .width = (c.moe_inter / 128 + 3) / 4, .height = slots, .depth = 1 }, .{ .width = 128 });
-                    try np.encodeMatmul(enc, w2, sh_w.down.nax.?.kind, sh_w.down.nax.?.buf, sh_w.down.nax.?.off, rot_d, sd, rows);
-                    enc.barrier();
+                        // Wave 6: routed NAX down (SK=4, 128 thr/TG)
+                        dispatchNaxProj(enc, pipes_dn, 128, ml.down_cls_mask, lay.act_rot, down_desc, lay.plan, @offsetOf(NaxPlan, "ind_d"), @offsetOf(NaxPlan, "bidx_d"), lay.sums_d, c.moe_inter, c.hidden);
+                        enc.barrier();
 
-                    // Wave 7 (parallel): routed NAX down + shared down rotate_out
-                    dispatchNaxProj(enc, pipes, ml.down_cls_mask, lay.act_rot, down_desc, lay.plan, @offsetOf(NaxPlan, "ind_d"), @offsetOf(NaxPlan, "bidx_d"), lay.sums_d, c.moe_inter, c.hidden);
-                    try x3_nax.encodeRotateOut(&p.proj, enc, w2, sd, viewBuf(mlp_shared, 0), r_dn);
-                    enc.barrier();
-
-                    // Wave 8: fused down output Hadamard + ascending-expert combine + shared add -> out_h
-                    enc.setPipeline(nm.combine);
-                    enc.setBuffer(lay.sums_d.buffer, lay.sums_d.offset, 0);
-                    enc.setBuffer(mlp_shared, 0, 1);
-                    enc.setBuffer(moe_pick, 0, 2);
-                    enc.setBuffer(lay.pair_to_slot.buffer, lay.pair_to_slot.offset, 3);
-                    enc.setBuffer(down_desc.buffer, down_desc.offset, 4);
-                    enc.setBuffer(out_h, 0, 5);
-                    enc.setValue(args, 6);
-                    enc.dispatchGroups(.{ .width = (c.hidden / 128 + 3) / 4, .height = rows, .depth = 1 }, .{ .width = 128 });
-                    return;
-                }
-            } else |_| {}
+                        // Wave 7: fused down output Hadamard + ascending-expert combine + shared add -> out_h
+                        enc.setPipeline(nm.combine);
+                        enc.setBuffer(lay.sums_d.buffer, lay.sums_d.offset, 0);
+                        enc.setBuffer(mlp_shared, 0, 1);
+                        enc.setBuffer(moe_pick, 0, 2);
+                        enc.setBuffer(lay.pair_to_slot.buffer, lay.pair_to_slot.offset, 3);
+                        enc.setBuffer(down_desc.buffer, down_desc.offset, 4);
+                        enc.setBuffer(out_h, 0, 5);
+                        enc.setValue(args, 6);
+                        enc.dispatchGroups(.{ .width = c.hidden / 128, .height = rows, .depth = 1 }, .{ .width = 32 });
+                        enc.barrier();
+                        return;
+                    }
+                } else |_| {}
+            }
         }
     }
 
@@ -1466,7 +1655,7 @@ pub fn encodeMoeNax(
     try k.encodeMoeRoute(enc, moe_logits, router_bias, moe_pick, moe_wts, rows, c.experts, c.topk, c.routed_scale);
     enc.barrier();
 
-    var chunk_cap: u32 = @min(rows, 256);
+    var chunk_cap: u32 = @min(rows, 512);
     while (chunk_cap > 1 and naxMoeScratchBytes(c.hidden, c.moe_inter, @as(usize, chunk_cap) * c.topk) > scratch.length()) {
         chunk_cap = @max(1, chunk_cap / 2);
     }

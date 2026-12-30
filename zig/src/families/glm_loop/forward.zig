@@ -363,6 +363,188 @@ fn encodeIndexAndQbOverlapped(
     }
 }
 
+/// Fused EXL3 NAX Q_a + KV_a + kv_store + fused(q_a_rot_out + q_a_norm + q_b_rot_in) + Q_b + Q_absorb
+/// (+ fully overlapped BF16 full indexer when `ix_opt != null`). 0-ULP row-invariant across rows=1..64.
+fn encodeFusedExl3QaQb(
+    model: *const wt.Model,
+    k: *const kn.Kernels,
+    state: *const st.State,
+    sc: *const rd.Scratch,
+    enc: mtl.ComputeEncoder,
+    lw: wt.LayerW,
+    ix_opt: ?wt.IndexerW,
+    phys: u32,
+    topk_bank: rd.TopkBank,
+    store_cache: mtl.Buffer,
+    store_pipe: mtl.Pipeline,
+    margs: kn.MlaArgs,
+    rows: u32,
+    max_seq_pos: u32,
+    allow_nax: bool,
+) !bool {
+    const c = &model.c;
+    if (lw.q_a.exl3 == null or lw.q_a.nax == null or lw.q_b.exl3 == null or lw.q_b.nax == null or lw.kv_a.exl3 != null) return false;
+    if (k.exl3 == null or k.exl3.?.nax == null or k.exl3.?.nax_moe == null or sc.exl3_scratch == null) return false;
+    if (rows > (if (allow_nax) @as(u32, 64) else @as(u32, 16))) return false;
+    if (c.q_lora > 4096 or (c.q_lora % 128) != 0) return false;
+    if (ix_opt) |ix| if (ix.wq_b.exl3 != null or ix.wk.exl3 != null) return false;
+
+    const xp = &k.exl3.?;
+    const np = &xp.nax.?;
+    const nm = &xp.nax_moe.?;
+    const qa_m = lw.q_a.exl3.?;
+    const qa_nr = lw.q_a.nax.?;
+    const qb_m = lw.q_b.exl3.?;
+    const qb_nr = lw.q_b.nax.?;
+    const sb = sc.exl3_scratch.?;
+
+    const rot_qa_b = x3_gl.align256(try x3_gl.x3.rotatedBytes(qa_m.k, rows));
+    const sum_qa_b = x3_gl.align256(try x3_gl.x3_nax.sumsBytes(qa_m.n, rows));
+    const rot_qb_b = x3_gl.align256(try x3_gl.x3.rotatedBytes(qb_m.k, rows));
+    const sum_qb_b = x3_gl.align256(try x3_gl.x3_nax.sumsBytes(qb_m.n, rows));
+    const qa_sum_off = @max(rot_qa_b, rot_qb_b);
+    if (@max(qa_sum_off + sum_qa_b, rot_qb_b + sum_qb_b) > sb.length()) return false;
+
+    const qa_rot: x3_gl.View = .{ .buffer = sb, .offset = 0 };
+    const qa_sums: x3_gl.View = .{ .buffer = sb, .offset = qa_sum_off };
+    const qb_rot: x3_gl.View = .{ .buffer = sb, .offset = 0 };
+    const qb_sums: x3_gl.View = .{ .buffer = sb, .offset = rot_qb_b };
+    const qa_rs: x3_gl.x3.Rows = .{ .count = rows, .x_stride = qa_m.k, .y_stride = qa_m.n, .output = .bf16 };
+    const qb_rs: x3_gl.x3.Rows = .{ .count = rows, .x_stride = qb_m.k, .y_stride = qb_m.n, .output = .bf16 };
+
+    const kv_mode = state.limits.kv_mode;
+    const score_stride: u32 = @max(sc.max_ctx, 256);
+    var iargs: kn.IndexArgs = .{
+        .rows = rows,
+        .ih = c.i_heads,
+        .id = c.i_dim,
+        .rope = c.rope,
+        .topk = c.i_topk,
+        .max_ctx = state.limits.max_ctx,
+        .score_stride = score_stride,
+        .row_offset = 0,
+        .eps = 1e-6,
+        .key_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_dim))),
+        .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.i_heads))),
+    };
+
+    // Wave 1 (parallel): kv_a + q_a rotate_in (+ indexer wk, weights_proj when present)
+    try k.encodeLinear(enc, sc.x_norm, lw.kv_a, sc.kv_a, rows, allow_nax);
+    try x3_gl.x3_nax.encodeRotateIn(&xp.proj, enc, qa_m, .{ .buffer = sc.x_norm, .offset = 0 }, qa_rot, qa_rs);
+    if (ix_opt) |ix| {
+        try k.encodeLinear(enc, sc.x_norm, ix.wk, sc.idx_wk, rows, allow_nax);
+        try k.encodeLinearBf16F32(enc, sc.x_norm, 0, ix.weights_proj, sc.idx_wts, rows, c.hidden, c.i_heads, allow_nax);
+    }
+    enc.barrier();
+
+    // Wave 2 (parallel): mla_kv_store + q_a NAX matmul (+ index_key when present)
+    enc.setPipeline(store_pipe);
+    enc.setBuffer(sc.kv_a, 0, 0);
+    enc.setBuffer(lw.kv_a_norm.buf, lw.kv_a_norm.off, 1);
+    enc.setBuffer(model.inv_freq_buf, 0, 2);
+    enc.setBuffer(model.axis_map_buf, 0, 3);
+    enc.setBuffer(sc.row_meta, 0, 4);
+    enc.setBuffer(store_cache, 0, 5);
+    enc.setValue(margs, 6);
+    enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+    try np.encodeMatmul(enc, qa_m, qa_nr.kind, qa_nr.buf, qa_nr.off, qa_rot, qa_sums, rows);
+    var idx_kv_opt: ?mtl.Buffer = null;
+    if (ix_opt) |ix| {
+        const idx_kv_idx = c.fullIndexerBank(phys) orelse return error.MissingFullIndexer;
+        const idx_kv = state.index_kv[idx_kv_idx];
+        idx_kv_opt = idx_kv;
+        enc.setPipeline(if (kv_mode == .bf16) k.index_key else k.index_key_q8);
+        enc.setBuffer(sc.idx_wk, 0, 0);
+        enc.setBuffer(ix.k_norm_w.buf, ix.k_norm_w.off, 1);
+        enc.setBuffer(ix.k_norm_b.buf, ix.k_norm_b.off, 2);
+        enc.setBuffer(model.inv_freq_buf, 0, 3);
+        enc.setBuffer(model.axis_map_buf, 0, 4);
+        enc.setBuffer(sc.row_meta, 0, 5);
+        enc.setBuffer(idx_kv, 0, 6);
+        enc.setValue(iargs, 7);
+        enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+    }
+    enc.barrier();
+
+    // Wave 3: fused q_a rot_out + q_a_layernorm (+ optional q_a_norm write) + q_b rot_in
+    x3_gl.encodeRotOutRmsRotIn(nm, enc, qa_m, qb_m, lw.q_a_norm.buf, lw.q_a_norm.off, qa_sums, sc.q_a_norm, qb_rot, rows, c.eps, ix_opt != null);
+    enc.barrier();
+
+    // Wave 4 (parallel): q_b NAX matmul (+ indexer wq_b when present)
+    try np.encodeMatmul(enc, qb_m, qb_nr.kind, qb_nr.buf, qb_nr.off, qb_rot, qb_sums, rows);
+    if (ix_opt) |ix| {
+        try k.encodeLinear(enc, sc.q_a_norm, ix.wq_b, sc.idx_wqb, rows, allow_nax);
+    }
+    enc.barrier();
+
+    // Wave 5 (parallel): q_b rotate_out (+ index_q_prep when present)
+    try x3_gl.x3_nax.encodeRotateOut(&xp.proj, enc, qb_m, qb_sums, .{ .buffer = sc.q_b, .offset = 0 }, qb_rs);
+    if (ix_opt != null) {
+        enc.setPipeline(k.index_q_prep);
+        enc.setBuffer(sc.idx_wqb, 0, 0);
+        enc.setBuffer(model.inv_freq_buf, 0, 1);
+        enc.setBuffer(model.axis_map_buf, 0, 2);
+        enc.setBuffer(sc.row_meta, 0, 3);
+        enc.setBuffer(sc.idx_q, 0, 4);
+        enc.setValue(iargs, 5);
+        enc.dispatchGroups(.{ .width = c.i_heads, .height = rows, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+    }
+    enc.barrier();
+
+    // Wave 6+: Q absorb (+ overlapped index_scores / index_topk when full indexer present)
+    if (ix_opt == null) {
+        encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
+        enc.barrier();
+        return true;
+    }
+
+    const idx_kv = idx_kv_opt.?;
+    const total_keys = max_seq_pos + 1;
+    if (total_keys <= c.i_topk) {
+        enc.setPipeline(k.index_topk);
+        enc.setBuffer(sc.idx_scores, 0, 0);
+        enc.setBuffer(sc.row_meta, 0, 1);
+        enc.setBuffer(topk_bank.indices, 0, 2);
+        enc.setBuffer(topk_bank.nkeys, 0, 3);
+        enc.setValue(iargs, 4);
+        enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
+        enc.barrier();
+        return true;
+    }
+
+    const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
+    var r_off: u32 = 0;
+    while (r_off < rows) {
+        const chunk = @min(sc.score_rows, rows - r_off);
+        iargs.rows = chunk;
+        iargs.row_offset = r_off;
+        enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
+        enc.setBuffer(sc.idx_q, 0, 0);
+        enc.setBuffer(sc.idx_wts, 0, 1);
+        enc.setBuffer(idx_kv, 0, 2);
+        enc.setBuffer(sc.row_meta, 0, 3);
+        enc.setBuffer(sc.idx_scores, 0, 4);
+        enc.setValue(iargs, 5);
+        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        if (r_off == 0) {
+            encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
+        }
+        enc.barrier();
+
+        enc.setPipeline(if (use_off) k.index_topk_off else k.index_topk);
+        enc.setBuffer(sc.idx_scores, 0, 0);
+        enc.setBuffer(sc.row_meta, 0, 1);
+        enc.setBuffer(topk_bank.indices, 0, 2);
+        enc.setBuffer(topk_bank.nkeys, 0, 3);
+        enc.setValue(iargs, 4);
+        enc.dispatchGroups(.{ .width = chunk, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.barrier();
+        r_off += chunk;
+    }
+    return true;
+}
+
 fn encodeAttention(
     model: *const wt.Model,
     k: *const kn.Kernels,
@@ -371,10 +553,11 @@ fn encodeAttention(
     enc: mtl.ComputeEncoder,
     slot: u32,
     phys: u32,
+    post_norm_opt: ?wt.Ref,
     rows: u32,
     max_seq_pos: u32,
     allow_nax: bool,
-) !void {
+) !bool {
     const c = &model.c;
     const lw = model.layers[phys];
     const is_later = c.isLaterCycle(slot);
@@ -382,23 +565,10 @@ fn encodeAttention(
     const topk_bank = sc.topk_banks[sc.anchor_bank[slot]];
     const kv_mode = state.limits.kv_mode;
 
-    // Q_a and KV_a projections in parallel (kv_a is verbatim BF16 in EXL3 checkpoints so no scratch conflict).
-    if (lw.q_a.exl3 != null and lw.kv_a.exl3 == null) {
-        try k.encodeLinear(enc, sc.x_norm, lw.kv_a, sc.kv_a, rows, allow_nax);
-        try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, lw.q_a, sc.q_a, rows, allow_nax);
-    } else {
-        try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, lw.q_a, sc.q_a, rows, allow_nax);
-        if (lw.q_a.exl3 != null and lw.kv_a.exl3 != null) enc.barrier();
-        try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, lw.kv_a, sc.kv_a, rows, allow_nax);
-    }
-    enc.barrier();
-
-    // q_a_layernorm -> q_a_norm; kv_a -> kv_cache (full bank or Cycle-1 SWA ring bank)
-    try k.encodeRms(enc, sc.q_a, lw.q_a_norm, sc.q_a_norm, rows, c.q_lora, c.eps);
-
     const cache_a = state.full_kv[phys];
     const cache_b = if (c.laterCycleIdx(slot)) |lc| state.swa_kv[lc] else cache_a;
     const store_cache = if (is_later) cache_b else cache_a;
+    const store_pipe = if (is_later or kv_mode == .bf16) k.mla_kv_store else if (kv_mode == .q8) k.mla_kv_store_q8 else k.mla_kv_store_q4;
 
     const margs: kn.MlaArgs = .{
         .rows = rows,
@@ -419,75 +589,132 @@ fn encodeAttention(
         .swa_cap = st.State.swaCap(c.*, state.limits),
     };
 
-    const store_pipe = if (is_later or kv_mode == .bf16) k.mla_kv_store else if (kv_mode == .q8) k.mla_kv_store_q8 else k.mla_kv_store_q4;
-    enc.setPipeline(store_pipe);
-    enc.setBuffer(sc.kv_a, 0, 0);
-    enc.setBuffer(lw.kv_a_norm.buf, lw.kv_a_norm.off, 1);
-    enc.setBuffer(model.inv_freq_buf, 0, 2);
-    enc.setBuffer(model.axis_map_buf, 0, 3);
-    enc.setBuffer(sc.row_meta, 0, 4);
-    enc.setBuffer(store_cache, 0, 5);
-    enc.setValue(margs, 6);
-    enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-    enc.barrier();
+    const ix_active: ?wt.IndexerW = if (!is_later) lw.indexer else null;
+    const did_fused_qa_qb = try encodeFusedExl3QaQb(model, k, state, sc, enc, lw, ix_active, phys, topk_bank, store_cache, store_pipe, margs, rows, max_seq_pos, allow_nax);
+    if (!did_fused_qa_qb) {
+        // Q_a and KV_a projections in parallel (kv_a is verbatim BF16 in EXL3 checkpoints so no scratch conflict).
+        if (lw.q_a.exl3 != null and lw.kv_a.exl3 == null) {
+            try k.encodeLinear(enc, sc.x_norm, lw.kv_a, sc.kv_a, rows, allow_nax);
+            try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, lw.q_a, sc.q_a, rows, allow_nax);
+        } else {
+            try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, lw.q_a, sc.q_a, rows, allow_nax);
+            if (lw.q_a.exl3 != null and lw.kv_a.exl3 != null) enc.barrier();
+            try k.encodeLinearEx(enc, sc.x_norm, sc.exl3_scratch, lw.kv_a, sc.kv_a, rows, allow_nax);
+        }
+        enc.barrier();
 
-    // Full indexer + q_b + Q absorb (overlap BF16 indexer with EXL3 NAX q_b + mla_q_abs when possible).
-    const can_overlap_idx_qb = !is_later and lw.indexer != null and
-        lw.indexer.?.wq_b.exl3 == null and lw.indexer.?.wk.exl3 == null and
-        lw.q_b.exl3 != null and lw.q_b.nax != null and
-        k.exl3 != null and k.exl3.?.nax != null and sc.exl3_scratch != null and
-        rows <= (if (allow_nax) @as(u32, 64) else @as(u32, 16)) and
-        (x3_gl.x3.scratchBytes(lw.q_b.in_dim, lw.q_b.out_dim, rows) catch std.math.maxInt(usize)) <= sc.exl3_scratch.?.length();
+        // q_a_layernorm -> q_a_norm; kv_a -> kv_cache (full bank or Cycle-1 SWA ring bank)
+        try k.encodeRms(enc, sc.q_a, lw.q_a_norm, sc.q_a_norm, rows, c.q_lora, c.eps);
 
-    if (can_overlap_idx_qb) {
-        try encodeIndexAndQbOverlapped(model, k, state, sc, enc, lw, lw.indexer.?, phys, topk_bank, margs, rows, max_seq_pos, allow_nax);
-    } else {
-        if (!is_later) {
-            if (lw.indexer) |ix| {
+        enc.setPipeline(store_pipe);
+        enc.setBuffer(sc.kv_a, 0, 0);
+        enc.setBuffer(lw.kv_a_norm.buf, lw.kv_a_norm.off, 1);
+        enc.setBuffer(model.inv_freq_buf, 0, 2);
+        enc.setBuffer(model.axis_map_buf, 0, 3);
+        enc.setBuffer(sc.row_meta, 0, 4);
+        enc.setBuffer(store_cache, 0, 5);
+        enc.setValue(margs, 6);
+        enc.dispatchGroups(.{ .width = rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.barrier();
+
+        // Full indexer + q_b + Q absorb (overlap BF16 indexer with EXL3 NAX q_b + mla_q_abs when possible).
+        const can_overlap_idx_qb = ix_active != null and
+            ix_active.?.wq_b.exl3 == null and ix_active.?.wk.exl3 == null and
+            lw.q_b.exl3 != null and lw.q_b.nax != null and
+            k.exl3 != null and k.exl3.?.nax != null and sc.exl3_scratch != null and
+            rows <= (if (allow_nax) @as(u32, 64) else @as(u32, 16)) and
+            (x3_gl.x3.scratchBytes(lw.q_b.in_dim, lw.q_b.out_dim, rows) catch std.math.maxInt(usize)) <= sc.exl3_scratch.?.length();
+
+        if (can_overlap_idx_qb) {
+            try encodeIndexAndQbOverlapped(model, k, state, sc, enc, lw, ix_active.?, phys, topk_bank, margs, rows, max_seq_pos, allow_nax);
+        } else {
+            if (ix_active) |ix| {
                 try encodeIndexFull(model, k, state, sc, enc, ix, phys, topk_bank, rows, max_seq_pos, allow_nax);
             }
+            try k.encodeLinearEx(enc, sc.q_a_norm, sc.exl3_scratch, lw.q_b, sc.q_b, rows, allow_nax);
+            enc.barrier();
+            encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
+            enc.barrier();
         }
-        try k.encodeLinearEx(enc, sc.q_a_norm, sc.exl3_scratch, lw.q_b, sc.q_b, rows, allow_nax);
-        enc.barrier();
-        encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
-        enc.barrier();
     }
 
-    // Split-K sparse MLA attend (Bank A splits 0..15 + Bank B SWA split 16 on Cycle 1)
-    const n_splits: usize = if (is_later) 17 else 16;
-    const attend_pipe = switch (kv_mode) {
-        .bf16 => k.mla_attend,
-        .q8 => k.mla_attend_q8,
-        .q4 => k.mla_attend_q4,
-    };
-    enc.setPipeline(attend_pipe);
-    enc.setBuffer(sc.q_lat, 0, 0);
-    enc.setBuffer(sc.q_rope, 0, 1);
-    enc.setBuffer(sc.row_meta, 0, 2);
-    enc.setBuffer(topk_bank.indices, 0, 3);
-    enc.setBuffer(topk_bank.nkeys, 0, 4);
-    enc.setBuffer(cache_a, 0, 5);
-    enc.setBuffer(cache_b, 0, 6);
-    enc.setBuffer(sc.mla_partial, 0, 7);
-    enc.setValue(margs, 8);
-    enc.dispatchGroups(.{ .width = ceilDiv(c.heads, 4), .height = n_splits, .depth = rows }, .{ .width = 128, .height = 1, .depth = 1 });
-    enc.barrier();
+    // Sparse MLA attend -> o_lat (Metal 4 NAX Flash-MLA during BF16 prefill; exact split-K + merge on decode)
+    if (allow_nax and rows >= 16 and kv_mode == .bf16 and c.kv_lora == 512 and c.rope == 64 and k.nax_mla_attend_bf != null) {
+        enc.setPipeline(k.nax_mla_attend_bf.?);
+        enc.setBuffer(sc.q_lat, 0, 0);
+        enc.setBuffer(sc.q_rope, 0, 1);
+        enc.setBuffer(sc.row_meta, 0, 2);
+        enc.setBuffer(topk_bank.indices, 0, 3);
+        enc.setBuffer(topk_bank.nkeys, 0, 4);
+        enc.setBuffer(cache_a, 0, 5);
+        enc.setBuffer(cache_b, 0, 6);
+        enc.setBuffer(sc.o_lat, 0, 7);
+        enc.setValue(margs, 8);
+        enc.dispatchGroups(.{ .width = ceilDiv(c.heads, 16), .height = rows, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        enc.barrier();
+    } else {
+        const n_splits: usize = if (is_later) 17 else 16;
+        const attend_pipe = switch (kv_mode) {
+            .bf16 => k.mla_attend,
+            .q8 => k.mla_attend_q8,
+            .q4 => k.mla_attend_q4,
+        };
+        enc.setPipeline(attend_pipe);
+        enc.setBuffer(sc.q_lat, 0, 0);
+        enc.setBuffer(sc.q_rope, 0, 1);
+        enc.setBuffer(sc.row_meta, 0, 2);
+        enc.setBuffer(topk_bank.indices, 0, 3);
+        enc.setBuffer(topk_bank.nkeys, 0, 4);
+        enc.setBuffer(cache_a, 0, 5);
+        enc.setBuffer(cache_b, 0, 6);
+        enc.setBuffer(sc.mla_partial, 0, 7);
+        enc.setValue(margs, 8);
+        enc.dispatchGroups(.{ .width = ceilDiv(c.heads, 4), .height = n_splits, .depth = rows }, .{ .width = 128, .height = 1, .depth = 1 });
+        enc.barrier();
 
-    // Exact LSE split merge -> o_lat
-    enc.setPipeline(k.mla_merge);
-    enc.setBuffer(sc.mla_partial, 0, 0);
-    enc.setBuffer(sc.o_lat, 0, 1);
-    enc.setValue(margs, 2);
-    enc.dispatchGroups(.{ .width = c.heads, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-    enc.barrier();
+        // Exact LSE split merge -> o_lat
+        enc.setPipeline(k.mla_merge);
+        enc.setBuffer(sc.mla_partial, 0, 0);
+        enc.setBuffer(sc.o_lat, 0, 1);
+        enc.setValue(margs, 2);
+        enc.dispatchGroups(.{ .width = c.heads, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.barrier();
+    }
 
     // V up-projection -> o_v [rows, heads * v_dim]
     encodeVUp(model, k, sc, enc, lw, margs, rows, allow_nax);
     enc.barrier();
 
-    // Output projection -> sc.h
+    // Output projection (+ optional fused post_norm AddRms for EXL3 NAX -> skips sc.h DRAM round-trip & 1 barrier)
+    if (post_norm_opt) |pn| if (lw.o_proj.exl3 != null and lw.o_proj.nax != null and
+        k.exl3 != null and k.exl3.?.nax != null and k.exl3.?.nax_moe != null and sc.exl3_scratch != null and
+        rows <= (if (allow_nax) @as(u32, 64) else @as(u32, 16)) and (c.hidden % 128) == 0)
+    {
+        const xp = &k.exl3.?;
+        const np = &xp.nax.?;
+        const nm = &xp.nax_moe.?;
+        const op_m = lw.o_proj.exl3.?;
+        const op_nr = lw.o_proj.nax.?;
+        const sb = sc.exl3_scratch.?;
+        const rot_o_b = x3_gl.align256(try x3_gl.x3.rotatedBytes(op_m.k, rows));
+        const sum_o_b = x3_gl.align256(try x3_gl.x3_nax.sumsBytes(op_m.n, rows));
+        if (rot_o_b + sum_o_b <= sb.length()) {
+            const o_rot: x3_gl.View = .{ .buffer = sb, .offset = 0 };
+            const o_sums: x3_gl.View = .{ .buffer = sb, .offset = rot_o_b };
+            const o_rs: x3_gl.x3.Rows = .{ .count = rows, .x_stride = op_m.k, .y_stride = op_m.n, .output = .bf16 };
+            try x3_gl.x3_nax.encodeRotateIn(&xp.proj, enc, op_m, .{ .buffer = sc.o_v, .offset = 0 }, o_rot, o_rs);
+            enc.barrier();
+            try np.encodeMatmul(enc, op_m, op_nr.kind, op_nr.buf, op_nr.off, o_rot, o_sums, rows);
+            enc.barrier();
+            x3_gl.encodeRotOutAddRms(nm, enc, op_m, o_sums, sc.residual, pn.buf, pn.off, sc.x_norm, rows, c.eps);
+            enc.barrier();
+            return true;
+        }
+    };
+
     try k.encodeLinearEx(enc, sc.o_v, sc.exl3_scratch, lw.o_proj, sc.h, rows, allow_nax);
     enc.barrier();
+    return false;
 }
 
 fn encodeDenseMlp(
@@ -753,10 +980,12 @@ pub fn runWithTaps(model: *wt.Model, k: *const kn.Kernels, queue: mtl.Queue, sta
             enc.barrier();
         };
 
-        try encodeAttention(model, k, state, sc, enc, slot, phys, rows, max_seq_pos, allow_nax);
+        const fused_pn = try encodeAttention(model, k, state, sc, enc, slot, phys, lw.post_norm, rows, max_seq_pos, allow_nax);
 
-        try k.encodeAddRms(enc, sc.h, sc.residual, lw.post_norm, sc.x_norm, rows, c.hidden, c.eps, true);
-        enc.barrier();
+        if (!fused_pn) {
+            try k.encodeAddRms(enc, sc.h, sc.residual, lw.post_norm, sc.x_norm, rows, c.hidden, c.eps, true);
+            enc.barrier();
+        }
 
         switch (lw.mlp) {
             .dense => |dm| {
@@ -812,6 +1041,7 @@ pub const StageProfile = struct {
     moe_ms: f64 = 0,
     lm_head_ms: f64 = 0,
     total_ms: f64 = 0,
+    unsplit_ms: f64 = 0,
 };
 
 fn profNowNs() i128 {
@@ -892,11 +1122,13 @@ pub fn profileRun(
         try k.encodeAddRms(enc, sc.h, sc.residual, lw.in_norm, sc.x_norm, rows, c.hidden, c.eps, has_res);
         try flush(queue, &cb, &enc, &enc_open, &prof.embed_norms_ms, &t0);
 
-        try encodeAttention(model, k, state, sc, enc, slot, phys, rows, max_seq_pos, allow_nax);
+        const fused_pn = try encodeAttention(model, k, state, sc, enc, slot, phys, lw.post_norm, rows, max_seq_pos, allow_nax);
         try flush(queue, &cb, &enc, &enc_open, &prof.attn_ms, &t0);
 
-        try k.encodeAddRms(enc, sc.h, sc.residual, lw.post_norm, sc.x_norm, rows, c.hidden, c.eps, true);
-        try flush(queue, &cb, &enc, &enc_open, &prof.embed_norms_ms, &t0);
+        if (!fused_pn) {
+            try k.encodeAddRms(enc, sc.h, sc.residual, lw.post_norm, sc.x_norm, rows, c.hidden, c.eps, true);
+            try flush(queue, &cb, &enc, &enc_open, &prof.embed_norms_ms, &t0);
+        }
 
         switch (lw.mlp) {
             .dense => |dm| {
@@ -942,6 +1174,9 @@ pub fn profileRun(
     cb.commit();
     cb.wait();
     prof.total_ms = @as(f64, @floatFromInt(profNowNs() - t_all)) * 1e-6;
+    const t_un = profNowNs();
+    try runWithTaps(model, k, queue, state, sc, metas, ids, logits_mode, null, mode, null);
+    prof.unsplit_ms = @as(f64, @floatFromInt(profNowNs() - t_un)) * 1e-6;
     return prof;
 }
 

@@ -412,8 +412,8 @@ pub fn main(init: std.process.Init) !void {
         const p1_meta = [1]gl.kernels.RowMeta{.{ .slot = 0, .seq_pos = p_pos, .pos_t = p_pos, .pos_h = p_pos, .pos_w = p_pos }};
         const p1_ids = [1]u32{last_tok};
         const prof1 = try gl.forward.profileRun(&model, &k, queue, &state, &sc, &p1_meta, &p1_ids, .all_rows, .decode);
-        std.debug.print("PROFILE rows=1 total={d:.2}ms (embed_norms={d:.2} attn={d:.2} dense_mlp={d:.2} moe={d:.2} lm_head={d:.2})\n", .{
-            prof1.total_ms, prof1.embed_norms_ms, prof1.attn_ms, prof1.dense_mlp_ms, prof1.moe_ms, prof1.lm_head_ms,
+        std.debug.print("PROFILE rows=1 unsplit={d:.2}ms split_total={d:.2}ms (embed_norms={d:.2} attn={d:.2} dense_mlp={d:.2} moe={d:.2} lm_head={d:.2})\n", .{
+            prof1.unsplit_ms, prof1.total_ms, prof1.embed_norms_ms, prof1.attn_ms, prof1.dense_mlp_ms, prof1.moe_ms, prof1.lm_head_ms,
         });
         if (max_rows >= 8 and p_pos + 8 < max_ctx) {
             var p8_meta: [8]gl.kernels.RowMeta = undefined;
@@ -424,8 +424,8 @@ pub fn main(init: std.process.Init) !void {
                 p8_ids[j] = last_tok;
             }
             const prof8 = try gl.forward.profileRun(&model, &k, queue, &state, &sc, &p8_meta, &p8_ids, .all_rows, .decode);
-            std.debug.print("PROFILE rows=8 total={d:.2}ms (embed_norms={d:.2} attn={d:.2} dense_mlp={d:.2} moe={d:.2} lm_head={d:.2})\n", .{
-                prof8.total_ms, prof8.embed_norms_ms, prof8.attn_ms, prof8.dense_mlp_ms, prof8.moe_ms, prof8.lm_head_ms,
+            std.debug.print("PROFILE rows=8 unsplit={d:.2}ms split_total={d:.2}ms (embed_norms={d:.2} attn={d:.2} dense_mlp={d:.2} moe={d:.2} lm_head={d:.2})\n", .{
+                prof8.unsplit_ms, prof8.total_ms, prof8.embed_norms_ms, prof8.attn_ms, prof8.dense_mlp_ms, prof8.moe_ms, prof8.lm_head_ms,
             });
         }
     }
