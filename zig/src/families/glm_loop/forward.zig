@@ -716,8 +716,8 @@ fn encodeAttention(
 
     // Sparse MLA attend -> o_lat:
     // - Prefill (allow_nax, rows >= 16, BF16): Metal 4 NAX Flash-MLA single-pass
-    // - Decode (!allow_nax, BF16, kv_lora=512, rope=64): 1-SG/TG single-pass (0-ULP row-invariant, no mla_merge!)
-    // - Other (Q8/Q4 KV or non-512): exact 16/17 split-K + LSE merge
+    // - Decode (!allow_nax, BF16, kv_lora=512, rope=64, NAX): 16-split Metal 4 NAX Flash-MLA + LSE merge (0-ULP row-invariant)
+    // - Other (Metal 3 or Q8/Q4 KV or non-512): exact 16/17 split-K + LSE merge
     if (allow_nax and rows >= 16 and kv_mode == .bf16 and c.kv_lora == 512 and c.rope == 64 and k.nax_mla_attend_bf != null) {
         enc.setPipeline(k.nax_mla_attend_bf.?);
         enc.setBuffer(sc.q_lat, 0, 0);
@@ -731,8 +731,8 @@ fn encodeAttention(
         enc.setValue(margs, 8);
         enc.dispatchGroups(.{ .width = ceilDiv(c.heads, 16), .height = rows, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
         enc.barrier();
-    } else if (!allow_nax and kv_mode == .bf16 and c.kv_lora == 512 and c.rope == 64) {
-        enc.setPipeline(k.mla_attend_1pass_bf);
+    } else if (!allow_nax and kv_mode == .bf16 and c.kv_lora == 512 and c.rope == 64 and k.nax_mla_attend_sk_bf != null) {
+        enc.setPipeline(k.nax_mla_attend_sk_bf.?);
         enc.setBuffer(sc.q_lat, 0, 0);
         enc.setBuffer(sc.q_rope, 0, 1);
         enc.setBuffer(sc.row_meta, 0, 2);
@@ -740,9 +740,18 @@ fn encodeAttention(
         enc.setBuffer(topk_bank.nkeys, 0, 4);
         enc.setBuffer(cache_a, 0, 5);
         enc.setBuffer(cache_b, 0, 6);
-        enc.setBuffer(sc.o_lat, 0, 7);
+        enc.setBuffer(sc.mla_partial, 0, 7);
         enc.setValue(margs, 8);
-        enc.dispatchGroups(.{ .width = c.heads, .height = rows, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
+        enc.dispatchGroups(.{ .width = ceilDiv(c.heads, 16), .height = 16, .depth = rows }, .{ .width = 128, .height = 1, .depth = 1 });
+        enc.barrier();
+
+        var merge_args = margs;
+        merge_args.is_dual = 0; // gl_nax_mla_attend_sk_bf16 packs both Bank A + Bank B across splits 0..15
+        enc.setPipeline(k.mla_merge);
+        enc.setBuffer(sc.mla_partial, 0, 0);
+        enc.setBuffer(sc.o_lat, 0, 1);
+        enc.setValue(merge_args, 2);
+        enc.dispatchGroups(.{ .width = c.heads, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
         enc.barrier();
     } else {
         const n_splits: usize = if (is_later) 17 else 16;
@@ -1595,18 +1604,33 @@ pub fn profileDetailed(
                     .scale = cc.attnScale(),
                     .swa_cap = st.State.swaCap(cc.*, x.state.limits),
                 };
-                enc.setPipeline(x.k.mla_attend_1pass_bf);
-                enc.setBuffer(x.sc.q_lat, 0, 0);
-                enc.setBuffer(x.sc.q_rope, 0, 1);
-                enc.setBuffer(x.sc.row_meta, 0, 2);
-                enc.setBuffer(topk_bank.indices, 0, 3);
-                enc.setBuffer(topk_bank.nkeys, 0, 4);
-                enc.setBuffer(cache_a, 0, 5);
-                enc.setBuffer(cache_b, 0, 6);
-                enc.setBuffer(x.sc.o_lat, 0, 7);
-                enc.setValue(ma, 8);
-                enc.dispatchGroups(.{ .width = cc.heads, .height = x.rows, .depth = 1 }, .{ .width = 32, .height = 1, .depth = 1 });
-                enc.barrier();
+                if (x.k.nax_mla_attend_sk_bf) |nxsk| {
+                    enc.setPipeline(nxsk);
+                    enc.setBuffer(x.sc.q_lat, 0, 0);
+                    enc.setBuffer(x.sc.q_rope, 0, 1);
+                    enc.setBuffer(x.sc.row_meta, 0, 2);
+                    enc.setBuffer(topk_bank.indices, 0, 3);
+                    enc.setBuffer(topk_bank.nkeys, 0, 4);
+                    enc.setBuffer(cache_a, 0, 5);
+                    enc.setBuffer(cache_b, 0, 6);
+                    enc.setBuffer(x.sc.mla_partial, 0, 7);
+                    enc.setValue(ma, 8);
+                    enc.dispatchGroups(.{ .width = ceilDiv(cc.heads, 16), .height = 16, .depth = x.rows }, .{ .width = 128, .height = 1, .depth = 1 });
+                    enc.barrier();
+                } else {
+                    enc.setPipeline(x.k.mla_attend);
+                    enc.setBuffer(x.sc.q_lat, 0, 0);
+                    enc.setBuffer(x.sc.q_rope, 0, 1);
+                    enc.setBuffer(x.sc.row_meta, 0, 2);
+                    enc.setBuffer(topk_bank.indices, 0, 3);
+                    enc.setBuffer(topk_bank.nkeys, 0, 4);
+                    enc.setBuffer(cache_a, 0, 5);
+                    enc.setBuffer(cache_b, 0, 6);
+                    enc.setBuffer(x.sc.mla_partial, 0, 7);
+                    enc.setValue(ma, 8);
+                    enc.dispatchGroups(.{ .width = ceilDiv(cc.heads, 4), .height = if (is_later) 17 else 16, .depth = x.rows }, .{ .width = 128, .height = 1, .depth = 1 });
+                    enc.barrier();
+                }
             }
         }
     }.f);

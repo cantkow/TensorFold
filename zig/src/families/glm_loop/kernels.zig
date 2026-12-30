@@ -105,7 +105,6 @@ pub const Kernels = struct {
     mla_q_abs_mx: mtl.Pipeline,
     mla_q_abs_bf: mtl.Pipeline,
     mla_attend: mtl.Pipeline,
-    mla_attend_1pass_bf: mtl.Pipeline,
     mla_attend_q8: mtl.Pipeline,
     mla_attend_q4: mtl.Pipeline,
     mla_merge: mtl.Pipeline,
@@ -136,6 +135,7 @@ pub const Kernels = struct {
     nax_mla_q_abs_bf_m8: ?mtl.Pipeline = null,
     nax_mla_v_up_bf_m8: ?mtl.Pipeline = null,
     nax_mla_attend_bf: ?mtl.Pipeline = null,
+    nax_mla_attend_sk_bf: ?mtl.Pipeline = null,
     exl3: ?x3_gl.Pipes = null,
 
     const table = .{
@@ -175,7 +175,6 @@ pub const Kernels = struct {
         .{ "mla_q_abs_mx", "gl_mla_q_absorb_mxfp8" },
         .{ "mla_q_abs_bf", "gl_mla_q_absorb_bf16" },
         .{ "mla_attend", "gl_mla_attend" },
-        .{ "mla_attend_1pass_bf", "gl_mla_attend_1pass_bf16" },
         .{ "mla_attend_q8", "gl_mla_attend_q8" },
         .{ "mla_attend_q4", "gl_mla_attend_q4" },
         .{ "mla_merge", "gl_mla_merge" },
@@ -219,6 +218,7 @@ pub const Kernels = struct {
         k.nax_mla_q_abs_bf_m8 = null;
         k.nax_mla_v_up_bf_m8 = null;
         k.nax_mla_attend_bf = null;
+        k.nax_mla_attend_sk_bf = null;
         k.exl3 = null;
         if (k.use_nax) {
             k.nax_lin_mx = mtl.Pipeline.init(device, lib, "gl_nax_linear_mxfp8_bf16", false) catch null;
@@ -237,6 +237,7 @@ pub const Kernels = struct {
             k.nax_mla_q_abs_bf_m8 = mtl.Pipeline.init(device, lib, "gl_nax_mla_q_absorb_bf16_m8", false) catch null;
             k.nax_mla_v_up_bf_m8 = mtl.Pipeline.init(device, lib, "gl_nax_mla_v_up_bf16_m8", false) catch null;
             k.nax_mla_attend_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_attend_prefill_bf16", false) catch null;
+            k.nax_mla_attend_sk_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_attend_sk_bf16", false) catch null;
         }
         return k;
     }
@@ -248,6 +249,7 @@ pub const Kernels = struct {
 
     pub fn deinit(k: *Kernels) void {
         if (k.exl3) |*xp| xp.deinit();
+        if (k.nax_mla_attend_sk_bf) |p| p.deinit();
         if (k.nax_mla_attend_bf) |p| p.deinit();
         if (k.nax_mla_v_up_bf_m8) |p| p.deinit();
         if (k.nax_mla_q_abs_bf_m8) |p| p.deinit();

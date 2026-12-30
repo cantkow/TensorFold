@@ -2921,6 +2921,76 @@ test "glm_loop bench: M5 Ultra real GLM-5.4 256-expert mixed-BPW routed MoE fast
             const cos_mla = dot / (@sqrt(na_n) * @sqrt(nb_n) + 1e-30);
             std.debug.print("NAX_FLASH_MLA_PARITY (is_dual=1, 2048+512 keys): cos={d:.7} max_abs={d:.6}\n", .{ cos_mla, max_d });
             try t.expect(cos_mla >= 0.99999);
+            if (k_pf.nax_mla_attend_sk_bf) |p_nax_sk| {
+                const o_lat_sk = try device.buffer(@as(usize, 16) * pf_heads * pf_kv_lora * 4, opt);
+                defer o_lat_sk.deinit();
+                const o_lat_sk1 = try device.buffer(@as(usize, pf_heads) * pf_kv_lora * 4, opt);
+                defer o_lat_sk1.deinit();
+                var merge_dual = ma_dual;
+                merge_dual.is_dual = 0;
+                const cb2 = queue.commandBufferUnretained();
+                const enc2 = cb2.compute(.concurrent);
+                enc2.setPipeline(p_nax_sk);
+                enc2.setBuffer(q_lat, 0, 0);
+                enc2.setBuffer(q_rope, 0, 1);
+                enc2.setBuffer(rmeta, 0, 2);
+                enc2.setBuffer(keys_a, 0, 3);
+                enc2.setBuffer(nkeys_a, 0, 4);
+                enc2.setBuffer(cache_a, 0, 5);
+                enc2.setBuffer(cache_a, 0, 6);
+                enc2.setBuffer(partial, 0, 7);
+                enc2.setValue(ma_dual, 8);
+                enc2.dispatchGroups(.{ .width = pf_heads / 16, .height = 16, .depth = 16 }, .{ .width = 128 });
+                enc2.barrier();
+                enc2.setPipeline(k_pf.mla_merge);
+                enc2.setBuffer(partial, 0, 0);
+                enc2.setBuffer(o_lat_sk, 0, 1);
+                enc2.setValue(merge_dual, 2);
+                enc2.dispatchGroups(.{ .width = pf_heads, .height = 16, .depth = 1 }, .{ .width = 256 });
+                enc2.barrier();
+                var ma_one = ma_dual;
+                ma_one.rows = 1;
+                var merge_one = ma_one;
+                merge_one.is_dual = 0;
+                enc2.setPipeline(p_nax_sk);
+                enc2.setBuffer(q_lat, 0, 0);
+                enc2.setBuffer(q_rope, 0, 1);
+                enc2.setBuffer(rmeta, 0, 2);
+                enc2.setBuffer(keys_a, 0, 3);
+                enc2.setBuffer(nkeys_a, 0, 4);
+                enc2.setBuffer(cache_a, 0, 5);
+                enc2.setBuffer(cache_a, 0, 6);
+                enc2.setBuffer(partial, 0, 7);
+                enc2.setValue(ma_one, 8);
+                enc2.dispatchGroups(.{ .width = pf_heads / 16, .height = 16, .depth = 1 }, .{ .width = 128 });
+                enc2.barrier();
+                enc2.setPipeline(k_pf.mla_merge);
+                enc2.setBuffer(partial, 0, 0);
+                enc2.setBuffer(o_lat_sk1, 0, 1);
+                enc2.setValue(merge_one, 2);
+                enc2.dispatchGroups(.{ .width = pf_heads, .height = 1, .depth = 1 }, .{ .width = 256 });
+                enc2.end();
+                cb2.commit();
+                cb2.wait();
+                try t.expect(cb2.failure() == null);
+                const sk_s = o_lat_sk.slice(f32, n_chk);
+                var dot2: f64 = 0;
+                var na2: f64 = 0;
+                var nb2: f64 = 0;
+                var max_d2: f32 = 0;
+                for (ref_s, sk_s) |rv, gv| {
+                    dot2 += @as(f64, rv) * @as(f64, gv);
+                    na2 += @as(f64, rv) * @as(f64, rv);
+                    nb2 += @as(f64, gv) * @as(f64, gv);
+                    const d = @abs(rv - gv);
+                    if (d > max_d2) max_d2 = d;
+                }
+                const cos_sk = dot2 / (@sqrt(na2) * @sqrt(nb2) + 1e-30);
+                std.debug.print("NAX_FLASH_MLA_SK16_PARITY (is_dual=1, 2048+512 keys): cos={d:.7} max_abs={d:.6}\n", .{ cos_sk, max_d2 });
+                try t.expect(cos_sk >= 0.99999);
+                const row_bytes: usize = @as(usize, pf_heads) * pf_kv_lora * 4;
+                try t.expectEqualSlices(u8, o_lat_sk1.contents()[0..row_bytes], o_lat_sk.contents()[0..row_bytes]);
+            }
         }
         const t_a0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
         for (0..3) |_| {
@@ -4205,5 +4275,146 @@ test "glm_loop step1_bench: router 1-SG vs 4-SG vs NAX SK and MXFP8 kv_b m8 pari
             t_gu_sk8, 20.737 / (t_gu_sk8 / 1e3), t_gu_mcg, 20.737 / (t_gu_mcg / 1e3),
             t_dn_sk4, 10.369 / (t_dn_sk4 / 1e3), t_dn_mcg, 10.369 / (t_dn_mcg / 1e3),
         });
+    }
+
+    // 9) MLA attend scaling across context lengths (32, 256, 1024, 2048 + 512 SWA): 1pass vs 17-split+merge vs NAX Flash-MLA
+    {
+        const max_k: u32 = 2048;
+        const swa_k: u32 = 512;
+        const kv_w: u32 = kv_lora + rope;
+        const c_a = try device.buffer(@as(usize, max_k) * kv_w * 2, opt);
+        defer c_a.deinit();
+        const c_b = try device.buffer(@as(usize, swa_k) * kv_w * 2, opt);
+        defer c_b.deinit();
+        const k_idx = try device.buffer(8 * @as(usize, max_k) * 4, opt);
+        defer k_idx.deinit();
+        const nk_buf = try device.buffer(8 * 4, opt);
+        defer nk_buf.deinit();
+        const m_part = try device.buffer(8 * 17 * @as(usize, heads) * (kv_lora + 2) * 4, opt);
+        defer m_part.deinit();
+        const o_out = try device.buffer(8 * @as(usize, heads) * kv_lora * 4, opt);
+        defer o_out.deinit();
+        for (k_idx.slice(u32, 8 * max_k), 0..) |*v, i| v.* = @intCast(i % max_k);
+        for ([_]u32{ 32, 256, 1024, 2048 }) |nk| {
+            @memset(nk_buf.slice(u32, 8), nk);
+            const r_m = metas.slice(gl.kernels.RowMeta, 8);
+            for (0..8) |ri| r_m[ri] = .{ .slot = 0, .seq_pos = nk - 1, .pos_t = nk - 1, .pos_h = 0, .pos_w = 0 };
+            for ([_]u32{ 1, 8 }) |rows| {
+                const ma: gl.kernels.MlaArgs = .{
+                    .rows = rows,
+                    .heads = heads,
+                    .nope = nope,
+                    .rope = rope,
+                    .v_dim = v_dim,
+                    .kv_lora = kv_lora,
+                    .kv_width = kv_w,
+                    .kvb_scale_cols = kv_lora / 32,
+                    .max_ctx = max_k,
+                    .swa_window = swa_k,
+                    .topk = max_k,
+                    .is_dual = 1,
+                    .is_swa_store = 0,
+                    .eps = 1e-6,
+                    .scale = 0.08,
+                    .swa_cap = swa_k,
+                };
+                var t_sp: f64 = 1e9;
+                var t_nx: f64 = 1e9;
+                for (0..4) |rep| {
+                    const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                    const cb = queue.commandBufferUnretained();
+                    const enc = cb.compute(.concurrent);
+                    for (0..106) |_| {
+                        enc.setPipeline(k.mla_attend);
+                        enc.setBuffer(q_lat8, 0, 0);
+                        enc.setBuffer(q_rope8, 0, 1);
+                        enc.setBuffer(metas, 0, 2);
+                        enc.setBuffer(k_idx, 0, 3);
+                        enc.setBuffer(nk_buf, 0, 4);
+                        enc.setBuffer(c_a, 0, 5);
+                        enc.setBuffer(c_b, 0, 6);
+                        enc.setBuffer(m_part, 0, 7);
+                        enc.setValue(ma, 8);
+                        enc.dispatchGroups(.{ .width = heads / 4, .height = 17, .depth = rows }, .{ .width = 128, .height = 1, .depth = 1 });
+                        enc.barrier();
+                        enc.setPipeline(k.mla_merge);
+                        enc.setBuffer(m_part, 0, 0);
+                        enc.setBuffer(o_out, 0, 1);
+                        enc.setValue(ma, 2);
+                        enc.dispatchGroups(.{ .width = heads, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                        enc.barrier();
+                    }
+                    enc.end();
+                    cb.commit();
+                    cb.wait();
+                    const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                    if (rep >= 1 and dt < t_sp) t_sp = dt;
+                }
+                if (k.nax_mla_attend_bf) |nx| {
+                    for (0..4) |rep| {
+                        const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                        const cb = queue.commandBufferUnretained();
+                        const enc = cb.compute(.concurrent);
+                        for (0..106) |_| {
+                            enc.setPipeline(nx);
+                            enc.setBuffer(q_lat8, 0, 0);
+                            enc.setBuffer(q_rope8, 0, 1);
+                            enc.setBuffer(metas, 0, 2);
+                            enc.setBuffer(k_idx, 0, 3);
+                            enc.setBuffer(nk_buf, 0, 4);
+                            enc.setBuffer(c_a, 0, 5);
+                            enc.setBuffer(c_b, 0, 6);
+                            enc.setBuffer(o_out, 0, 7);
+                            enc.setValue(ma, 8);
+                            enc.dispatchGroups(.{ .width = heads / 16, .height = rows, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                            enc.barrier();
+                        }
+                        enc.end();
+                        cb.commit();
+                        cb.wait();
+                        const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                        if (rep >= 1 and dt < t_nx) t_nx = dt;
+                    }
+                }
+                var t_nx_sk: f64 = 1e9;
+                if (k.nax_mla_attend_sk_bf) |nxsk| {
+                    var merge_ma = ma;
+                    merge_ma.is_dual = 0;
+                    for (0..4) |rep| {
+                        const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+                        const cb = queue.commandBufferUnretained();
+                        const enc = cb.compute(.concurrent);
+                        for (0..106) |_| {
+                            enc.setPipeline(nxsk);
+                            enc.setBuffer(q_lat8, 0, 0);
+                            enc.setBuffer(q_rope8, 0, 1);
+                            enc.setBuffer(metas, 0, 2);
+                            enc.setBuffer(k_idx, 0, 3);
+                            enc.setBuffer(nk_buf, 0, 4);
+                            enc.setBuffer(c_a, 0, 5);
+                            enc.setBuffer(c_b, 0, 6);
+                            enc.setBuffer(m_part, 0, 7);
+                            enc.setValue(ma, 8);
+                            enc.dispatchGroups(.{ .width = heads / 16, .height = 16, .depth = rows }, .{ .width = 128, .height = 1, .depth = 1 });
+                            enc.barrier();
+                            enc.setPipeline(k.mla_merge);
+                            enc.setBuffer(m_part, 0, 0);
+                            enc.setBuffer(o_out, 0, 1);
+                            enc.setValue(merge_ma, 2);
+                            enc.dispatchGroups(.{ .width = heads, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                            enc.barrier();
+                        }
+                        enc.end();
+                        cb.commit();
+                        cb.wait();
+                        const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0)) * 1e-6;
+                        if (rep >= 1 and dt < t_nx_sk) t_nx_sk = dt;
+                    }
+                }
+                std.debug.print("MLA_SCALE_106L nk={d} r={d}: split17+merge={d:.2}ms | nax_flash={d:.2}ms | nax_sk16+merge={d:.2}ms\n", .{
+                    nk, rows, t_sp, t_nx, t_nx_sk,
+                });
+            }
+        }
     }
 }
