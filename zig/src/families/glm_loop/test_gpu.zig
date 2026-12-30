@@ -2341,9 +2341,11 @@ test "glm_loop exl3_streaming: zero-RAM-doubling shard release, overlapped index
     defer m_base.deinit();
     try t.expect(shards_b.mappedBytes() > 0);
 
-    // Run 8-token decode on both models and verify 0-ULP rows=1 vs rows=8 on streaming model + parity vs baseline!
+    // Run 16-token decode on both models and verify 0-ULP rows=1 vs rows=8 AND rows=16 on streaming model!
     var st_stream = try gl.state.State.init(t.allocator, device, c, .{ .slots = 1, .max_ctx = 64, .max_rows = 16 });
     defer st_stream.deinit();
+    var st_stream16 = try gl.state.State.init(t.allocator, device, c, .{ .slots = 1, .max_ctx = 64, .max_rows = 16 });
+    defer st_stream16.deinit();
     var st_seq = try gl.state.State.init(t.allocator, device, c, .{ .slots = 1, .max_ctx = 64, .max_rows = 16 });
     defer st_seq.deinit();
     var st_base = try gl.state.State.init(t.allocator, device, c, .{ .slots = 1, .max_ctx = 64, .max_rows = 16 });
@@ -2351,28 +2353,34 @@ test "glm_loop exl3_streaming: zero-RAM-doubling shard release, overlapped index
     var sc_s = try gl.round.Scratch.init(t.allocator, device, &c, 16, 64);
     defer sc_s.deinit();
 
-    const toks = [_]u32{ 3, 17, 42, 7, 91, 12, 63, 5 };
-    var metas: [8]gl.kernels.RowMeta = undefined;
-    for (0..8) |i| {
+    const toks = [_]u32{ 3, 17, 42, 7, 91, 12, 63, 5, 19, 84, 2, 55, 101, 28, 74, 11 };
+    var metas: [16]gl.kernels.RowMeta = undefined;
+    for (0..16) |i| {
         const p: u32 = @intCast(i);
         metas[i] = .{ .slot = 0, .seq_pos = p, .pos_t = p, .pos_h = p, .pos_w = p };
     }
 
     // Sequential 1-row streaming forward
-    var logits_seq: [8 * 128]f32 = undefined;
-    for (0..8) |i| {
+    var logits_seq: [16 * 128]f32 = undefined;
+    for (0..16) |i| {
         try gl.forward.run(&m_stream, &k, queue, &st_seq, &sc_s, metas[i .. i + 1], toks[i .. i + 1], .all_rows, null, .decode);
         @memcpy(logits_seq[i * c.vocab .. (i + 1) * c.vocab], sc_s.logits.slice(f32, c.vocab));
     }
     // Batched 8-row streaming forward (exercises overlapped indexer+q_b, nax_mla_m8, NAX dense, NAX MoE!)
     var logits_bat: [8 * 128]f32 = undefined;
-    try gl.forward.run(&m_stream, &k, queue, &st_stream, &sc_s, &metas, &toks, .all_rows, null, .decode);
+    try gl.forward.run(&m_stream, &k, queue, &st_stream, &sc_s, metas[0..8], toks[0..8], .all_rows, null, .decode);
     @memcpy(&logits_bat, sc_s.logits.slice(f32, 8 * c.vocab));
-    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&logits_seq), std.mem.sliceAsBytes(&logits_bat));
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(logits_seq[0 .. 8 * 128]), std.mem.sliceAsBytes(&logits_bat));
+
+    // Batched 16-row streaming forward (guards against rows>8 verify cliffs such as n-gram n=14/16!)
+    var logits_bat16: [16 * 128]f32 = undefined;
+    try gl.forward.run(&m_stream, &k, queue, &st_stream16, &sc_s, &metas, &toks, .all_rows, null, .decode);
+    @memcpy(&logits_bat16, sc_s.logits.slice(f32, 16 * c.vocab));
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&logits_seq), std.mem.sliceAsBytes(&logits_bat16));
 
     // Compare against un-repacked baseline forward
     var logits_base: [8 * 128]f32 = undefined;
-    try gl.forward.run(&m_base, &k, queue, &st_base, &sc_s, &metas, &toks, .all_rows, null, .decode);
+    try gl.forward.run(&m_base, &k, queue, &st_base, &sc_s, metas[0..8], toks[0..8], .all_rows, null, .decode);
     @memcpy(&logits_base, sc_s.logits.slice(f32, 8 * c.vocab));
     const cos = cosineF32(&logits_base, &logits_bat);
     try t.expect(cos >= 0.9999);

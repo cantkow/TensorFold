@@ -173,7 +173,7 @@ fn encodeQAbsorb(
         }
     } else {
         const use_nax_pf = k.use_nax and allow_nax and rows > 8 and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_bf != null;
-        const use_nax_m8 = !use_nax_pf and k.use_nax and rows <= 8 and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_bf_m8 != null;
+        const use_nax_m8 = !use_nax_pf and k.use_nax and (c.nope % 32) == 0 and (c.kv_lora % 32) == 0 and k.nax_mla_q_abs_bf_m8 != null;
         enc.setPipeline(if (use_nax_pf) k.nax_mla_q_abs_bf.? else if (use_nax_m8) k.nax_mla_q_abs_bf_m8.? else k.mla_q_abs_bf);
         enc.setBuffer(sc.q_b, 0, 0);
         enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
@@ -186,7 +186,7 @@ fn encodeQAbsorb(
         if (use_nax_pf) {
             enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
         } else if (use_nax_m8) {
-            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 128, .height = 1, .depth = 1 });
         } else {
             enc.dispatchGroups(.{ .width = ceilDiv(c.kv_lora, 64), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 128, .height = 1, .depth = 1 });
         }
@@ -219,7 +219,7 @@ fn encodeVUp(
         }
     } else {
         const use_nax_pf = k.use_nax and allow_nax and rows > 8 and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_bf != null;
-        const use_nax_m8 = !use_nax_pf and k.use_nax and rows <= 8 and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_bf_m8 != null;
+        const use_nax_m8 = !use_nax_pf and k.use_nax and (c.kv_lora % 32) == 0 and (c.v_dim % 32) == 0 and k.nax_mla_v_up_bf_m8 != null;
         enc.setPipeline(if (use_nax_pf) k.nax_mla_v_up_bf.? else if (use_nax_m8) k.nax_mla_v_up_bf_m8.? else k.mla_v_up_bf);
         enc.setBuffer(sc.o_lat, 0, 0);
         enc.setBuffer(lw.kv_b.w.buf, lw.kv_b.w.off, 1);
@@ -228,7 +228,7 @@ fn encodeVUp(
         if (use_nax_pf) {
             enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = ceilDiv(rows, 64) }, .{ .width = 128, .height = 1, .depth = 1 });
         } else if (use_nax_m8) {
-            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 64), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 128, .height = 1, .depth = 1 });
         } else {
             enc.dispatchGroups(.{ .width = ceilDiv(c.v_dim, 8), .height = c.heads, .depth = ceilDiv(rows, 8) }, .{ .width = 256, .height = 1, .depth = 1 });
         }

@@ -81,6 +81,7 @@ pub fn main(init: std.process.Init) !void {
     var vis_ref: ?[]const u8 = null;
     var df2_oracle: ?[]const u8 = null;
     var df2_bench: ?[]const u8 = null;
+    var row_parity = false;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--ids") and i + 1 < args.len) {
@@ -135,6 +136,8 @@ pub fn main(init: std.process.Init) !void {
             df2_oracle = dir;
         } else if (std.mem.eql(u8, args[i], "--dflash2-bench")) {
             df2_bench = dir;
+        } else if (std.mem.eql(u8, args[i], "--row-parity")) {
+            row_parity = true;
         }
     }
 
@@ -407,6 +410,95 @@ pub fn main(init: std.process.Init) !void {
         const dec_s = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - td0)) / 1e9;
         std.debug.print("\ndecode={d} time={d:.3}s tok/s={d:.2}\n", .{ decode_n, dec_s, @as(f64, @floatFromInt(decode_n)) / dec_s });
     }
+    if (row_parity) {
+        const n_toks: usize = if (decode_n > 0) @intCast(decode_n) else 160;
+        const base_pos: u32 = @intCast(ids.len);
+        const seq_toks = try gpa.alloc(u32, n_toks);
+        defer gpa.free(seq_toks);
+        const seq_argmax = try gpa.alloc(u32, n_toks);
+        defer gpa.free(seq_argmax);
+        const seq_hashes = try gpa.alloc(u64, n_toks);
+        defer gpa.free(seq_hashes);
+
+        const prefillLikeServer = struct {
+            fn f(
+                a: std.mem.Allocator,
+                m: *gl.weights.Model,
+                kn: *const gl.kernels.Kernels,
+                q: mtl.Queue,
+                st: *gl.state.State,
+                s: *gl.round.Scratch,
+                prompt: []const u32,
+            ) !u32 {
+                st.reset(0);
+                const pm = try a.alloc(gl.kernels.RowMeta, prompt.len);
+                defer a.free(pm);
+                for (0..prompt.len) |ki| {
+                    const p: u32 = @intCast(ki);
+                    pm[ki] = .{ .slot = 0, .seq_pos = p, .pos_t = p, .pos_h = p, .pos_w = p };
+                }
+                if (prompt.len > 1) {
+                    try gl.forward.run(m, kn, q, st, s, pm[0 .. prompt.len - 1], prompt[0 .. prompt.len - 1], .none, null, .prefill);
+                }
+                try gl.forward.run(m, kn, q, st, s, pm[prompt.len - 1 .. prompt.len], prompt[prompt.len - 1 .. prompt.len], .last_row, null, .decode);
+                return s.tokens.slice(u32, 1)[0];
+            }
+        }.f;
+
+        // 1) Sequential 1-row decode for n_toks tokens
+        var cur_t = try prefillLikeServer(gpa, &model, &k, queue, &state, &sc, ids);
+        for (0..n_toks) |step| {
+            const p = base_pos + @as(u32, @intCast(step));
+            seq_toks[step] = cur_t;
+            const meta = [1]gl.kernels.RowMeta{.{ .slot = 0, .seq_pos = p, .pos_t = p, .pos_h = p, .pos_w = p }};
+            try gl.forward.run(&model, &k, queue, &state, &sc, &meta, &.{cur_t}, .last_row, null, .decode);
+            const lg = sc.logits.slice(f32, c.vocab);
+            seq_hashes[step] = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(lg));
+            seq_argmax[step] = sc.tokens.slice(u32, 1)[0];
+            cur_t = seq_argmax[step];
+        }
+        std.debug.print("SEQ_DONE n={d} first8={any}\n", .{ n_toks, seq_argmax[0..@min(n_toks, 8)] });
+
+        // 2) Simulated speculative verify rounds (width=8, keep varying 2..8 with rejected garbage drafts!)
+        _ = try prefillLikeServer(gpa, &model, &k, queue, &state, &sc, ids);
+        const keep_pat = [_]usize{ 1, 2, 3, 5, 7, 9, 12, 16, 4 };
+        const ver_pat = [_]usize{ 16, 14, 9, 12, 8, 7, 5, 3, 2, 16, 15, 10 };
+        var pos_done: usize = 0;
+        var rnd: usize = 0;
+        var fail_pos: ?usize = null;
+        while (pos_done < n_toks) : (rnd += 1) {
+            const rem = n_toks - pos_done;
+            const n_ver: usize = @min(ver_pat[rnd % ver_pat.len], rem);
+            const keep_n: usize = @min(n_ver, keep_pat[rnd % keep_pat.len]);
+            var v_ids: [16]u32 = undefined;
+            var v_metas: [16]gl.kernels.RowMeta = undefined;
+            for (0..n_ver) |j| {
+                const p = base_pos + @as(u32, @intCast(pos_done + j));
+                v_metas[j] = .{ .slot = 0, .seq_pos = p, .pos_t = p, .pos_h = p, .pos_w = p };
+                // First keep_n rows match true sequence; remaining rows are rejected garbage drafts!
+                v_ids[j] = if (j < keep_n) seq_toks[pos_done + j] else @intCast((j * 997 + rnd * 31 + 13) % c.vocab);
+            }
+            try gl.forward.run(&model, &k, queue, &state, &sc, v_metas[0..n_ver], v_ids[0..n_ver], .all_rows, null, .decode);
+            const lg_all = sc.logits.slice(f32, n_ver * c.vocab);
+            const tk_all = sc.tokens.slice(u32, n_ver);
+            for (0..keep_n) |j| {
+                const h = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(lg_all[j * c.vocab .. (j + 1) * c.vocab]));
+                if (h != seq_hashes[pos_done + j] or tk_all[j] != seq_argmax[pos_done + j]) {
+                    std.debug.print("MISMATCH round={d} pos={d} (step={d}) j={d}/{d} keep={d} seq_tok={d} ver_tok={d} hash_eq={}\n", .{
+                        rnd, base_pos + pos_done + j, pos_done + j, j, n_ver, keep_n, seq_argmax[pos_done + j], tk_all[j], h == seq_hashes[pos_done + j],
+                    });
+                    fail_pos = pos_done;
+                    break;
+                }
+            }
+            if (fail_pos != null) break;
+            pos_done += keep_n;
+        }
+        if (fail_pos != null) return error.RowParityMismatch;
+        std.debug.print("ALL {d} TOKENS ({d} VERIFY ROUNDS WITH REJECTED DRAFTS, WIDTHS 1..16) 0-ULP BIT-EXACT!\n", .{ n_toks, rnd });
+        return;
+    }
+
     if (gl.forward.profileEnvEnabled()) {
         const p_pos: u32 = @intCast(ids.len);
         const p1_meta = [1]gl.kernels.RowMeta{.{ .slot = 0, .seq_pos = p_pos, .pos_t = p_pos, .pos_h = p_pos, .pos_w = p_pos }};
