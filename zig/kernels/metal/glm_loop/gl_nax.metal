@@ -2306,4 +2306,163 @@ inline void gl_nax_vup_fwht128(thread float v[4], uint lane) {
   }
 }
 
+struct NaxIndexArgs {
+  uint rows, ih, id, rope, topk, max_ctx, score_stride, row_offset;
+  float eps, key_scale, head_scale;
+  uint pad1;
+};
+
+// Metal 4 NAX Tensor-Core DSA indexer scores (IHx64x128 matmul2d, 4 query rows x 1024 keys/TG, ~25 KB SRAM).
+// Grid: (ceilDiv(total_keys, 1024), ceilDiv(chunk_rows, 4), 1), tg: 256 (8 SGs). Multi-slot and causal safe.
+template <uint IH>
+inline void gl_nax_index_scores_bf16_impl(
+    device const bfloat* q_idx, device const float* weights_proj,
+    device const bfloat* cache, device const NaxRowMeta* rows,
+    device float* scores, constant NaxIndexArgs& a,
+    uint2 tg, uint tid,
+    threadgroup bfloat* sm_k, threadgroup float* sm_s, threadgroup float (*sm_ws)[IH]) {
+  using namespace mpp::tensor_ops;
+  if (a.ih != IH || a.id != 128u) return;
+  const uint r_loc0 = tg.y * 4u;
+  if (r_loc0 >= a.rows) return;
+  const uint nr = min(4u, a.rows - r_loc0);
+  const uint j_tg0 = tg.x * 1024u;
+
+  NaxRowMeta rms[4];
+  uint max_seq = 0u;
+  for (uint ri = 0u; ri < nr; ++ri) {
+    rms[ri] = rows[a.row_offset + r_loc0 + ri];
+    max_seq = max(max_seq, rms[ri].seq_pos);
+  }
+  if (j_tg0 > max_seq) return;
+  const uint j_tg_end = min(j_tg0 + 1024u, max_seq + 1u);
+
+  if constexpr (IH == 32u) {
+    if (tid < 128u) {
+      const uint wi = tid >> 5, wh = tid & 31u;
+      if (wi < nr) {
+        sm_ws[wi][wh] = weights_proj[ulong(a.row_offset + r_loc0 + wi) * 32u + wh] * a.head_scale;
+      }
+    }
+  } else {
+    const uint wi = tid >> 6, wh = tid & 63u;
+    if (wi < nr) {
+      sm_ws[wi][wh] = weights_proj[ulong(a.row_offset + r_loc0 + wi) * 64u + wh] * a.head_scale;
+    }
+  }
+
+  constexpr auto desc = matmul2d_descriptor(
+      int(IH), 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<8>> op;
+  tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tk(sm_k, dextents<int32_t, 2>(128, 64));
+
+  const uint kr0 = tid >> 4, kc = (tid & 15u) << 3;
+
+  for (uint j0 = j_tg0; j0 < j_tg_end; j0 += 64u) {
+    const uint nk = min(64u, j_tg_end - j0);
+    auto load_k64 = [&](uint slot) {
+      device const bfloat* kbase = cache + ulong(slot) * a.max_ctx * 128u;
+      _Pragma("clang loop unroll(full)") for (uint st = 0u; st < 4u; ++st) {
+        const uint kr = kr0 + st * 16u;
+        const uint j = j0 + kr;
+        threadgroup bfloat* dst = sm_k + kr * 128u + kc;
+        if (kr < nk && j < a.max_ctx) {
+          *reinterpret_cast<threadgroup uint4*>(dst) =
+              gl_load_u32x4(reinterpret_cast<device const uchar*>(kbase + ulong(j) * 128u + kc));
+        } else {
+          *reinterpret_cast<threadgroup uint4*>(dst) = uint4(0u);
+        }
+      }
+    };
+
+    uint loaded_slot = 0xFFFFFFFFu;
+    for (uint ri = 0u; ri < nr; ++ri) {
+      const NaxRowMeta rm = rms[ri];
+      if (j0 > rm.seq_pos) continue;
+      if (rm.slot != loaded_slot) {
+        if (loaded_slot != 0xFFFFFFFFu) threadgroup_barrier(mem_flags::mem_threadgroup);
+        load_k64(rm.slot);
+        loaded_slot = rm.slot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      const uint r = a.row_offset + r_loc0 + ri;
+      tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tq(
+          const_cast<device bfloat*>(q_idx + ulong(r) * IH * 128u), dextents<int32_t, 2>(128, int(IH)));
+      auto acc = op.template get_destination_cooperative_tensor<decltype(tq), decltype(tk), float>();
+      op.run(tq, tk, acc);
+
+      if constexpr (IH == 32u) {
+        _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc.get_capacity(); ++i) {
+          if (acc.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            const uint k_loc = uint(idx[0]), h = uint(idx[1]);
+            const float sc = acc[i] * a.key_scale;
+            sm_s[k_loc * 32u + h] = (sc > 0.0f) ? (sc * sm_ws[ri][h]) : 0.0f;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint k_sub = tid >> 2, h0 = (tid & 3u) << 3;
+        const uint j_out = j0 + k_sub;
+        if (j_out <= rm.seq_pos) {
+          const threadgroup float* sp = sm_s + k_sub * 32u + h0;
+          float sum = (sp[0] + sp[1]) + (sp[2] + sp[3]) + (sp[4] + sp[5]) + (sp[6] + sp[7]);
+          sum += simd_shuffle_xor(sum, ushort(1u));
+          sum += simd_shuffle_xor(sum, ushort(2u));
+          if ((tid & 3u) == 0u) scores[ulong(r_loc0 + ri) * a.score_stride + j_out] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      } else {
+        const uint k_sub = tid >> 3, h0 = (tid & 7u) << 3;
+        for (uint kh = 0u; kh < 64u; kh += 32u) {
+          if (j0 + kh > rm.seq_pos) break;
+          _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+              auto idx = acc.get_multidimensional_index(i);
+              const uint k_loc = uint(idx[0]);
+              if (k_loc >= kh && k_loc < kh + 32u) {
+                const uint h = uint(idx[1]);
+                const float sc = acc[i] * a.key_scale;
+                sm_s[(k_loc - kh) * 64u + h] = (sc > 0.0f) ? (sc * sm_ws[ri][h]) : 0.0f;
+              }
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          const uint j_out = j0 + kh + k_sub;
+          if (j_out <= rm.seq_pos) {
+            const threadgroup float* sp = sm_s + k_sub * 64u + h0;
+            float sum = (sp[0] + sp[1]) + (sp[2] + sp[3]) + (sp[4] + sp[5]) + (sp[6] + sp[7]);
+            sum += simd_shuffle_xor(sum, ushort(1u));
+            sum += simd_shuffle_xor(sum, ushort(2u));
+            sum += simd_shuffle_xor(sum, ushort(4u));
+            if ((tid & 7u) == 0u) scores[ulong(r_loc0 + ri) * a.score_stride + j_out] = sum;
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+      }
+    }
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_nax_index_scores_h32_bf16(
+    device const bfloat* q_idx [[buffer(0)]], device const float* weights_proj [[buffer(1)]],
+    device const bfloat* cache [[buffer(2)]], device const NaxRowMeta* rows [[buffer(3)]],
+    device float* scores [[buffer(4)]], constant NaxIndexArgs& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat sm_k[64 * 128];
+  alignas(16) threadgroup float sm_s[64 * 32];
+  alignas(16) threadgroup float sm_ws[4][32];
+  gl_nax_index_scores_bf16_impl<32u>(q_idx, weights_proj, cache, rows, scores, a, tg, tid, sm_k, sm_s, sm_ws);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_nax_index_scores_h64_bf16(
+    device const bfloat* q_idx [[buffer(0)]], device const float* weights_proj [[buffer(1)]],
+    device const bfloat* cache [[buffer(2)]], device const NaxRowMeta* rows [[buffer(3)]],
+    device float* scores [[buffer(4)]], constant NaxIndexArgs& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat sm_k[64 * 128];
+  alignas(16) threadgroup float sm_s[32 * 64];
+  alignas(16) threadgroup float sm_ws[4][64];
+  gl_nax_index_scores_bf16_impl<64u>(q_idx, weights_proj, cache, rows, scores, a, tg, tid, sm_k, sm_s, sm_ws);
+}
+
 #endif

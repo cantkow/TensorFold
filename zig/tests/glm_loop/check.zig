@@ -82,6 +82,8 @@ pub fn main(init: std.process.Init) !void {
     var df2_oracle: ?[]const u8 = null;
     var df2_bench: ?[]const u8 = null;
     var row_parity = false;
+    var prefill_profile_rows: u32 = 0;
+    var prefill_profile_ctx: u32 = 0;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--ids") and i + 1 < args.len) {
@@ -138,6 +140,13 @@ pub fn main(init: std.process.Init) !void {
             df2_bench = dir;
         } else if (std.mem.eql(u8, args[i], "--row-parity")) {
             row_parity = true;
+        } else if (std.mem.eql(u8, args[i], "--prefill-profile") and i + 1 < args.len) {
+            i += 1;
+            prefill_profile_rows = try std.fmt.parseInt(u32, args[i], 10);
+            if (i + 1 < args.len and args[i + 1].len > 0 and args[i + 1][0] != '-') {
+                i += 1;
+                prefill_profile_ctx = try std.fmt.parseInt(u32, args[i], 10);
+            }
         }
     }
 
@@ -269,8 +278,36 @@ pub fn main(init: std.process.Init) !void {
 
     const ids = try parseU32List(gpa, ids_arg);
     defer gpa.free(ids);
+    if (prefill_profile_rows > 0) {
+        const pr = prefill_profile_rows;
+        const pctx = @max(prefill_profile_ctx, pr);
+        var p_state = try gl.state.State.init(gpa, device, c, .{ .slots = 1, .max_ctx = pctx + pr + 16, .max_rows = pr, .kv_mode = kv_mode });
+        defer p_state.deinit();
+        var p_sc = try gl.round.Scratch.init(gpa, device, &c, pr, pctx + pr + 16);
+        defer p_sc.deinit();
+        const p_ids = try gpa.alloc(u32, pr);
+        defer gpa.free(p_ids);
+        const p_metas = try gpa.alloc(gl.kernels.RowMeta, pr);
+        defer gpa.free(p_metas);
+        for (0..pr) |j| p_ids[j] = @intCast((j * 37 + 100) % c.vocab);
+        for (0..pr) |j| {
+            const p: u32 = @intCast(j);
+            p_metas[j] = .{ .slot = 0, .seq_pos = p, .pos_t = p, .pos_h = p, .pos_w = p };
+        }
+        try gl.forward.profilePrefill(&model, &k, queue, &p_state, &p_sc, p_metas, p_ids);
+        if (prefill_profile_ctx > pr) {
+            const base_p = prefill_profile_ctx;
+            for (0..pr) |j| {
+                const p: u32 = base_p + @as(u32, @intCast(j));
+                p_metas[j] = .{ .slot = 0, .seq_pos = p, .pos_t = p, .pos_h = p, .pos_w = p };
+            }
+            try gl.forward.profilePrefill(&model, &k, queue, &p_state, &p_sc, p_metas, p_ids);
+        }
+        return;
+    }
     const step_cap: u32 = if (chunk_n > 0) chunk_n else @intCast(ids.len);
-    const max_ctx: u32 = @max(@as(u32, @intCast(ids.len)) + decode_n + 16, 128);
+    const min_ctx: u32 = if (row_parity) 256 else 128;
+    const max_ctx: u32 = @max(@as(u32, @intCast(ids.len)) + decode_n + 16, min_ctx);
     const max_rows: u32 = @max(step_cap, 16);
     var state = try gl.state.State.init(gpa, device, c, .{ .slots = 1, .max_ctx = max_ctx, .max_rows = max_rows, .kv_mode = kv_mode });
     defer state.deinit();
@@ -290,10 +327,16 @@ pub fn main(init: std.process.Init) !void {
             const p: u32 = @intCast(pos_i + k_i);
             metas[k_i] = .{ .slot = 0, .seq_pos = p, .pos_t = p, .pos_h = p, .pos_w = p };
         }
-        try gl.forward.run(&model, &k, queue, &state, &sc, metas, ids[pos_i .. pos_i + take], .all_rows, null, .prefill);
-        const part = sc.logits.slice(f32, take * c.vocab);
-        @memcpy(all_logits[pos_i * c.vocab .. (pos_i + take) * c.vocab], part);
-        last_tok = sc.tokens.slice(u32, take)[take - 1];
+        const is_last_chunk = (pos_i + take == ids.len);
+        const lmode: gl.forward.LogitsMode = if (ref_path != null) .all_rows else if (is_last_chunk) .last_row else .none;
+        try gl.forward.run(&model, &k, queue, &state, &sc, metas, ids[pos_i .. pos_i + take], lmode, null, .prefill);
+        if (lmode == .all_rows) {
+            const part = sc.logits.slice(f32, take * c.vocab);
+            @memcpy(all_logits[pos_i * c.vocab .. (pos_i + take) * c.vocab], part);
+            last_tok = sc.tokens.slice(u32, take)[take - 1];
+        } else if (lmode == .last_row) {
+            last_tok = sc.tokens.slice(u32, 1)[0];
+        }
         if (mtp_depth > 0 and model.mtp != null) {
             const h_src = if (mtp_pre_final) sc.residual else sc.x_norm;
             const absorb_n: usize = if (pos_i + take < ids.len) take else take - 1;

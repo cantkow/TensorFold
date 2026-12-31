@@ -139,6 +139,7 @@ pub const Lane = struct {
     held_len: u32 = 0,
     probs: [cfg.max_block]f32 = @splat(0),
     probs_valid: bool = false,
+    restored_for: ?*lanes.Stream = null,
 
     pub fn streamBytes(c: *const cfg.Config, max_ctx: u32) u64 {
         var total: u64 = 0;
@@ -174,6 +175,7 @@ pub const Lane = struct {
         l.end = 0;
         l.held_len = 0;
         l.probs_valid = false;
+        l.restored_for = null;
     }
 
     pub fn deinit(l: *Lane) void {

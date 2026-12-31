@@ -10,6 +10,8 @@ const cfg = @import("dflash2_config.zig");
 const dw = @import("dflash2_weights.zig");
 const dk = @import("dflash2_kernels.zig");
 const dfwd = @import("dflash2_forward.zig");
+const snapshot = @import("snapshot.zig");
+const backend_mod = @import("backend.zig");
 pub const taps = @import("dflash2_taps.zig");
 pub const TapCapture = taps.TapCapture;
 pub const TapStore = taps.TapStore;
@@ -108,6 +110,7 @@ pub const Drafter = struct {
     resident: ?mtl.ResidencySet = null,
     lanes_map: std.AutoHashMapUnmanaged(*Stream, *dfwd.Lane) = .empty,
     free_lanes: [2]?*dfwd.Lane = .{ null, null },
+    target_backend: ?*backend_mod.Metal = null,
     step_ms: f64 = 1.0,
     block_ms: f64 = 7.0,
 
@@ -215,6 +218,12 @@ pub const Drafter = struct {
     }
 
     pub fn deinit(d: *Drafter) void {
+        if (d.target_backend) |tb| {
+            if (tb.draft_snap) |ds| if (ds.ptr == @as(*anyopaque, d)) {
+                tb.draft_snap = null;
+            };
+            d.target_backend = null;
+        }
         var it = d.lanes_map.valueIterator();
         while (it.next()) |lp| d.dropLane(lp.*);
         d.lanes_map.deinit(d.gpa);
@@ -239,10 +248,25 @@ pub const Drafter = struct {
         if (d.exl3_scratch) |b| try out.append(gpa, b);
     }
 
+    pub fn attachSnapshot(d: *Drafter, m: *backend_mod.Metal) void {
+        // Uniform SWA-window snapshots cover all layers only when every layer's span fits within window.
+        if (d.loaded.config.maxSpan(d.max_ctx) > d.loaded.config.window) return;
+        d.target_backend = m;
+        m.draft_snap = .{
+            .ptr = d,
+            .bound = snapBoundFn,
+            .save = snapSaveFn,
+            .restore = snapRestoreFn,
+            .reset = snapResetFn,
+        };
+    }
+
     pub fn drafter(d: *Drafter) dr.Drafter {
+        const snap_on = d.target_backend != null;
         return .{
             .kind = "DFlash2",
-            .fresh_only = true,
+            .fresh_only = !snap_on,
+            .marks_after_absorb = snap_on,
             .ptr = d,
             .vtable = &.{
                 .taps = tapsFn,
@@ -346,7 +370,15 @@ pub const Drafter = struct {
 
     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
         const d = cast(ptr);
-        if (d.lanes_map.contains(s)) return error.DraftStreamOpen;
+        if (d.lanes_map.get(s)) |existing| {
+            if (existing.restored_for == s) {
+                existing.restored_for = null;
+                existing.held_len = 0;
+                existing.probs_valid = false;
+                return;
+            }
+            return error.DraftStreamOpen;
+        }
         const l = try d.borrowLane();
         errdefer d.recycleLane(l);
         try d.lanes_map.put(d.gpa, s, l);
@@ -608,5 +640,160 @@ pub const Drafter = struct {
         }
         d.block_ms = best;
         d.step_ms = best / @as(f64, @floatFromInt(d.loaded.config.depth()));
+    }
+
+    pub const RingPlan = struct {
+        keep: usize,
+        row_bytes: usize,
+        data_len: usize,
+    };
+
+    pub fn ringPlan(c: *const cfg.Config, max_ctx: u32, from: u64, end: u64, layers: u32, kvw: u32, expected_len: ?usize) !RingPlan {
+        if (layers != c.layers or kvw != c.kvWidth() or end <= from) return error.GlmLoopSnapshotShape;
+        const keep: usize = @intCast(end - from);
+        if (keep > c.window) return error.GlmLoopSnapshotShape;
+        for (0..layers) |li| {
+            if (keep > c.ring(li, max_ctx)) return error.GlmLoopSnapshotShape;
+        }
+        const row_bytes: usize = @as(usize, kvw) * 2;
+        const data_len: usize = @as(usize, layers) * 2 * keep * row_bytes;
+        if (expected_len) |want| if (want != data_len) return error.GlmLoopSnapshotShape;
+        return .{ .keep = keep, .row_bytes = row_bytes, .data_len = data_len };
+    }
+
+    pub fn encodeRingCopy(
+        c: *const cfg.Config,
+        max_ctx: u32,
+        from: u64,
+        plan: RingPlan,
+        k_rings: anytype,
+        v_rings: anytype,
+        snap_buf: anytype,
+        bl: anytype,
+        comptime to_snap: bool,
+    ) void {
+        var snap_off: usize = 0;
+        const layer_bytes = plan.keep * plan.row_bytes;
+        for (0..c.layers) |li| {
+            const ring: usize = c.ring(li, max_ctx);
+            const r0: usize = @intCast(from % ring);
+            const first: usize = @min(plan.keep, ring - r0);
+            const first_bytes = first * plan.row_bytes;
+            const tail_bytes = (plan.keep - first) * plan.row_bytes;
+            const ring_off = r0 * plan.row_bytes;
+            inline for (.{ k_rings[li], v_rings[li] }) |ring_buf| {
+                if (to_snap) {
+                    bl.copy(ring_buf, ring_off, snap_buf, snap_off, first_bytes);
+                    if (tail_bytes > 0) bl.copy(ring_buf, 0, snap_buf, snap_off + first_bytes, tail_bytes);
+                } else {
+                    bl.copy(snap_buf, snap_off, ring_buf, ring_off, first_bytes);
+                    if (tail_bytes > 0) bl.copy(snap_buf, snap_off + first_bytes, ring_buf, 0, tail_bytes);
+                }
+                snap_off += layer_bytes;
+            }
+        }
+    }
+
+    fn snapBoundFn(ptr: *anyopaque, at_pos: u32) u64 {
+        const d = cast(ptr);
+        const c = &d.loaded.config;
+        const keep: u64 = @min(at_pos, c.window);
+        return @as(u64, c.layers) * 2 * keep * c.kvWidth() * 2;
+    }
+
+    fn snapSaveFn(ptr: *anyopaque, slot: u32, at_pos: u32) anyerror!?snapshot.DraftKvSnap {
+        const d = cast(ptr);
+        const m = d.target_backend orelse return null;
+        if (at_pos == 0 or slot >= m.slots.len) return null;
+        const cur_stream = m.slots[slot].stream orelse return null;
+        const lane = d.lanes_map.get(cur_stream) orelse return null;
+        try d.ensureRings(lane);
+        const c = &d.loaded.config;
+        const at_u64: u64 = at_pos;
+        const want_from: u64 = at_u64 -| c.window;
+        var abs_from: u64 = want_from;
+        if (lane.end > lane.from and lane.end <= at_u64 and lane.end > want_from) abs_from = lane.end;
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        if (abs_from < at_u64) {
+            const ts = if (m.taps) |*x| x else return null;
+            const st_tap = ts.slots[slot];
+            const tbuf = st_tap.buf orelse return null;
+            const ts_end = st_tap.start + st_tap.rows;
+            if (ts_end < at_u64 or st_tap.start >= at_u64) return null;
+            const avail_from = @max(abs_from, st_tap.start);
+            if (avail_from > lane.end or lane.end == lane.from) lane.from = avail_from;
+            const cb = d.queue.commandBufferUnretained();
+            const e = cb.compute(.concurrent);
+            var pos = avail_from;
+            while (pos < at_u64) {
+                const take_n: u32 = @intCast(@min(dfwd.absorb_rows, at_u64 - pos));
+                const off = st_tap.off + @as(usize, @intCast(pos - st_tap.start)) * ts.row_bytes;
+                dfwd.absorbRows(d.runCtx(), e, lane, at(tbuf, off), pos, take_n) catch |err| {
+                    e.end();
+                    return err;
+                };
+                pos += take_n;
+            }
+            e.end();
+            cb.commit();
+            cb.wait();
+            if (cb.failure() != null) return error.GlmLoopGpuFailed;
+            lane.end = at_u64;
+            lane.held_len = 0;
+            lane.probs_valid = false;
+        }
+        const save_from = @max(want_from, lane.from);
+        if (lane.end != at_u64 or lane.end <= save_from) return null;
+        const plan = try ringPlan(c, d.max_ctx, save_from, at_u64, c.layers, c.kvWidth(), null);
+        const out_buf = try d.device.buffer(@max(plan.data_len, 16), mtl.ResourceOptions.private);
+        errdefer out_buf.deinit();
+        const cb = d.queue.commandBuffer();
+        const bl = cb.blit();
+        encodeRingCopy(c, d.max_ctx, save_from, plan, &lane.k, &lane.v, out_buf, bl, true);
+        bl.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure() != null) return error.GlmLoopGpuFailed;
+        return .{
+            .buf = out_buf,
+            .data_len = plan.data_len,
+            .from = save_from,
+            .end = at_u64,
+            .layers = c.layers,
+            .kvw = c.kvWidth(),
+        };
+    }
+
+    fn snapRestoreFn(ptr: *anyopaque, _: u32, stream: *Stream, dk_snap: snapshot.DraftKvSnap) anyerror!void {
+        const d = cast(ptr);
+        const c = &d.loaded.config;
+        const plan = try ringPlan(c, d.max_ctx, dk_snap.from, dk_snap.end, dk_snap.layers, dk_snap.kvw, dk_snap.data_len);
+        const lane = d.lanes_map.get(stream) orelse blk: {
+            const nl = try d.borrowLane();
+            errdefer d.recycleLane(nl);
+            try d.lanes_map.put(d.gpa, stream, nl);
+            break :blk nl;
+        };
+        try d.ensureRings(lane);
+        const pool = mtl.objc.Pool.push();
+        defer pool.pop();
+        const cb = d.queue.commandBuffer();
+        const bl = cb.blit();
+        encodeRingCopy(c, d.max_ctx, dk_snap.from, plan, &lane.k, &lane.v, dk_snap.buf, bl, false);
+        bl.end();
+        cb.commit();
+        cb.wait();
+        if (cb.failure() != null) return error.GlmLoopGpuFailed;
+        lane.from = dk_snap.from;
+        lane.end = dk_snap.end;
+        lane.held_len = 0;
+        lane.probs_valid = false;
+        lane.restored_for = stream;
+    }
+
+    fn snapResetFn(ptr: *anyopaque, stream: *Stream) void {
+        const d = cast(ptr);
+        if (d.lanes_map.fetchRemove(stream)) |entry| d.recycleLane(entry.value);
     }
 };

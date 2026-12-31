@@ -50,6 +50,7 @@ const Host = struct {
     metal: ?*M = null,
     dflash2: ?*family.dflash2.Drafter = null,
     drafted: ?lanes.drafted.Drafted = null,
+    cache: ?api.prompt_cache.Store = null,
     config: ?lanes.Config = null,
     clock: lanes.backend.WallClock = undefined,
     core: ?lanes.Engine = null,
@@ -66,6 +67,7 @@ const Host = struct {
         {
             const pool = mtl.objc.Pool.push();
             defer pool.pop();
+            if (h.cache) |*store| store.deinit();
             if (h.resident) |*r| r.deinit();
             if (h.core) |*core| core.deinit();
             if (h.config) |*config| config.deinit(h.a);
@@ -136,6 +138,50 @@ const Host = struct {
         const h: *Host = @ptrCast(@alignCast(ptr));
         return h.metal.?.healthy.load(.acquire);
     }
+
+    fn snapBytes(ptr: *anyopaque, at: u32) u64 {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        const m = h.metal.?;
+        const extra: u64 = if (m.draft_snap) |ds| ds.bound(ds.ptr, at) else 0;
+        return family.snapshot.bound(m.model.c, m.state.limits, at) + extra;
+    }
+
+    fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) !api.prompt_cache.Saved {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        const stream: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.GlmLoopSnapshotOwner));
+        const m = h.metal.?;
+        const slot = try m.find(stream);
+        if (m.state.streams[slot].pos != at or at > stream.prompt_len) return error.GlmLoopSnapshotPosition;
+        const has_logits = (at == stream.prompt_len) and m.slots[slot].has_last_logits;
+        const saved = try family.snapshot.save(m, slot, stream.prompt()[0..at], has_logits);
+        return @as(api.prompt_cache.Saved, @ptrCast(saved));
+    }
+
+    fn snapRestore(ptr: *anyopaque, owner: ?*anyopaque, saved: api.prompt_cache.Saved) !void {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        const stream: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.GlmLoopSnapshotOwner));
+        const snap: *const family.snapshot.Snap = @ptrCast(@alignCast(saved));
+        const m = h.metal.?;
+        if (m.find(stream)) |slot| {
+            try family.snapshot.restore(m, slot, snap, stream.prompt(), @intCast(stream.reuse.at));
+        } else |_| {
+            const slot = try m.acquire(stream);
+            if (stream.reuse.saved != saved) {
+                try family.snapshot.restore(m, slot, snap, stream.prompt(), @intCast(stream.reuse.at));
+            }
+        }
+    }
+
+    fn snapDrop(ptr: *anyopaque, saved: api.prompt_cache.Saved) void {
+        const h: *Host = @ptrCast(@alignCast(ptr));
+        const snap: *family.snapshot.Snap = @ptrCast(@alignCast(saved));
+        snap.deinit(h.a);
+    }
+
+    fn snapCharge(_: *anyopaque, saved: api.prompt_cache.Saved) u64 {
+        const snap: *const family.snapshot.Snap = @ptrCast(@alignCast(saved));
+        return snap.charge();
+    }
 };
 
 fn defaultContext(max_pos: u32) u32 {
@@ -156,6 +202,8 @@ pub fn refusal(o: api.Open) ?[]const u8 {
     const count = requestedLanes(o);
     if (count == 0 or count > 4) return "GLM-5.4: --parallel must be 1 through 4";
     if (o.keep) |n| if (n < 0) return "GLM-5.4: --checkpoint-slots must be nonnegative";
+    if (o.prompt_cache_gib) |n| if (!std.math.isFinite(n) or n < 0 or n > 1024)
+        return "GLM-5.4: --prompt-cache-gib must be a finite budget from 0 through 1024";
     if (o.precision != null) return "GLM-5.4: --precision is unsupported; Metal serving uses checkpoint precision";
     // Supports --kv8 / TF_GLM_LOOP_KV_MODE, --speed-up (2-Mac TB5 RDMA MoE), and --drafter (native Metal DFlash2).
     return null;
@@ -317,11 +365,14 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .q4 => 1400 * MiB,
     } else 0;
 
+    const explicit_cache: ?u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * GiB) else null;
+    var est_weights_total: u64 = 0;
+
     if (c.quant == .exl3) {
         var total_shards_b: u64 = 0;
         for (h.shards.?.files.items) |f| total_shards_b += f.size;
-        const est_weights = total_shards_b + df2_est_bytes + (6 * GiB);
-        try checkMemoryHeadroom(wired_limit, est_weights, kv_bytes, scratch_bytes, vision_bytes, 8 * GiB);
+        est_weights_total = total_shards_b + df2_est_bytes + (6 * GiB);
+        try checkMemoryHeadroom(wired_limit, est_weights_total, kv_bytes + (explicit_cache orelse 0), scratch_bytes, vision_bytes, 8 * GiB);
         try gpu.k.initExl3(gpu.device, gpu.lib);
         const want_nax_dense = resolveExl3NaxDense() and gpu.device.tensorUnits();
         const want_nax_moe = resolveExl3NaxMoe() and gpu.device.tensorUnits();
@@ -353,8 +404,8 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     } else if (c.quant == .fitq2) {
         var total_shards_b: u64 = 0;
         for (h.shards.?.files.items) |f| total_shards_b += f.size;
-        const est_weights = total_shards_b + df2_est_bytes + (6 * GiB);
-        try checkMemoryHeadroom(wired_limit, est_weights, kv_bytes, scratch_bytes, vision_bytes, 8 * GiB);
+        est_weights_total = total_shards_b + df2_est_bytes + (6 * GiB);
+        try checkMemoryHeadroom(wired_limit, est_weights_total, kv_bytes + (explicit_cache orelse 0), scratch_bytes, vision_bytes, 8 * GiB);
         try gpu.k.initFitq2(gpu.device, gpu.lib);
         h.model = try family.weights.Model.loadFitq2Streaming(
             gpa,
@@ -382,7 +433,8 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
             @as(f64, @floatFromInt(h.model.?.residentBytes())) / @as(f64, GiB),
         });
     } else {
-        try checkMemoryHeadroom(wired_limit, 26 * GiB + df2_est_bytes, kv_bytes, scratch_bytes, vision_bytes, 8 * GiB);
+        est_weights_total = 26 * GiB + df2_est_bytes;
+        try checkMemoryHeadroom(wired_limit, est_weights_total, kv_bytes + (explicit_cache orelse 0), scratch_bytes, vision_bytes, 8 * GiB);
         const anon_cap: u64 = @min(ram / 5, @as(u64, 88) * GiB);
         const overhead: u64 = kv_bytes + (26 * GiB);
         const expert_budget: u64 = if (anon_cap > overhead) anon_cap - overhead else @min(ram / 8, 32 * GiB);
@@ -406,6 +458,11 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         rdma_client = null;
     }
 
+    const cache: u64 = explicit_cache orelse blk: {
+        const headroom = wired_limit -| (est_weights_total +| kv_bytes +| scratch_bytes +| vision_bytes +| 12 * GiB);
+        break :blk if (headroom >= 2 * GiB) @min(8 * GiB, headroom / 2) else 0;
+    };
+
     h.metal = try M.initWithKvMode(gpa, &h.model.?, gpu.device, gpu.queue, &gpu.k, streams, @intCast(capacity), kv_mode);
 
     if (drafter_dir) |ddir| {
@@ -422,6 +479,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
             @intCast(capacity),
             df2_quant,
         );
+        if (cache > 0) h.dflash2.?.attachSnapshot(h.metal.?);
         h.drafted = try lanes.drafted.Drafted.init(gpa, h.metal.?.backend(), h.dflash2.?.drafter());
     }
 
@@ -496,8 +554,8 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .structures = true,
         .thinking_budget = true,
         .reasoning = true,
-        .prompt_cache = false,
-        .warm_turns = false,
+        .prompt_cache = cache > 0,
+        .warm_turns = cache > 0,
         .plain_only = !(has_mtp or use_dflash2),
         .vision = vision_offer,
         .policy = policy,
@@ -505,13 +563,25 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     });
     h.host.?.explain = .{ .text = words };
     h.host.?.health = .{ .ctx = h, .read = Host.healthy };
+    if (cache > 0) {
+        h.cache = api.prompt_cache.Store.init(
+            gpa,
+            .{ .ptr = h, .vtable = &.{ .bytes = Host.snapBytes, .save = Host.snapSave, .restore = Host.snapRestore, .drop = Host.snapDrop, .charged = Host.snapCharge } },
+            .{ .chunk = family.backend.gpu_rows, .min_prompt = 256, .warm = .waits, .fork = true, .message_starts = 4, .repeat_min = 1 },
+            cache,
+        );
+        if (o.keep) |n| h.cache.?.most = @intCast(n);
+        h.host.?.cache = &h.cache.?;
+        h.host.?.warm_quiet = 150 * std.time.ns_per_ms;
+        h.host.?.info_.prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = Host.snapBytes(h, 1) };
+    }
 
     var res_list: std.ArrayList(mtl.Buffer) = .empty;
     defer res_list.deinit(gpa);
     try h.model.?.collectResidentBuffers(gpa, &res_list);
     if (h.dflash2) |df| try df.collectBuffers(gpa, &res_list);
     const res_cap: ?u64 = wired_override orelse if (c.quant == .exl3 or c.quant == .fitq2)
-        @min(420 * GiB, wired_limit -| (kv_bytes + scratch_bytes + df2_est_bytes + 12 * GiB))
+        @min(420 * GiB, wired_limit -| (kv_bytes + scratch_bytes + df2_est_bytes + cache + 12 * GiB))
     else if (h.model.?.remote_moe != null)
         420 * GiB
     else
@@ -540,6 +610,8 @@ fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.InsufficientExpertCacheBudget => "GLM-5.4: insufficient Metal memory headroom for the minimum 1-layer expert cache",
         error.NotGlmLoopDFlash2 => "GLM-5.4: --drafter directory is not a valid DFlash2DraftModel checkpoint",
         error.UnsupportedGlmLoopDFlash2 => "GLM-5.4: --drafter geometry or tap boundaries do not match this GLM-5.4 target",
+        error.GlmLoopSnapshotCapacity => "GLM-5.4: cached prompt state exceeds this engine's configured --context",
+        error.GlmLoopSnapshotPrefix => "GLM-5.4: cached prompt state does not match this prompt or engine",
         else => null,
     };
 }
@@ -551,8 +623,18 @@ test "glm_loop_metal refusal accepts --drafter and --kv8 while rejecting slide, 
     var good = base;
     good.kv8 = true;
     good.drafter = "draft";
+    good.prompt_cache_gib = 8.0;
+    try t.expect(refusal(good) == null);
+    good.prompt_cache_gib = 0.0;
     try t.expect(refusal(good) == null);
     var bad = base;
+    bad.prompt_cache_gib = -1.0;
+    try t.expect(refusal(bad) != null);
+    bad.prompt_cache_gib = 2048.0;
+    try t.expect(refusal(bad) != null);
+    bad.prompt_cache_gib = std.math.nan(f64);
+    try t.expect(refusal(bad) != null);
+    bad = base;
     bad.slide = true;
     try t.expectEqualStrings("GLM-5.4: learned states and on-disk prompt states are not implemented", refusal(bad).?);
     bad = base;

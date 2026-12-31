@@ -1345,3 +1345,121 @@ test "glm_loop dflash2: q8/q4 host refusals, GPU quantizeWeights parity, and M5 
         });
     }
 }
+
+test "glm_loop dflash2: ringPlan and encodeRingCopy wrap-around and fail-closed shape refusals" {
+    const t = std.testing;
+    const c = gl.dflash2_config.Config{
+        .layers = 2,
+        .heads = 4,
+        .kv_heads = 2,
+        .head_dim = 8,
+        .hidden = 32,
+        .intermediate = 64,
+        .vocab = 64,
+        .window = 16,
+        .block = 8,
+        .mask = 63,
+        .rank = 16,
+        .topk = 8,
+        .group = 8,
+        .conv = 2,
+        .tap_count = 2,
+        .boundaries = .{ 1, 2, 0, 0, 0, 0, 0, 0 },
+        .full = .{ false, true, false, false, false, false, false, false },
+        .theta = 10000.0,
+        .eps = 1e-5,
+    };
+    const max_ctx: u32 = 200;
+    const kvw = c.kvWidth();
+    const row_b: usize = @as(usize, kvw) * 2;
+    const ring0: usize = c.ring(0, max_ctx); // SWA: alignForward(16 + 8, 128) = 128
+    const ring1: usize = c.ring(1, max_ctx); // full: alignForward(200 + 8, 128) = 256
+    try t.expectEqual(@as(usize, 128), ring0);
+    try t.expectEqual(@as(usize, 256), ring1);
+
+    // Fail-closed shape refusals.
+    try t.expectError(error.GlmLoopSnapshotShape, gl.dflash2.Drafter.ringPlan(&c, max_ctx, 0, 8, 1, kvw, null));
+    try t.expectError(error.GlmLoopSnapshotShape, gl.dflash2.Drafter.ringPlan(&c, max_ctx, 0, 8, 2, kvw + 1, null));
+    try t.expectError(error.GlmLoopSnapshotShape, gl.dflash2.Drafter.ringPlan(&c, max_ctx, 8, 8, 2, kvw, null));
+    try t.expectError(error.GlmLoopSnapshotShape, gl.dflash2.Drafter.ringPlan(&c, max_ctx, 9, 8, 2, kvw, null));
+    try t.expectError(error.GlmLoopSnapshotShape, gl.dflash2.Drafter.ringPlan(&c, max_ctx, 0, 17, 2, kvw, null));
+    const ok_p = try gl.dflash2.Drafter.ringPlan(&c, max_ctx, 2, 10, 2, kvw, null);
+    try t.expectError(error.GlmLoopSnapshotShape, gl.dflash2.Drafter.ringPlan(&c, max_ctx, 2, 10, 2, kvw, ok_p.data_len - 1));
+    try t.expectError(error.GlmLoopSnapshotShape, gl.dflash2.Drafter.ringPlan(&c, max_ctx, 2, 10, 2, kvw, ok_p.data_len + 1));
+
+    const SliceBlit = struct {
+        copies: usize = 0,
+        pub fn copy(self: *@This(), src: []u8, src_off: usize, dst: []u8, dst_off: usize, len: usize) void {
+            @memcpy(dst[dst_off .. dst_off + len], src[src_off .. src_off + len]);
+            self.copies += 1;
+        }
+    };
+
+    const Case = struct { from: u64, end: u64, expect_copies: usize };
+    const cases = [_]Case{
+        // Contiguous in both ring0 (128) and ring1 (256): 4 copies (2 layers * K/V).
+        .{ .from = 2, .end = 10, .expect_copies = 4 },
+        // Wraps ring0 (122..128 + 0..8) while contiguous in ring1 (122..136): 6 copies.
+        .{ .from = 122, .end = 136, .expect_copies = 6 },
+        // Wraps both ring0 (122..128 + 0..8) and ring1 (250..256 + 0..8): 8 copies.
+        .{ .from = 250, .end = 264, .expect_copies = 8 },
+    };
+
+    for (cases) |cs| {
+        const plan = try gl.dflash2.Drafter.ringPlan(&c, max_ctx, cs.from, cs.end, c.layers, kvw, null);
+        var src_k = [2][]u8{
+            try t.allocator.alloc(u8, ring0 * row_b),
+            try t.allocator.alloc(u8, ring1 * row_b),
+        };
+        defer for (src_k) |b| t.allocator.free(b);
+        var src_v = [2][]u8{
+            try t.allocator.alloc(u8, ring0 * row_b),
+            try t.allocator.alloc(u8, ring1 * row_b),
+        };
+        defer for (src_v) |b| t.allocator.free(b);
+        var dst_k = [2][]u8{
+            try t.allocator.alloc(u8, ring0 * row_b),
+            try t.allocator.alloc(u8, ring1 * row_b),
+        };
+        defer for (dst_k) |b| t.allocator.free(b);
+        var dst_v = [2][]u8{
+            try t.allocator.alloc(u8, ring0 * row_b),
+            try t.allocator.alloc(u8, ring1 * row_b),
+        };
+        defer for (dst_v) |b| t.allocator.free(b);
+        const snap_buf = try t.allocator.alloc(u8, plan.data_len);
+        defer t.allocator.free(snap_buf);
+
+        for (0..2) |li| {
+            @memset(src_k[li], 0xAA);
+            @memset(src_v[li], 0xBB);
+            @memset(dst_k[li], 0x00);
+            @memset(dst_v[li], 0x00);
+            const rcap: usize = c.ring(li, max_ctx);
+            for (cs.from..cs.end) |pos| {
+                const slot: usize = @intCast(pos % rcap);
+                for (0..row_b) |bi| {
+                    src_k[li][slot * row_b + bi] = @truncate((pos * 7 + li * 31 + bi) & 0xFF);
+                    src_v[li][slot * row_b + bi] = @truncate((pos * 13 + li * 53 + bi + 9) & 0xFF);
+                }
+            }
+        }
+
+        var bl_save: SliceBlit = .{};
+        gl.dflash2.Drafter.encodeRingCopy(&c, max_ctx, cs.from, plan, &src_k, &src_v, snap_buf, &bl_save, true);
+        try t.expectEqual(cs.expect_copies, bl_save.copies);
+
+        var bl_rest: SliceBlit = .{};
+        gl.dflash2.Drafter.encodeRingCopy(&c, max_ctx, cs.from, plan, &dst_k, &dst_v, snap_buf, &bl_rest, false);
+        try t.expectEqual(cs.expect_copies, bl_rest.copies);
+
+        for (0..2) |li| {
+            const rcap: usize = c.ring(li, max_ctx);
+            for (cs.from..cs.end) |pos| {
+                const slot: usize = @intCast(pos % rcap);
+                try t.expectEqualSlices(u8, src_k[li][slot * row_b ..][0..row_b], dst_k[li][slot * row_b ..][0..row_b]);
+                try t.expectEqualSlices(u8, src_v[li][slot * row_b ..][0..row_b], dst_v[li][slot * row_b ..][0..row_b]);
+            }
+        }
+    }
+}

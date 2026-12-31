@@ -125,22 +125,38 @@ fn encodeIndexFull(
     }
 
     const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
+    const nax_idx_pipe: ?mtl.Pipeline = if (k.use_nax and allow_nax and kv_mode == .bf16 and rows >= 16 and c.i_dim == 128)
+        (if (c.i_heads == 32) k.nax_index_scores_h32_bf else if (c.i_heads == 64) k.nax_index_scores_h64_bf else null)
+    else
+        null;
+    const use_nax_idx = nax_idx_pipe != null;
     var r_off: u32 = 0;
     while (r_off < rows) {
         const chunk = @min(sc.score_rows, rows - r_off);
         iargs.rows = chunk;
         iargs.row_offset = r_off;
-        enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
-        enc.setBuffer(sc.idx_q, 0, 0);
-        enc.setBuffer(sc.idx_wts, 0, 1);
-        enc.setBuffer(idx_kv, 0, 2);
-        enc.setBuffer(sc.row_meta, 0, 3);
-        enc.setBuffer(sc.idx_scores, 0, 4);
-        enc.setValue(iargs, 5);
-        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        if (nax_idx_pipe) |p_nax| {
+            enc.setPipeline(p_nax);
+            enc.setBuffer(sc.idx_q, 0, 0);
+            enc.setBuffer(sc.idx_wts, 0, 1);
+            enc.setBuffer(idx_kv, 0, 2);
+            enc.setBuffer(sc.row_meta, 0, 3);
+            enc.setBuffer(sc.idx_scores, 0, 4);
+            enc.setValue(iargs, 5);
+            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        } else {
+            enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
+            enc.setBuffer(sc.idx_q, 0, 0);
+            enc.setBuffer(sc.idx_wts, 0, 1);
+            enc.setBuffer(idx_kv, 0, 2);
+            enc.setBuffer(sc.row_meta, 0, 3);
+            enc.setBuffer(sc.idx_scores, 0, 4);
+            enc.setValue(iargs, 5);
+            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
         enc.barrier();
 
-        enc.setPipeline(if (use_off) k.index_topk_off else k.index_topk);
+        enc.setPipeline(if (use_off or use_nax_idx) k.index_topk_off else k.index_topk);
         enc.setBuffer(sc.idx_scores, 0, 0);
         enc.setBuffer(sc.row_meta, 0, 1);
         enc.setBuffer(topk_bank.indices, 0, 2);
@@ -356,25 +372,41 @@ fn encodeIndexAndQbOverlapped(
     }
 
     const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
+    const nax_idx_pipe: ?mtl.Pipeline = if (k.use_nax and allow_nax and kv_mode == .bf16 and rows >= 16 and c.i_dim == 128)
+        (if (c.i_heads == 32) k.nax_index_scores_h32_bf else if (c.i_heads == 64) k.nax_index_scores_h64_bf else null)
+    else
+        null;
+    const use_nax_idx = nax_idx_pipe != null;
     var r_off: u32 = 0;
     while (r_off < rows) {
         const chunk = @min(sc.score_rows, rows - r_off);
         iargs.rows = chunk;
         iargs.row_offset = r_off;
-        enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
-        enc.setBuffer(sc.idx_q, 0, 0);
-        enc.setBuffer(sc.idx_wts, 0, 1);
-        enc.setBuffer(idx_kv, 0, 2);
-        enc.setBuffer(sc.row_meta, 0, 3);
-        enc.setBuffer(sc.idx_scores, 0, 4);
-        enc.setValue(iargs, 5);
-        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        if (nax_idx_pipe) |p_nax| {
+            enc.setPipeline(p_nax);
+            enc.setBuffer(sc.idx_q, 0, 0);
+            enc.setBuffer(sc.idx_wts, 0, 1);
+            enc.setBuffer(idx_kv, 0, 2);
+            enc.setBuffer(sc.row_meta, 0, 3);
+            enc.setBuffer(sc.idx_scores, 0, 4);
+            enc.setValue(iargs, 5);
+            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        } else {
+            enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
+            enc.setBuffer(sc.idx_q, 0, 0);
+            enc.setBuffer(sc.idx_wts, 0, 1);
+            enc.setBuffer(idx_kv, 0, 2);
+            enc.setBuffer(sc.row_meta, 0, 3);
+            enc.setBuffer(sc.idx_scores, 0, 4);
+            enc.setValue(iargs, 5);
+            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
         if (r_off == 0) {
             try x3_gl.x3_nax.encodeRotateOut(&xp.proj, enc, qb_m, qb_sums, .{ .buffer = sc.q_b, .offset = 0 }, qb_rs);
         }
         enc.barrier();
 
-        enc.setPipeline(if (use_off) k.index_topk_off else k.index_topk);
+        enc.setPipeline(if (use_off or use_nax_idx) k.index_topk_off else k.index_topk);
         enc.setBuffer(sc.idx_scores, 0, 0);
         enc.setBuffer(sc.row_meta, 0, 1);
         enc.setBuffer(topk_bank.indices, 0, 2);
@@ -722,25 +754,41 @@ fn encodeFusedExl3QaQb(
     }
 
     const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
+    const nax_idx_pipe: ?mtl.Pipeline = if (k.use_nax and allow_nax and kv_mode == .bf16 and rows >= 16 and c.i_dim == 128)
+        (if (c.i_heads == 32) k.nax_index_scores_h32_bf else if (c.i_heads == 64) k.nax_index_scores_h64_bf else null)
+    else
+        null;
+    const use_nax_idx = nax_idx_pipe != null;
     var r_off: u32 = 0;
     while (r_off < rows) {
         const chunk = @min(sc.score_rows, rows - r_off);
         iargs.rows = chunk;
         iargs.row_offset = r_off;
-        enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
-        enc.setBuffer(sc.idx_q, 0, 0);
-        enc.setBuffer(sc.idx_wts, 0, 1);
-        enc.setBuffer(idx_kv, 0, 2);
-        enc.setBuffer(sc.row_meta, 0, 3);
-        enc.setBuffer(sc.idx_scores, 0, 4);
-        enc.setValue(iargs, 5);
-        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        if (nax_idx_pipe) |p_nax| {
+            enc.setPipeline(p_nax);
+            enc.setBuffer(sc.idx_q, 0, 0);
+            enc.setBuffer(sc.idx_wts, 0, 1);
+            enc.setBuffer(idx_kv, 0, 2);
+            enc.setBuffer(sc.row_meta, 0, 3);
+            enc.setBuffer(sc.idx_scores, 0, 4);
+            enc.setValue(iargs, 5);
+            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        } else {
+            enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
+            enc.setBuffer(sc.idx_q, 0, 0);
+            enc.setBuffer(sc.idx_wts, 0, 1);
+            enc.setBuffer(idx_kv, 0, 2);
+            enc.setBuffer(sc.row_meta, 0, 3);
+            enc.setBuffer(sc.idx_scores, 0, 4);
+            enc.setValue(iargs, 5);
+            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
         if (r_off == 0) {
             encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
         }
         enc.barrier();
 
-        enc.setPipeline(if (use_off) k.index_topk_off else k.index_topk);
+        enc.setPipeline(if (use_off or use_nax_idx) k.index_topk_off else k.index_topk);
         enc.setBuffer(sc.idx_scores, 0, 0);
         enc.setBuffer(sc.row_meta, 0, 1);
         enc.setBuffer(topk_bank.indices, 0, 2);
@@ -1019,25 +1067,41 @@ fn encodeFusedFitq2QaQb(
     }
 
     const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
+    const nax_idx_pipe: ?mtl.Pipeline = if (k.use_nax and allow_nax and kv_mode == .bf16 and rows >= 16 and c.i_dim == 128)
+        (if (c.i_heads == 32) k.nax_index_scores_h32_bf else if (c.i_heads == 64) k.nax_index_scores_h64_bf else null)
+    else
+        null;
+    const use_nax_idx = nax_idx_pipe != null;
     var r_off: u32 = 0;
     while (r_off < rows) {
         const chunk = @min(sc.score_rows, rows - r_off);
         iargs.rows = chunk;
         iargs.row_offset = r_off;
-        enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
-        enc.setBuffer(sc.idx_q, 0, 0);
-        enc.setBuffer(sc.idx_wts, 0, 1);
-        enc.setBuffer(idx_kv, 0, 2);
-        enc.setBuffer(sc.row_meta, 0, 3);
-        enc.setBuffer(sc.idx_scores, 0, 4);
-        enc.setValue(iargs, 5);
-        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        if (nax_idx_pipe) |p_nax| {
+            enc.setPipeline(p_nax);
+            enc.setBuffer(sc.idx_q, 0, 0);
+            enc.setBuffer(sc.idx_wts, 0, 1);
+            enc.setBuffer(idx_kv, 0, 2);
+            enc.setBuffer(sc.row_meta, 0, 3);
+            enc.setBuffer(sc.idx_scores, 0, 4);
+            enc.setValue(iargs, 5);
+            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        } else {
+            enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
+            enc.setBuffer(sc.idx_q, 0, 0);
+            enc.setBuffer(sc.idx_wts, 0, 1);
+            enc.setBuffer(idx_kv, 0, 2);
+            enc.setBuffer(sc.row_meta, 0, 3);
+            enc.setBuffer(sc.idx_scores, 0, 4);
+            enc.setValue(iargs, 5);
+            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        }
         if (r_off == 0) {
             encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
         }
         enc.barrier();
 
-        enc.setPipeline(if (use_off) k.index_topk_off else k.index_topk);
+        enc.setPipeline(if (use_off or use_nax_idx) k.index_topk_off else k.index_topk);
         enc.setBuffer(sc.idx_scores, 0, 0);
         enc.setBuffer(sc.row_meta, 0, 1);
         enc.setBuffer(topk_bank.indices, 0, 2);
@@ -1153,7 +1217,7 @@ fn encodeAttention(
     }
 
     // Sparse MLA attend -> o_lat:
-    // - Prefill (allow_nax, rows >= 16, BF16): Metal 4 NAX Flash-MLA single-pass
+    // - Prefill (allow_nax, rows >= 16, BF16): Metal 4 NAX Flash-MLA M32 single-pass
     // - Decode (!allow_nax, BF16, kv_lora=512, rope=64, NAX): 16-split Metal 4 NAX Flash-MLA + LSE merge (0-ULP row-invariant)
     // - Other (Metal 3 or Q8/Q4 KV or non-512): exact 16/17 split-K + LSE merge
     if (allow_nax and rows >= 16 and kv_mode == .bf16 and c.kv_lora == 512 and c.rope == 64 and k.nax_mla_attend_prefill_m32_bf != null) {
@@ -1268,26 +1332,38 @@ fn encodeAttention(
             .q8 => k.mla_attend_q8,
             .q4 => k.mla_attend_q4,
         };
-        enc.setPipeline(attend_pipe);
-        enc.setBuffer(sc.q_lat, 0, 0);
-        enc.setBuffer(sc.q_rope, 0, 1);
-        enc.setBuffer(sc.row_meta, 0, 2);
-        enc.setBuffer(topk_bank.indices, 0, 3);
-        enc.setBuffer(topk_bank.nkeys, 0, 4);
-        enc.setBuffer(cache_a, 0, 5);
-        enc.setBuffer(cache_b, 0, 6);
-        enc.setBuffer(sc.mla_partial, 0, 7);
-        enc.setValue(margs, 8);
-        enc.dispatchGroups(.{ .width = ceilDiv(c.heads, 4), .height = n_splits, .depth = rows }, .{ .width = 128, .height = 1, .depth = 1 });
-        enc.barrier();
+        var r_off: u32 = 0;
+        while (r_off < rows) {
+            const chunk = @min(sc.mla_partial_rows, rows - r_off);
+            var sub_margs = margs;
+            sub_margs.rows = chunk;
+            const ql_off = @as(usize, r_off) * c.heads * c.kv_lora * 2;
+            const qr_off = @as(usize, r_off) * c.heads * c.rope * 2;
+            const rm_off = @as(usize, r_off) * @sizeOf(kn.RowMeta);
+            const ti_off = @as(usize, r_off) * c.i_topk * 4;
+            const tn_off = @as(usize, r_off) * 4;
+            enc.setPipeline(attend_pipe);
+            enc.setBuffer(sc.q_lat, ql_off, 0);
+            enc.setBuffer(sc.q_rope, qr_off, 1);
+            enc.setBuffer(sc.row_meta, rm_off, 2);
+            enc.setBuffer(topk_bank.indices, ti_off, 3);
+            enc.setBuffer(topk_bank.nkeys, tn_off, 4);
+            enc.setBuffer(cache_a, 0, 5);
+            enc.setBuffer(cache_b, 0, 6);
+            enc.setBuffer(sc.mla_partial, 0, 7);
+            enc.setValue(sub_margs, 8);
+            enc.dispatchGroups(.{ .width = ceilDiv(c.heads, 4), .height = n_splits, .depth = chunk }, .{ .width = 128, .height = 1, .depth = 1 });
+            enc.barrier();
 
-        // Exact LSE split merge -> o_lat
-        enc.setPipeline(k.mla_merge);
-        enc.setBuffer(sc.mla_partial, 0, 0);
-        enc.setBuffer(sc.o_lat, 0, 1);
-        enc.setValue(margs, 2);
-        enc.dispatchGroups(.{ .width = c.heads, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        enc.barrier();
+            // Exact LSE split merge -> o_lat
+            enc.setPipeline(k.mla_merge);
+            enc.setBuffer(sc.mla_partial, 0, 0);
+            enc.setBuffer(sc.o_lat, ql_off, 1);
+            enc.setValue(sub_margs, 2);
+            enc.dispatchGroups(.{ .width = c.heads, .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            enc.barrier();
+            r_off += chunk;
+        }
     }
 
     // V up-projection + o_proj input Hadamard rotation + o_proj + post_norm AddRms.
@@ -1648,6 +1724,7 @@ pub fn run(model: *wt.Model, k: *const kn.Kernels, queue: mtl.Queue, state: *st.
 pub fn runWithTaps(model: *wt.Model, k: *const kn.Kernels, queue: mtl.Queue, state: *st.State, sc: *rd.Scratch, metas: []const kn.RowMeta, ids: []const u32, logits_mode: LogitsMode, vis: ?VisOverride, mode: PassMode, taps: ?TapCapture) !void {
     const rows: u32 = @intCast(ids.len);
     if (rows == 0 or rows > sc.max_rows or rows > state.limits.max_rows or metas.len != rows) return error.InvalidForwardRows;
+    if (logits_mode == .all_rows and rows > sc.logits_rows) return error.InvalidForwardRows;
     const c = &model.c;
     const allow_nax = (mode == .prefill);
 
@@ -1818,6 +1895,7 @@ pub fn profileRun(
 ) !StageProfile {
     const rows: u32 = @intCast(ids.len);
     if (rows == 0 or rows > sc.max_rows or rows > state.limits.max_rows or metas.len != rows) return error.InvalidForwardRows;
+    if (logits_mode == .all_rows and rows > sc.logits_rows) return error.InvalidForwardRows;
     const c = &model.c;
     const allow_nax = (mode == .prefill);
     var max_seq_pos: u32 = 0;
@@ -2673,5 +2751,348 @@ pub fn profileDetailed(
         moe_all_ms,                   router_ms,                                     shared_ms,    rot_in_gu_ms,                 routed_gu_ms,
         gu_gb / (routed_gu_ms / 1e3), swiglu_ms,                                     routed_dn_ms, dn_gb / (routed_dn_ms / 1e3), combine_ms,
         lm_ms,                        in_norm_ms + attn_all_ms + moe_all_ms + lm_ms,
+    });
+}
+
+/// Real-weight prefill profiler across all 106 effective layers (breakdown of dense, indexer, MLA, and MoE).
+pub fn profilePrefill(
+    model: *wt.Model,
+    k: *const kn.Kernels,
+    queue: mtl.Queue,
+    state: *st.State,
+    sc: *rd.Scratch,
+    metas: []const kn.RowMeta,
+    ids: []const u32,
+) !void {
+    const rows: u32 = @intCast(ids.len);
+    const c = &model.c;
+    const eff = c.effectiveLayers();
+    var max_seq_pos: u32 = 0;
+    for (metas) |m| if (m.seq_pos > max_seq_pos) {
+        max_seq_pos = m.seq_pos;
+    };
+
+    // Warmup + unsplit timing (2 reps, min)
+    try runWithTaps(model, k, queue, state, sc, metas, ids, .none, null, .prefill, null);
+    var unsplit_ms: f64 = std.math.inf(f64);
+    for (0..2) |_| {
+        const t0 = profNowNs();
+        try runWithTaps(model, k, queue, state, sc, metas, ids, .none, null, .prefill, null);
+        const dt = @as(f64, @floatFromInt(profNowNs() - t0)) * 1e-6;
+        if (dt < unsplit_ms) unsplit_ms = dt;
+    }
+
+    const prof = try profileRun(model, k, queue, state, sc, metas, ids, .none, .prefill);
+
+    // Sub-breakdown of attention (qa/kva, idx_proj+prep, idx_scores, idx_topk, qb, q_abs, attend, v_up, o_proj)
+    @memcpy(sc.ids.slice(u32, rows), ids);
+    @memcpy(sc.row_meta.slice(kn.RowMeta, rows), metas);
+    const PCtx = struct {
+        model: *wt.Model,
+        k: *const kn.Kernels,
+        state: *st.State,
+        sc: *rd.Scratch,
+        rows: u32,
+        max_seq_pos: u32,
+        eff: u32,
+    };
+    const pctx: PCtx = .{ .model = model, .k = k, .state = state, .sc = sc, .rows = rows, .max_seq_pos = max_seq_pos, .eff = eff };
+    const timeOne = struct {
+        fn run(q: mtl.Queue, x: PCtx, comptime body: fn (PCtx, mtl.ComputeEncoder) anyerror!void) !f64 {
+            const pool = mtl.objc.Pool.push();
+            defer pool.pop();
+            var best: f64 = std.math.inf(f64);
+            for (0..2) |_| {
+                const t0 = profNowNs();
+                const cb = q.commandBufferUnretained();
+                const enc = cb.compute(.concurrent);
+                try body(x, enc);
+                enc.end();
+                cb.commit();
+                cb.wait();
+                if (cb.failure() != null) return error.GlmLoopGpuFailed;
+                const dt = @as(f64, @floatFromInt(profNowNs() - t0)) * 1e-6;
+                if (dt < best) best = dt;
+            }
+            return best;
+        }
+    }.run;
+
+    const qa_kva_ms = try timeOne(queue, pctx, struct {
+        fn f(x: PCtx, enc: mtl.ComputeEncoder) !void {
+            for (0..x.eff) |s| {
+                const lw = x.model.layers[x.model.c.slotToPhysical(@intCast(s))];
+                try x.k.encodeLinear(enc, x.sc.x_norm, lw.kv_a, x.sc.kv_a, x.rows, true);
+                try x.k.encodeLinearEx(enc, x.sc.x_norm, x.sc.exl3_scratch, lw.q_a, x.sc.q_a, x.rows, true);
+                enc.barrier();
+            }
+        }
+    }.f);
+    const qb_ms = try timeOne(queue, pctx, struct {
+        fn f(x: PCtx, enc: mtl.ComputeEncoder) !void {
+            for (0..x.eff) |s| {
+                const lw = x.model.layers[x.model.c.slotToPhysical(@intCast(s))];
+                try x.k.encodeLinearEx(enc, x.sc.q_a_norm, x.sc.exl3_scratch, lw.q_b, x.sc.q_b, x.rows, true);
+                enc.barrier();
+            }
+        }
+    }.f);
+    const idx_proj_ms = try timeOne(queue, pctx, struct {
+        fn f(x: PCtx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            const total_keys = x.max_seq_pos + 1;
+            const need_scores = total_keys > cc.i_topk;
+            for (0..x.eff) |s| {
+                const slot: u32 = @intCast(s);
+                if (cc.isLaterCycle(slot)) continue;
+                const phys = cc.slotToPhysical(slot);
+                const ix = x.model.layers[phys].indexer orelse continue;
+                if (need_scores) {
+                    try x.k.encodeLinearEx(enc, x.sc.q_a_norm, x.sc.exl3_scratch, ix.wq_b, x.sc.idx_wqb, x.rows, true);
+                }
+                try x.k.encodeLinearEx(enc, x.sc.x_norm, x.sc.exl3_scratch, ix.wk, x.sc.idx_wk, x.rows, true);
+                if (need_scores) {
+                    try x.k.encodeLinearBf16F32(enc, x.sc.x_norm, 0, ix.weights_proj, x.sc.idx_wts, x.rows, cc.hidden, cc.i_heads, true);
+                }
+                enc.barrier();
+            }
+        }
+    }.f);
+    const idx_score_ms = try timeOne(queue, pctx, struct {
+        fn f(x: PCtx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            const total_keys = x.max_seq_pos + 1;
+            if (total_keys <= cc.i_topk) return;
+            const kv_mode = x.state.limits.kv_mode;
+            const score_stride: u32 = @max(x.sc.max_ctx, 256);
+            var iargs: kn.IndexArgs = .{
+                .rows = x.rows,
+                .ih = cc.i_heads,
+                .id = cc.i_dim,
+                .rope = cc.rope,
+                .topk = cc.i_topk,
+                .max_ctx = x.state.limits.max_ctx,
+                .score_stride = score_stride,
+                .row_offset = 0,
+                .eps = 1e-6,
+                .key_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cc.i_dim))),
+                .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cc.i_heads))),
+            };
+            const use_off = (kv_mode != .bf16) or (x.rows > x.sc.score_rows);
+            const nax_idx_pipe: ?mtl.Pipeline = if (x.k.use_nax and kv_mode == .bf16 and x.rows >= 16 and cc.i_dim == 128)
+                (if (cc.i_heads == 32) x.k.nax_index_scores_h32_bf else if (cc.i_heads == 64) x.k.nax_index_scores_h64_bf else null)
+            else
+                null;
+            for (0..x.eff) |s| {
+                const slot: u32 = @intCast(s);
+                if (cc.isLaterCycle(slot)) continue;
+                const phys = cc.slotToPhysical(slot);
+                if (x.model.layers[phys].indexer == null) continue;
+                const idx_kv = x.state.index_kv[cc.fullIndexerBank(phys).?];
+                var r_off: u32 = 0;
+                while (r_off < x.rows) {
+                    const chunk = @min(x.sc.score_rows, x.rows - r_off);
+                    iargs.rows = chunk;
+                    iargs.row_offset = r_off;
+                    if (nax_idx_pipe) |p_nax| {
+                        enc.setPipeline(p_nax);
+                        enc.setBuffer(x.sc.idx_q, 0, 0);
+                        enc.setBuffer(x.sc.idx_wts, 0, 1);
+                        enc.setBuffer(idx_kv, 0, 2);
+                        enc.setBuffer(x.sc.row_meta, 0, 3);
+                        enc.setBuffer(x.sc.idx_scores, 0, 4);
+                        enc.setValue(iargs, 5);
+                        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                    } else {
+                        enc.setPipeline(if (kv_mode != .bf16) x.k.index_scores_q8 else if (use_off) x.k.index_scores_bf16_off else x.k.index_scores);
+                        enc.setBuffer(x.sc.idx_q, 0, 0);
+                        enc.setBuffer(x.sc.idx_wts, 0, 1);
+                        enc.setBuffer(idx_kv, 0, 2);
+                        enc.setBuffer(x.sc.row_meta, 0, 3);
+                        enc.setBuffer(x.sc.idx_scores, 0, 4);
+                        enc.setValue(iargs, 5);
+                        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                    }
+                    enc.barrier();
+                    r_off += chunk;
+                }
+            }
+        }
+    }.f);
+    const idx_topk_ms = try timeOne(queue, pctx, struct {
+        fn f(x: PCtx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            const total_keys = x.max_seq_pos + 1;
+            const kv_mode = x.state.limits.kv_mode;
+            const score_stride: u32 = @max(x.sc.max_ctx, 256);
+            var iargs: kn.IndexArgs = .{
+                .rows = x.rows,
+                .ih = cc.i_heads,
+                .id = cc.i_dim,
+                .rope = cc.rope,
+                .topk = cc.i_topk,
+                .max_ctx = x.state.limits.max_ctx,
+                .score_stride = score_stride,
+                .row_offset = 0,
+                .eps = 1e-6,
+                .key_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cc.i_dim))),
+                .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cc.i_heads))),
+            };
+            const use_off = (kv_mode != .bf16) or (x.rows > x.sc.score_rows);
+            for (0..x.eff) |s| {
+                const slot: u32 = @intCast(s);
+                if (cc.isLaterCycle(slot)) continue;
+                const phys = cc.slotToPhysical(slot);
+                if (x.model.layers[phys].indexer == null) continue;
+                const topk_bank = x.sc.topk_banks[x.sc.anchor_bank[slot]];
+                if (total_keys <= cc.i_topk) {
+                    enc.setPipeline(x.k.index_topk);
+                    enc.setBuffer(x.sc.idx_scores, 0, 0);
+                    enc.setBuffer(x.sc.row_meta, 0, 1);
+                    enc.setBuffer(topk_bank.indices, 0, 2);
+                    enc.setBuffer(topk_bank.nkeys, 0, 3);
+                    enc.setValue(iargs, 4);
+                    enc.dispatchGroups(.{ .width = x.rows, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                    enc.barrier();
+                } else {
+                    var r_off: u32 = 0;
+                    while (r_off < x.rows) {
+                        const chunk = @min(x.sc.score_rows, x.rows - r_off);
+                        iargs.rows = chunk;
+                        iargs.row_offset = r_off;
+                        enc.setPipeline(if (use_off) x.k.index_topk_off else x.k.index_topk);
+                        enc.setBuffer(x.sc.idx_scores, 0, 0);
+                        enc.setBuffer(x.sc.row_meta, 0, 1);
+                        enc.setBuffer(topk_bank.indices, 0, 2);
+                        enc.setBuffer(topk_bank.nkeys, 0, 3);
+                        enc.setValue(iargs, 4);
+                        enc.dispatchGroups(.{ .width = chunk, .height = 1, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                        enc.barrier();
+                        r_off += chunk;
+                    }
+                }
+            }
+        }
+    }.f);
+    const qabs_ms = try timeOne(queue, pctx, struct {
+        fn f(x: PCtx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..x.eff) |s| {
+                const lw = x.model.layers[cc.slotToPhysical(@intCast(s))];
+                const margs: kn.MlaArgs = .{
+                    .rows = x.rows,
+                    .heads = cc.heads,
+                    .nope = cc.nope,
+                    .rope = cc.rope,
+                    .v_dim = cc.v_dim,
+                    .kv_lora = cc.kv_lora,
+                    .kv_width = cc.kv_lora + cc.rope,
+                    .kvb_scale_cols = if (lw.kv_b.s != null) cc.kv_lora / 32 else 0,
+                    .max_ctx = x.state.limits.max_ctx,
+                    .swa_window = cc.loop_swa_window,
+                    .topk = cc.i_topk,
+                    .is_dual = 0,
+                    .is_swa_store = 0,
+                    .eps = cc.eps,
+                    .scale = cc.attnScale(),
+                    .swa_cap = st.State.swaCap(cc.*, x.state.limits),
+                };
+                encodeQAbsorb(x.model, x.k, x.sc, enc, lw, margs, x.rows, true);
+                enc.barrier();
+            }
+        }
+    }.f);
+    const attend_ms = try timeOne(queue, pctx, struct {
+        fn f(x: PCtx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..x.eff) |s| {
+                const slot: u32 = @intCast(s);
+                const phys = cc.slotToPhysical(slot);
+                const is_later = cc.isLaterCycle(slot);
+                const topk_bank = x.sc.topk_banks[x.sc.anchor_bank[slot]];
+                const cache_a = x.state.full_kv[phys];
+                const cache_b = if (cc.laterCycleIdx(slot)) |lc| x.state.swa_kv[lc] else cache_a;
+                const margs: kn.MlaArgs = .{
+                    .rows = x.rows,
+                    .heads = cc.heads,
+                    .nope = cc.nope,
+                    .rope = cc.rope,
+                    .v_dim = cc.v_dim,
+                    .kv_lora = cc.kv_lora,
+                    .kv_width = cc.kv_lora + cc.rope,
+                    .kvb_scale_cols = 0,
+                    .max_ctx = x.state.limits.max_ctx,
+                    .swa_window = cc.loop_swa_window,
+                    .topk = cc.i_topk,
+                    .is_dual = @intFromBool(is_later),
+                    .is_swa_store = @intFromBool(is_later),
+                    .eps = cc.eps,
+                    .scale = cc.attnScale(),
+                    .swa_cap = st.State.swaCap(cc.*, x.state.limits),
+                };
+                enc.setPipeline(x.k.nax_mla_attend_prefill_m32_bf orelse x.k.nax_mla_attend_bf.?);
+                enc.setBuffer(x.sc.q_lat, 0, 0);
+                enc.setBuffer(x.sc.q_rope, 0, 1);
+                enc.setBuffer(x.sc.row_meta, 0, 2);
+                enc.setBuffer(topk_bank.indices, 0, 3);
+                enc.setBuffer(topk_bank.nkeys, 0, 4);
+                enc.setBuffer(cache_a, 0, 5);
+                enc.setBuffer(cache_b, 0, 6);
+                enc.setBuffer(x.sc.o_lat, 0, 7);
+                enc.setValue(margs, 8);
+                enc.dispatchGroups(.{ .width = ceilDiv(cc.heads, 32), .height = x.rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                enc.barrier();
+            }
+        }
+    }.f);
+    const vup_ms = try timeOne(queue, pctx, struct {
+        fn f(x: PCtx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..x.eff) |s| {
+                const lw = x.model.layers[cc.slotToPhysical(@intCast(s))];
+                const margs: kn.MlaArgs = .{
+                    .rows = x.rows,
+                    .heads = cc.heads,
+                    .nope = cc.nope,
+                    .rope = cc.rope,
+                    .v_dim = cc.v_dim,
+                    .kv_lora = cc.kv_lora,
+                    .kv_width = cc.kv_lora + cc.rope,
+                    .kvb_scale_cols = if (lw.kv_b.s != null) cc.kv_lora / 32 else 0,
+                    .max_ctx = x.state.limits.max_ctx,
+                    .swa_window = cc.loop_swa_window,
+                    .topk = cc.i_topk,
+                    .is_dual = 0,
+                    .is_swa_store = 0,
+                    .eps = cc.eps,
+                    .scale = cc.attnScale(),
+                    .swa_cap = st.State.swaCap(cc.*, x.state.limits),
+                };
+                encodeVUp(x.model, x.k, x.sc, enc, lw, margs, x.rows, true);
+                enc.barrier();
+            }
+        }
+    }.f);
+    const oproj_ms = try timeOne(queue, pctx, struct {
+        fn f(x: PCtx, enc: mtl.ComputeEncoder) !void {
+            const cc = &x.model.c;
+            for (0..x.eff) |s| {
+                const lw = x.model.layers[cc.slotToPhysical(@intCast(s))];
+                try x.k.encodeLinearEx(enc, x.sc.o_v, x.sc.exl3_scratch, lw.o_proj, x.sc.h, x.rows, true);
+                enc.barrier();
+            }
+        }
+    }.f);
+
+    std.debug.print(
+        \\PREFILL_PROFILE ({s}) rows={d} max_pos={d} unsplit={d:.2}ms ({d:.1} tok/s) split={d:.2}ms
+        \\  STAGE: embed_norms={d:.2}ms attn={d:.2}ms dense_mlp={d:.2}ms moe={d:.2}ms
+        \\  ATTN_SUB: qa_kva={d:.2}ms qb={d:.2}ms idx_proj={d:.2}ms idx_score={d:.2}ms idx_topk={d:.2}ms q_abs={d:.2}ms attend={d:.2}ms v_up={d:.2}ms o_proj={d:.2}ms
+        \\
+    , .{
+        @tagName(c.quant),   rows,         max_seq_pos,       unsplit_ms,  @as(f64, @floatFromInt(rows)) / (unsplit_ms * 1e-3), prof.total_ms,
+        prof.embed_norms_ms, prof.attn_ms, prof.dense_mlp_ms, prof.moe_ms, qa_kva_ms,                                           qb_ms,
+        idx_proj_ms,         idx_score_ms, idx_topk_ms,       qabs_ms,     attend_ms,                                           vup_ms,
+        oproj_ms,
     });
 }

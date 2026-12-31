@@ -19,6 +19,8 @@ pub const Scratch = struct {
     max_rows: u32,
     max_ctx: u32,
     score_rows: u32,
+    mla_partial_rows: u32,
+    logits_rows: u32,
     ids: mtl.Buffer,
     row_meta: mtl.Buffer,
     h: mtl.Buffer,
@@ -68,20 +70,30 @@ pub const Scratch = struct {
     ep_remote: []u8,
 
     pub fn scoreRowsCap(max_rows: u32, max_ctx: u32) u32 {
-        return @min(max_rows, if (max_ctx > 131072) @as(u32, 64) else max_rows);
+        return @min(max_rows, if (max_ctx > 131072) @as(u32, 64) else @as(u32, 512));
+    }
+
+    pub fn mlaPartialRowsCap(max_rows: u32) u32 {
+        return @min(max_rows, 64);
+    }
+
+    pub fn logitsRowsCap(max_rows: u32) u32 {
+        return @min(max_rows, 64);
     }
 
     pub fn estimateBytes(c: *const cfg.Config, max_rows: u32, max_ctx: u32) u64 {
         const mr: u64 = max_rows;
         const sr: u64 = scoreRowsCap(max_rows, max_ctx);
+        const mpr: u64 = mlaPartialRowsCap(max_rows);
+        const lr: u64 = logitsRowsCap(max_rows);
         const qk_dim: u64 = c.nope + c.rope;
         const max_inter: u64 = @max(c.dense_inter, c.moe_inter * @max(c.shared_experts, 1));
         const score_stride: u64 = @max(max_ctx, 256);
         const pstride: u64 = c.kv_lora + 2;
         var tot: u64 = 0;
         tot += sr * score_stride * 4; // idx_scores
-        tot += mr * c.heads * 17 * pstride * 4; // mla_partial
-        tot += mr * c.vocab * 4; // logits
+        tot += mpr * c.heads * 17 * pstride * 4; // mla_partial
+        tot += lr * c.vocab * 4; // logits
         tot += mr * c.heads * (qk_dim * 2 + c.kv_lora * 4 + c.rope * 2 + c.v_dim * 2);
         tot += mr * c.topk * (c.moe_inter * 2 + c.hidden * 2);
         tot += mr * max_inter * 6;
@@ -98,6 +110,8 @@ pub const Scratch = struct {
     pub fn init(gpa: std.mem.Allocator, device: mtl.Device, c: *const cfg.Config, max_rows: u32, max_ctx: u32) !Scratch {
         const mr: usize = max_rows;
         const score_rows: u32 = scoreRowsCap(max_rows, max_ctx);
+        const mla_partial_rows: u32 = mlaPartialRowsCap(max_rows);
+        const logits_rows: u32 = logitsRowsCap(max_rows);
         const opt = mtl.ResourceOptions.shared;
         const qk_dim: usize = c.nope + c.rope;
         const max_inter: usize = @max(c.dense_inter, c.moe_inter * @max(c.shared_experts, 1));
@@ -165,7 +179,7 @@ pub const Scratch = struct {
         errdefer q_lat.deinit();
         const q_rope = try device.buffer(@max(mr * c.heads * c.rope * 2, 256), opt);
         errdefer q_rope.deinit();
-        const mla_partial = try device.buffer(@max(mr * c.heads * 17 * pstride * 4, 256), opt);
+        const mla_partial = try device.buffer(@max(@as(usize, mla_partial_rows) * c.heads * 17 * pstride * 4, 256), opt);
         errdefer mla_partial.deinit();
         const sk_partial = try device.buffer(@max(@as(usize, 32) * 16 * @max(c.kv_lora + c.rope, @max(c.experts, c.i_dim)) * 4, 2 << 20), opt);
         errdefer sk_partial.deinit();
@@ -212,7 +226,7 @@ pub const Scratch = struct {
         errdefer mlp_act.deinit();
         const mlp_shared = try device.buffer(@max(mr * c.hidden * 2, 256), opt);
         errdefer mlp_shared.deinit();
-        const logits = try device.buffer(@max(mr * c.vocab * 4, 256), opt);
+        const logits = try device.buffer(@max(@as(usize, logits_rows) * c.vocab * 4, 256), opt);
         errdefer logits.deinit();
         const grammar_bits = try device.buffer(@max(mr * words * 4, 256), opt);
         errdefer grammar_bits.deinit();
@@ -239,6 +253,8 @@ pub const Scratch = struct {
             .max_rows = max_rows,
             .max_ctx = max_ctx,
             .score_rows = score_rows,
+            .mla_partial_rows = mla_partial_rows,
+            .logits_rows = logits_rows,
             .ids = ids,
             .row_meta = row_meta,
             .h = h,

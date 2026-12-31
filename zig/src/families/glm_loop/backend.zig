@@ -12,10 +12,19 @@ const fwd = @import("forward.zig");
 const mtp = @import("mtp.zig");
 const vis = @import("vision.zig");
 const df2_taps = @import("dflash2_taps.zig");
+const snap_mod = @import("snapshot.zig");
 
-pub const gpu_rows: u32 = 512;
+pub const gpu_rows: u32 = 2048;
 pub const window: u32 = 16;
 pub const max_mtp_drafts: u32 = 5;
+
+pub const DraftSnap = struct {
+    ptr: *anyopaque,
+    bound: *const fn (*anyopaque, u32) u64,
+    save: *const fn (*anyopaque, u32, u32) anyerror!?snap_mod.DraftKvSnap,
+    restore: *const fn (*anyopaque, u32, *lanes.Stream, snap_mod.DraftKvSnap) anyerror!void,
+    reset: *const fn (*anyopaque, *lanes.Stream) void,
+};
 
 pub const Slot = struct {
     stream: ?*lanes.Stream = null,
@@ -23,6 +32,7 @@ pub const Slot = struct {
     verified: usize = 0,
     start: u32 = 0,
     last_argmax: u32 = 0,
+    has_last_logits: bool = false,
     held: [max_mtp_drafts]u32 = @splat(0),
     held_count: u32 = 0,
     vis_rows: ?mtl.Buffer = null,
@@ -53,6 +63,7 @@ pub const Metal = struct {
     healthy: std.atomic.Value(bool) = .init(true),
     external_drafter: bool = false,
     taps: ?df2_taps.TapStore = null,
+    draft_snap: ?DraftSnap = null,
 
     pub fn init(
         a: std.mem.Allocator,
@@ -299,8 +310,9 @@ pub const Metal = struct {
     }
 
     fn validReusePrefix(m: *const Metal, slot: u32, s: *const lanes.Stream) u32 {
-        // DFlash2 requires fresh prefill boundary taps via prefillFeatures; skip slot KV prefix reuse.
-        if (m.external_drafter or m.taps != null) return 0;
+        // Prompt-cache snapshots handle DFlash2 and native MTP prefix reuse cleanly; skip in-slot reuse there.
+        if (m.external_drafter or m.taps != null or m.draft_snap != null) return 0;
+        if (m.model.mtp != null and s.drafts) return 0;
         const sl = &m.slots[slot];
         return computeReusePrefix(
             sl.hist.items,
@@ -311,13 +323,13 @@ pub const Metal = struct {
             m.state.streams[slot].rope_delta,
             s.prompt(),
             s.images.len > 0,
-            m.model.mtp != null and s.drafts,
+            false,
             m.model.c.loop_swa_window,
             st.State.swaCap(m.model.c, m.state.limits),
         );
     }
 
-    fn acquire(m: *Metal, s: *lanes.Stream) !u32 {
+    pub fn acquire(m: *Metal, s: *lanes.Stream) !u32 {
         if (!m.healthy.load(.acquire)) return error.GlmLoopEngineFailed;
         if (s.prompt_len > m.state.limits.max_ctx) return error.ContextFull;
         var best_idx: ?u32 = null;
@@ -325,7 +337,7 @@ pub const Metal = struct {
         for (m.slots, 0..) |*slot, i| {
             if (slot.stream != null) continue;
             const idx: u32 = @intCast(i);
-            const keep_n = m.validReusePrefix(idx, s);
+            const keep_n = if (s.reuse.saved != null) 0 else m.validReusePrefix(idx, s);
             if (best_idx == null or keep_n > best_keep) {
                 best_idx = idx;
                 best_keep = keep_n;
@@ -338,14 +350,37 @@ pub const Metal = struct {
         sl.verified = 0;
         sl.start = 0;
         sl.last_argmax = 0;
+        sl.has_last_logits = false;
         sl.held_count = 0;
         m.clearSlotVision(idx);
+        if (s.reuse.saved) |ptr| {
+            const snap: *const snap_mod.Snap = @ptrCast(@alignCast(ptr));
+            m.state.reset(idx);
+            sl.hist.clearRetainingCapacity();
+            sl.hist_pos = 0;
+            sl.hist_mtp_pos = 0;
+            sl.hist_swa_hi = 0;
+            sl.hist_had_images = s.images.len > 0;
+            if (snap_mod.restore(m, idx, snap, s.prompt(), @intCast(s.reuse.at))) {
+                sl.has_last_logits = snap.has_logits;
+                s.cached = m.state.streams[idx].pos;
+                s.fill_at.store(s.cached, .release);
+                return idx;
+            } else |err| {
+                m.state.reset(idx);
+                if (m.draft_snap) |ds| ds.reset(ds.ptr, s);
+                s.reuse_failed = true;
+                s.reuse_error = err;
+                s.cached = 0;
+                s.fill_at.store(0, .release);
+                return idx;
+            }
+        }
         if (best_keep > 0) {
-            const mtp_keep = if (!m.external_drafter and m.model.mtp != null and s.drafts) best_keep else 0;
-            m.state.streams[idx] = .{ .pos = best_keep, .mtp_pos = mtp_keep, .rope_delta = 0 };
+            m.state.streams[idx] = .{ .pos = best_keep, .mtp_pos = 0, .rope_delta = 0 };
             sl.hist.items.len = best_keep;
             sl.hist_pos = best_keep;
-            sl.hist_mtp_pos = mtp_keep;
+            sl.hist_mtp_pos = 0;
             s.cached = best_keep;
             s.fill_at.store(best_keep, .release);
         } else {
@@ -517,6 +552,10 @@ pub const Metal = struct {
             end = @min(end, cut);
             break;
         };
+        for (s.reuse.marks) |cut| if (cut > pos) {
+            end = @min(end, cut);
+            break;
+        };
         // Split the final prompt token into a 1-row .decode pass so cold prefill and prefix-cached
         // replay (reusing [0..prompt_len-1)) run the exact same kernel on the final token.
         if (end == s.prompt_len and end - pos > 1) end -= 1;
@@ -542,24 +581,45 @@ pub const Metal = struct {
         if (m.taps) |*ts| try ts.recordChunk(s, slot, pos, rows, is_final);
         if (!m.external_drafter and m.model.mtp != null and s.drafts) {
             const rb: usize = @as(usize, m.model.c.hidden) * 2;
-            const absorb_n: u32 = if (is_final) rows - 1 else rows;
-            if (absorb_n > 0) {
+            const lh_dst = m.last_h.contents()[@as(usize, slot) * rb ..][0..rb];
+            const xn_src = m.scratch.x_norm.contents();
+            if (pos == 0) {
+                if (rows > 1) {
+                    const absorb_n = rows - 1;
+                    const mtp_vis: ?fwd.VisOverride = if (vis_opt) |vo| .{
+                        .rows_buf = vo.rows_buf,
+                        .spans = vo.spans,
+                        .chunk_pos = 1,
+                    } else null;
+                    mtp.absorb(m.model, m.k, m.queue, &m.state, &m.scratch, m.scratch.x_norm, 0, metas[0..absorb_n], prompt[1 .. 1 + absorb_n], mtp_vis) catch |err| {
+                        m.healthy.store(false, .release);
+                        return err;
+                    };
+                }
+                const last_off = @as(usize, rows - 1) * rb;
+                @memcpy(lh_dst, xn_src[last_off .. last_off + rb]);
+                m.state.streams[slot].mtp_pos = rows - 1;
+            } else {
+                var mtp_metas: [gpu_rows]kn.RowMeta = undefined;
+                m.buildPromptMetas(slot, s, pos - 1, rows, mtp_metas[0..rows]);
+                const x_dst = m.scratch.h.contents();
+                @memcpy(x_dst[0..rb], lh_dst);
+                if (rows > 1) @memcpy(x_dst[rb .. @as(usize, rows) * rb], xn_src[0 .. @as(usize, rows - 1) * rb]);
+                const last_off = @as(usize, rows - 1) * rb;
+                @memcpy(lh_dst, xn_src[last_off .. last_off + rb]);
                 const mtp_vis: ?fwd.VisOverride = if (vis_opt) |vo| .{
                     .rows_buf = vo.rows_buf,
                     .spans = vo.spans,
-                    .chunk_pos = pos + 1,
+                    .chunk_pos = pos,
                 } else null;
-                mtp.absorb(m.model, m.k, m.queue, &m.state, &m.scratch, m.scratch.x_norm, 0, metas[0..absorb_n], prompt[pos + 1 .. pos + 1 + absorb_n], mtp_vis) catch |err| {
+                mtp.absorb(m.model, m.k, m.queue, &m.state, &m.scratch, m.scratch.h, 0, mtp_metas[0..rows], prompt[pos..end], mtp_vis) catch |err| {
                     m.healthy.store(false, .release);
                     return err;
                 };
-                m.state.streams[slot].mtp_pos = pos + absorb_n;
-            }
-            if (is_final) {
-                const src_off = @as(usize, rows - 1) * rb;
-                @memcpy(m.last_h.contents()[@as(usize, slot) * rb ..][0..rb], m.scratch.x_norm.contents()[src_off .. src_off + rb]);
+                m.state.streams[slot].mtp_pos = end - 1;
             }
         }
+        m.slots[slot].has_last_logits = is_final;
         if (is_final) {
             m.storeLast(slot, 0);
             m.clearSlotVision(slot);
@@ -569,6 +629,8 @@ pub const Metal = struct {
         if (s.images.len > 0) m.slots[slot].hist_had_images = true;
         m.state.streams[slot].pos = end;
         s.fill_at.store(@intCast(end), .release);
+        if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null)
+            if (s.reuse.hook) |hook| hook.at(hook.ptr, s, @intCast(end));
         return is_final;
     }
 

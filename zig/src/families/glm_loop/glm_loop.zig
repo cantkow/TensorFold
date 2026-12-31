@@ -19,6 +19,7 @@ pub const dflash2_kernels = @import("dflash2_kernels.zig");
 pub const dflash2_forward = @import("dflash2_forward.zig");
 pub const dflash2_taps = @import("dflash2_taps.zig");
 pub const dflash2 = @import("dflash2.zig");
+pub const snapshot = @import("snapshot.zig");
 pub const backend = @import("backend.zig");
 pub const rdma_moe = @import("rdma_moe.zig");
 
@@ -28,4 +29,5 @@ test {
     _ = dflash2_config;
     _ = dflash2_weights;
     _ = dflash2_kernels;
+    _ = snapshot;
 }

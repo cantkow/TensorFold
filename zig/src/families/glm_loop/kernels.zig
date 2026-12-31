@@ -151,6 +151,8 @@ pub const Kernels = struct {
     nax_mla_attend_sk_m32_bf: ?mtl.Pipeline = null,
     nax_mla_attend_sk8_m32_bf: ?mtl.Pipeline = null,
     nax_mla_attend_direct_m32_d2_bf: ?mtl.Pipeline = null,
+    nax_index_scores_h32_bf: ?mtl.Pipeline = null,
+    nax_index_scores_h64_bf: ?mtl.Pipeline = null,
     exl3: ?x3_gl.Pipes = null,
     fitq2: ?fq2_gl.Pipes = null,
 
@@ -249,6 +251,8 @@ pub const Kernels = struct {
         k.nax_mla_attend_sk_m32_bf = null;
         k.nax_mla_attend_sk8_m32_bf = null;
         k.nax_mla_attend_direct_m32_d2_bf = null;
+        k.nax_index_scores_h32_bf = null;
+        k.nax_index_scores_h64_bf = null;
         k.exl3 = null;
         k.fitq2 = null;
         if (k.use_nax) {
@@ -279,6 +283,8 @@ pub const Kernels = struct {
             k.nax_mla_attend_sk_m32_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_attend_sk_m32_bf16", false) catch null;
             k.nax_mla_attend_sk8_m32_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_attend_sk8_m32_bf16", false) catch null;
             k.nax_mla_attend_direct_m32_d2_bf = mtl.Pipeline.init(device, lib, "gl_nax_mla_attend_direct_m32_d2_bf16", false) catch null;
+            k.nax_index_scores_h32_bf = mtl.Pipeline.init(device, lib, "gl_nax_index_scores_h32_bf16", false) catch null;
+            k.nax_index_scores_h64_bf = mtl.Pipeline.init(device, lib, "gl_nax_index_scores_h64_bf16", false) catch null;
         }
         return k;
     }
@@ -296,6 +302,8 @@ pub const Kernels = struct {
     pub fn deinit(k: *Kernels) void {
         if (k.fitq2) |*fp| fp.deinit();
         if (k.exl3) |*xp| xp.deinit();
+        if (k.nax_index_scores_h64_bf) |p| p.deinit();
+        if (k.nax_index_scores_h32_bf) |p| p.deinit();
         if (k.nax_mla_attend_direct_m32_d2_bf) |p| p.deinit();
         if (k.nax_mla_attend_sk8_m32_bf) |p| p.deinit();
         if (k.nax_mla_attend_sk_m32_bf) |p| p.deinit();

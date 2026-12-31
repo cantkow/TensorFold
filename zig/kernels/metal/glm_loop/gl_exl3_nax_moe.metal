@@ -195,8 +195,8 @@ inline void gl_nax_build_plan_from_counts(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (tid < GL_NAX_NUM_CLS) {
-    const uint gx_gu = a.moe_inter >> 5;
-    const uint gx_dn = a.hidden >> 5;
+    const uint gx_gu = (bmax >= 32u) ? (a.moe_inter >> 6) : (a.moe_inter >> 5);
+    const uint gx_dn = (bmax >= 32u) ? (a.hidden >> 6) : (a.hidden >> 5);
     plan->ind_g[tid][0] = gx_gu;
     plan->ind_g[tid][1] = atomic_load_explicit(&s.cls_g[tid], memory_order_relaxed);
     plan->ind_g[tid][2] = 1u;
@@ -1625,13 +1625,201 @@ inline void gl_exl3_nax_moe_u4_impl(
   gl_exl3_nax_moe_u4_impl<H, MCG, SK, MAX_M>(X, desc, plan, bidx, sums, kn.x, kn.y, tg, sg, lane, u.smem, u.part); \
 }
 
+// Grouped Metal 4 NAX p64 EXL3 MoE prefill (2 SGs = 64 thr/TG -> N=64 x M<=64, zero Split-K/TG barriers).
+template <uint HALVES, bool IS_MCG>
+inline void gl_exl3_nax_moe_p64_impl(
+    const device half* X,
+    const device GlExl3Expert* desc,
+    const device GlExl3NaxPlan* plan,
+    const device uint* bidx,
+    device float* sums,
+    uint k_dim,
+    uint n_dim,
+    uint2 tg,
+    ushort sg,
+    ushort lane,
+    threadgroup uint* smem) {
+  constexpr uint W32 = 4u * HALVES, RING = 128u * HALVES, E0 = HALVES >> 1;
+  constexpr uint TILE_B = 32u * HALVES, U4P = 4u * HALVES, U4S = 2u * HALVES;
+  const uint n32_idx = tg.x * 2u + uint(sg);
+  const uint w0 = n32_idx * 32u;
+  if (w0 >= n_dim) return;
+  const GlExl3NaxBucket b = plan->buckets[bidx[tg.y]];
+  const uint b_off = b.offset, count = b.count;
+  if (count == 0u) return;
+  const device GlExl3Expert* d = desc + b.expert;
+  const uint k_tiles = k_dim >> 4;
+
+  const short2 home = gl_nax_frag_home(lane);
+  const uint hx = uint(home.x), hy = uint(home.y);
+  const uint p0 = (4u * hy + ((hx & 4u) >> 1)) * 8u + 2u * (hx >> 3);
+  const uint start0 = ((p0 >> 1) * HALVES + E0 + RING - 16u) % RING;
+  const uint s0 = start0 >> 5, rs = 32u - (start0 & 31u);
+  const uint s1 = (s0 + 1u == W32) ? 0u : (s0 + 1u);
+  const uint s2 = (s1 + 1u == W32) ? 0u : (s1 + 1u);
+  const uint s3 = (s2 + 1u == W32) ? 0u : (s2 + 1u);
+
+  const bool c1 = count > 16u, c2 = count > 32u, c3 = count > 48u;
+  bool lv[8];
+  const device half* xp[8];
+  _Pragma("clang loop unroll(full)") for (uint m = 0u; m < 8u; ++m) {
+    const uint rr = m * 8u + hy;
+    lv[m] = (rr < count);
+    xp[m] = X + ulong(b_off + (lv[m] ? rr : 0u)) * k_dim + hx;
+  }
+  const device uchar* r0 = d->trellis + ulong(n32_idx) * d->tile_n_stride;
+  threadgroup uint* st_base = smem + uint(sg) * 256u;
+
+  using namespace mpp::tensor_ops;
+  constexpr auto shape = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<shape, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<half, half, float>();
+  auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+  auto acc0 = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+  auto acc1 = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+  auto acc2 = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+  auto acc3 = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+  _Pragma("clang loop unroll(full)") for (short e = 0; e < 16; ++e) {
+    acc0[e] = 0.0f; acc1[e] = 0.0f; acc2[e] = 0.0f; acc3[e] = 0.0f;
+  }
+
+  auto mma_step = [&](uint k_off) {
+    {
+      const half4 a = lv[0] ? *(const device half4*)(xp[0] + k_off) : half4(half(0.0));
+      const half4 b1 = lv[1] ? *(const device half4*)(xp[1] + k_off) : half4(half(0.0));
+      left[0] = a[0]; left[1] = a[1]; left[2] = a[2]; left[3] = a[3];
+      left[4] = b1[0]; left[5] = b1[1]; left[6] = b1[2]; left[7] = b1[3];
+      op.run(left, right, acc0);
+    }
+    if (c1) {
+      const half4 a = lv[2] ? *(const device half4*)(xp[2] + k_off) : half4(half(0.0));
+      const half4 b1 = lv[3] ? *(const device half4*)(xp[3] + k_off) : half4(half(0.0));
+      left[0] = a[0]; left[1] = a[1]; left[2] = a[2]; left[3] = a[3];
+      left[4] = b1[0]; left[5] = b1[1]; left[6] = b1[2]; left[7] = b1[3];
+      op.run(left, right, acc1);
+    }
+    if (c2) {
+      const half4 a = lv[4] ? *(const device half4*)(xp[4] + k_off) : half4(half(0.0));
+      const half4 b1 = lv[5] ? *(const device half4*)(xp[5] + k_off) : half4(half(0.0));
+      left[0] = a[0]; left[1] = a[1]; left[2] = a[2]; left[3] = a[3];
+      left[4] = b1[0]; left[5] = b1[1]; left[6] = b1[2]; left[7] = b1[3];
+      op.run(left, right, acc2);
+    }
+    if (c3) {
+      const half4 a = lv[6] ? *(const device half4*)(xp[6] + k_off) : half4(half(0.0));
+      const half4 b1 = lv[7] ? *(const device half4*)(xp[7] + k_off) : half4(half(0.0));
+      left[0] = a[0]; left[1] = a[1]; left[2] = a[2]; left[3] = a[3];
+      left[4] = b1[0]; left[5] = b1[1]; left[6] = b1[2]; left[7] = b1[3];
+      op.run(left, right, acc3);
+    }
+  };
+
+  if constexpr (HALVES == 4u) {
+    const uint quads = k_tiles & ~3u;
+    if (quads > 0u) {
+      const device uint4* rp = reinterpret_cast<const device uint4*>(r0);
+      uint4 reg0 = rp[lane];
+      rp += 32u;
+      for (uint step = 0u; step < quads; step += 4u) {
+        threadgroup uint* st = st_base + (((step >> 2) & 1u) << 7);
+        reinterpret_cast<threadgroup uint4*>(st)[lane] = reg0;
+        if (step + 4u < quads) { reg0 = rp[lane]; rp += 32u; }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        gl_exl3_nax_decode_tg<4u, IS_MCG>(st + 0u, W32, s0, s1, s2, s3, rs, right);
+        mma_step(step * 16u + 0u);
+        gl_exl3_nax_decode_tg<4u, IS_MCG>(st + 32u, W32, s0, s1, s2, s3, rs, right);
+        mma_step(step * 16u + 16u);
+        gl_exl3_nax_decode_tg<4u, IS_MCG>(st + 64u, W32, s0, s1, s2, s3, rs, right);
+        mma_step(step * 16u + 32u);
+        gl_exl3_nax_decode_tg<4u, IS_MCG>(st + 96u, W32, s0, s1, s2, s3, rs, right);
+        mma_step(step * 16u + 48u);
+      }
+      r0 += ulong(quads) * ulong(TILE_B);
+    }
+    if (quads > 0u && quads < k_tiles) simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = quads; step < k_tiles; ++step) {
+      threadgroup uint* st = st_base + ((step & 1u) << 7);
+      const device uint4* rp = reinterpret_cast<const device uint4*>(r0);
+      if (lane < 8u) reinterpret_cast<threadgroup uint4*>(st)[lane] = rp[lane];
+      r0 += TILE_B;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      gl_exl3_nax_decode_tg<4u, IS_MCG>(st, W32, s0, s1, s2, s3, rs, right);
+      mma_step(step * 16u);
+    }
+  } else {
+    const uint pairs = k_tiles & ~1u;
+    if (pairs > 0u) {
+      const device uint4* rp = reinterpret_cast<const device uint4*>(r0);
+      uint4 reg0 = (U4P >= 32u || lane < U4P) ? rp[lane] : uint4(0u);
+      r0 += 2u * TILE_B;
+      for (uint step = 0u; step < pairs; step += 2u) {
+        threadgroup uint* st = st_base + (((step >> 1) & 1u) << 7);
+        threadgroup uint4* sp = reinterpret_cast<threadgroup uint4*>(st);
+        if (U4P >= 32u || lane < U4P) sp[lane] = reg0;
+        if (step + 2u < pairs) {
+          const device uint4* nrp = reinterpret_cast<const device uint4*>(r0);
+          if (U4P >= 32u || lane < U4P) reg0 = nrp[lane];
+          r0 += 2u * TILE_B;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        gl_exl3_nax_decode_tg<HALVES, IS_MCG>(st, W32, s0, s1, s2, s3, rs, right);
+        mma_step(step * 16u + 0u);
+        gl_exl3_nax_decode_tg<HALVES, IS_MCG>(st + 2u * W32, W32, s0, s1, s2, s3, rs, right);
+        mma_step(step * 16u + 16u);
+      }
+    }
+    if ((k_tiles & 1u) != 0u) {
+      threadgroup uint* st = st_base + (((pairs >> 1) & 1u) << 7);
+      const device uint4* rp = reinterpret_cast<const device uint4*>(r0);
+      threadgroup uint4* sp = reinterpret_cast<threadgroup uint4*>(st);
+      if (U4S >= 32u || lane < U4S) sp[lane] = rp[lane];
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      gl_exl3_nax_decode_tg<HALVES, IS_MCG>(st, W32, s0, s1, s2, s3, rs, right);
+      mma_step(pairs * 16u);
+    }
+  }
+
+  using AccT = metal::remove_addrspace_t<decltype(acc0)>;
+  auto store_acc = [&](uint r_base, thread AccT& acc) {
+    if (r_base + hy < count) {
+      device float* dst = sums + ulong(b_off + r_base + hy) * n_dim + w0 + hx;
+      *reinterpret_cast<device float4*>(dst) = float4(acc[0], acc[1], acc[2], acc[3]);
+      *reinterpret_cast<device float4*>(dst + 16u) = float4(acc[8], acc[9], acc[10], acc[11]);
+    }
+    if (r_base + hy + 8u < count) {
+      device float* dst = sums + ulong(b_off + r_base + hy + 8u) * n_dim + w0 + hx;
+      *reinterpret_cast<device float4*>(dst) = float4(acc[4], acc[5], acc[6], acc[7]);
+      *reinterpret_cast<device float4*>(dst + 16u) = float4(acc[12], acc[13], acc[14], acc[15]);
+    }
+  };
+  store_acc(0u, acc0);
+  if (c1) store_acc(16u, acc1);
+  if (c2) store_acc(32u, acc2);
+  if (c3) store_acc(48u, acc3);
+}
+
+#define GL_NAX_MOE_P64(TAG, H, MCG) \
+[[kernel, max_total_threads_per_threadgroup(64)]] void gl_exl3_nax_moe_p64_##TAG( \
+    const device half* X [[buffer(0)]], const device GlExl3Expert* desc [[buffer(1)]], \
+    const device GlExl3NaxPlan* plan [[buffer(2)]], const device uint* bidx [[buffer(3)]], \
+    device float* sums [[buffer(4)]], constant uint2& kn [[buffer(5)]], \
+    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) { \
+  alignas(16) threadgroup uint smem[2u * 256u]; \
+  gl_exl3_nax_moe_p64_impl<H, MCG>(X, desc, plan, bidx, sums, kn.x, kn.y, tg, sg, lane, smem); \
+}
+
 #define GL_NAX_MOE_FAMILY(TAG, H, MCG) \
   GL_NAX_MOE_U4(gl_exl3_nax_moe_sk8_m1_##TAG, H, MCG, 8u, 1u) \
   GL_NAX_MOE_U4(gl_exl3_nax_moe_sk8_m8_##TAG, H, MCG, 8u, 8u) \
   GL_NAX_MOE_U4(gl_exl3_nax_moe_sk8_m16_##TAG, H, MCG, 8u, 16u) \
   GL_NAX_MOE_U4(gl_exl3_nax_moe_sk4_m1_##TAG, H, MCG, 4u, 1u) \
   GL_NAX_MOE_U4(gl_exl3_nax_moe_sk4_m8_##TAG, H, MCG, 4u, 8u) \
-  GL_NAX_MOE_U4(gl_exl3_nax_moe_sk4_m16_##TAG, H, MCG, 4u, 16u)
+  GL_NAX_MOE_U4(gl_exl3_nax_moe_sk4_m16_##TAG, H, MCG, 4u, 16u) \
+  GL_NAX_MOE_P64(TAG, H, MCG)
 
 GL_NAX_MOE_FAMILY(h4_mul1, 4u, false)
 GL_NAX_MOE_FAMILY(h5_mul1, 5u, false)
