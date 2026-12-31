@@ -1759,8 +1759,9 @@ pub const Model = struct {
         return x3_gl.repackDenseModel(device, queue, xp, self);
     }
 
-    /// One-shot GPU conversion of verbatim BF16 MLA/indexer projections (kv_b, kv_a, indexer.wq_b, indexer.wk)
-    /// to exact OCP MXFP8 (E4M3FN + UE8M0 1x32), halving their DRAM bandwidth and resident footprint.
+    /// One-shot GPU conversion of verbatim BF16 kv_b_proj weights to exact OCP MXFP8 (E4M3FN + UE8M0 1x32),
+    /// matching the official upstream MXFP8 checkpoint format and halving kv_b DRAM bandwidth (3.11 -> 1.60 GB/step).
+    /// Keeps kv_a_proj_with_mqa and indexer projections verbatim BF16 to preserve KV latent and RoPE key accuracy.
     pub fn quantizeKvbMxfp8(self: *Model, device: mtl.Device, queue: mtl.Queue, quant_pipe: mtl.Pipeline) !u64 {
         const MxQuantArgs = extern struct { rows: u32, K: u32, scale_cols: u32, pad0: u32 = 0 };
         var total: usize = 0;
@@ -1771,22 +1772,8 @@ pub const Model = struct {
                 tot.* += x3_gl.align256(@as(usize, lin.out_dim) * (lin.in_dim / 32));
             }
         }.f;
-        for (self.layers) |lw| {
-            addNeed(&total, lw.kv_b);
-            addNeed(&total, lw.kv_a);
-            if (lw.indexer) |ix| {
-                addNeed(&total, ix.wq_b);
-                addNeed(&total, ix.wk);
-            }
-        }
-        if (self.mtp) |mw| {
-            addNeed(&total, mw.layer.kv_b);
-            addNeed(&total, mw.layer.kv_a);
-            if (mw.layer.indexer) |ix| {
-                addNeed(&total, ix.wq_b);
-                addNeed(&total, ix.wk);
-            }
-        }
+        for (self.layers) |lw| addNeed(&total, lw.kv_b);
+        if (self.mtp) |mw| addNeed(&total, mw.layer.kv_b);
         if (total == 0) return 0;
 
         const buf = try device.buffer(total, mtl.ResourceOptions.shared_untracked);
@@ -1828,22 +1815,8 @@ pub const Model = struct {
             }
         }.f;
 
-        for (self.layers) |*lw| {
-            try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &lw.kv_b);
-            try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &lw.kv_a);
-            if (lw.indexer) |*ix| {
-                try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &ix.wq_b);
-                try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &ix.wk);
-            }
-        }
-        if (self.mtp) |*mw| {
-            try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &mw.layer.kv_b);
-            try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &mw.layer.kv_a);
-            if (mw.layer.indexer) |*ix| {
-                try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &ix.wq_b);
-                try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &ix.wk);
-            }
-        }
+        for (self.layers) |*lw| try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &lw.kv_b);
+        if (self.mtp) |*mw| try queueOne(self.gpa, &items, enc, quant_pipe, buf, &cur, &mw.layer.kv_b);
         enc.end();
         cmd.commit();
         cmd.wait();
