@@ -555,7 +555,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .thinking_budget = true,
         .reasoning = true,
         .prompt_cache = cache > 0,
-        .warm_turns = cache > 0,
+        .warm_turns = false,
         .plain_only = !(has_mtp or use_dflash2),
         .vision = vision_offer,
         .policy = policy,
@@ -567,12 +567,11 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         h.cache = api.prompt_cache.Store.init(
             gpa,
             .{ .ptr = h, .vtable = &.{ .bytes = Host.snapBytes, .save = Host.snapSave, .restore = Host.snapRestore, .drop = Host.snapDrop, .charged = Host.snapCharge } },
-            .{ .chunk = family.backend.gpu_rows, .min_prompt = 256, .warm = .waits, .fork = true, .message_starts = 4, .repeat_min = 1 },
+            .{ .chunk = 0, .min_prompt = 512, .warm = .off, .fork = true, .tail = true, .message_starts = 0, .repeat_min = 0 },
             cache,
         );
         if (o.keep) |n| h.cache.?.most = @intCast(n);
         h.host.?.cache = &h.cache.?;
-        h.host.?.warm_quiet = 150 * std.time.ns_per_ms;
         h.host.?.info_.prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = Host.snapBytes(h, 1) };
     }
 

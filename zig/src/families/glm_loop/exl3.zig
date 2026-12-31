@@ -827,9 +827,9 @@ pub fn encodeLinearNax(
     const y_v = viewBuf(y, 0);
     const sc_v = viewBuf(scratch, 0);
 
-    // K-contiguous Metal 4 NAX INT8 (W*A8) dense prefill path (rows >= 64, allow_nax == true):
-    // 2x NAX TOP/s with SLC-resident 32 MiB W8 chunking + fused H_128/svh epilogue. Decode stays untouched.
-    if (allow_nax and rows >= x3_nax_i8.min_rows and m.k <= x3_nax_i8.max_k and (m.k % 128) == 0 and (m.n % 128) == 0 and m.codebook != .inst3) {
+    // K-contiguous Metal 4 NAX INT8 (W*A8) dense prefill path (rows >= 512, allow_nax == true):
+    // 2x NAX TOP/s with SLC-resident 32 MiB W8 chunking + fused H_128/svh epilogue. Short prompts stay FP16 NAX.
+    if (allow_nax and rows >= @max(x3_nax_i8.min_rows, 512) and m.k <= x3_nax_i8.max_k and (m.k % 128) == 0 and (m.n % 128) == 0 and m.codebook != .inst3) {
         if (nax_opt) |nr| if (p.nax_i8) |*ni8| {
             const min_sc = try x3_nax_i8.minScratchBytes(m.k, rows);
             if (min_sc <= scratch.length()) {

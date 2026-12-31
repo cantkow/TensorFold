@@ -7331,7 +7331,7 @@ test "glm_loop prefill_step4: FITQ2 and EXL3 NAX INT8 dense and MoE parity and M
 
     // 1) FITQ 2.0 dense INT8 parity (fq2, fq3, fq4, fq6, plain8)
     {
-        const rows: u32 = 256;
+        const rows: u32 = 512;
         const K: u32 = 1024;
         const N: u32 = 1024;
         const x = try device.buffer(@as(usize, rows) * K * 2, opt);
@@ -7384,9 +7384,9 @@ test "glm_loop prefill_step4: FITQ2 and EXL3 NAX INT8 dense and MoE parity and M
         }
     }
 
-    // 2) FITQ 2.0 MoE p64 INT8 parity vs FP16 (rows=128, 16 experts, K=512, N=256)
+    // 2) FITQ 2.0 MoE p64 INT8 parity vs FP16 (rows=512, 16 experts, K=512, N=256)
     {
-        const rows: u32 = 128;
+        const rows: u32 = 512;
         const hidden: u32 = 512;
         const inter: u32 = 256;
         const ne: u32 = 16;
@@ -7498,9 +7498,9 @@ test "glm_loop prefill_step4: FITQ2 and EXL3 NAX INT8 dense and MoE parity and M
         try t.expect(cos >= 0.998);
     }
 
-    // 3) EXL3 dense INT8 parity vs FP16 NAX (mcg h6 and mul1 h6, rows=128, K=1024, N=1024)
+    // 3) EXL3 dense INT8 parity vs FP16 NAX (mcg h6 and mul1 h6, rows=512, K=1024, N=1024)
     {
-        const rows: u32 = 128;
+        const rows: u32 = 512;
         const K: u32 = 1024;
         const N: u32 = 1024;
         const x = try device.buffer(@as(usize, rows) * K * 2, opt);

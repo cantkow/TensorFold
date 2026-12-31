@@ -724,7 +724,7 @@ pub fn encodeLinearI8(fp: *const Pipes, enc: mtl.ComputeEncoder, lin: Linear, x_
     const p_mm4 = fp.i8_mm64_4sg orelse return false;
     const p_mm8 = fp.i8_mm64_8sg orelse return false;
     const w_scale = i8WeightScale(lin.code, lin.unit) orelse return false;
-    if (rows < 64 or lin.k == 0 or lin.n == 0 or (lin.k % 128) != 0 or (lin.n % 128) != 0 or lin.k > 131_072) return false;
+    if (rows < 512 or lin.k == 0 or lin.n == 0 or (lin.k % 128) != 0 or (lin.n % 128) != 0 or lin.k > 131_072) return false;
     const xq_b = align256(@as(usize, rows) * lin.k);
     const xs_b = align256(@as(usize, rows) * 4);
     const q_total = xq_b + xs_b;
@@ -780,7 +780,7 @@ pub fn encodeLinearI8(fp: *const Pipes, enc: mtl.ComputeEncoder, lin: Linear, x_
 }
 
 pub fn encodeLinear(fp: *const Pipes, enc: mtl.ComputeEncoder, lin: Linear, x_bf16: mtl.Buffer, x_off: usize, y_out: mtl.Buffer, scratch: mtl.Buffer, rows: u32, out_f32: bool, allow_nax: bool) !void {
-    if (allow_nax and rows >= 64) {
+    if (allow_nax and rows >= 512) {
         if (try encodeLinearI8(fp, enc, lin, x_bf16, x_off, y_out, scratch, rows, out_f32)) return;
     }
     const ks = denseKSplits(lin, rows, allow_nax);
@@ -1075,7 +1075,7 @@ pub fn encodeMoeFused(
     const dn_si = ml.down_sign_in orelse return error.MissingFitq2MoeLayer;
     if (ml.nax_buf) |nb| enc.useResource(nb, mtl.ResourceUsage.read);
     const pairs: u32 = rows * c.topk;
-    const use_p64_i8 = allow_nax and rows >= 64 and (c.moe_inter % 128) == 0 and (c.hidden % 128) == 0 and
+    const use_p64_i8 = allow_nax and rows >= 512 and (c.moe_inter % 128) == 0 and (c.hidden % 128) == 0 and
         ((ml.gate_cls_mask | ml.up_cls_mask | ml.down_cls_mask) == 1) and
         fp.i8_rot_quant != null and fp.moe_swiglu_rot_i8 != null and
         fp.moe_gu_p64_i8_fq2 != null and fp.moe_dn_p64_i8_fq2 != null;
