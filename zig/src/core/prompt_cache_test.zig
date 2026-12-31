@@ -443,3 +443,21 @@ test "a dead state leaves lookup at once and storage at the next safe boundary" 
     try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
     try std.testing.expectEqual(@as(u64, 1), s.counts.evicted);
 }
+
+test "min_state skips tiny chat-header history marks while keeping real multi-turn prefixes" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = gpa };
+    var s = Store.init(gpa, f.snapshots(), .{ .chunk = 0, .min_gap = 8, .min_prompt = 16, .min_state = 12, .tail = true }, 1 << 20);
+    defer s.deinit();
+    var p_long: [32]u32 = undefined;
+    for (&p_long, 0..) |*tok, i| tok.* = @intCast(i + 1);
+    const p_tiny = try s.begin(a, &p_long, 6, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqual(@as(usize, 0), p_tiny.marks.len);
+    const p_real = try s.begin(a, &p_long, 16, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqualSlices(u32, &.{16}, p_real.marks);
+    const p_tail = try s.begin(a, &p_long, 0, &.{}, &.{}, null, &.{});
+    try std.testing.expectEqualSlices(u32, &.{31}, p_tail.marks);
+}

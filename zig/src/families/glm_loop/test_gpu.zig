@@ -7477,6 +7477,8 @@ test "glm_loop prefill_step4: FITQ2 and EXL3 NAX INT8 dense and MoE parity and M
         defer sh_b.deinit();
         const out_fp = try device.buffer(@as(usize, rows) * hidden * 2, opt);
         defer out_fp.deinit();
+        const out_p64 = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer out_p64.deinit();
         const out_i8 = try device.buffer(@as(usize, rows) * hidden * 2, opt);
         defer out_i8.deinit();
         const sc = try device.buffer(gl.fitq2.scratchBytes(&c_sm), opt);
@@ -7485,16 +7487,23 @@ test "glm_loop prefill_step4: FITQ2 and EXL3 NAX INT8 dense and MoE parity and M
         fillBf16Pattern(rw, @as(usize, ne) * hidden, 0xA02);
         for (rb.slice(f32, ne), 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i))) * 0.1;
         const no_sh: ?gl.weights.DenseMlpW = null;
+        var fp_no_i8 = fp.*;
+        fp_no_i8.i8_rot_quant = null;
         const cb = queue.commandBufferUnretained();
         const enc = cb.compute(.concurrent);
         try gl.fitq2.encodeMoe(fp, enc, &k, &fe, 0, gl.weights.Ref{ .buf = rw, .off = 0 }, gl.weights.Ref{ .buf = rb, .off = 0 }, no_sh, x, rlog, pk, wt_b, sh_b, out_fp, sc, rows, &c_sm, false);
+        enc.barrier();
+        try gl.fitq2.encodeMoe(&fp_no_i8, enc, &k, &fe, 0, gl.weights.Ref{ .buf = rw, .off = 0 }, gl.weights.Ref{ .buf = rb, .off = 0 }, no_sh, x, rlog, pk, wt_b, sh_b, out_p64, sc, rows, &c_sm, true);
         enc.barrier();
         try gl.fitq2.encodeMoe(fp, enc, &k, &fe, 0, gl.weights.Ref{ .buf = rw, .off = 0 }, gl.weights.Ref{ .buf = rb, .off = 0 }, no_sh, x, rlog, pk, wt_b, sh_b, out_i8, sc, rows, &c_sm, true);
         enc.end();
         cb.commit();
         cb.wait();
         try t.expect(cb.failure() == null);
+        const cos_p64 = cosineBf16(out_fp.slice(u16, @as(usize, rows) * hidden), out_p64.slice(u16, @as(usize, rows) * hidden));
         const cos = cosineBf16(out_fp.slice(u16, @as(usize, rows) * hidden), out_i8.slice(u16, @as(usize, rows) * hidden));
+        std.debug.print("STEP4_FQ2_MOE_PARITY p64_fp16_cos={d:.7} p64_i8_cos={d:.7}\n", .{ cos_p64, cos });
+        try t.expect(cos_p64 >= 0.99999);
         try t.expect(cos >= 0.998);
     }
 
@@ -7537,5 +7546,116 @@ test "glm_loop prefill_step4: FITQ2 and EXL3 NAX INT8 dense and MoE parity and M
             const cos = cosineBf16(y_fp.slice(u16, @as(usize, rows) * N), y_i8.slice(u16, @as(usize, rows) * N));
             try t.expect(cos >= 0.998);
         }
+    }
+
+    // 4) EXL3 MoE FP16 p64 parity vs m16 (mixed h4_mcg + h6_mul1, rows=512, K=512, N=256)
+    if (xp.nax_moe) |*nm| {
+        const rows: u32 = 512;
+        const hidden: u32 = 512;
+        const inter: u32 = 256;
+        const ne: u32 = 16;
+        const topk: u32 = 4;
+        const c_sm = gl.config.Config{
+            .hidden = hidden,
+            .moe_inter = inter,
+            .experts = ne,
+            .topk = topk,
+            .shared_experts = 0,
+            .quant = .exl3,
+        };
+        const t_gu_h4 = try gl.exl3.x3_nax.repackedBytes(hidden, inter, .{ .halves = 4 });
+        const t_gu_h6 = try gl.exl3.x3_nax.repackedBytes(hidden, inter, .{ .halves = 6 });
+        const t_dn_h4 = try gl.exl3.x3_nax.repackedBytes(inter, hidden, .{ .halves = 4 });
+        const t_dn_h6 = try gl.exl3.x3_nax.repackedBytes(inter, hidden, .{ .halves = 6 });
+        const per_ex = gl.exl3.align256(@max(t_gu_h4, t_gu_h6)) * 2 + gl.exl3.align256(@max(t_dn_h4, t_dn_h6)) +
+            gl.exl3.align256(hidden * 2) * 3 + gl.exl3.align256(inter * 2) * 3;
+        const nax_buf = try device.buffer(per_ex * ne, opt);
+        defer nax_buf.deinit();
+        const table = try device.buffer(3 * ne * @sizeOf(gl.exl3.Descriptor), opt);
+        defer table.deinit();
+        const descs = table.slice(gl.exl3.Descriptor, 3 * ne);
+        var gmask: u8 = 0;
+        var umask: u8 = 0;
+        var dmask: u8 = 0;
+        var mats: [3 * ne]SyntheticExl3 = undefined;
+        var made: usize = 0;
+        defer for (mats[0..made]) |*sm| sm.deinit();
+        {
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.serial);
+            for (0..ne) |ei| {
+                const is_mcg = (ei & 1) == 0;
+                const h: u16 = if (is_mcg) 4 else 6;
+                const book: gl.exl3.x3_fmt.Codebook = if (is_mcg) .mcg else .mul1;
+                const cls = gl.exl3.naxMoeWidthCls(book, h).?;
+                const bit: u8 = @as(u8, 1) << cls;
+                var off = ei * per_ex;
+                for (0..3) |p| {
+                    const kk: u32 = if (p < 2) hidden else inter;
+                    const nn: u32 = if (p < 2) inter else hidden;
+                    mats[made] = try SyntheticExl3.init(device, kk, nn, h, book, 0xC100 + ei * 10 + p);
+                    const sm = &mats[made];
+                    made += 1;
+                    const tb = try gl.exl3.x3_nax.repackedBytes(kk, nn, .{ .halves = h });
+                    const t_off = off;
+                    off += gl.exl3.align256(tb);
+                    const su_off = off;
+                    @memcpy(nax_buf.contents()[su_off .. su_off + @as(usize, kk) * 2], sm.suh.contents()[0 .. @as(usize, kk) * 2]);
+                    off += gl.exl3.align256(@as(usize, kk) * 2);
+                    const sv_off = off;
+                    @memcpy(nax_buf.contents()[sv_off .. sv_off + @as(usize, nn) * 2], sm.svh.contents()[0 .. @as(usize, nn) * 2]);
+                    off += gl.exl3.align256(@as(usize, nn) * 2);
+                    try np.encodeRepack(enc, sm.m, nax_buf, t_off);
+                    descs[p * ne + ei] = gl.exl3.naxRepackedDescriptor(nax_buf, t_off, su_off, sv_off, kk, h, book, .f16);
+                    if (p == 0) gmask |= bit else if (p == 1) umask |= bit else dmask |= bit;
+                }
+            }
+            enc.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+        }
+        const ml_nax = gl.exl3.MoeLayer{
+            .table = table,
+            .nax_buf = nax_buf,
+            .count = ne,
+            .nax_routed = true,
+            .gate_cls_mask = gmask,
+            .up_cls_mask = umask,
+            .down_cls_mask = dmask,
+        };
+        const x = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer x.deinit();
+        const pk = try device.buffer(@as(usize, rows) * topk * 4, opt);
+        defer pk.deinit();
+        const wt_b = try device.buffer(@as(usize, rows) * topk * 4, opt);
+        defer wt_b.deinit();
+        const sh_b = try device.buffer(256, opt);
+        defer sh_b.deinit();
+        const out_m16 = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer out_m16.deinit();
+        const out_p64 = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer out_p64.deinit();
+        const sc = try device.buffer(try gl.exl3.scratchBytes(&c_sm), opt);
+        defer sc.deinit();
+        fillBf16Pattern(x, @as(usize, rows) * hidden, 0xC201);
+        for (0..rows) |r| {
+            for (0..topk) |j| {
+                pk.slice(u32, @as(usize, rows) * topk)[r * topk + j] = @intCast((r * 7 + j * 3) % ne);
+                wt_b.slice(f32, @as(usize, rows) * topk)[r * topk + j] = 1.0 / @as(f32, @floatFromInt(topk));
+            }
+        }
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.concurrent);
+        try gl.exl3.encodeRoutedNaxChunkEx(nm, enc, ml_nax, .{ .buffer = x }, .{ .buffer = pk }, .{ .buffer = wt_b }, .{ .buffer = sh_b }, false, .{ .buffer = out_m16 }, sc, rows, hidden, inter, topk, false);
+        enc.barrier();
+        try gl.exl3.encodeRoutedNaxChunkEx(nm, enc, ml_nax, .{ .buffer = x }, .{ .buffer = pk }, .{ .buffer = wt_b }, .{ .buffer = sh_b }, false, .{ .buffer = out_p64 }, sc, rows, hidden, inter, topk, true);
+        enc.end();
+        cb.commit();
+        cb.wait();
+        try t.expect(cb.failure() == null);
+        const cos_exl3_p64 = cosineBf16(out_m16.slice(u16, @as(usize, rows) * hidden), out_p64.slice(u16, @as(usize, rows) * hidden));
+        std.debug.print("STEP4_EXL3_MOE_P64_PARITY cos={d:.7}\n", .{cos_exl3_p64});
+        try t.expect(cos_exl3_p64 >= 0.99999);
     }
 }

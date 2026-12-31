@@ -1872,7 +1872,7 @@ pub fn encodeRoutedNaxChunkEx(
     if (ml.nax_buf) |nb| enc.useResource(nb, mtl.ResourceUsage.read);
     const slots: usize = @as(usize, rows) * topk;
     const lay = try naxScratchLayout(scratch, hidden, inter, slots);
-    const use_p64 = allow_nax and rows >= 64 and (inter % 64) == 0 and (hidden % 64) == 0;
+    const use_p64 = allow_nax and rows >= 512 and (inter % 64) == 0 and (hidden % 64) == 0;
     const bmax: u32 = if (use_p64) 64 else if (rows <= 64) 8 else 16;
     const args: NaxMoeArgs = .{
         .rows = rows,

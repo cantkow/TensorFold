@@ -11,6 +11,8 @@ pub const Rules = struct {
     min_gap: u32 = 256,
     /// Shorter prompts keep only the history's mark, at a chunk end (`chunk`); a planned family's marks add no call.
     min_prompt: u32 = 4096,
+    /// Minimum prefix length eligible to save as a prompt-cache state (0: any position > 0).
+    min_state: u32 = 0,
     /// Rows an unplanned pass's chunk runs from its resume point or last cut (1: any row; 0: short prompts keep none).
     chunk: u32 = 0,
     /// Unplanned passes also cut at Request.chunks and decoded-span edges (false: only their own grid and marks).

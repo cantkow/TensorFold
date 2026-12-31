@@ -567,7 +567,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         h.cache = api.prompt_cache.Store.init(
             gpa,
             .{ .ptr = h, .vtable = &.{ .bytes = Host.snapBytes, .save = Host.snapSave, .restore = Host.snapRestore, .drop = Host.snapDrop, .charged = Host.snapCharge } },
-            .{ .chunk = 0, .min_prompt = 512, .warm = .off, .fork = true, .tail = true, .message_starts = 0, .repeat_min = 0 },
+            .{ .chunk = 0, .min_prompt = 512, .min_state = 256, .warm = .off, .fork = true, .tail = true, .message_starts = 0, .repeat_min = 0 },
             cache,
         );
         if (o.keep) |n| h.cache.?.most = @intCast(n);

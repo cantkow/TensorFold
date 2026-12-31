@@ -1079,7 +1079,7 @@ pub fn encodeMoeFused(
         ((ml.gate_cls_mask | ml.up_cls_mask | ml.down_cls_mask) == 1) and
         fp.i8_rot_quant != null and fp.moe_swiglu_rot_i8 != null and
         fp.moe_gu_p64_i8_fq2 != null and fp.moe_dn_p64_i8_fq2 != null;
-    const use_p64 = use_p64_i8 or (allow_nax and rows >= 64 and (c.moe_inter % 64) == 0 and (c.hidden % 64) == 0 and
+    const use_p64 = use_p64_i8 or (allow_nax and rows >= 512 and (c.moe_inter % 64) == 0 and (c.hidden % 64) == 0 and
         fp.moe_gu_p64_fq2 != null and fp.moe_gu_p64_any != null and
         fp.moe_dn_p64_fq2 != null and fp.moe_dn_p64_any != null);
     const bmax: u32 = if (!allow_nax and rows == 1) 1 else if (!allow_nax and rows <= 16) 8 else if (use_p64) 64 else 16;
