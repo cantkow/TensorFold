@@ -86,10 +86,11 @@ pub const Ops = struct {
         args.add(w.trellis.ptr);
         args.add(sums.ptr);
         args.add(kt.Exl3DenseArgs{ .rows = rows, .n = w.N, .k = w.K, .splits = splits, .ks = w.ks, .ns = w.ns });
-        const fn_k = if (w.bits == 3)
-            (if (rows <= 4) k.exl3_k3_small_m4 else if (rows <= 8) k.exl3_k3_small_m8 else k.exl3_k3_small)
-        else
-            (if (rows <= 4) k.exl3_k4_small_m4 else if (rows <= 8) k.exl3_k4_small_m8 else k.exl3_k4_small);
+        const fn_k = switch (w.bits) {
+            3 => if (rows <= 4) k.exl3_k3_small_m4 else if (rows <= 8) k.exl3_k3_small_m8 else k.exl3_k3_small,
+            6 => if (rows <= 4) k.exl3_k6_small_m4 else if (rows <= 8) k.exl3_k6_small_m8 else k.exl3_k6_small,
+            else => if (rows <= 4) k.exl3_k4_small_m4 else if (rows <= 8) k.exl3_k4_small_m8 else k.exl3_k4_small,
+        };
         try launch(fn_k, .{ .grid = .{ .x = w.N >> 5, .y = 1, .z = splits }, .block = .{ .x = 128 } }, s, &args);
     }
 
@@ -98,7 +99,11 @@ pub const Ops = struct {
         args.add(w.trellis.ptr);
         args.add(deq_w.ptr);
         args.add(kt.Exl3DenseArgs{ .rows = 0, .n = w.N, .k = w.K, .splits = 1, .ks = w.ks, .ns = w.ns });
-        const fn_k = if (w.bits == 3) k.exl3_k3_deq_f16 else k.exl3_k4_deq_f16;
+        const fn_k = switch (w.bits) {
+            3 => k.exl3_k3_deq_f16,
+            6 => k.exl3_k6_deq_f16,
+            else => k.exl3_k4_deq_f16,
+        };
         try launch(fn_k, .{ .grid = .{ .x = w.N >> 4, .y = ((w.K >> 4) + 3) / 4 }, .block = .{ .x = 128 } }, s, &args);
     }
 
@@ -248,7 +253,7 @@ pub const Ops = struct {
             @min(mw.e_count + pairs / 64 + 16, pairs)
         else
             @min(mw.e_count, pairs);
-        const is_k3 = (mw.bits == 3);
+        const bits = mw.bits;
 
         // 4. W1 grouped Tensor Core MMA + FWHT128 -> zero-mask -> clamped_relu2 -> W2 rot_in -> FP16 act_rot:
         //    - Prefill (rows > 16): fused 128-col p64 (bmax=64, 256 threads, 0 duplicate loads, 64 regs = 4 CTAs/SM!).
@@ -261,7 +266,11 @@ pub const Ops = struct {
             args.add(scr.bcount.ptr);
             args.add(scr.act_rot.ptr);
             args.add(ma);
-            const fn_w1 = if (is_k3) k.xp_exl3_k3_w1_p64 else k.xp_exl3_w1_p64;
+            const fn_w1 = switch (bits) {
+                3 => k.xp_exl3_k3_w1_p64,
+                35 => k.xp_exl3_k3p5_w1_p64,
+                else => k.xp_exl3_w1_p64,
+            };
             try launch(fn_w1, .{ .grid = .{ .x = (max_i + 127) >> 7, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
         } else {
             {
@@ -273,10 +282,11 @@ pub const Ops = struct {
                 args.add(scr.bcount.ptr);
                 args.add(scr.sums.ptr);
                 args.add(ma);
-                const w1_fn = if (is_k3)
-                    (if (rows <= 4) k.xp_exl3_k3_w1_m4 else if (rows <= 8) k.xp_exl3_k3_w1_m8 else k.xp_exl3_k3_w1_m16)
-                else
-                    (if (rows <= 4) k.xp_exl3_w1_m4 else if (rows <= 8) k.xp_exl3_w1_m8 else k.xp_exl3_w1_m16);
+                const w1_fn = switch (bits) {
+                    3 => if (rows <= 4) k.xp_exl3_k3_w1_m4 else if (rows <= 8) k.xp_exl3_k3_w1_m8 else k.xp_exl3_k3_w1_m16,
+                    35 => if (rows <= 4) k.xp_exl3_k3p5_w1_m4 else if (rows <= 8) k.xp_exl3_k3p5_w1_m8 else k.xp_exl3_k3p5_w1_m16,
+                    else => if (rows <= 4) k.xp_exl3_w1_m4 else if (rows <= 8) k.xp_exl3_w1_m8 else k.xp_exl3_w1_m16,
+                };
                 try launch(w1_fn, .{ .grid = .{ .x = max_i >> 5, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
             }
             {
@@ -304,7 +314,11 @@ pub const Ops = struct {
                 args.add(scr.bcount.ptr);
                 args.add(scr.xp_out.ptr);
                 args.add(ma);
-                const fn_w2 = if (is_k3) k.xp_exl3_k3_w2_p64 else k.xp_exl3_w2_p64;
+                const fn_w2 = switch (bits) {
+                    3 => k.xp_exl3_k3_w2_p64,
+                    35 => k.xp_exl3_k3p5_w2_p64,
+                    else => k.xp_exl3_w2_p64,
+                };
                 try launch(fn_w2, .{ .grid = .{ .x = (latent + 127) >> 7, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
             }
             {
@@ -327,10 +341,11 @@ pub const Ops = struct {
                 args.add(scr.bcount.ptr);
                 args.add(scr.sums.ptr);
                 args.add(ma);
-                const w2_fn = if (is_k3)
-                    (if (rows <= 4) k.xp_exl3_k3_w2_m4 else if (rows <= 8) k.xp_exl3_k3_w2_m8 else k.xp_exl3_k3_w2_m16)
-                else
-                    (if (rows <= 4) k.xp_exl3_w2_m4 else if (rows <= 8) k.xp_exl3_w2_m8 else k.xp_exl3_w2_m16);
+                const w2_fn = switch (bits) {
+                    3 => if (rows <= 4) k.xp_exl3_k3_w2_m4 else if (rows <= 8) k.xp_exl3_k3_w2_m8 else k.xp_exl3_k3_w2_m16,
+                    35 => if (rows <= 4) k.xp_exl3_k3p5_w2_m4 else if (rows <= 8) k.xp_exl3_k3p5_w2_m8 else k.xp_exl3_k3p5_w2_m16,
+                    else => if (rows <= 4) k.xp_exl3_w2_m4 else if (rows <= 8) k.xp_exl3_w2_m8 else k.xp_exl3_w2_m16,
+                };
                 try launch(w2_fn, .{ .grid = .{ .x = latent >> 5, .y = max_bkt }, .block = .{ .x = 256 } }, s, &args);
             }
             {

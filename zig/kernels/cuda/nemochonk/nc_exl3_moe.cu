@@ -366,6 +366,7 @@ __device__ __forceinline__ void nc_xp_exl3_sk8_impl(
     uint32_t topk) {
   constexpr uint32_t TILE_B = static_cast<uint32_t>(tile_words<K2>() * 4);
   constexpr uint32_t PAIR_B = TILE_B * 2u;
+  constexpr Codebook CB = (K2 == 7) ? CB_MUL1 : CB_MCG;
   __shared__ float part[8][MAX_R][32];
   const uint32_t bi = blockIdx.y;
   if (bi >= bucket_count[0]) return;
@@ -423,8 +424,8 @@ __device__ __forceinline__ void nc_xp_exl3_sk8_impl(
       }
 
       uint32_t b0[2], b1[2], b2[2], b3[2];
-      decode_lane<K2, CB_MCG>(w_lo, static_cast<int>(lane), b0, b1);
-      decode_lane<K2, CB_MCG>(w_hi, static_cast<int>(lane), b2, b3);
+      decode_lane<K2, CB>(w_lo, static_cast<int>(lane), b0, b1);
+      decode_lane<K2, CB>(w_hi, static_cast<int>(lane), b2, b3);
       mma16816(d0, af, b0);
       mma16816(d1, af, b1);
       mma16816(d2, af, b2);
@@ -470,6 +471,9 @@ __device__ __forceinline__ void nc_xp_exl3_sk8_impl(
 NC_XP_EXL3_W1_DEF(nc_xp_exl3_w1_m4, 8, 4u)
 NC_XP_EXL3_W1_DEF(nc_xp_exl3_w1_m8, 8, 8u)
 NC_XP_EXL3_W1_DEF(nc_xp_exl3_w1_m16, 8, 16u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3p5_w1_m4, 7, 4u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3p5_w1_m8, 7, 8u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3p5_w1_m16, 7, 16u)
 NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3_w1_m4, 6, 4u)
 NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3_w1_m8, 6, 8u)
 NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3_w1_m16, 6, 16u)
@@ -484,6 +488,9 @@ NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3_w1_m16, 6, 16u)
 NC_XP_EXL3_W2_DEF(nc_xp_exl3_w2_m4, 8, 4u)
 NC_XP_EXL3_W2_DEF(nc_xp_exl3_w2_m8, 8, 8u)
 NC_XP_EXL3_W2_DEF(nc_xp_exl3_w2_m16, 8, 16u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3p5_w2_m4, 7, 4u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3p5_w2_m8, 7, 8u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3p5_w2_m16, 7, 16u)
 NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3_w2_m4, 6, 4u)
 NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3_w2_m8, 6, 8u)
 NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3_w2_m16, 6, 16u)
@@ -542,6 +549,7 @@ __device__ __forceinline__ void nc_xp_exl3_p64_fused_impl(
     float clamp_scale) {
   constexpr uint32_t TILE_B = static_cast<uint32_t>(tile_words<K2>() * 4);
   constexpr uint32_t PAIR_B = TILE_B * 2u;
+  constexpr Codebook CB = (K2 == 7) ? CB_MUL1 : CB_MCG;
   constexpr uint32_t XLD = 40u; // 32 + 8 pad => 0 bank conflicts & 16B-aligned uint4 loads!
   union SharedBuf {
     half sm_x[2][64 * XLD];
@@ -615,7 +623,7 @@ __device__ __forceinline__ void nc_xp_exl3_p64_fused_impl(
         }
 
         uint32_t b0[2], b1[2];
-        decode_lane<K2, CB_MCG>(w, static_cast<int>(lane), b0, b1);
+        decode_lane<K2, CB>(w, static_cast<int>(lane), b0, b1);
 
         const uint32_t k_off = sub * 16u;
         auto run_m = [&](uint32_t mb, float (&cc)[2][4]) {
@@ -678,5 +686,7 @@ __device__ __forceinline__ void nc_xp_exl3_p64_fused_impl(
 
 NC_XP_EXL3_P64_W1(nc_xp_exl3_w1_p64, 8)
 NC_XP_EXL3_P64_W2(nc_xp_exl3_w2_p64, 8)
+NC_XP_EXL3_P64_W1(nc_xp_exl3_k3p5_w1_p64, 7)
+NC_XP_EXL3_P64_W2(nc_xp_exl3_k3p5_w2_p64, 7)
 NC_XP_EXL3_P64_W1(nc_xp_exl3_k3_w1_p64, 6)
 NC_XP_EXL3_P64_W2(nc_xp_exl3_k3_w2_p64, 6)

@@ -50,6 +50,7 @@ pub fn tryLoadDense(
     const tr = (try src.getOptional(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{})) orelse return null;
     if (tr.rank != 3 or tr.shape[0] != K / 16 or tr.shape[1] != N / 16) return error.TensorShape;
     const bits: u8 = switch (tr.shape[2]) {
+        96 => 6,
         64 => 4,
         48 => 3,
         else => return error.TensorShape,
@@ -101,6 +102,7 @@ pub fn tryLoadFusedDense(
     if (tr0.rank != 3 or tr0.shape[0] != K / 16 or tr0.shape[1] != ns[0] / 16) return error.TensorShape;
     const tile_i16: u32 = tr0.shape[2];
     const bits: u8 = switch (tile_i16) {
+        96 => 6,
         64 => 4,
         48 => 3,
         else => return error.TensorShape,
@@ -188,6 +190,7 @@ pub fn tryLoadMoe(
     const tile_i16: u32 = probe.shape[2];
     const bits: u8 = switch (tile_i16) {
         64 => 4,
+        56 => 35,
         48 => 3,
         else => return error.TensorShape,
     };

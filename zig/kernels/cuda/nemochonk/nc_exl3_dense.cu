@@ -292,6 +292,9 @@ __device__ __forceinline__ void nc_exl3_small_impl(
     nc_exl3_small_impl<K2, MR>(X, trellis, sums, a); \
   }
 
+NC_EXL3_SMALL_DEF(nc_exl3_k6_small_m4, 12, 4u)
+NC_EXL3_SMALL_DEF(nc_exl3_k6_small_m8, 12, 8u)
+NC_EXL3_SMALL_DEF(nc_exl3_k6_small, 12, 16u)
 NC_EXL3_SMALL_DEF(nc_exl3_k4_small_m4, 8, 4u)
 NC_EXL3_SMALL_DEF(nc_exl3_k4_small_m8, 8, 8u)
 NC_EXL3_SMALL_DEF(nc_exl3_k4_small, 8, 16u)
@@ -338,6 +341,13 @@ __device__ __forceinline__ void nc_exl3_deq_f16_impl(
       sm[warp][wr][wc + 2u],
       sm[warp][wr][wc + 3u]);
   *reinterpret_cast<uint4*>(W + static_cast<uint64_t>(n0 + wr) * a.k + k0 + (wc << 1)) = out;
+}
+
+extern "C" __global__ void __launch_bounds__(128) nc_exl3_k6_deq_f16(
+    const uint8_t* __restrict__ trellis,
+    half* __restrict__ W,
+    NcExl3DenseArgs a) {
+  nc_exl3_deq_f16_impl<12>(trellis, W, a);
 }
 
 extern "C" __global__ void __launch_bounds__(128) nc_exl3_k4_deq_f16(

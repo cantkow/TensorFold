@@ -60,6 +60,7 @@ pub fn tryLoadDenseSlice(
     const tr_loc = (try shards.getOptional(tr_name, .i16, &.{})) orelse return null;
     if (tr_loc.rank != 3 or tr_loc.shape[0] != full_K / 16 or tr_loc.shape[1] != full_N / 16) return error.TensorShape;
     const bits: u8 = switch (tr_loc.shape[2]) {
+        96 => 6,
         64 => 4,
         48 => 3,
         else => return error.TensorShape,
@@ -139,6 +140,7 @@ pub fn tryLoadFusedDenseSlices(
     if (tr0.rank != 3 or tr0.shape[0] != K / 16 or tr0.shape[1] != full_ns[0] / 16) return error.TensorShape;
     const tile_i16: u32 = tr0.shape[2];
     const bits: u8 = switch (tile_i16) {
+        96 => 6,
         64 => 4,
         48 => 3,
         else => return error.TensorShape,
@@ -251,6 +253,7 @@ pub fn tryLoadMoeEp(
     const tile_i16: u32 = probe_loc.shape[2];
     const bits: u8 = switch (tile_i16) {
         64 => 4,
+        56 => 35,
         48 => 3,
         else => return error.TensorShape,
     };
