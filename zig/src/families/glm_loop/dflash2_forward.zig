@@ -49,7 +49,7 @@ pub const Scratch = struct {
     hctx: mtl.Buffer, // [absorb_rows, H] bf16
     abs_k: mtl.Buffer, // [absorb_rows, kv_w] bf16
     abs_v: mtl.Buffer, // [absorb_rows, kv_w] bf16
-    tap_gather: mtl.Buffer, // [block, tapWidth] bf16
+    tap_gather: mtl.Buffer, // [max_block, tapWidth] bf16
 
     pub fn sizes(c: *const cfg.Config, max_ctx: u32) [29]usize {
         const n: usize = c.block;
@@ -89,7 +89,7 @@ pub const Scratch = struct {
             a * h * 2,
             @as(usize, @max(c.layers, 1)) * a * kvw * 2,
             @as(usize, @max(c.layers, 1)) * a * kvw * 2,
-            n * @as(usize, c.tapWidth()) * 2,
+            @as(usize, cfg.max_block) * @as(usize, c.tapWidth()) * 2,
         };
     }
 

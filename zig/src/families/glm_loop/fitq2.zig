@@ -366,6 +366,14 @@ pub const Pipes = struct {
     dense_m8_sk4_fq4: ?mtl.Pipeline = null,
     dense_m8_sk4_fq6: ?mtl.Pipeline = null,
     dense_m8_sk2_fq3: ?mtl.Pipeline = null,
+    dense_m16_fq2: ?mtl.Pipeline = null,
+    dense_m16_fq3: ?mtl.Pipeline = null,
+    dense_m16_fq4: ?mtl.Pipeline = null,
+    dense_m16_fq6: ?mtl.Pipeline = null,
+    dense_m16_any: ?mtl.Pipeline = null,
+    dense_m16_sk4_fq3: ?mtl.Pipeline = null,
+    dense_m16_sk4_fq6: ?mtl.Pipeline = null,
+    dense_m16_sk2_fq3: ?mtl.Pipeline = null,
     dense_m64_fq2: ?mtl.Pipeline = null,
     dense_m64_fq3: ?mtl.Pipeline = null,
     dense_m64_fq4: ?mtl.Pipeline = null,
@@ -401,6 +409,8 @@ pub const Pipes = struct {
     moe_swiglu_rot_i8: ?mtl.Pipeline = null,
     moe_gu_p64_i8_fq2: ?mtl.Pipeline = null,
     moe_dn_p64_i8_fq2: ?mtl.Pipeline = null,
+    moe_gu_p128_i8_fq2: ?mtl.Pipeline = null,
+    moe_dn_p128_i8_fq2: ?mtl.Pipeline = null,
 
     const req_table = .{
         .{ "repack", "gl_fq2_repack_n32_kcontig" },
@@ -435,6 +445,14 @@ pub const Pipes = struct {
         .{ "dense_m8_sk4_fq4", "gl_fq2_nax_dense_sk4_m8_fq4" },
         .{ "dense_m8_sk4_fq6", "gl_fq2_nax_dense_sk4_m8_fq6" },
         .{ "dense_m8_sk2_fq3", "gl_fq2_nax_dense_sk2_m8_fq3" },
+        .{ "dense_m16_fq2", "gl_fq2_nax_dense_sk8_m16_fq2" },
+        .{ "dense_m16_fq3", "gl_fq2_nax_dense_sk8_m16_fq3" },
+        .{ "dense_m16_fq4", "gl_fq2_nax_dense_sk8_m16_fq4" },
+        .{ "dense_m16_fq6", "gl_fq2_nax_dense_sk8_m16_fq6" },
+        .{ "dense_m16_any", "gl_fq2_nax_dense_sk8_m16_any" },
+        .{ "dense_m16_sk4_fq3", "gl_fq2_nax_dense_sk4_m16_fq3" },
+        .{ "dense_m16_sk4_fq6", "gl_fq2_nax_dense_sk4_m16_fq6" },
+        .{ "dense_m16_sk2_fq3", "gl_fq2_nax_dense_sk2_m16_fq3" },
         .{ "dense_m64_fq2", "gl_fq2_nax_dense_m64_fq2" },
         .{ "dense_m64_fq3", "gl_fq2_nax_dense_m64_fq3" },
         .{ "dense_m64_fq4", "gl_fq2_nax_dense_m64_fq4" },
@@ -470,6 +488,8 @@ pub const Pipes = struct {
         .{ "moe_swiglu_rot_i8", "gl_fq2_nax_swiglu_rot_i8" },
         .{ "moe_gu_p64_i8_fq2", "gl_fq2_nax_moe_gu_p64_i8_fq2" },
         .{ "moe_dn_p64_i8_fq2", "gl_fq2_nax_moe_dn_p64_i8_fq2" },
+        .{ "moe_gu_p128_i8_fq2", "gl_fq2_nax_moe_gu_p128_i8_fq2" },
+        .{ "moe_dn_p128_i8_fq2", "gl_fq2_nax_moe_dn_p128_i8_fq2" },
     };
 
     pub fn load(device: mtl.Device, lib: mtl.Library) !Pipes {
@@ -516,6 +536,16 @@ pub const Pipes = struct {
         };
     }
 
+    pub fn denseM16Pipe(self: *const Pipes, code: u8) ?mtl.Pipeline {
+        return switch (code) {
+            6 => self.dense_m16_fq2,
+            8 => self.dense_m16_fq3,
+            10 => self.dense_m16_fq4,
+            14 => self.dense_m16_fq6,
+            else => self.dense_m16_any,
+        };
+    }
+
     pub fn denseM64Pipe(self: *const Pipes, code: u8) ?mtl.Pipeline {
         return switch (code) {
             6 => self.dense_m64_fq2,
@@ -556,9 +586,13 @@ pub fn makeExpertDesc(buf: mtl.Buffer, w_off: usize, s_off: usize, os_off: usize
     };
 }
 
-/// Exact scratch buffer byte size for both decode/verify (rows<=16) and prefill (rows<=2048).
+/// Exact scratch buffer byte size for both decode/verify (rows<=16) and prefill (rows<=max_rows_arg).
 pub fn scratchBytes(c: *const cfg.Config) usize {
-    const max_rows_pf: usize = 2048;
+    return scratchBytesFor(c, 2048);
+}
+
+pub fn scratchBytesFor(c: *const cfg.Config, max_rows_arg: u32) usize {
+    const max_rows_pf: usize = @max(@as(usize, max_rows_arg), 2048);
     const max_rows_dec: usize = 16;
     const max_pairs_pf: usize = max_rows_pf * c.topk;
     const max_inter: usize = @max(c.dense_inter, c.moe_inter * @max(c.shared_experts, 1));
@@ -643,38 +677,43 @@ pub fn encodeDenseMatmul(fp: *const Pipes, enc: mtl.ComputeEncoder, lin: Linear,
             return;
         }
     }
+    const use_m16 = rows > 8;
+    const z_tiles: u32 = if (use_m16) (rows + 15) / 16 else (rows + 7) / 8;
     if (!allow_nax and rows <= 16 and lin.code == 8 and
         ((lin.n <= 6144 and lin.k >= 16384) or (lin.n >= 16384 and lin.n <= 32768 and ks == 2)))
     {
-        if (fp.dense_m8_sk2_fq3) |pl| {
+        if (if (use_m16) fp.dense_m16_sk2_fq3 else fp.dense_m8_sk2_fq3) |pl| {
             enc.setPipeline(pl);
             enc.setBuffer(x_rot, x_rot_off, 0);
             enc.setBuffer(lin.w_k.buf, lin.w_k.off, 1);
             enc.setBuffer(partials, part_off, 2);
             enc.setValue(args, 3);
-            enc.dispatchGroups(.{ .width = lin.n / 32, .height = ks, .depth = (rows + 7) / 8 }, .{ .width = 64, .height = 1, .depth = 1 });
+            enc.dispatchGroups(.{ .width = lin.n / 32, .height = ks, .depth = z_tiles }, .{ .width = 64, .height = 1, .depth = 1 });
             return;
         }
     }
     if (!allow_nax and rows <= 16 and ((lin.code == 8 and lin.n > 2048) or lin.code == 14)) {
-        const sk4_pl = if (lin.code == 8) fp.dense_m8_sk4_fq3 else fp.dense_m8_sk4_fq6;
+        const sk4_pl = if (lin.code == 8)
+            (if (use_m16) fp.dense_m16_sk4_fq3 else fp.dense_m8_sk4_fq3)
+        else
+            (if (use_m16) fp.dense_m16_sk4_fq6 else fp.dense_m8_sk4_fq6);
         if (sk4_pl) |pl| {
             enc.setPipeline(pl);
             enc.setBuffer(x_rot, x_rot_off, 0);
             enc.setBuffer(lin.w_k.buf, lin.w_k.off, 1);
             enc.setBuffer(partials, part_off, 2);
             enc.setValue(args, 3);
-            enc.dispatchGroups(.{ .width = lin.n / 32, .height = ks, .depth = (rows + 7) / 8 }, .{ .width = 128, .height = 1, .depth = 1 });
+            enc.dispatchGroups(.{ .width = lin.n / 32, .height = ks, .depth = z_tiles }, .{ .width = 128, .height = 1, .depth = 1 });
             return;
         }
     }
-    if (fp.denseM8Pipe(lin.code)) |pl| {
+    if (if (use_m16) fp.denseM16Pipe(lin.code) else fp.denseM8Pipe(lin.code)) |pl| {
         enc.setPipeline(pl);
         enc.setBuffer(x_rot, x_rot_off, 0);
         enc.setBuffer(lin.w_k.buf, lin.w_k.off, 1);
         enc.setBuffer(partials, part_off, 2);
         enc.setValue(args, 3);
-        enc.dispatchGroups(.{ .width = lin.n / 32, .height = ks, .depth = (rows + 7) / 8 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.dispatchGroups(.{ .width = lin.n / 32, .height = ks, .depth = z_tiles }, .{ .width = 256, .height = 1, .depth = 1 });
         return;
     }
     enc.setPipeline(fp.m3_dense_sk);
@@ -1075,14 +1114,18 @@ pub fn encodeMoeFused(
     const dn_si = ml.down_sign_in orelse return error.MissingFitq2MoeLayer;
     if (ml.nax_buf) |nb| enc.useResource(nb, mtl.ResourceUsage.read);
     const pairs: u32 = rows * c.topk;
-    const use_p64_i8 = allow_nax and rows >= 512 and (c.moe_inter % 128) == 0 and (c.hidden % 128) == 0 and
+    const use_p128_i8 = allow_nax and rows > 2048 and (c.moe_inter % 128) == 0 and (c.hidden % 128) == 0 and
         ((ml.gate_cls_mask | ml.up_cls_mask | ml.down_cls_mask) == 1) and
         fp.i8_rot_quant != null and fp.moe_swiglu_rot_i8 != null and
-        fp.moe_gu_p64_i8_fq2 != null and fp.moe_dn_p64_i8_fq2 != null;
+        fp.moe_gu_p128_i8_fq2 != null and fp.moe_dn_p128_i8_fq2 != null;
+    const use_p64_i8 = use_p128_i8 or (allow_nax and rows >= 512 and (c.moe_inter % 128) == 0 and (c.hidden % 128) == 0 and
+        ((ml.gate_cls_mask | ml.up_cls_mask | ml.down_cls_mask) == 1) and
+        fp.i8_rot_quant != null and fp.moe_swiglu_rot_i8 != null and
+        fp.moe_gu_p64_i8_fq2 != null and fp.moe_dn_p64_i8_fq2 != null);
     const use_p64 = use_p64_i8 or (allow_nax and rows >= 512 and (c.moe_inter % 64) == 0 and (c.hidden % 64) == 0 and
         fp.moe_gu_p64_fq2 != null and fp.moe_gu_p64_any != null and
         fp.moe_dn_p64_fq2 != null and fp.moe_dn_p64_any != null);
-    const bmax: u32 = if (!allow_nax and rows == 1) 1 else if (!allow_nax and rows <= 16) 8 else if (use_p64) 64 else 16;
+    const bmax: u32 = if (!allow_nax and rows == 1) 1 else if (!allow_nax and rows <= 16) 8 else if (use_p128_i8) 128 else if (use_p64) 64 else 16;
 
     const has_sh = shared_opt != null;
     const sh_fq2 = if (shared_opt) |sw|
@@ -1309,11 +1352,13 @@ pub fn encodeMoeFused(
                 e.dispatchIndirect(sb, p_off + ind_off, .{ .width = 256, .height = 1, .depth = 1 });
             }
         }.f;
+        const pl_gu_i8 = if (use_p128_i8) fp.moe_gu_p128_i8_fq2.? else fp.moe_gu_p64_i8_fq2.?;
+        const pl_dn_i8 = if (use_p128_i8) fp.moe_dn_p128_i8_fq2.? else fp.moe_dn_p64_i8_fq2.?;
         if ((ml.gate_cls_mask & 1) != 0) {
-            dispatchI8(enc, fp.moe_gu_p64_i8_fq2.?, scratch, xrot_moe_off, xq_moe_xs_off, table, ml.gateOff(), plan_off, @offsetOf(NaxPlan, "bidx_g"), bp_off, sums_g_off, kn_gu, @offsetOf(NaxPlan, "ind_g"));
+            dispatchI8(enc, pl_gu_i8, scratch, xrot_moe_off, xq_moe_xs_off, table, ml.gateOff(), plan_off, @offsetOf(NaxPlan, "bidx_g"), bp_off, sums_g_off, kn_gu, @offsetOf(NaxPlan, "ind_g"));
         }
         if ((ml.up_cls_mask & 1) != 0) {
-            dispatchI8(enc, fp.moe_gu_p64_i8_fq2.?, scratch, xrot_moe_off, xq_moe_xs_off, table, ml.upOff(), plan_off, @offsetOf(NaxPlan, "bidx_u"), bp_off, sums_u_off, kn_gu, @offsetOf(NaxPlan, "ind_u"));
+            dispatchI8(enc, pl_gu_i8, scratch, xrot_moe_off, xq_moe_xs_off, table, ml.upOff(), plan_off, @offsetOf(NaxPlan, "bidx_u"), bp_off, sums_u_off, kn_gu, @offsetOf(NaxPlan, "ind_u"));
         }
         if (sh_fq2) {
             const sw = shared_opt.?;
@@ -1343,7 +1388,7 @@ pub fn encodeMoeFused(
         // Wave 5: routed down INT8 NAX 64x64x64 -> sums_d
         const kn_dn_i8 = [4]u32{ c.moe_inter, c.hidden, c.topk, 0 };
         if ((ml.down_cls_mask & 1) != 0) {
-            dispatchI8(enc, fp.moe_dn_p64_i8_fq2.?, scratch, act_off, act_s_off, table, ml.downOff(), plan_off, @offsetOf(NaxPlan, "bidx_d"), bp_off, sums_d_off, kn_dn_i8, @offsetOf(NaxPlan, "ind_d"));
+            dispatchI8(enc, pl_dn_i8, scratch, act_off, act_s_off, table, ml.downOff(), plan_off, @offsetOf(NaxPlan, "bidx_d"), bp_off, sums_d_off, kn_dn_i8, @offsetOf(NaxPlan, "ind_d"));
         }
         enc.barrier();
     } else {

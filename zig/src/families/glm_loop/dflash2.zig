@@ -48,21 +48,27 @@ pub const exl3_verify_window_costs = [_]lanes.config.Cost{
     .{ .width = 16, .ms = 148.0 },
 };
 
-/// Calibrated GLM-5.4 2.0bpw+dense3bpw 1x M5 Ultra concave MoE target verify costs (ms) for widths 1..8 and 16.
+/// Calibrated GLM-5.4 2.0bpw+dense3bpw 1x M5 Ultra concave MoE target verify costs (ms) for widths 1..16.
 pub const exl3_2bpw_verify_window_costs = [_]lanes.config.Cost{
     .{ .width = 1, .ms = 42.2 },
-    .{ .width = 2, .ms = 49.2 },
-    .{ .width = 3, .ms = 55.7 },
-    .{ .width = 4, .ms = 61.7 },
-    .{ .width = 5, .ms = 67.2 },
-    .{ .width = 6, .ms = 72.4 },
-    .{ .width = 7, .ms = 77.4 },
-    .{ .width = 8, .ms = 82.2 },
-    .{ .width = 12, .ms = 102.0 },
-    .{ .width = 16, .ms = 122.0 },
+    .{ .width = 2, .ms = 48.0 },
+    .{ .width = 3, .ms = 53.6 },
+    .{ .width = 4, .ms = 59.0 },
+    .{ .width = 5, .ms = 64.2 },
+    .{ .width = 6, .ms = 69.4 },
+    .{ .width = 7, .ms = 74.5 },
+    .{ .width = 8, .ms = 79.5 },
+    .{ .width = 9, .ms = 86.6 },
+    .{ .width = 10, .ms = 90.9 },
+    .{ .width = 11, .ms = 95.0 },
+    .{ .width = 12, .ms = 99.0 },
+    .{ .width = 13, .ms = 102.9 },
+    .{ .width = 14, .ms = 106.6 },
+    .{ .width = 15, .ms = 110.2 },
+    .{ .width = 16, .ms = 113.7 },
 };
 
-/// Calibrated GLM-5.4 FITQ 2.0 2.0bpw+dense3bpw 1x M5 Ultra concave MoE target verify costs (ms) for widths 1..8 and 16.
+/// Calibrated GLM-5.4 FITQ 2.0 2.0bpw+dense3bpw 1x M5 Ultra concave MoE target verify costs (ms) for widths 1..16.
 pub const fitq2_2bpw_verify_window_costs = [_]lanes.config.Cost{
     .{ .width = 1, .ms = 39.4 },
     .{ .width = 2, .ms = 45.2 },
@@ -72,9 +78,34 @@ pub const fitq2_2bpw_verify_window_costs = [_]lanes.config.Cost{
     .{ .width = 6, .ms = 66.6 },
     .{ .width = 7, .ms = 71.7 },
     .{ .width = 8, .ms = 76.7 },
-    .{ .width = 12, .ms = 96.0 },
-    .{ .width = 16, .ms = 115.0 },
+    .{ .width = 9, .ms = 83.8 },
+    .{ .width = 10, .ms = 88.1 },
+    .{ .width = 11, .ms = 92.2 },
+    .{ .width = 12, .ms = 96.2 },
+    .{ .width = 13, .ms = 100.1 },
+    .{ .width = 14, .ms = 103.8 },
+    .{ .width = 15, .ms = 107.4 },
+    .{ .width = 16, .ms = 110.9 },
 };
+
+/// Parallel DFlash2 mask probability calibration exponent on greedy decode.
+pub const greedy_prob_pow: f64 = 1.6;
+
+/// Minimum Pass-1 joint survival required to trigger a chained Pass-2 DFlash2 block (0 ms overhead below gate).
+pub const chain_min_reach: f64 = 0.60;
+
+/// Conservative marginal discount on chained Pass-2 slots conditioned on Pass-1 draft KVs.
+pub const chain_pass2_discount: f32 = 0.85;
+
+/// Compute Pass-1 joint survival probability across `probs` under greedy or sampled decode.
+pub fn pass1Reach(probs: []const f32, is_greedy: bool) f64 {
+    var reach: f64 = 1.0;
+    for (probs) |p| {
+        const pf = std.math.clamp(@as(f64, p), 0.0, 1.0);
+        reach *= if (is_greedy) std.math.pow(f64, pf, greedy_prob_pow) else pf;
+    }
+    return reach;
+}
 
 /// Prior acceptance curve for 7-slot DFlash2 drafting (GSM8K/HumanEval/MT-Bench midpoint).
 pub const draft_prior = [_]f64{ 0.90, 0.82, 0.74, 0.66, 0.58, 0.50, 0.43, 0.36, 0.30, 0.25, 0.20, 0.16, 0.13, 0.10, 0.08 };
@@ -294,7 +325,7 @@ pub const Drafter = struct {
     fn factsFn(ptr: *anyopaque) dr.Facts {
         const d = cast(ptr);
         const c = &d.loaded.config;
-        const depth = c.depth();
+        const depth = c.chainedDepth();
         const exl3_nax_b: u64 = if (d.target.exl3_experts) |ex| ex.total_nax_bytes else 0;
         const costs: []const lanes.config.Cost = if (d.target.c.quant == .fitq2)
             &fitq2_2bpw_verify_window_costs
@@ -411,12 +442,11 @@ pub const Drafter = struct {
         if (l.held_len == 0 or !l.probs_valid or out.len > l.held_len) return false;
         const is_greedy = if (s.sampling) |sp| !(std.math.isFinite(sp.temperature) and sp.temperature > 0) else true;
         // Parallel DFlash2 mask probabilities slightly overestimate joint survival on MoE verify rows;
-        // exponent 1.6 trims low-probability tail rows on greedy decode while leaving sampled decode exact.
-        const greedy_pow: f64 = 1.6;
+        // exponent greedy_prob_pow trims low-prob tail rows on greedy decode; sampled decode stays exact.
         var reach: f64 = 1.0;
         for (out, l.probs[0..out.len]) |*o, p| {
             const pf = std.math.clamp(@as(f64, p), 0.0, 1.0);
-            const adj = if (is_greedy) std.math.pow(f64, pf, greedy_pow) else pf;
+            const adj = if (is_greedy) std.math.pow(f64, pf, greedy_prob_pow) else pf;
             reach *= adj;
             o.* = reach;
         }
@@ -449,7 +479,7 @@ pub const Drafter = struct {
             if (f.space != .device or f.dtype != .bf16 or f.row_bytes != row_bytes or f.rows == 0)
                 return error.DraftFeaturesUnsupported;
             if (it.rows) |rs| {
-                if (rs.len == 0 or rs.len > c.block) return error.DraftFeaturesUnsupported;
+                if (rs.len == 0 or rs.len > cfg.max_block) return error.DraftFeaturesUnsupported;
                 for (rs) |r| if (r >= f.rows) return error.DraftFeaturesUnsupported;
             }
         }
@@ -508,25 +538,65 @@ pub const Drafter = struct {
         }
     }
 
-    fn finishHold(d: *Drafter, l: *dfwd.Lane, it: dr.Hold) !void {
+    fn decodePassOutput(
+        d: *Drafter,
+        anchor_tok: u32,
+        first_pos: u64,
+        count: usize,
+        sampling: ?lanes.Sampling,
+        out_toks: []u32,
+        out_probs: []f32,
+    ) !void {
         const c = &d.loaded.config;
         const slots = c.block - 1;
-        const depth: usize = @min(it.depth, slots);
-        if (it.sampling) |sp| if (std.math.isFinite(sp.temperature) and sp.temperature > 0) {
-            try dfwd.sampleCoupledWalk(c, &d.loaded.weights, &d.scratch, it.pending, it.position, depth, sp, l.held[0..depth], l.probs[0..depth]);
-            l.probs_valid = true;
-            l.held_len = @intCast(depth);
+        if (sampling) |sp| if (std.math.isFinite(sp.temperature) and sp.temperature > 0) {
+            try dfwd.sampleCoupledWalk(c, &d.loaded.weights, &d.scratch, anchor_tok, first_pos, count, sp, out_toks[0..count], out_probs[0..count]);
             return;
         };
         const seq = d.scratch.seq.slice(u32, c.block);
-        for (seq[1..][0..depth], l.held[0..depth]) |tok, *dst| {
+        for (seq[1..][0..count], out_toks[0..count]) |tok, *dst| {
             if (tok >= c.vocab) return error.DraftNonfinite;
             dst.* = tok;
         }
         const gpu_probs = d.scratch.probs.slice(f32, slots);
-        @memcpy(l.probs[0..depth], gpu_probs[0..depth]);
+        @memcpy(out_probs[0..count], gpu_probs[0..count]);
+    }
+
+    fn finishHold(d: *Drafter, l: *dfwd.Lane, it: dr.Hold, inv_t: f32) !void {
+        const c = &d.loaded.config;
+        const slots: usize = c.block - 1;
+        const want: usize = @min(it.depth, c.chainedDepth());
+        const n1: usize = @min(want, slots);
+        try d.decodePassOutput(it.pending, it.position, n1, it.sampling, l.held[0..n1], l.probs[0..n1]);
+
+        if (want > slots) {
+            const is_greedy = if (it.sampling) |sp| !(std.math.isFinite(sp.temperature) and sp.temperature > 0) else true;
+            const reach = pass1Reach(l.probs[0..slots], is_greedy);
+            const pass2_anchor = (it.position - 1) + slots;
+            if (reach >= chain_min_reach and c.layers > 0 and pass2_anchor + c.block <= std.math.maxInt(u32)) {
+                const n2: usize = want - slots;
+                const pass2_tok = l.held[slots - 1];
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = d.queue.commandBufferUnretained();
+                const e = cb.compute(.concurrent);
+                dfwd.encodeBlock(d.runCtx(), e, l, pass2_tok, pass2_anchor, inv_t) catch |err| {
+                    e.end();
+                    return err;
+                };
+                e.end();
+                cb.commit();
+                cb.wait();
+                if (cb.failure() != null) return error.GlmLoopGpuFailed;
+                try d.decodePassOutput(pass2_tok, it.position + slots, n2, it.sampling, l.held[slots..want], l.probs[slots..want]);
+                for (l.probs[slots..want]) |*p| p.* *= chain_pass2_discount;
+            } else {
+                @memset(l.held[slots..want], 0);
+                @memset(l.probs[slots..want], 0.0);
+            }
+        }
         l.probs_valid = true;
-        l.held_len = @intCast(depth);
+        l.held_len = @intCast(want);
     }
 
     fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
@@ -568,7 +638,7 @@ pub const Drafter = struct {
             cb.commit();
             cb.wait();
             if (cb.failure() != null) return error.GlmLoopGpuFailed;
-            try d.finishHold(l, it);
+            try d.finishHold(l, it, inv_t);
         }
     }
 
@@ -610,7 +680,7 @@ pub const Drafter = struct {
             cb.commit();
             cb.wait();
             if (cb.failure() != null) return error.GlmLoopGpuFailed;
-            return d.finishHold(l, it);
+            return d.finishHold(l, it, inv_t);
         }
         if (absorbs.len > 0) try absorbFn(ptr, absorbs);
         if (holds.len > 0) try holdFn(ptr, holds);
@@ -639,7 +709,7 @@ pub const Drafter = struct {
             if (run >= 3 and dt < best) best = dt;
         }
         d.block_ms = best;
-        d.step_ms = best / @as(f64, @floatFromInt(d.loaded.config.depth()));
+        d.step_ms = best / @as(f64, @floatFromInt(d.loaded.config.chainedDepth()));
     }
 
     pub const RingPlan = struct {

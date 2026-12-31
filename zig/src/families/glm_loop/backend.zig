@@ -14,7 +14,7 @@ const vis = @import("vision.zig");
 const df2_taps = @import("dflash2_taps.zig");
 const snap_mod = @import("snapshot.zig");
 
-pub const gpu_rows: u32 = 2048;
+pub const gpu_rows: u32 = 4096;
 pub const window: u32 = 16;
 pub const max_mtp_drafts: u32 = 5;
 

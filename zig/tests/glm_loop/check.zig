@@ -558,6 +558,27 @@ pub fn main(init: std.process.Init) !void {
         }
         if (fail_pos != null) return error.RowParityMismatch;
         std.debug.print("ALL {d} TOKENS ({d} VERIFY ROUNDS WITH REJECTED DRAFTS, WIDTHS 1..16) 0-ULP BIT-EXACT!\n", .{ n_toks, rnd });
+        // Measure steady-state verify latency (min of 3 runs) across widths 1..16 for cost-table calibration.
+        std.debug.print("VERIFY_WIDTHS_MS:", .{});
+        for (1..17) |w_us| {
+            const w: usize = w_us;
+            var best_ms: f64 = 1e9;
+            var v_ids: [16]u32 = undefined;
+            var v_metas: [16]gl.kernels.RowMeta = undefined;
+            for (0..w) |j| {
+                const p = base_pos + @as(u32, @intCast(j));
+                v_metas[j] = .{ .slot = 0, .seq_pos = p, .pos_t = p, .pos_h = p, .pos_w = p };
+                v_ids[j] = seq_toks[j % n_toks];
+            }
+            for (0..3) |_| {
+                const tw0 = std.Io.Clock.awake.now(io).toNanoseconds();
+                try gl.forward.run(&model, &k, queue, &state, &sc, v_metas[0..w], v_ids[0..w], .all_rows, null, .decode);
+                const dt = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - tw0)) / 1e6;
+                if (dt < best_ms) best_ms = dt;
+            }
+            std.debug.print(" w{d}={d:.2}", .{ w, best_ms });
+        }
+        std.debug.print("\n", .{});
         return;
     }
 

@@ -1555,7 +1555,7 @@ inline void gl_fq2_decode_right_tg(
 
 // 11. Metal 4 NAX 16x32x16 in-TG Split-K dense kernel (0-ULP row-invariant across rows=1..16).
 //     Direct-to-register right[0..15] with coalesced 128-bit uint4 multi-step prefetch for fq2/fq3/fq4/fq6.
-template <uint SPEC_CODE, uint SK>
+template <uint SPEC_CODE, uint SK, uint MAX_M>
 inline void gl_fq2_nax_dense_sk_impl(
     const device half* X,
     const device uint* w_k,
@@ -1566,7 +1566,7 @@ inline void gl_fq2_nax_dense_sk_impl(
     ushort lane,
     threadgroup uint* smem_all,
     threadgroup float* part) {
-  const uint w0 = 32u * tg.x, ks = tg.y, r0 = tg.z * 8u;
+  const uint w0 = 32u * tg.x, ks = tg.y, r0 = tg.z * MAX_M;
   if (w0 >= a.n || ks >= a.k_splits || r0 >= a.rows || a.code > 15u) return;
   const uint K = a.k, k_tiles = K >> 4;
   const uint ks_t0 = (k_tiles * ks) / a.k_splits;
@@ -1575,7 +1575,7 @@ inline void gl_fq2_nax_dense_sk_impl(
   const uint kt0 = ks_t0 + (ks_n * uint(sg)) / SK;
   const uint kt1 = ks_t0 + (ks_n * (uint(sg) + 1u)) / SK;
   const uint steps = kt1 - kt0;
-  const uint nr = min(8u, a.rows - r0);
+  const uint nr = min(MAX_M, a.rows - r0);
 
   const uint step_words = (SPEC_CODE == 6u) ? 32u
                         : ((SPEC_CODE == 8u) ? 48u
@@ -1591,7 +1591,9 @@ inline void gl_fq2_nax_dense_sk_impl(
   const uint s = hx >> 2, rsh = (3u - s) << 3;
   const uint k0 = gl_fq2_k0[s], k1 = gl_fq2_k1[s];
   const bool live0 = hy < nr;
+  const bool live1 = (MAX_M > 8u) && ((hy + 8u) < nr);
   const device half* x0 = X + ulong(r0 + (live0 ? hy : 0u)) * K + hx + 16u * kt0;
+  const device half* x1 = X + ulong(r0 + (live1 ? (hy + 8u) : 0u)) * K + hx + 16u * kt0;
   const device uint* wp = w_k + (ulong(tg.x) * k_tiles + kt0) * step_words;
 
   using namespace mpp::tensor_ops;
@@ -1602,7 +1604,7 @@ inline void gl_fq2_nax_dense_sk_impl(
   auto acc = op.template get_destination_cooperative_tensor<
       metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
   _Pragma("clang loop unroll(full)") for (short e = 0; e < 16; ++e) acc[e] = 0.0f;
-  left[4] = half(0.0); left[5] = half(0.0); left[6] = half(0.0); left[7] = half(0.0);
+  if constexpr (MAX_M <= 8u) { left[4] = half(0.0); left[5] = half(0.0); left[6] = half(0.0); left[7] = half(0.0); }
 
   if constexpr (SPEC_CODE == 6u) {
     // 4 K-steps per 128-bit uint4 burst, ping-ponged -> ONLY 1 barrier per 4 K-steps (0.25 barriers/step)!
@@ -1621,18 +1623,30 @@ inline void gl_fq2_nax_dense_sk_impl(
         const half4 lx2 = live0 ? *(const device half4*)(x0 + 32u) : half4(half(0.0));
         const half4 lx3 = live0 ? *(const device half4*)(x0 + 48u) : half4(half(0.0));
         x0 += 64u;
+        half4 rx0 = half4(half(0.0)), rx1 = half4(half(0.0)), rx2 = half4(half(0.0)), rx3 = half4(half(0.0));
+        if constexpr (MAX_M > 8u) if (live1) {
+          rx0 = *(const device half4*)(x1 + 0u);
+          rx1 = *(const device half4*)(x1 + 16u);
+          rx2 = *(const device half4*)(x1 + 32u);
+          rx3 = *(const device half4*)(x1 + 48u);
+          x1 += 64u;
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         gl_fq2_decode_right_tg<6u>(st + 0u, hy, s, rsh, k0, k1, hc, right);
         left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
+        if constexpr (MAX_M > 8u) { left[4] = rx0[0]; left[5] = rx0[1]; left[6] = rx0[2]; left[7] = rx0[3]; }
         op.run(left, right, acc);
         gl_fq2_decode_right_tg<6u>(st + 32u, hy, s, rsh, k0, k1, hc, right);
         left[0] = lx1[0]; left[1] = lx1[1]; left[2] = lx1[2]; left[3] = lx1[3];
+        if constexpr (MAX_M > 8u) { left[4] = rx1[0]; left[5] = rx1[1]; left[6] = rx1[2]; left[7] = rx1[3]; }
         op.run(left, right, acc);
         gl_fq2_decode_right_tg<6u>(st + 64u, hy, s, rsh, k0, k1, hc, right);
         left[0] = lx2[0]; left[1] = lx2[1]; left[2] = lx2[2]; left[3] = lx2[3];
+        if constexpr (MAX_M > 8u) { left[4] = rx2[0]; left[5] = rx2[1]; left[6] = rx2[2]; left[7] = rx2[3]; }
         op.run(left, right, acc);
         gl_fq2_decode_right_tg<6u>(st + 96u, hy, s, rsh, k0, k1, hc, right);
         left[0] = lx3[0]; left[1] = lx3[1]; left[2] = lx3[2]; left[3] = lx3[3];
+        if constexpr (MAX_M > 8u) { left[4] = rx3[0]; left[5] = rx3[1]; left[6] = rx3[2]; left[7] = rx3[3]; }
         op.run(left, right, acc);
       }
       wp += ulong(quads) * 32u;
@@ -1645,9 +1659,12 @@ inline void gl_fq2_nax_dense_sk_impl(
       wp += 32u;
       const half4 lx = live0 ? *(const device half4*)x0 : half4(half(0.0));
       x0 += 16u;
+      half4 rx = half4(half(0.0));
+      if constexpr (MAX_M > 8u) if (live1) { rx = *(const device half4*)x1; x1 += 16u; }
       simdgroup_barrier(mem_flags::mem_threadgroup);
       gl_fq2_decode_right_tg<6u>(st, hy, s, rsh, k0, k1, hc, right);
       left[0] = lx[0]; left[1] = lx[1]; left[2] = lx[2]; left[3] = lx[3];
+      if constexpr (MAX_M > 8u) { left[4] = rx[0]; left[5] = rx[1]; left[6] = rx[2]; left[7] = rx[3]; }
       op.run(left, right, acc);
     }
   } else if constexpr (SPEC_CODE == 8u || SPEC_CODE == 10u) {
@@ -1671,12 +1688,20 @@ inline void gl_fq2_nax_dense_sk_impl(
         const half4 lx0 = live0 ? *(const device half4*)(x0 + 0u) : half4(half(0.0));
         const half4 lx1 = live0 ? *(const device half4*)(x0 + 16u) : half4(half(0.0));
         x0 += 32u;
+        half4 rx0 = half4(half(0.0)), rx1 = half4(half(0.0));
+        if constexpr (MAX_M > 8u) if (live1) {
+          rx0 = *(const device half4*)(x1 + 0u);
+          rx1 = *(const device half4*)(x1 + 16u);
+          x1 += 32u;
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         gl_fq2_decode_right_tg<SPEC_CODE>(st, hy, s, rsh, k0, k1, hc, right);
         left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
+        if constexpr (MAX_M > 8u) { left[4] = rx0[0]; left[5] = rx0[1]; left[6] = rx0[2]; left[7] = rx0[3]; }
         op.run(left, right, acc);
         gl_fq2_decode_right_tg<SPEC_CODE>(st + SW, hy, s, rsh, k0, k1, hc, right);
         left[0] = lx1[0]; left[1] = lx1[1]; left[2] = lx1[2]; left[3] = lx1[3];
+        if constexpr (MAX_M > 8u) { left[4] = rx1[0]; left[5] = rx1[1]; left[6] = rx1[2]; left[7] = rx1[3]; }
         op.run(left, right, acc);
       }
       wp += ulong(pairs) * SW;
@@ -1686,9 +1711,12 @@ inline void gl_fq2_nax_dense_sk_impl(
       const device uint4* rp = reinterpret_cast<const device uint4*>(wp);
       if (lane < U4S) reinterpret_cast<threadgroup uint4*>(st)[lane] = rp[lane];
       const half4 lx = live0 ? *(const device half4*)x0 : half4(half(0.0));
+      half4 rx = half4(half(0.0));
+      if constexpr (MAX_M > 8u) if (live1) rx = *(const device half4*)x1;
       simdgroup_barrier(mem_flags::mem_threadgroup);
       gl_fq2_decode_right_tg<SPEC_CODE>(st, hy, s, rsh, k0, k1, hc, right);
       left[0] = lx[0]; left[1] = lx[1]; left[2] = lx[2]; left[3] = lx[3];
+      if constexpr (MAX_M > 8u) { left[4] = rx[0]; left[5] = rx[1]; left[6] = rx[2]; left[7] = rx[3]; }
       op.run(left, right, acc);
     }
   } else if constexpr (SPEC_CODE == 14u) {
@@ -1703,9 +1731,12 @@ inline void gl_fq2_nax_dense_sk_impl(
       if (step + 1u < steps) { if (lane < 24u) reg0 = rp[lane]; rp += 24u; }
       const half4 lx = live0 ? *(const device half4*)x0 : half4(half(0.0));
       x0 += 16u;
+      half4 rx = half4(half(0.0));
+      if constexpr (MAX_M > 8u) if (live1) { rx = *(const device half4*)x1; x1 += 16u; }
       simdgroup_barrier(mem_flags::mem_threadgroup);
       gl_fq2_decode_right_tg<14u>(st, hy, s, rsh, k0, k1, hc, right);
       left[0] = lx[0]; left[1] = lx[1]; left[2] = lx[2]; left[3] = lx[3];
+      if constexpr (MAX_M > 8u) { left[4] = rx[0]; left[5] = rx[1]; left[6] = rx[2]; left[7] = rx[3]; }
       op.run(left, right, acc);
     }
   } else {
@@ -1714,12 +1745,15 @@ inline void gl_fq2_nax_dense_sk_impl(
     for (uint kt = kt0; kt < kt1; ++kt) {
       const half4 lx = live0 ? *(const device half4*)x0 : half4(half(0.0));
       x0 += 16u;
+      half4 rx = half4(half(0.0));
+      if constexpr (MAX_M > 8u) if (live1) { rx = *(const device half4*)x1; x1 += 16u; }
       gl_fq2_stage_row16(sm_w + uint(lane) * 16u, gl_fq2_load_strip32_spec<SPEC_CODE>(wp, a.code, lane), hc);
       wp += step_words;
       simdgroup_barrier(mem_flags::mem_threadgroup);
       right.load(tw);
       simdgroup_barrier(mem_flags::mem_threadgroup);
       left[0] = lx[0]; left[1] = lx[1]; left[2] = lx[2]; left[3] = lx[3];
+      if constexpr (MAX_M > 8u) { left[4] = rx[0]; left[5] = rx[1]; left[6] = rx[2]; left[7] = rx[3]; }
       op.run(left, right, acc);
     }
   }
@@ -1734,14 +1768,32 @@ inline void gl_fq2_nax_dense_sk_impl(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const ulong ks_off = ulong(ks) * ulong(a.rows) * ulong(a.n);
-  for (uint r = uint(sg); r < nr; r += SK) {
+  const uint nr0 = min(nr, 8u);
+  for (uint r = uint(sg); r < nr0; r += SK) {
     float v = part[r * 32u + lane];
     _Pragma("clang loop unroll(full)") for (uint o = 1u; o < SK; ++o) v += part[(o * 8u + r) * 32u + lane];
     partials[ks_off + ulong(r0 + r) * a.n + w0 + lane] = v;
   }
+  if constexpr (MAX_M > 8u) if (nr > 8u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (live1) {
+      const uint pb = (uint(sg) * 8u + hy) * 32u + hx;
+      _Pragma("clang loop unroll(full)") for (short e = 0; e < 4; ++e) {
+        part[pb + uint(e)] = acc[4 + e];
+        part[pb + 16u + uint(e)] = acc[12 + e];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint nr1 = nr - 8u;
+    for (uint r = uint(sg); r < nr1; r += SK) {
+      float v = part[r * 32u + lane];
+      _Pragma("clang loop unroll(full)") for (uint o = 1u; o < SK; ++o) v += part[(o * 8u + r) * 32u + lane];
+      partials[ks_off + ulong(r0 + 8u + r) * a.n + w0 + lane] = v;
+    }
+  }
 }
 
-#define GL_FQ2_NAX_DENSE_SK(NAME, SPEC_CODE, SK) \
+#define GL_FQ2_NAX_DENSE_SK(NAME, SPEC_CODE, SK, MAX_M) \
 [[kernel, max_total_threads_per_threadgroup((SK) * 32)]] void NAME( \
     const device half* X [[buffer(0)]], const device uint* w_k [[buffer(1)]], \
     device float* partials [[buffer(2)]], constant GlFq2DenseArgs& a [[buffer(3)]], \
@@ -1750,19 +1802,27 @@ inline void gl_fq2_nax_dense_sk_impl(
     uint smem[(SK) * 256u]; \
     float part[(SK) * 256u]; \
   } u; \
-  gl_fq2_nax_dense_sk_impl<SPEC_CODE, SK>(X, w_k, partials, a, tg, sg, lane, u.smem, u.part); \
+  gl_fq2_nax_dense_sk_impl<SPEC_CODE, SK, MAX_M>(X, w_k, partials, a, tg, sg, lane, u.smem, u.part); \
 }
 
-GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m8_fq2, 6u, 8u)
-GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m8_fq3, 8u, 8u)
-GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m8_fq4, 10u, 8u)
-GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m8_fq6, 14u, 8u)
-GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m8_any, 99u, 8u)
-GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq2, 6u, 4u)
-GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq3, 8u, 4u)
-GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq4, 10u, 4u)
-GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq6, 14u, 4u)
-GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk2_m8_fq3, 8u, 2u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m8_fq2, 6u, 8u, 8u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m8_fq3, 8u, 8u, 8u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m8_fq4, 10u, 8u, 8u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m8_fq6, 14u, 8u, 8u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m8_any, 99u, 8u, 8u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq2, 6u, 4u, 8u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq3, 8u, 4u, 8u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq4, 10u, 4u, 8u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq6, 14u, 4u, 8u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk2_m8_fq3, 8u, 2u, 8u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m16_fq2, 6u, 8u, 16u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m16_fq3, 8u, 8u, 16u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m16_fq4, 10u, 8u, 16u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m16_fq6, 14u, 8u, 16u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk8_m16_any, 99u, 8u, 16u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m16_fq3, 8u, 4u, 16u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m16_fq6, 14u, 4u, 16u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk2_m16_fq3, 8u, 2u, 16u)
 
 // 12. Metal 4 NAX 64x64x32 double-buffered dense prefill (K-contiguous N=32 strips, grid (N/64, ceil(rows/64), 1), tg 128).
 template <uint SPEC_CODE>
@@ -2717,6 +2777,179 @@ inline void gl_fq2_nax_moe_p64_i8_fq2_impl(
   alignas(16) threadgroup float sm_xs[64];
   alignas(16) threadgroup uint sm_row[64];
   gl_fq2_nax_moe_p64_i8_fq2_impl<false>(XQ, XS, desc, plan, bidx, bucket_pairs, sums, kn_tk, tg, tid, sg, lane, sm_x, sm_w, sm_xs, sm_row);
+}
+
+// Grouped Metal 4 NAX INT8 (W*A8) FITQ 2.0 fq2 MoE prefill (M<=128, 16.5 KB SRAM ping-pong, 2x decode reuse):
+// Reuses each decoded sm_w[2][64*64] tile across up to 128 rows via sm_x[0]=x0, sm_x[1]=x1 in TG SRAM.
+// When count<=64, executes the exact 1-barrier double-buffered p64 path with zero extra barriers or x1 loads.
+template <bool IS_GU>
+inline void gl_fq2_nax_moe_p128_i8_fq2_impl(
+    const device int8_t* XQ,
+    const device float* XS,
+    const device GlFq2Expert* desc,
+    const device GlFq2NaxPlan* plan,
+    const device uint* bidx,
+    const device uint* bucket_pairs,
+    device float* sums,
+    constant uint4& kn_tk,
+    uint2 tg,
+    uint tid,
+    ushort sg,
+    ushort lane,
+    threadgroup int8_t (*sm_x)[64 * 64],
+    threadgroup int8_t (*sm_w)[64 * 64],
+    threadgroup float* sm_xs,
+    threadgroup uint* sm_row) {
+  using namespace mpp::tensor_ops;
+
+  const uint k_dim = kn_tk.x, n_dim = kn_tk.y, top_k = kn_tk.z;
+  const uint n0 = tg.x * 64u;
+  const uint n_steps = k_dim >> 6;
+  if (n0 >= n_dim || n_steps == 0u) return;
+  const GlFq2NaxBucket bkt = plan->buckets[bidx[tg.y]];
+  const uint count = bkt.count;
+  if (count == 0u) return;
+  const uint b_off = bkt.offset;
+  const device GlFq2Expert* ex = desc + bkt.expert;
+
+  const uint s_strip = uint(sg) >> 2;
+  const uint s_kt = uint(sg) & 3u;
+  const uint n32 = tg.x * 2u + s_strip;
+  const device uint* strip_base = ex->w_k + ulong(n32) * ex->n32_stride;
+  const uint rn = uint(lane) & 15u, hb = uint(lane) & 16u;
+  const uint xr = tid >> 2, xc = (tid & 3u) << 4;
+
+  auto decode_w64 = [&](uint buf, uint k0) {
+    const uint kt = (k0 >> 4) + s_kt;
+    const device uint* p = strip_base + ulong(kt) * 32u;
+    const uint4 q = gl_fq2_decode_c6_words(p[lane], rn, hb);
+    *reinterpret_cast<threadgroup uint4*>(sm_w[buf] + (s_strip * 32u + uint(lane)) * 64u + s_kt * 16u) = uint4(
+        as_type<uint>(char4(as_type<uchar4>(q.x) << 1) - char4(45)),
+        as_type<uint>(char4(as_type<uchar4>(q.y) << 1) - char4(45)),
+        as_type<uint>(char4(as_type<uchar4>(q.z) << 1) - char4(45)),
+        as_type<uint>(char4(as_type<uchar4>(q.w) << 1) - char4(45)));
+  };
+
+  constexpr auto desc_mm = matmul2d_descriptor(
+      64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_mm, execution_simdgroups<8>> op;
+  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tx0(sm_x[0], dextents<int32_t, 2>(64, 64));
+  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tx1(sm_x[1], dextents<int32_t, 2>(64, 64));
+  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tw0(sm_w[0], dextents<int32_t, 2>(64, 64));
+  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tw1(sm_w[1], dextents<int32_t, 2>(64, 64));
+
+  for (uint m0 = 0u; m0 < count; m0 += 128u) {
+    const uint rem = min(128u, count - m0);
+    const bool has_m1 = (rem > 64u);
+    const uint rem0 = min(64u, rem);
+    const uint rem1 = has_m1 ? (rem - 64u) : 0u;
+    if (tid < 128u) {
+      if (tid < rem) {
+        if constexpr (IS_GU) {
+          const uint r = bucket_pairs[b_off + m0 + tid] / top_k;
+          sm_row[tid] = r;
+          sm_xs[tid] = XS[r] * 0.5f;
+        } else {
+          sm_row[tid] = b_off + m0 + tid;
+          sm_xs[tid] = XS[b_off + m0 + tid] * 0.5f;
+        }
+      } else {
+        sm_row[tid] = 0u;
+        sm_xs[tid] = 0.0f;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto load_x_half = [&](uint buf, uint row_base, uint r_lim, uint k0) {
+      threadgroup uint4* dst = reinterpret_cast<threadgroup uint4*>(sm_x[buf] + xr * 64u + xc);
+      if (xr < r_lim) {
+        const uint src_r = IS_GU ? sm_row[row_base + xr] : (b_off + m0 + row_base + xr);
+        *dst = *reinterpret_cast<const device uint4*>(XQ + ulong(src_r) * k_dim + k0 + xc);
+      } else {
+        *dst = uint4(0u);
+      }
+    };
+
+    auto acc0 = op.template get_destination_cooperative_tensor<decltype(tx0), decltype(tw0), int32_t>();
+    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc0.get_capacity(); ++i) acc0[i] = 0;
+
+    if (!has_m1) {
+      load_x_half(0u, 0u, rem0, 0u);
+      decode_w64(0u, 0u);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint st = 0u; st < n_steps; ++st) {
+        const uint cur = st & 1u, nxt = cur ^ 1u;
+        if (st + 1u < n_steps) {
+          load_x_half(nxt, 0u, rem0, (st + 1u) * 64u);
+          decode_w64(nxt, (st + 1u) * 64u);
+        }
+        if (cur == 0u) op.run(tx0, tw0, acc0); else op.run(tx1, tw1, acc0);
+        if (st + 1u < n_steps) threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    } else {
+      auto acc1 = op.template get_destination_cooperative_tensor<decltype(tx1), decltype(tw0), int32_t>();
+      _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc1.get_capacity(); ++i) acc1[i] = 0;
+      load_x_half(0u, 0u, rem0, 0u);
+      decode_w64(0u, 0u);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint st = 0u; st < n_steps; ++st) {
+        const uint cur = st & 1u, nxt = cur ^ 1u;
+        load_x_half(1u, 64u, rem1, st * 64u);
+        if (cur == 0u) op.run(tx0, tw0, acc0); else op.run(tx0, tw1, acc0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (st + 1u < n_steps) {
+          load_x_half(0u, 0u, rem0, (st + 1u) * 64u);
+          decode_w64(nxt, (st + 1u) * 64u);
+        }
+        if (cur == 0u) op.run(tx1, tw0, acc1); else op.run(tx1, tw1, acc1);
+        if (st + 1u < n_steps) threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc1.get_capacity(); ++i) {
+        if (acc1.is_valid_element(i)) {
+          const auto at = acc1.get_multidimensional_index(i);
+          const uint lr = uint(at[1]), lc = uint(at[0]);
+          if (lr < rem1) sums[ulong(b_off + m0 + 64u + lr) * n_dim + n0 + lc] = float(acc1[i]) * sm_xs[64u + lr];
+        }
+      }
+    }
+
+    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < acc0.get_capacity(); ++i) {
+      if (acc0.is_valid_element(i)) {
+        const auto at = acc0.get_multidimensional_index(i);
+        const uint lr = uint(at[1]), lc = uint(at[0]);
+        if (lr < rem0) sums[ulong(b_off + m0 + lr) * n_dim + n0 + lc] = float(acc0[i]) * sm_xs[lr];
+      }
+    }
+    if (m0 + 128u < count) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_fq2_nax_moe_gu_p128_i8_fq2(
+    const device int8_t* XQ [[buffer(0)]], const device float* XS [[buffer(1)]],
+    const device GlFq2Expert* desc [[buffer(2)]], const device GlFq2NaxPlan* plan [[buffer(3)]],
+    const device uint* bidx [[buffer(4)]], const device uint* bucket_pairs [[buffer(5)]],
+    device float* sums [[buffer(6)]], constant uint4& kn_tk [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup int8_t sm_x[2][64 * 64];
+  alignas(16) threadgroup int8_t sm_w[2][64 * 64];
+  alignas(16) threadgroup float sm_xs[128];
+  alignas(16) threadgroup uint sm_row[128];
+  gl_fq2_nax_moe_p128_i8_fq2_impl<true>(XQ, XS, desc, plan, bidx, bucket_pairs, sums, kn_tk, tg, tid, sg, lane, sm_x, sm_w, sm_xs, sm_row);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void gl_fq2_nax_moe_dn_p128_i8_fq2(
+    const device int8_t* XQ [[buffer(0)]], const device float* XS [[buffer(1)]],
+    const device GlFq2Expert* desc [[buffer(2)]], const device GlFq2NaxPlan* plan [[buffer(3)]],
+    const device uint* bidx [[buffer(4)]], const device uint* bucket_pairs [[buffer(5)]],
+    device float* sums [[buffer(6)]], constant uint4& kn_tk [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup int8_t sm_x[2][64 * 64];
+  alignas(16) threadgroup int8_t sm_w[2][64 * 64];
+  alignas(16) threadgroup float sm_xs[128];
+  alignas(16) threadgroup uint sm_row[128];
+  gl_fq2_nax_moe_p128_i8_fq2_impl<false>(XQ, XS, desc, plan, bidx, bucket_pairs, sums, kn_tk, tg, tid, sg, lane, sm_x, sm_w, sm_xs, sm_row);
 }
 
 #undef GL_FQ2_NAX_MOE_P64

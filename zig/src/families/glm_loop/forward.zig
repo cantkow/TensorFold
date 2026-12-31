@@ -40,6 +40,57 @@ fn ceilDiv(a: u32, b: u32) usize {
     return @intCast((@as(u64, a) + b - 1) / b);
 }
 
+fn encodeIndexScoreChunk(
+    k: *const kn.Kernels,
+    sc: *const rd.Scratch,
+    enc: mtl.ComputeEncoder,
+    idx_kv: mtl.Buffer,
+    iargs: kn.IndexArgs,
+    c: *const cfg.Config,
+    kv_mode: st.KvMode,
+    total_keys: u32,
+    chunk: u32,
+    use_off: bool,
+    allow_nax: bool,
+) bool {
+    if (k.use_nax and allow_nax and kv_mode == .bf16 and chunk >= 16 and c.i_dim == 128) {
+        if (c.i_heads == 32) {
+            if (k.nax_index_scores_q64_h32_bf) |p_q64| {
+                enc.setPipeline(p_q64);
+                enc.setBuffer(sc.idx_q, 0, 0);
+                enc.setBuffer(sc.idx_wts, 0, 1);
+                enc.setBuffer(idx_kv, 0, 2);
+                enc.setBuffer(sc.row_meta, 0, 3);
+                enc.setBuffer(sc.idx_scores, 0, 4);
+                enc.setValue(iargs, 5);
+                enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 64), .height = ceilDiv(chunk, 64), .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+                return true;
+            }
+        }
+        const nax_p: ?mtl.Pipeline = if (c.i_heads == 32) k.nax_index_scores_h32_bf else if (c.i_heads == 64) k.nax_index_scores_h64_bf else null;
+        if (nax_p) |p_nax| {
+            enc.setPipeline(p_nax);
+            enc.setBuffer(sc.idx_q, 0, 0);
+            enc.setBuffer(sc.idx_wts, 0, 1);
+            enc.setBuffer(idx_kv, 0, 2);
+            enc.setBuffer(sc.row_meta, 0, 3);
+            enc.setBuffer(sc.idx_scores, 0, 4);
+            enc.setValue(iargs, 5);
+            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+            return true;
+        }
+    }
+    enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
+    enc.setBuffer(sc.idx_q, 0, 0);
+    enc.setBuffer(sc.idx_wts, 0, 1);
+    enc.setBuffer(idx_kv, 0, 2);
+    enc.setBuffer(sc.row_meta, 0, 3);
+    enc.setBuffer(sc.idx_scores, 0, 4);
+    enc.setValue(iargs, 5);
+    enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+    return false;
+}
+
 fn encodeIndexFull(
     model: *const wt.Model,
     k: *const kn.Kernels,
@@ -125,35 +176,12 @@ fn encodeIndexFull(
     }
 
     const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
-    const nax_idx_pipe: ?mtl.Pipeline = if (k.use_nax and allow_nax and kv_mode == .bf16 and rows >= 16 and c.i_dim == 128)
-        (if (c.i_heads == 32) k.nax_index_scores_h32_bf else if (c.i_heads == 64) k.nax_index_scores_h64_bf else null)
-    else
-        null;
-    const use_nax_idx = nax_idx_pipe != null;
     var r_off: u32 = 0;
     while (r_off < rows) {
         const chunk = @min(sc.score_rows, rows - r_off);
         iargs.rows = chunk;
         iargs.row_offset = r_off;
-        if (nax_idx_pipe) |p_nax| {
-            enc.setPipeline(p_nax);
-            enc.setBuffer(sc.idx_q, 0, 0);
-            enc.setBuffer(sc.idx_wts, 0, 1);
-            enc.setBuffer(idx_kv, 0, 2);
-            enc.setBuffer(sc.row_meta, 0, 3);
-            enc.setBuffer(sc.idx_scores, 0, 4);
-            enc.setValue(iargs, 5);
-            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        } else {
-            enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
-            enc.setBuffer(sc.idx_q, 0, 0);
-            enc.setBuffer(sc.idx_wts, 0, 1);
-            enc.setBuffer(idx_kv, 0, 2);
-            enc.setBuffer(sc.row_meta, 0, 3);
-            enc.setBuffer(sc.idx_scores, 0, 4);
-            enc.setValue(iargs, 5);
-            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        }
+        const use_nax_idx = encodeIndexScoreChunk(k, sc, enc, idx_kv, iargs, c, kv_mode, total_keys, chunk, use_off, allow_nax);
         enc.barrier();
 
         enc.setPipeline(if (use_off or use_nax_idx) k.index_topk_off else k.index_topk);
@@ -372,35 +400,12 @@ fn encodeIndexAndQbOverlapped(
     }
 
     const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
-    const nax_idx_pipe: ?mtl.Pipeline = if (k.use_nax and allow_nax and kv_mode == .bf16 and rows >= 16 and c.i_dim == 128)
-        (if (c.i_heads == 32) k.nax_index_scores_h32_bf else if (c.i_heads == 64) k.nax_index_scores_h64_bf else null)
-    else
-        null;
-    const use_nax_idx = nax_idx_pipe != null;
     var r_off: u32 = 0;
     while (r_off < rows) {
         const chunk = @min(sc.score_rows, rows - r_off);
         iargs.rows = chunk;
         iargs.row_offset = r_off;
-        if (nax_idx_pipe) |p_nax| {
-            enc.setPipeline(p_nax);
-            enc.setBuffer(sc.idx_q, 0, 0);
-            enc.setBuffer(sc.idx_wts, 0, 1);
-            enc.setBuffer(idx_kv, 0, 2);
-            enc.setBuffer(sc.row_meta, 0, 3);
-            enc.setBuffer(sc.idx_scores, 0, 4);
-            enc.setValue(iargs, 5);
-            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        } else {
-            enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
-            enc.setBuffer(sc.idx_q, 0, 0);
-            enc.setBuffer(sc.idx_wts, 0, 1);
-            enc.setBuffer(idx_kv, 0, 2);
-            enc.setBuffer(sc.row_meta, 0, 3);
-            enc.setBuffer(sc.idx_scores, 0, 4);
-            enc.setValue(iargs, 5);
-            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        }
+        const use_nax_idx = encodeIndexScoreChunk(k, sc, enc, idx_kv, iargs, c, kv_mode, total_keys, chunk, use_off, allow_nax);
         if (r_off == 0) {
             try x3_gl.x3_nax.encodeRotateOut(&xp.proj, enc, qb_m, qb_sums, .{ .buffer = sc.q_b, .offset = 0 }, qb_rs);
         }
@@ -754,35 +759,12 @@ fn encodeFusedExl3QaQb(
     }
 
     const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
-    const nax_idx_pipe: ?mtl.Pipeline = if (k.use_nax and allow_nax and kv_mode == .bf16 and rows >= 16 and c.i_dim == 128)
-        (if (c.i_heads == 32) k.nax_index_scores_h32_bf else if (c.i_heads == 64) k.nax_index_scores_h64_bf else null)
-    else
-        null;
-    const use_nax_idx = nax_idx_pipe != null;
     var r_off: u32 = 0;
     while (r_off < rows) {
         const chunk = @min(sc.score_rows, rows - r_off);
         iargs.rows = chunk;
         iargs.row_offset = r_off;
-        if (nax_idx_pipe) |p_nax| {
-            enc.setPipeline(p_nax);
-            enc.setBuffer(sc.idx_q, 0, 0);
-            enc.setBuffer(sc.idx_wts, 0, 1);
-            enc.setBuffer(idx_kv, 0, 2);
-            enc.setBuffer(sc.row_meta, 0, 3);
-            enc.setBuffer(sc.idx_scores, 0, 4);
-            enc.setValue(iargs, 5);
-            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        } else {
-            enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
-            enc.setBuffer(sc.idx_q, 0, 0);
-            enc.setBuffer(sc.idx_wts, 0, 1);
-            enc.setBuffer(idx_kv, 0, 2);
-            enc.setBuffer(sc.row_meta, 0, 3);
-            enc.setBuffer(sc.idx_scores, 0, 4);
-            enc.setValue(iargs, 5);
-            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        }
+        const use_nax_idx = encodeIndexScoreChunk(k, sc, enc, idx_kv, iargs, c, kv_mode, total_keys, chunk, use_off, allow_nax);
         if (r_off == 0) {
             encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
         }
@@ -1067,35 +1049,12 @@ fn encodeFusedFitq2QaQb(
     }
 
     const use_off = (kv_mode != .bf16) or (rows > sc.score_rows);
-    const nax_idx_pipe: ?mtl.Pipeline = if (k.use_nax and allow_nax and kv_mode == .bf16 and rows >= 16 and c.i_dim == 128)
-        (if (c.i_heads == 32) k.nax_index_scores_h32_bf else if (c.i_heads == 64) k.nax_index_scores_h64_bf else null)
-    else
-        null;
-    const use_nax_idx = nax_idx_pipe != null;
     var r_off: u32 = 0;
     while (r_off < rows) {
         const chunk = @min(sc.score_rows, rows - r_off);
         iargs.rows = chunk;
         iargs.row_offset = r_off;
-        if (nax_idx_pipe) |p_nax| {
-            enc.setPipeline(p_nax);
-            enc.setBuffer(sc.idx_q, 0, 0);
-            enc.setBuffer(sc.idx_wts, 0, 1);
-            enc.setBuffer(idx_kv, 0, 2);
-            enc.setBuffer(sc.row_meta, 0, 3);
-            enc.setBuffer(sc.idx_scores, 0, 4);
-            enc.setValue(iargs, 5);
-            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        } else {
-            enc.setPipeline(if (kv_mode != .bf16) k.index_scores_q8 else if (use_off) k.index_scores_bf16_off else k.index_scores);
-            enc.setBuffer(sc.idx_q, 0, 0);
-            enc.setBuffer(sc.idx_wts, 0, 1);
-            enc.setBuffer(idx_kv, 0, 2);
-            enc.setBuffer(sc.row_meta, 0, 3);
-            enc.setBuffer(sc.idx_scores, 0, 4);
-            enc.setValue(iargs, 5);
-            enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-        }
+        const use_nax_idx = encodeIndexScoreChunk(k, sc, enc, idx_kv, iargs, c, kv_mode, total_keys, chunk, use_off, allow_nax);
         if (r_off == 0) {
             encodeQAbsorb(model, k, sc, enc, lw, margs, rows, allow_nax);
         }
@@ -1217,10 +1176,23 @@ fn encodeAttention(
     }
 
     // Sparse MLA attend -> o_lat:
-    // - Prefill (allow_nax, rows >= 16, BF16): Metal 4 NAX Flash-MLA M32 single-pass
+    // - Prefill (allow_nax, rows >= 64, BF16): Metal 4 NAX Flash-MLA M64 single-pass (M32 for <64 / fallback)
     // - Decode (!allow_nax, BF16, kv_lora=512, rope=64, NAX): 16-split Metal 4 NAX Flash-MLA + LSE merge (0-ULP row-invariant)
     // - Other (Metal 3 or Q8/Q4 KV or non-512): exact 16/17 split-K + LSE merge
-    if (allow_nax and rows >= 16 and kv_mode == .bf16 and c.kv_lora == 512 and c.rope == 64 and k.nax_mla_attend_prefill_m32_bf != null) {
+    if (allow_nax and rows >= 64 and kv_mode == .bf16 and c.kv_lora == 512 and c.rope == 64 and (c.heads % 64) == 0 and k.nax_mla_attend_prefill_m64_bf != null) {
+        enc.setPipeline(k.nax_mla_attend_prefill_m64_bf.?);
+        enc.setBuffer(sc.q_lat, 0, 0);
+        enc.setBuffer(sc.q_rope, 0, 1);
+        enc.setBuffer(sc.row_meta, 0, 2);
+        enc.setBuffer(topk_bank.indices, 0, 3);
+        enc.setBuffer(topk_bank.nkeys, 0, 4);
+        enc.setBuffer(cache_a, 0, 5);
+        enc.setBuffer(cache_b, 0, 6);
+        enc.setBuffer(sc.o_lat, 0, 7);
+        enc.setValue(margs, 8);
+        enc.dispatchGroups(.{ .width = ceilDiv(c.heads, 64), .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.barrier();
+    } else if (allow_nax and rows >= 16 and kv_mode == .bf16 and c.kv_lora == 512 and c.rope == 64 and k.nax_mla_attend_prefill_m32_bf != null) {
         enc.setPipeline(k.nax_mla_attend_prefill_m32_bf.?);
         enc.setBuffer(sc.q_lat, 0, 0);
         enc.setBuffer(sc.q_rope, 0, 1);
@@ -2879,10 +2851,6 @@ pub fn profilePrefill(
                 .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cc.i_heads))),
             };
             const use_off = (kv_mode != .bf16) or (x.rows > x.sc.score_rows);
-            const nax_idx_pipe: ?mtl.Pipeline = if (x.k.use_nax and kv_mode == .bf16 and x.rows >= 16 and cc.i_dim == 128)
-                (if (cc.i_heads == 32) x.k.nax_index_scores_h32_bf else if (cc.i_heads == 64) x.k.nax_index_scores_h64_bf else null)
-            else
-                null;
             for (0..x.eff) |s| {
                 const slot: u32 = @intCast(s);
                 if (cc.isLaterCycle(slot)) continue;
@@ -2894,25 +2862,7 @@ pub fn profilePrefill(
                     const chunk = @min(x.sc.score_rows, x.rows - r_off);
                     iargs.rows = chunk;
                     iargs.row_offset = r_off;
-                    if (nax_idx_pipe) |p_nax| {
-                        enc.setPipeline(p_nax);
-                        enc.setBuffer(x.sc.idx_q, 0, 0);
-                        enc.setBuffer(x.sc.idx_wts, 0, 1);
-                        enc.setBuffer(idx_kv, 0, 2);
-                        enc.setBuffer(x.sc.row_meta, 0, 3);
-                        enc.setBuffer(x.sc.idx_scores, 0, 4);
-                        enc.setValue(iargs, 5);
-                        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 1024), .height = ceilDiv(chunk, 4), .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-                    } else {
-                        enc.setPipeline(if (kv_mode != .bf16) x.k.index_scores_q8 else if (use_off) x.k.index_scores_bf16_off else x.k.index_scores);
-                        enc.setBuffer(x.sc.idx_q, 0, 0);
-                        enc.setBuffer(x.sc.idx_wts, 0, 1);
-                        enc.setBuffer(idx_kv, 0, 2);
-                        enc.setBuffer(x.sc.row_meta, 0, 3);
-                        enc.setBuffer(x.sc.idx_scores, 0, 4);
-                        enc.setValue(iargs, 5);
-                        enc.dispatchGroups(.{ .width = ceilDiv(total_keys, 8), .height = chunk, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
-                    }
+                    _ = encodeIndexScoreChunk(x.k, x.sc, enc, idx_kv, iargs, cc, kv_mode, total_keys, chunk, use_off, true);
                     enc.barrier();
                     r_off += chunk;
                 }
@@ -3030,17 +2980,31 @@ pub fn profilePrefill(
                     .scale = cc.attnScale(),
                     .swa_cap = st.State.swaCap(cc.*, x.state.limits),
                 };
-                enc.setPipeline(x.k.nax_mla_attend_prefill_m32_bf orelse x.k.nax_mla_attend_bf.?);
-                enc.setBuffer(x.sc.q_lat, 0, 0);
-                enc.setBuffer(x.sc.q_rope, 0, 1);
-                enc.setBuffer(x.sc.row_meta, 0, 2);
-                enc.setBuffer(topk_bank.indices, 0, 3);
-                enc.setBuffer(topk_bank.nkeys, 0, 4);
-                enc.setBuffer(cache_a, 0, 5);
-                enc.setBuffer(cache_b, 0, 6);
-                enc.setBuffer(x.sc.o_lat, 0, 7);
-                enc.setValue(margs, 8);
-                enc.dispatchGroups(.{ .width = ceilDiv(cc.heads, 32), .height = x.rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                if ((cc.heads % 64) == 0 and x.k.nax_mla_attend_prefill_m64_bf != null) {
+                    enc.setPipeline(x.k.nax_mla_attend_prefill_m64_bf.?);
+                    enc.setBuffer(x.sc.q_lat, 0, 0);
+                    enc.setBuffer(x.sc.q_rope, 0, 1);
+                    enc.setBuffer(x.sc.row_meta, 0, 2);
+                    enc.setBuffer(topk_bank.indices, 0, 3);
+                    enc.setBuffer(topk_bank.nkeys, 0, 4);
+                    enc.setBuffer(cache_a, 0, 5);
+                    enc.setBuffer(cache_b, 0, 6);
+                    enc.setBuffer(x.sc.o_lat, 0, 7);
+                    enc.setValue(margs, 8);
+                    enc.dispatchGroups(.{ .width = ceilDiv(cc.heads, 64), .height = x.rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                } else {
+                    enc.setPipeline(x.k.nax_mla_attend_prefill_m32_bf orelse x.k.nax_mla_attend_bf.?);
+                    enc.setBuffer(x.sc.q_lat, 0, 0);
+                    enc.setBuffer(x.sc.q_rope, 0, 1);
+                    enc.setBuffer(x.sc.row_meta, 0, 2);
+                    enc.setBuffer(topk_bank.indices, 0, 3);
+                    enc.setBuffer(topk_bank.nkeys, 0, 4);
+                    enc.setBuffer(cache_a, 0, 5);
+                    enc.setBuffer(cache_b, 0, 6);
+                    enc.setBuffer(x.sc.o_lat, 0, 7);
+                    enc.setValue(margs, 8);
+                    enc.dispatchGroups(.{ .width = ceilDiv(cc.heads, 32), .height = x.rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+                }
                 enc.barrier();
             }
         }

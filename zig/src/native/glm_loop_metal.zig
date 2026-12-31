@@ -486,7 +486,7 @@ fn inner(a: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const active_backend = if (h.drafted) |*d| d.backend() else h.metal.?.backend();
     const model_facts = if (h.drafted) |*d| d.facts(h.metal.?.facts()) else h.metal.?.facts();
     const has_mtp = !use_dflash2 and o.drafts and h.model.?.mtp != null;
-    const max_drafts: u32 = if (use_dflash2) h.dflash2.?.loaded.config.depth() else if (has_mtp) family.backend.max_mtp_drafts else 0;
+    const max_drafts: u32 = if (use_dflash2) h.dflash2.?.loaded.config.chainedDepth() else if (has_mtp) family.backend.max_mtp_drafts else 0;
     h.config = try lanes.Config.init(gpa, model_facts, family.backend.window, max_drafts);
     h.clock = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.config.?, active_backend, h.clock.clock());

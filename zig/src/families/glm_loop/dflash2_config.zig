@@ -73,13 +73,18 @@ pub const Config = struct {
         return c.block - 1;
     }
 
+    /// Confidence-gated 2-step chained DFlash2 draft depth (capped to max_block - 1 = 15).
+    pub fn chainedDepth(c: *const Config) u32 {
+        return @min(2 * c.depth(), max_block - 1);
+    }
+
     pub fn span(c: *const Config, layer: usize, max_ctx: u32) u32 {
         const cap = if (max_ctx > 0) @min(max_ctx, global_window) else global_window;
         return if (c.full[layer]) @max(cap, c.window) else c.window;
     }
 
     pub fn ring(c: *const Config, layer: usize, max_ctx: u32) u32 {
-        return std.mem.alignForward(u32, c.span(layer, max_ctx) + c.block, 128);
+        return std.mem.alignForward(u32, c.span(layer, max_ctx) + 2 * c.block, 128);
     }
 
     pub fn maxSpan(c: *const Config, max_ctx: u32) u32 {
@@ -89,7 +94,7 @@ pub const Config = struct {
     }
 
     pub fn maxKeyBlocks(c: *const Config, max_ctx: u32) u32 {
-        return (c.maxSpan(max_ctx) + c.block + key_block - 1) / key_block + 1;
+        return (c.maxSpan(max_ctx) + 2 * c.block + key_block - 1) / key_block + 1;
     }
 };
 

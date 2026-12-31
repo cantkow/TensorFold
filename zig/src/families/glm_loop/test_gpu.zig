@@ -7659,3 +7659,479 @@ test "glm_loop prefill_step4: FITQ2 and EXL3 NAX INT8 dense and MoE parity and M
         try t.expect(cos_exl3_p64 >= 0.99999);
     }
 }
+
+test "glm_loop upgrade1_2: Flash-MLA m64, Indexer q64, FITQ2 p128 INT8, and EXL3 p128 INT8 parity & bench" {
+    const t = std.testing;
+    const pool = mtl.objc.Pool.push();
+    defer pool.pop();
+    const device = mtl.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    if (!device.tensorUnits()) return error.SkipZigTest;
+    const queue = device.queue4() catch try device.queue();
+    defer queue.deinit();
+    const os = mtl.objc.osVersion();
+    const lib = try mtl.Library.fromBytes(device, mtl.selectMetallib(metallib_mod, os.major, os.minor, device.tensorUnits()));
+    defer lib.deinit();
+    var k = try gl.kernels.Kernels.init(device, lib);
+    defer k.deinit();
+    try k.initFitq2(device, lib);
+    try k.initExl3(device, lib);
+    const fp = &k.fitq2.?;
+    const xp = &k.exl3.?;
+    const np = &xp.nax.?;
+    const nm = &xp.nax_moe.?;
+    const opt = mtl.ResourceOptions.shared;
+
+    const nowMs = struct {
+        fn f() f64 {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &ts);
+            return @as(f64, @floatFromInt(ts.sec)) * 1e3 + @as(f64, @floatFromInt(ts.nsec)) * 1e-6;
+        }
+    }.f;
+
+    // 1) Flash-MLA m64 vs m32 parity (rows=64, heads=64, dual SWA + tail nk=77)
+    {
+        const rows: u32 = 64;
+        const heads: u32 = 64;
+        const topk: u32 = 128;
+        const max_ctx: u32 = 256;
+        const q_lat = try device.buffer(@as(usize, rows) * heads * 512 * 2, opt);
+        defer q_lat.deinit();
+        const q_rope = try device.buffer(@as(usize, rows) * heads * 64 * 2, opt);
+        defer q_rope.deinit();
+        const cache_a = try device.buffer(@as(usize, max_ctx) * 576 * 2, opt);
+        defer cache_a.deinit();
+        const cache_b = try device.buffer(@as(usize, 128) * 576 * 2, opt);
+        defer cache_b.deinit();
+        const metas = try device.buffer(@as(usize, rows) * @sizeOf(gl.kernels.RowMeta), opt);
+        defer metas.deinit();
+        const keys_a = try device.buffer(@as(usize, rows) * topk * 4, opt);
+        defer keys_a.deinit();
+        const nkeys_a = try device.buffer(@as(usize, rows) * 4, opt);
+        defer nkeys_a.deinit();
+        const o_ref = try device.buffer(@as(usize, rows) * heads * 512 * 2, opt);
+        defer o_ref.deinit();
+        const o_m64 = try device.buffer(@as(usize, rows) * heads * 512 * 2, opt);
+        defer o_m64.deinit();
+        fillBf16Pattern(q_lat, @as(usize, rows) * heads * 512, 0x1101);
+        fillBf16Pattern(q_rope, @as(usize, rows) * heads * 64, 0x1102);
+        fillBf16Pattern(cache_a, @as(usize, max_ctx) * 576, 0x1103);
+        fillBf16Pattern(cache_b, @as(usize, 128) * 576, 0x1104);
+        for (0..rows) |r| {
+            metas.slice(gl.kernels.RowMeta, rows)[r] = .{ .slot = 0, .seq_pos = 150 + @as(u32, @intCast(r)), .pos_t = 0, .pos_h = 0, .pos_w = 0 };
+            nkeys_a.slice(u32, rows)[r] = 77;
+            for (0..topk) |j| keys_a.slice(u32, @as(usize, rows) * topk)[r * topk + j] = @intCast((r * 7 + j * 3) % (150 + r));
+        }
+        const margs: gl.kernels.MlaArgs = .{
+            .rows = rows,
+            .heads = heads,
+            .nope = 192,
+            .rope = 64,
+            .v_dim = 128,
+            .kv_lora = 512,
+            .kv_width = 576,
+            .kvb_scale_cols = 16,
+            .max_ctx = max_ctx,
+            .swa_window = 64,
+            .topk = topk,
+            .is_dual = 1,
+            .is_swa_store = 1,
+            .eps = 1e-5,
+            .scale = 1.0 / 16.0,
+            .swa_cap = 128,
+        };
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.serial);
+        enc.setPipeline(k.nax_mla_attend_prefill_m32_bf.?);
+        enc.setBuffer(q_lat, 0, 0);
+        enc.setBuffer(q_rope, 0, 1);
+        enc.setBuffer(metas, 0, 2);
+        enc.setBuffer(keys_a, 0, 3);
+        enc.setBuffer(nkeys_a, 0, 4);
+        enc.setBuffer(cache_a, 0, 5);
+        enc.setBuffer(cache_b, 0, 6);
+        enc.setBuffer(o_ref, 0, 7);
+        enc.setValue(margs, 8);
+        enc.dispatchGroups(.{ .width = 2, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.setPipeline(k.nax_mla_attend_prefill_m64_bf.?);
+        enc.setBuffer(q_lat, 0, 0);
+        enc.setBuffer(q_rope, 0, 1);
+        enc.setBuffer(metas, 0, 2);
+        enc.setBuffer(keys_a, 0, 3);
+        enc.setBuffer(nkeys_a, 0, 4);
+        enc.setBuffer(cache_a, 0, 5);
+        enc.setBuffer(cache_b, 0, 6);
+        enc.setBuffer(o_m64, 0, 7);
+        enc.setValue(margs, 8);
+        enc.dispatchGroups(.{ .width = 1, .height = rows, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.end();
+        cb.commit();
+        cb.wait();
+        try t.expect(cb.failure() == null);
+        const cos = cosineBf16(o_ref.slice(u16, @as(usize, rows) * heads * 512), o_m64.slice(u16, @as(usize, rows) * heads * 512));
+        try t.expect(cos >= 0.99999);
+    }
+
+    // 2) Indexer q64_h32 multi-slot + non-64 tail parity (rows=75, 2 slots, max_ctx=197)
+    {
+        const rows: u32 = 75;
+        const ih: u32 = 32;
+        const id: u32 = 128;
+        const max_ctx: u32 = 197;
+        const q_idx = try device.buffer(@as(usize, rows) * ih * id * 2, opt);
+        defer q_idx.deinit();
+        const w_proj = try device.buffer(@as(usize, rows) * ih * 4, opt);
+        defer w_proj.deinit();
+        const cache = try device.buffer(2 * @as(usize, max_ctx) * id * 2, opt);
+        defer cache.deinit();
+        const metas = try device.buffer(@as(usize, rows) * @sizeOf(gl.kernels.RowMeta), opt);
+        defer metas.deinit();
+        const s_ref = try device.buffer(@as(usize, rows) * max_ctx * 4, opt);
+        defer s_ref.deinit();
+        const s_q64 = try device.buffer(@as(usize, rows) * max_ctx * 4, opt);
+        defer s_q64.deinit();
+        fillBf16Pattern(q_idx, @as(usize, rows) * ih * id, 0x2201);
+        fillBf16Pattern(cache, 2 * @as(usize, max_ctx) * id, 0x2202);
+        for (w_proj.slice(f32, @as(usize, rows) * ih), 0..) |*v, i| v.* = 0.25 + 0.1 * @sin(@as(f32, @floatFromInt(i)) * 0.17);
+        for (metas.slice(gl.kernels.RowMeta, rows), 0..) |*m, r| {
+            m.* = .{ .slot = @intCast(r & 1), .seq_pos = 100 + @as(u32, @intCast(r)), .pos_t = 0, .pos_h = 0, .pos_w = 0 };
+        }
+        const iargs: gl.kernels.IndexArgs = .{
+            .rows = rows,
+            .ih = ih,
+            .id = id,
+            .rope = 64,
+            .topk = 64,
+            .max_ctx = max_ctx,
+            .score_stride = max_ctx,
+            .row_offset = 0,
+            .eps = 1e-6,
+            .key_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(id))),
+            .head_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(ih))),
+        };
+        const cb = queue.commandBufferUnretained();
+        const enc = cb.compute(.serial);
+        enc.setPipeline(k.nax_index_scores_h32_bf.?);
+        enc.setBuffer(q_idx, 0, 0);
+        enc.setBuffer(w_proj, 0, 1);
+        enc.setBuffer(cache, 0, 2);
+        enc.setBuffer(metas, 0, 3);
+        enc.setBuffer(s_ref, 0, 4);
+        enc.setValue(iargs, 5);
+        enc.dispatchGroups(.{ .width = 1, .height = (rows + 3) / 4, .depth = 1 }, .{ .width = 256, .height = 1, .depth = 1 });
+        enc.setPipeline(k.nax_index_scores_q64_h32_bf.?);
+        enc.setBuffer(q_idx, 0, 0);
+        enc.setBuffer(w_proj, 0, 1);
+        enc.setBuffer(cache, 0, 2);
+        enc.setBuffer(metas, 0, 3);
+        enc.setBuffer(s_q64, 0, 4);
+        enc.setValue(iargs, 5);
+        enc.dispatchGroups(.{ .width = (max_ctx + 63) / 64, .height = (rows + 63) / 64, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+        enc.end();
+        cb.commit();
+        cb.wait();
+        try t.expect(cb.failure() == null);
+        var max_diff: f32 = 0;
+        for (0..rows) |r| {
+            for (0..100 + r + 1) |j| {
+                const d = @abs(s_ref.slice(f32, @as(usize, rows) * max_ctx)[r * max_ctx + j] - s_q64.slice(f32, @as(usize, rows) * max_ctx)[r * max_ctx + j]);
+                if (d > max_diff) max_diff = d;
+            }
+        }
+        try t.expect(max_diff < 1e-3);
+    }
+
+    // 3) FITQ 2.0 MoE p128 INT8 vs p64 INT8 (skewed expert counts 0..220 -> parity + realistic GLM-5.4 1L bench!)
+    {
+        const rows: u32 = 2112;
+        const hidden: u32 = 6144;
+        const inter: u32 = 2048;
+        const ne: u32 = 256;
+        const uniq_e: u32 = 8; // alias 256 descriptors across 8 unique weight copies (~65 MB total!)
+        const topk: u32 = 8;
+        const c_glm = gl.config.Config{
+            .hidden = hidden,
+            .moe_inter = inter,
+            .experts = ne,
+            .topk = topk,
+            .shared_experts = 0,
+            .quant = .fitq2,
+        };
+        const gu_wb = try gl.fitq2.repackedBytes(hidden, inter, 6);
+        const dn_wb = try gl.fitq2.repackedBytes(inter, hidden, 6);
+        const si_h = try device.buffer(@as(usize, hidden / 32) * 4, opt);
+        defer si_h.deinit();
+        const si_i = try device.buffer(@as(usize, inter / 32) * 4, opt);
+        defer si_i.deinit();
+        for (si_h.slice(u32, hidden / 32), 0..) |*v, i| v.* = @truncate((i + 3) * 0x9E3779B9);
+        for (si_i.slice(u32, inter / 32), 0..) |*v, i| v.* = @truncate((i + 5) * 0x85EBCA6B);
+        const per_ex = gl.fitq2.align256(gu_wb) * 2 + gl.fitq2.align256(dn_wb) +
+            gl.fitq2.align256(inter * 4) * 2 + gl.fitq2.align256(hidden * 4) +
+            gl.fitq2.align256(inter / 8) * 2 + gl.fitq2.align256(hidden / 8);
+        const slab = try device.buffer(per_ex * uniq_e, opt);
+        defer slab.deinit();
+        const table = try device.buffer(3 * ne * @sizeOf(gl.fitq2.Expert), opt);
+        defer table.deinit();
+        const ex_d = table.slice(gl.fitq2.Expert, 3 * ne);
+        for (0..uniq_e) |ei| {
+            var off = ei * per_ex;
+            const wg = off;
+            off += gl.fitq2.align256(gu_wb);
+            const wu = off;
+            off += gl.fitq2.align256(gu_wb);
+            const wd = off;
+            off += gl.fitq2.align256(dn_wb);
+            const sg = off;
+            off += gl.fitq2.align256(inter * 4);
+            const su = off;
+            off += gl.fitq2.align256(inter * 4);
+            const sd = off;
+            off += gl.fitq2.align256(hidden * 4);
+            const og = off;
+            off += gl.fitq2.align256(inter / 8);
+            const ou = off;
+            off += gl.fitq2.align256(inter / 8);
+            const od = off;
+            for (@as([*]u32, @ptrCast(@alignCast(slab.contents() + wg)))[0 .. gu_wb / 4], 0..) |*v, i| v.* = @truncate((i + ei * 17) * 2654435761);
+            for (@as([*]u32, @ptrCast(@alignCast(slab.contents() + wu)))[0 .. gu_wb / 4], 0..) |*v, i| v.* = @truncate((i + ei * 31) * 2246822519);
+            for (@as([*]u32, @ptrCast(@alignCast(slab.contents() + wd)))[0 .. dn_wb / 4], 0..) |*v, i| v.* = @truncate((i + ei * 47) * 3266489917);
+            for (@as([*]f32, @ptrCast(@alignCast(slab.contents() + sg)))[0..inter], 0..) |*v, i| v.* = 0.04 + 0.01 * @sin(@as(f32, @floatFromInt(i + ei)));
+            for (@as([*]f32, @ptrCast(@alignCast(slab.contents() + su)))[0..inter], 0..) |*v, i| v.* = 0.04 + 0.01 * @cos(@as(f32, @floatFromInt(i + ei)));
+            for (@as([*]f32, @ptrCast(@alignCast(slab.contents() + sd)))[0..hidden], 0..) |*v, i| v.* = 0.04 + 0.01 * @sin(@as(f32, @floatFromInt(i * 3 + ei)));
+            for (@as([*]u32, @ptrCast(@alignCast(slab.contents() + og)))[0 .. inter / 32], 0..) |*v, i| v.* = @truncate((i + ei + 1) * 0x9E3779B9);
+            for (@as([*]u32, @ptrCast(@alignCast(slab.contents() + ou)))[0 .. inter / 32], 0..) |*v, i| v.* = @truncate((i + ei + 2) * 0x85EBCA6B);
+            for (@as([*]u32, @ptrCast(@alignCast(slab.contents() + od)))[0 .. hidden / 32], 0..) |*v, i| v.* = @truncate((i + ei + 3) * 0xC2B2AE35);
+            var e_idx: usize = ei;
+            while (e_idx < ne) : (e_idx += uniq_e) {
+                ex_d[e_idx] = gl.fitq2.makeExpertDesc(slab, wg, sg, og, hidden, 6, 128, 0.125);
+                ex_d[ne + e_idx] = gl.fitq2.makeExpertDesc(slab, wu, su, ou, hidden, 6, 128, 0.125);
+                ex_d[2 * ne + e_idx] = gl.fitq2.makeExpertDesc(slab, wd, sd, od, inter, 6, 128, 0.125);
+            }
+        }
+        var fe = try gl.fitq2.Experts.initEmpty(t.allocator, 1);
+        defer fe.deinit();
+        fe.layers[0] = .{
+            .table = table,
+            .nax_buf = slab,
+            .gu_sign_in = .{ .buf = si_h, .off = 0 },
+            .down_sign_in = .{ .buf = si_i, .off = 0 },
+            .count = ne,
+            .gate_cls_mask = 1,
+            .up_cls_mask = 1,
+            .down_cls_mask = 1,
+        };
+        defer {
+            fe.layers[0].table = null;
+            fe.layers[0].nax_buf = null;
+        }
+        const x = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer x.deinit();
+        const rw = try device.buffer(@as(usize, ne) * hidden * 2, opt);
+        defer rw.deinit();
+        const rb = try device.buffer(@as(usize, ne) * 4, opt);
+        defer rb.deinit();
+        const rlog = try device.buffer(@as(usize, rows) * ne * 4, opt);
+        defer rlog.deinit();
+        const pk = try device.buffer(@as(usize, rows) * topk * 4, opt);
+        defer pk.deinit();
+        const wt_b = try device.buffer(@as(usize, rows) * topk * 4, opt);
+        defer wt_b.deinit();
+        const sh_b = try device.buffer(256, opt);
+        defer sh_b.deinit();
+        const out_p64 = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer out_p64.deinit();
+        const out_p128 = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer out_p128.deinit();
+        const sc = try device.buffer(gl.fitq2.scratchBytesFor(&c_glm, rows), opt);
+        defer sc.deinit();
+        fillBf16Pattern(x, @as(usize, rows) * hidden, 0xD01);
+        fillBf16Pattern(rw, @as(usize, ne) * hidden, 0xD02);
+        // Realistic Zipf-like bias skew so hot experts get ~140-200 rows while cold experts get ~10-40 rows
+        for (rb.slice(f32, ne), 0..) |*v, i| v.* = if (i < 32) 0.15 else if (i < 128) 0.05 else -0.05;
+        const no_sh: ?gl.weights.DenseMlpW = null;
+        var fp_p64 = fp.*;
+        fp_p64.moe_gu_p128_i8_fq2 = null;
+        fp_p64.moe_dn_p128_i8_fq2 = null;
+
+        var best_p64: f64 = 1e9;
+        for (0..4) |it| {
+            const t0 = nowMs();
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            try gl.fitq2.encodeMoe(&fp_p64, enc, &k, &fe, 0, gl.weights.Ref{ .buf = rw, .off = 0 }, gl.weights.Ref{ .buf = rb, .off = 0 }, no_sh, x, rlog, pk, wt_b, sh_b, out_p64, sc, rows, &c_glm, true);
+            enc.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+            const dt = nowMs() - t0;
+            if (it >= 1 and dt < best_p64) best_p64 = dt;
+        }
+        var best_p128: f64 = 1e9;
+        for (0..4) |it| {
+            const t0 = nowMs();
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            try gl.fitq2.encodeMoe(fp, enc, &k, &fe, 0, gl.weights.Ref{ .buf = rw, .off = 0 }, gl.weights.Ref{ .buf = rb, .off = 0 }, no_sh, x, rlog, pk, wt_b, sh_b, out_p128, sc, rows, &c_glm, true);
+            enc.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+            const dt = nowMs() - t0;
+            if (it >= 1 and dt < best_p128) best_p128 = dt;
+        }
+        const cos = cosineBf16(out_p64.slice(u16, @as(usize, rows) * hidden), out_p128.slice(u16, @as(usize, rows) * hidden));
+        std.debug.print("UP2_FQ2_MOE_BENCH r=2048: p64_i8={d:.2}ms (103L={d:.0}ms) | p128_i8={d:.2}ms (103L={d:.0}ms, speedup={d:.2}x, cos={d:.7})\n", .{
+            best_p64, best_p64 * 103.0, best_p128, best_p128 * 103.0, best_p64 / best_p128, cos,
+        });
+        try t.expect(cos >= 0.99999);
+    }
+
+    // 4) EXL3 MoE p128 INT8 h4_mcg parity vs FP16 m16/p64 + realistic GLM-5.4 1L bench!
+    {
+        const rows: u32 = 2112;
+        const hidden: u32 = 6144;
+        const inter: u32 = 2048;
+        const ne: u32 = 256;
+        const uniq_e: u32 = 8;
+        const topk: u32 = 8;
+        const c_glm = gl.config.Config{
+            .hidden = hidden,
+            .moe_inter = inter,
+            .experts = ne,
+            .topk = topk,
+            .shared_experts = 0,
+            .quant = .exl3,
+        };
+        const t_gu = try gl.exl3.x3_nax.repackedBytes(hidden, inter, .{ .halves = 4 });
+        const t_dn = try gl.exl3.x3_nax.repackedBytes(inter, hidden, .{ .halves = 4 });
+        const per_ex = gl.exl3.align256(t_gu) * 2 + gl.exl3.align256(t_dn) +
+            gl.exl3.align256(hidden * 2) * 3 + gl.exl3.align256(inter * 2) * 3;
+        const nax_buf = try device.buffer(per_ex * uniq_e, opt);
+        defer nax_buf.deinit();
+        const table = try device.buffer(3 * ne * @sizeOf(gl.exl3.Descriptor), opt);
+        defer table.deinit();
+        const descs = table.slice(gl.exl3.Descriptor, 3 * ne);
+        var mats: [3 * uniq_e]SyntheticExl3 = undefined;
+        var made: usize = 0;
+        defer for (mats[0..made]) |*sm| sm.deinit();
+        {
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.serial);
+            for (0..uniq_e) |ei| {
+                var off = ei * per_ex;
+                for (0..3) |p| {
+                    const kk: u32 = if (p < 2) hidden else inter;
+                    const nn: u32 = if (p < 2) inter else hidden;
+                    mats[made] = try SyntheticExl3.init(device, kk, nn, 4, .mcg, 0xE100 + ei * 10 + p);
+                    const sm = &mats[made];
+                    made += 1;
+                    const tb = try gl.exl3.x3_nax.repackedBytes(kk, nn, .{ .halves = 4 });
+                    const t_off = off;
+                    off += gl.exl3.align256(tb);
+                    const su_off = off;
+                    @memcpy(nax_buf.contents()[su_off .. su_off + @as(usize, kk) * 2], sm.suh.contents()[0 .. @as(usize, kk) * 2]);
+                    off += gl.exl3.align256(@as(usize, kk) * 2);
+                    const sv_off = off;
+                    @memcpy(nax_buf.contents()[sv_off .. sv_off + @as(usize, nn) * 2], sm.svh.contents()[0 .. @as(usize, nn) * 2]);
+                    off += gl.exl3.align256(@as(usize, nn) * 2);
+                    try np.encodeRepack(enc, sm.m, nax_buf, t_off);
+                    var e_idx: usize = ei;
+                    while (e_idx < ne) : (e_idx += uniq_e) {
+                        descs[p * ne + e_idx] = gl.exl3.naxRepackedDescriptor(nax_buf, t_off, su_off, sv_off, kk, 4, .mcg, .f16);
+                    }
+                }
+            }
+            enc.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+        }
+        const h4_bit: u8 = @as(u8, 1) << 4;
+        const ml_nax = gl.exl3.MoeLayer{
+            .table = table,
+            .nax_buf = nax_buf,
+            .count = ne,
+            .nax_routed = true,
+            .gate_cls_mask = h4_bit,
+            .up_cls_mask = h4_bit,
+            .down_cls_mask = h4_bit,
+        };
+        const x = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer x.deinit();
+        const pk = try device.buffer(@as(usize, rows) * topk * 4, opt);
+        defer pk.deinit();
+        const wt_b = try device.buffer(@as(usize, rows) * topk * 4, opt);
+        defer wt_b.deinit();
+        const sh_b = try device.buffer(256, opt);
+        defer sh_b.deinit();
+        const out_fp = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer out_fp.deinit();
+        const out_i8 = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer out_i8.deinit();
+        const sc = try device.buffer(try gl.exl3.scratchBytesFor(&c_glm, rows), opt);
+        defer sc.deinit();
+        fillBf16Pattern(x, @as(usize, rows) * hidden, 0xE201);
+        for (0..rows) |r| {
+            for (0..topk) |j| {
+                // Skewed expert distribution: half routed to hot experts 0..63, half to 64..255
+                const ex_id: u32 = if (j < 4) @intCast((r * 7 + j * 13) % 64) else @intCast(64 + ((r * 11 + j * 17) % 192));
+                pk.slice(u32, @as(usize, rows) * topk)[r * topk + j] = ex_id;
+                wt_b.slice(f32, @as(usize, rows) * topk)[r * topk + j] = 1.0 / @as(f32, @floatFromInt(topk));
+            }
+        }
+        var nm_p64 = nm.*;
+        nm_p64.p128_i8_h4_mcg = null;
+        nm_p64.p64_i8_h4_mcg = null;
+        var nm_p64_i8 = nm.*;
+        nm_p64_i8.p128_i8_h4_mcg = null;
+
+        var best_fp: f64 = 1e9;
+        for (0..4) |it| {
+            const t0 = nowMs();
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            try gl.exl3.encodeRoutedNaxChunkEx(&nm_p64, enc, ml_nax, .{ .buffer = x }, .{ .buffer = pk }, .{ .buffer = wt_b }, .{ .buffer = sh_b }, false, .{ .buffer = out_fp }, sc, rows, hidden, inter, topk, true);
+            enc.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+            const dt = nowMs() - t0;
+            if (it >= 1 and dt < best_fp) best_fp = dt;
+        }
+        var best_i8: f64 = 1e9;
+        for (0..4) |it| {
+            const t0 = nowMs();
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            try gl.exl3.encodeRoutedNaxChunkEx(nm, enc, ml_nax, .{ .buffer = x }, .{ .buffer = pk }, .{ .buffer = wt_b }, .{ .buffer = sh_b }, false, .{ .buffer = out_i8 }, sc, rows, hidden, inter, topk, true);
+            enc.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+            const dt = nowMs() - t0;
+            if (it >= 1 and dt < best_i8) best_i8 = dt;
+        }
+        const out_i8_p64 = try device.buffer(@as(usize, rows) * hidden * 2, opt);
+        defer out_i8_p64.deinit();
+        var best_i8_p64: f64 = 1e9;
+        for (0..4) |it| {
+            const t0 = nowMs();
+            const cb = queue.commandBufferUnretained();
+            const enc = cb.compute(.concurrent);
+            try gl.exl3.encodeRoutedNaxChunkEx(&nm_p64_i8, enc, ml_nax, .{ .buffer = x }, .{ .buffer = pk }, .{ .buffer = wt_b }, .{ .buffer = sh_b }, false, .{ .buffer = out_i8_p64 }, sc, rows, hidden, inter, topk, true);
+            enc.end();
+            cb.commit();
+            cb.wait();
+            try t.expect(cb.failure() == null);
+            const dt = nowMs() - t0;
+            if (it >= 1 and dt < best_i8_p64) best_i8_p64 = dt;
+        }
+        const cos = cosineBf16(out_fp.slice(u16, @as(usize, rows) * hidden), out_i8.slice(u16, @as(usize, rows) * hidden));
+        const cos64 = cosineBf16(out_fp.slice(u16, @as(usize, rows) * hidden), out_i8_p64.slice(u16, @as(usize, rows) * hidden));
+        std.debug.print("UP2_EXL3_MOE_BENCH r=2048: p64_fp16={d:.2}ms (103L={d:.0}ms) | p64_i8_mcg={d:.2}ms (103L={d:.0}ms, speedup={d:.2}x, cos={d:.7}) | p128_i8_mcg={d:.2}ms (103L={d:.0}ms, speedup={d:.2}x, cos={d:.7})\n", .{
+            best_fp, best_fp * 103.0, best_i8_p64, best_i8_p64 * 103.0, best_fp / best_i8_p64, cos64, best_i8, best_i8 * 103.0, best_fp / best_i8, cos,
+        });
+        try t.expect(cos >= 0.998 and cos64 >= 0.998);
+    }
+}

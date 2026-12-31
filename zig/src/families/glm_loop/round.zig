@@ -70,7 +70,7 @@ pub const Scratch = struct {
     ep_remote: []u8,
 
     pub fn scoreRowsCap(max_rows: u32, max_ctx: u32) u32 {
-        return @min(max_rows, if (max_ctx > 131072) @as(u32, 64) else @as(u32, 512));
+        return @min(max_rows, if (max_ctx > 131072) @as(u32, 256) else @as(u32, 512));
     }
 
     pub fn mlaPartialRowsCap(max_rows: u32) u32 {
@@ -100,9 +100,9 @@ pub const Scratch = struct {
         tot += mr * c.hidden * 24;
         tot += 16 * mr * c.i_topk * 4; // topk banks upper estimate
         if (c.quant == .exl3) {
-            tot += (x3_gl.scratchBytes(c) catch (64 << 20)) + (600 << 20);
+            tot += (x3_gl.scratchBytesFor(c, max_rows) catch (64 << 20)) + (600 << 20);
         } else if (c.quant == .fitq2) {
-            tot += fq2_gl.scratchBytes(c) + (600 << 20);
+            tot += fq2_gl.scratchBytesFor(c, max_rows) + (600 << 20);
         }
         return tot;
     }
@@ -206,9 +206,9 @@ pub const Scratch = struct {
         const moe_jobs = try device.buffer(@max(@as(usize, c.experts) * @sizeOf(ec.MoeJob), 256), opt);
         errdefer moe_jobs.deinit();
         const exl3_scratch: ?mtl.Buffer = if (c.quant == .exl3)
-            try device.buffer(@max(try x3_gl.scratchBytes(c), 256), opt)
+            try device.buffer(@max(try x3_gl.scratchBytesFor(c, max_rows), 256), opt)
         else if (c.quant == .fitq2)
-            try device.buffer(@max(fq2_gl.scratchBytes(c), 256), opt)
+            try device.buffer(@max(fq2_gl.scratchBytesFor(c, max_rows), 256), opt)
         else
             null;
         errdefer if (exl3_scratch) |b| b.deinit();
