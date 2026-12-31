@@ -157,6 +157,8 @@ pub const Shards = struct {
         fd = -1; // ownership moved to s.files; s.deinit() closes it on subsequent error
 
         for (header.keys(), header.values()) |name, entry| {
+            // FITQ 2.0 shards include a per-shard alignment pad tensor to keep shard data 16 KiB aligned.
+            if (std.mem.eql(u8, name, "__fitq_shard_pad")) continue;
             if (entry.rank > 5) return error.TensorShape;
             var loc: TensorLoc = .{
                 .file_idx = fidx,

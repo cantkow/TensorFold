@@ -60,6 +60,20 @@ pub const exl3_2bpw_verify_window_costs = [_]lanes.config.Cost{
     .{ .width = 16, .ms = 122.0 },
 };
 
+/// Calibrated GLM-5.4 FITQ 2.0 2.0bpw+dense3bpw 1x M5 Ultra concave MoE target verify costs (ms) for widths 1..8 and 16.
+pub const fitq2_2bpw_verify_window_costs = [_]lanes.config.Cost{
+    .{ .width = 1, .ms = 39.4 },
+    .{ .width = 2, .ms = 45.2 },
+    .{ .width = 3, .ms = 50.8 },
+    .{ .width = 4, .ms = 56.2 },
+    .{ .width = 5, .ms = 61.4 },
+    .{ .width = 6, .ms = 66.6 },
+    .{ .width = 7, .ms = 71.7 },
+    .{ .width = 8, .ms = 76.7 },
+    .{ .width = 12, .ms = 96.0 },
+    .{ .width = 16, .ms = 115.0 },
+};
+
 /// Prior acceptance curve for 7-slot DFlash2 drafting (GSM8K/HumanEval/MT-Bench midpoint).
 pub const draft_prior = [_]f64{ 0.90, 0.82, 0.74, 0.66, 0.58, 0.50, 0.43, 0.36, 0.30, 0.25, 0.20, 0.16, 0.13, 0.10, 0.08 };
 
@@ -259,7 +273,7 @@ pub const Drafter = struct {
         const depth = c.depth();
         const exl3_nax_b: u64 = if (d.target.exl3_experts) |ex| ex.total_nax_bytes else 0;
         const costs: []const lanes.config.Cost = if (d.target.c.quant == .fitq2)
-            &exl3_2bpw_verify_window_costs
+            &fitq2_2bpw_verify_window_costs
         else if (d.target.c.quant == .exl3)
             (if (exl3_nax_b > 0 and exl3_nax_b < (190 * @as(u64, 1 << 30)))
                 &exl3_2bpw_verify_window_costs

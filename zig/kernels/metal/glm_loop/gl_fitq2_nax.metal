@@ -1762,6 +1762,7 @@ GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq2, 6u, 4u)
 GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq3, 8u, 4u)
 GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq4, 10u, 4u)
 GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk4_m8_fq6, 14u, 4u)
+GL_FQ2_NAX_DENSE_SK(gl_fq2_nax_dense_sk2_m8_fq3, 8u, 2u)
 
 // 12. Metal 4 NAX 64x64x32 double-buffered dense prefill (K-contiguous N=32 strips, grid (N/64, ceil(rows/64), 1), tg 128).
 template <uint SPEC_CODE>

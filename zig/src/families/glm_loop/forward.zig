@@ -2085,19 +2085,6 @@ pub fn profileDetailed(
                 }
             }
         }.f);
-        const moe_ms = try timeFq(queue, fq_ctx, struct {
-            fn f(x: FqCtx, enc: mtl.ComputeEncoder) !void {
-                const cc = &x.model.c;
-                for (0..cc.effectiveLayers()) |s| {
-                    const phys = cc.slotToPhysical(@intCast(s));
-                    if (x.model.layers[phys].mlp == .moe) {
-                        const mm = x.model.layers[phys].mlp.moe;
-                        _ = try fq2_gl.encodeMoeFused(x.fp, enc, x.k, x.fe, phys, mm.router_w, mm.router_bias, mm.shared, x.sc.x_norm, x.sc.moe_logits, x.sc.moe_pick, x.sc.moe_wts, x.sc.mlp_shared, x.sc.h, x.sb, x.rows, cc, false, null);
-                        enc.barrier();
-                    }
-                }
-            }
-        }.f);
         const lm_ms = try timeFq(queue, fq_ctx, struct {
             fn f(x: FqCtx, enc: mtl.ComputeEncoder) !void {
                 try x.k.encodeLinearF32Ex(enc, x.sc.x_norm, 0, x.sc.exl3_scratch, x.model.lm_head, x.sc.logits, x.rows, false);
@@ -2105,8 +2092,8 @@ pub fn profileDetailed(
                 try x.k.encodeArgmax(enc, x.sc.logits, x.sc.tokens, x.model.c.vocab, x.rows);
             }
         }.f);
-        std.debug.print("DETAILED_PROFILE_FITQ2 rows={d} seq_pos={d} unsplit_med={d:.2}ms (avg_buckets={d:.1}) | ATTN={d:.2}ms MOE={d:.2}ms LM_HEAD={d:.2}ms\n", .{
-            rows, max_seq_pos, unsplit_med, avg_buckets, attn_ms, moe_ms, lm_ms,
+        std.debug.print("DETAILED_PROFILE_FITQ2 rows={d} seq_pos={d} unsplit_med={d:.2}ms (avg_buckets={d:.1}) | ATTN={d:.2}ms LM_HEAD={d:.2}ms\n", .{
+            rows, max_seq_pos, unsplit_med, avg_buckets, attn_ms, lm_ms,
         });
         return;
     }

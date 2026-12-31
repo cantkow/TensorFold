@@ -1137,7 +1137,7 @@ inline void gl_nax_mla_attend_m32_bf16_impl(
         const uint cur = b & 1u, nxt = cur ^ 1u;
         if (b + 1u < 9u) { load_q64(nxt, b + 1u); load_kv32(nxt, (b + 1u) * 64u); }
         if (cur == 0u) op_qk32.run(tq0, tk32_0, s32); else op_qk32.run(tq1, tk32_1, s32);
-        if (b + 1u < 9u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
       _Pragma("clang loop unroll(full)") for (ushort i = 0; i < s32.get_capacity(); ++i) {
         if (s32.is_valid_element(i)) {
@@ -1494,7 +1494,7 @@ inline void gl_nax_mla_attend_m32_d2_bf16_impl(
         const uint cur = b & 1u, nxt = cur ^ 1u;
         if (b + 1u < 9u) { load_q64(nxt, b + 1u); load_kv32(nxt, (b + 1u) * 64u); }
         if (cur == 0u) op_qk32.run(tq0, tk32_0, s32); else op_qk32.run(tq1, tk32_1, s32);
-        if (b + 1u < 9u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
       _Pragma("clang loop unroll(full)") for (ushort i = 0; i < s32.get_capacity(); ++i) {
         if (s32.is_valid_element(i)) {
@@ -1573,7 +1573,7 @@ inline void gl_nax_mla_attend_m32_d2_bf16_impl(
       const uint cur = b & 1u, nxt = cur ^ 1u;
       if (b + 1u < 9u) { load_q64(nxt, b + 1u); load_kv64(nxt, (b + 1u) * 64u); }
       if (cur == 0u) op_qk.run(tq0, tk0, s_acc); else op_qk.run(tq1, tk1, s_acc);
-      if (b + 1u < 9u) threadgroup_barrier(mem_flags::mem_threadgroup);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     _Pragma("clang loop unroll(full)") for (ushort i = 0; i < s_acc.get_capacity(); ++i) {

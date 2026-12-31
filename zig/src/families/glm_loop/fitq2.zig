@@ -333,6 +333,7 @@ pub const Pipes = struct {
     dense_m8_sk4_fq3: ?mtl.Pipeline = null,
     dense_m8_sk4_fq4: ?mtl.Pipeline = null,
     dense_m8_sk4_fq6: ?mtl.Pipeline = null,
+    dense_m8_sk2_fq3: ?mtl.Pipeline = null,
     dense_m64_fq2: ?mtl.Pipeline = null,
     dense_m64_fq3: ?mtl.Pipeline = null,
     dense_m64_fq4: ?mtl.Pipeline = null,
@@ -390,6 +391,7 @@ pub const Pipes = struct {
         .{ "dense_m8_sk4_fq3", "gl_fq2_nax_dense_sk4_m8_fq3" },
         .{ "dense_m8_sk4_fq4", "gl_fq2_nax_dense_sk4_m8_fq4" },
         .{ "dense_m8_sk4_fq6", "gl_fq2_nax_dense_sk4_m8_fq6" },
+        .{ "dense_m8_sk2_fq3", "gl_fq2_nax_dense_sk2_m8_fq3" },
         .{ "dense_m64_fq2", "gl_fq2_nax_dense_m64_fq2" },
         .{ "dense_m64_fq3", "gl_fq2_nax_dense_m64_fq3" },
         .{ "dense_m64_fq4", "gl_fq2_nax_dense_m64_fq4" },
@@ -515,7 +517,8 @@ pub fn scratchBytes(c: *const cfg.Config) usize {
     // 2) Dense MLP fused (x_rot*2 + sums_g + sums_u + act_rot + sums_d)
     const mlp_pf_b = 2 * align256(max_rows_pf * c.hidden * 2) +
         2 * align256(max_rows_pf * max_inter * 4) +
-        align256(max_rows_pf * max_inter * 2);
+        align256(max_rows_pf * max_inter * 2) +
+        align256(max_rows_pf * c.hidden * 4);
     // 3) MoE NAX scratch (plan + pairs + p2s + x_rot_moe + x_rot_sh*2 + sums_g + sums_u + act_rot + sums_d + sh)
     const plan_b = align256(@sizeOf(NaxPlan));
     const pair_b = align256(max_pairs_pf * 4);
@@ -559,6 +562,7 @@ pub fn encodeRotIn(fp: *const Pipes, enc: mtl.ComputeEncoder, x_bf16: mtl.Buffer
 pub fn denseKSplits(lin: Linear, rows: u32, allow_nax: bool) u32 {
     if (!allow_nax and rows <= 16 and lin.n <= 2048 and lin.k >= 6144) return 5;
     if (!allow_nax and rows <= 16 and lin.n <= 6144 and lin.k >= 16384 and lin.code == 8) return 5;
+    if (!allow_nax and rows <= 16 and lin.code == 8 and lin.n >= 16384 and lin.n <= 32768 and lin.k >= 2048) return 2;
     if (!allow_nax and rows <= 16 and lin.n <= 6144 and lin.k >= 2048) return 2;
     return 1;
 }
@@ -582,6 +586,31 @@ pub fn encodeDenseMatmul(fp: *const Pipes, enc: mtl.ComputeEncoder, lin: Linear,
             enc.setBuffer(partials, part_off, 2);
             enc.setValue(args, 3);
             enc.dispatchGroups(.{ .width = lin.n / 64, .height = (rows + 63) / 64, .depth = 1 }, .{ .width = 128, .height = 1, .depth = 1 });
+            return;
+        }
+    }
+    if (!allow_nax and rows <= 16 and lin.code == 8 and
+        ((lin.n <= 6144 and lin.k >= 16384) or (lin.n >= 16384 and lin.n <= 32768 and ks == 2)))
+    {
+        if (fp.dense_m8_sk2_fq3) |pl| {
+            enc.setPipeline(pl);
+            enc.setBuffer(x_rot, x_rot_off, 0);
+            enc.setBuffer(lin.w_k.buf, lin.w_k.off, 1);
+            enc.setBuffer(partials, part_off, 2);
+            enc.setValue(args, 3);
+            enc.dispatchGroups(.{ .width = lin.n / 32, .height = ks, .depth = (rows + 7) / 8 }, .{ .width = 64, .height = 1, .depth = 1 });
+            return;
+        }
+    }
+    if (!allow_nax and rows <= 16 and ((lin.code == 8 and lin.n > 2048) or lin.code == 14)) {
+        const sk4_pl = if (lin.code == 8) fp.dense_m8_sk4_fq3 else fp.dense_m8_sk4_fq6;
+        if (sk4_pl) |pl| {
+            enc.setPipeline(pl);
+            enc.setBuffer(x_rot, x_rot_off, 0);
+            enc.setBuffer(lin.w_k.buf, lin.w_k.off, 1);
+            enc.setBuffer(partials, part_off, 2);
+            enc.setValue(args, 3);
+            enc.dispatchGroups(.{ .width = lin.n / 32, .height = ks, .depth = (rows + 7) / 8 }, .{ .width = 128, .height = 1, .depth = 1 });
             return;
         }
     }
@@ -823,8 +852,9 @@ pub fn encodeDenseMlp(
     const sums_u_off = sums_g_off + sums_gu_b;
     const act_off = sums_u_off + sums_gu_b;
     const act_b = align256(@as(usize, rows) * d.k * 2);
+    const sums_d_off = act_off + act_b;
     const sums_d_b = align256(@as(usize, ks_dn) * rows * d.n * 4);
-    if (@max(act_off + act_b, act_b + sums_d_b) > scratch.length()) return error.InsufficientFitq2Scratch;
+    if (sums_d_off + sums_d_b > scratch.length()) return error.InsufficientFitq2Scratch;
 
     encodeRotIn(fp, enc, x_norm, 0, g.sign_in, scratch, 0, rows, g.k, g.rot_in);
     if (!share_in) encodeRotIn(fp, enc, x_norm, 0, u.sign_in, scratch, xrot_u_off, rows, u.k, u.rot_in);
@@ -834,13 +864,12 @@ pub fn encodeDenseMlp(
     encodeDenseMatmul(fp, enc, u, scratch, xrot_u_off, scratch, sums_u_off, rows, ks_gu, allow_nax);
     enc.barrier();
 
-    // Write act_rot to offset 0 so sums_d can sit at act_b without overlapping act_rot.
-    encodeGuSwigluRot(fp, enc, g, u, d, scratch, sums_g_off, scratch, sums_u_off, scratch, 0, rows, ks_gu);
+    encodeGuSwigluRot(fp, enc, g, u, d, scratch, sums_g_off, scratch, sums_u_off, scratch, act_off, rows, ks_gu);
     enc.barrier();
 
-    encodeDenseMatmul(fp, enc, d, scratch, 0, scratch, act_b, rows, ks_dn, allow_nax);
+    encodeDenseMatmul(fp, enc, d, scratch, act_off, scratch, sums_d_off, rows, ks_dn, allow_nax);
     enc.barrier();
-    encodeDenseRotOut(fp, enc, d, scratch, act_b, out_buf, 0, rows, ks_dn, false);
+    encodeDenseRotOut(fp, enc, d, scratch, sums_d_off, out_buf, 0, rows, ks_dn, false);
 }
 
 pub const CombShArgs = extern struct {
