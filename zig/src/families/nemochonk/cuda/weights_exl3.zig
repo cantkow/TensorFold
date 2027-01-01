@@ -255,6 +255,7 @@ pub fn tryLoadMoeEp(
         64 => 4,
         56 => 35,
         48 => 3,
+        40 => 25,
         else => return error.TensorShape,
     };
     const tile_b: usize = @as(usize, tile_i16) * 2;

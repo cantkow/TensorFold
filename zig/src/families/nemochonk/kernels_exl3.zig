@@ -174,6 +174,19 @@ pub const Pipelines = struct {
     xp_k3_w2_m16: ?mtl.Pipeline = null,
     xp_k3_w2_m32: ?mtl.Pipeline = null,
     xp_k3_w2_p128_out: ?mtl.Pipeline = null,
+    xp_k2p5_w1_m1: ?mtl.Pipeline = null,
+    xp_k2p5_w1_m8: ?mtl.Pipeline = null,
+    xp_k2p5_w1_m16: ?mtl.Pipeline = null,
+    xp_k2p5_w1_act_m1: ?mtl.Pipeline = null,
+    xp_k2p5_w1_act_m8: ?mtl.Pipeline = null,
+    xp_k2p5_w1_act_m16: ?mtl.Pipeline = null,
+    xp_k2p5_w1_act_m32: ?mtl.Pipeline = null,
+    xp_k2p5_w1_p128_act: ?mtl.Pipeline = null,
+    xp_k2p5_w2_m1: ?mtl.Pipeline = null,
+    xp_k2p5_w2_m8: ?mtl.Pipeline = null,
+    xp_k2p5_w2_m16: ?mtl.Pipeline = null,
+    xp_k2p5_w2_m32: ?mtl.Pipeline = null,
+    xp_k2p5_w2_p128_out: ?mtl.Pipeline = null,
 
     pub fn load(device: mtl.Device, lib: mtl.Library) !Pipelines {
         var p = Pipelines{
@@ -249,6 +262,20 @@ pub const Pipelines = struct {
         p.xp_k3_w2_m16 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k3_w2_m16");
         p.xp_k3_w2_m32 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k3_w2_m32");
         p.xp_k3_w2_p128_out = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k3_w2_p128_out");
+
+        p.xp_k2p5_w1_m1 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w1_m1");
+        p.xp_k2p5_w1_m8 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w1_m8");
+        p.xp_k2p5_w1_m16 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w1_m16");
+        p.xp_k2p5_w1_act_m1 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w1_act_m1");
+        p.xp_k2p5_w1_act_m8 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w1_act_m8");
+        p.xp_k2p5_w1_act_m16 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w1_act_m16");
+        p.xp_k2p5_w1_act_m32 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w1_act_m32");
+        p.xp_k2p5_w1_p128_act = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w1_p128_act");
+        p.xp_k2p5_w2_m1 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w2_m1");
+        p.xp_k2p5_w2_m8 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w2_m8");
+        p.xp_k2p5_w2_m16 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w2_m16");
+        p.xp_k2p5_w2_m32 = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w2_m32");
+        p.xp_k2p5_w2_p128_out = loader.loadOptionalNax(mtl.Pipeline, device, lib, "nc_xp_exl3_k2p5_w2_p128_out");
         return p;
     }
 
@@ -313,6 +340,19 @@ pub const Pipelines = struct {
         if (p.xp_k3_w2_m16) |pl| pl.deinit();
         if (p.xp_k3_w2_m32) |pl| pl.deinit();
         if (p.xp_k3_w2_p128_out) |pl| pl.deinit();
+        if (p.xp_k2p5_w1_m1) |pl| pl.deinit();
+        if (p.xp_k2p5_w1_m8) |pl| pl.deinit();
+        if (p.xp_k2p5_w1_m16) |pl| pl.deinit();
+        if (p.xp_k2p5_w1_act_m1) |pl| pl.deinit();
+        if (p.xp_k2p5_w1_act_m8) |pl| pl.deinit();
+        if (p.xp_k2p5_w1_act_m16) |pl| pl.deinit();
+        if (p.xp_k2p5_w1_act_m32) |pl| pl.deinit();
+        if (p.xp_k2p5_w1_p128_act) |pl| pl.deinit();
+        if (p.xp_k2p5_w2_m1) |pl| pl.deinit();
+        if (p.xp_k2p5_w2_m8) |pl| pl.deinit();
+        if (p.xp_k2p5_w2_m16) |pl| pl.deinit();
+        if (p.xp_k2p5_w2_m32) |pl| pl.deinit();
+        if (p.xp_k2p5_w2_p128_out) |pl| pl.deinit();
     }
 
     fn rowBucket(rows: u32) usize {
@@ -559,6 +599,7 @@ pub const Pipelines = struct {
         const bits = xm.bits;
         if (rows == 1) {
             const pl = switch (bits) {
+                25 => p.xp_k2p5_w1_m1.?,
                 3 => p.xp_k3_w1_m1.?,
                 35 => p.xp_k3p5_w1_m1.?,
                 else => p.xp_w1_m1.?,
@@ -574,6 +615,7 @@ pub const Pipelines = struct {
             e.dispatchGroups(mtl.Size.of(xm.max_padded_i / 32, topk, 1), mtl.Size.of(128, 1, 1));
         } else if (rows <= 16) {
             const pl = switch (bits) {
+                25 => if (rows <= 8) p.xp_k2p5_w1_m8.? else p.xp_k2p5_w1_m16.?,
                 3 => if (rows <= 8) p.xp_k3_w1_m8.? else p.xp_k3_w1_m16.?,
                 35 => if (rows <= 8) p.xp_k3p5_w1_m8.? else p.xp_k3p5_w1_m16.?,
                 else => if (rows <= 8) p.xp_w1_m8.? else p.xp_w1_m16.?,
@@ -589,6 +631,7 @@ pub const Pipelines = struct {
             e.dispatchIndirect(sr.ind.buf, sr.ind.off + 0, mtl.Size.of(128, 1, 1));
         } else if (rows <= 32) {
             const pl = switch (bits) {
+                25 => p.xp_k2p5_w1_act_m32.?,
                 3 => p.xp_k3_w1_act_m32.?,
                 35 => p.xp_k3p5_w1_act_m32.?,
                 else => p.xp_w1_act_m32.?,
@@ -604,6 +647,7 @@ pub const Pipelines = struct {
             e.dispatchIndirect(sr.ind.buf, sr.ind.off + 32, mtl.Size.of(256, 1, 1));
         } else {
             const pl = switch (bits) {
+                25 => p.xp_k2p5_w1_p128_act.?,
                 3 => p.xp_k3_w1_p128_act.?,
                 35 => p.xp_k3p5_w1_p128_act.?,
                 else => p.xp_w1_p128_act.?,
@@ -639,6 +683,7 @@ pub const Pipelines = struct {
         const bits = xm.bits;
         if (rows == 1) {
             const pl = switch (bits) {
+                25 => p.xp_k2p5_w2_m1.?,
                 3 => p.xp_k3_w2_m1.?,
                 35 => p.xp_k3p5_w2_m1.?,
                 else => p.xp_w2_m1.?,
@@ -654,6 +699,7 @@ pub const Pipelines = struct {
             e.dispatchGroups(mtl.Size.of(latent / 32, topk, 1), mtl.Size.of(256, 1, 1));
         } else if (rows <= 32) {
             const pl = switch (bits) {
+                25 => if (rows <= 8) p.xp_k2p5_w2_m8.? else if (rows <= 16) p.xp_k2p5_w2_m16.? else p.xp_k2p5_w2_m32.?,
                 3 => if (rows <= 8) p.xp_k3_w2_m8.? else if (rows <= 16) p.xp_k3_w2_m16.? else p.xp_k3_w2_m32.?,
                 35 => if (rows <= 8) p.xp_k3p5_w2_m8.? else if (rows <= 16) p.xp_k3p5_w2_m16.? else p.xp_k3p5_w2_m32.?,
                 else => if (rows <= 8) p.xp_w2_m8.? else if (rows <= 16) p.xp_w2_m16.? else p.xp_w2_m32.?,
@@ -669,6 +715,7 @@ pub const Pipelines = struct {
             e.dispatchIndirect(sr.ind.buf, sr.ind.off + 16, mtl.Size.of(256, 1, 1));
         } else {
             const pl = switch (bits) {
+                25 => p.xp_k2p5_w2_p128_out.?,
                 3 => p.xp_k3_w2_p128_out.?,
                 35 => p.xp_k3p5_w2_p128_out.?,
                 else => p.xp_w2_p128_out.?,

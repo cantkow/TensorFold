@@ -156,7 +156,7 @@ pub const Kernels = struct {
     argmax_pairs_reduce: Function,
     deinterleave_logits: Function,
 
-    // EXL3 3.0, 3.5 (mul1), 4.0 & 6.0 bpw dense + EP=2 pruned MoE
+    // EXL3 2.5 (mul1), 3.0, 3.5 (mul1), 4.0 & 6.0 bpw dense + EP=2 pruned MoE
     exl3_rot_in: Function,
     exl3_rot_out: Function,
     exl3_rot_out_f16: Function,
@@ -197,6 +197,12 @@ pub const Kernels = struct {
     xp_exl3_k3_w2_m4: Function,
     xp_exl3_k3_w2_m8: Function,
     xp_exl3_k3_w2_m16: Function,
+    xp_exl3_k2p5_w1_m4: Function,
+    xp_exl3_k2p5_w1_m8: Function,
+    xp_exl3_k2p5_w1_m16: Function,
+    xp_exl3_k2p5_w2_m4: Function,
+    xp_exl3_k2p5_w2_m8: Function,
+    xp_exl3_k2p5_w2_m16: Function,
     xp_exl3_w2_out_combine: Function,
     xp_exl3_w1_p64: Function,
     xp_exl3_w2_p64: Function,
@@ -204,6 +210,8 @@ pub const Kernels = struct {
     xp_exl3_k3p5_w2_p64: Function,
     xp_exl3_k3_w1_p64: Function,
     xp_exl3_k3_w2_p64: Function,
+    xp_exl3_k2p5_w1_p64: Function,
+    xp_exl3_k2p5_w2_p64: Function,
 
     // Pixtral Vision Encoder + wide scatter
     scatter_vis_wide: Function,
@@ -480,6 +488,12 @@ pub const Kernels = struct {
             .xp_exl3_k3_w2_m4 = try m_exm.function("nc_xp_exl3_k3_w2_m4"),
             .xp_exl3_k3_w2_m8 = try m_exm.function("nc_xp_exl3_k3_w2_m8"),
             .xp_exl3_k3_w2_m16 = try m_exm.function("nc_xp_exl3_k3_w2_m16"),
+            .xp_exl3_k2p5_w1_m4 = try m_exm.function("nc_xp_exl3_k2p5_w1_m4"),
+            .xp_exl3_k2p5_w1_m8 = try m_exm.function("nc_xp_exl3_k2p5_w1_m8"),
+            .xp_exl3_k2p5_w1_m16 = try m_exm.function("nc_xp_exl3_k2p5_w1_m16"),
+            .xp_exl3_k2p5_w2_m4 = try m_exm.function("nc_xp_exl3_k2p5_w2_m4"),
+            .xp_exl3_k2p5_w2_m8 = try m_exm.function("nc_xp_exl3_k2p5_w2_m8"),
+            .xp_exl3_k2p5_w2_m16 = try m_exm.function("nc_xp_exl3_k2p5_w2_m16"),
             .xp_exl3_w2_out_combine = try m_exm.function("nc_xp_exl3_w2_out_combine"),
             .xp_exl3_w1_p64 = try m_exm.function("nc_xp_exl3_w1_p64"),
             .xp_exl3_w2_p64 = try m_exm.function("nc_xp_exl3_w2_p64"),
@@ -487,6 +501,8 @@ pub const Kernels = struct {
             .xp_exl3_k3p5_w2_p64 = try m_exm.function("nc_xp_exl3_k3p5_w2_p64"),
             .xp_exl3_k3_w1_p64 = try m_exm.function("nc_xp_exl3_k3_w1_p64"),
             .xp_exl3_k3_w2_p64 = try m_exm.function("nc_xp_exl3_k3_w2_p64"),
+            .xp_exl3_k2p5_w1_p64 = try m_exm.function("nc_xp_exl3_k2p5_w1_p64"),
+            .xp_exl3_k2p5_w2_p64 = try m_exm.function("nc_xp_exl3_k2p5_w2_p64"),
             .scatter_vis_wide = try m_vis.function("nc_scatter_vis_wide"),
             .vis_rmsnorm = try m_vis.function("nc_vis_rmsnorm"),
             .vis_add_rmsnorm = try m_vis.function("nc_vis_add_rmsnorm"),

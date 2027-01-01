@@ -267,6 +267,7 @@ pub const Ops = struct {
             args.add(scr.act_rot.ptr);
             args.add(ma);
             const fn_w1 = switch (bits) {
+                25 => k.xp_exl3_k2p5_w1_p64,
                 3 => k.xp_exl3_k3_w1_p64,
                 35 => k.xp_exl3_k3p5_w1_p64,
                 else => k.xp_exl3_w1_p64,
@@ -283,6 +284,7 @@ pub const Ops = struct {
                 args.add(scr.sums.ptr);
                 args.add(ma);
                 const w1_fn = switch (bits) {
+                    25 => if (rows <= 4) k.xp_exl3_k2p5_w1_m4 else if (rows <= 8) k.xp_exl3_k2p5_w1_m8 else k.xp_exl3_k2p5_w1_m16,
                     3 => if (rows <= 4) k.xp_exl3_k3_w1_m4 else if (rows <= 8) k.xp_exl3_k3_w1_m8 else k.xp_exl3_k3_w1_m16,
                     35 => if (rows <= 4) k.xp_exl3_k3p5_w1_m4 else if (rows <= 8) k.xp_exl3_k3p5_w1_m8 else k.xp_exl3_k3p5_w1_m16,
                     else => if (rows <= 4) k.xp_exl3_w1_m4 else if (rows <= 8) k.xp_exl3_w1_m8 else k.xp_exl3_w1_m16,
@@ -315,6 +317,7 @@ pub const Ops = struct {
                 args.add(scr.xp_out.ptr);
                 args.add(ma);
                 const fn_w2 = switch (bits) {
+                    25 => k.xp_exl3_k2p5_w2_p64,
                     3 => k.xp_exl3_k3_w2_p64,
                     35 => k.xp_exl3_k3p5_w2_p64,
                     else => k.xp_exl3_w2_p64,
@@ -342,6 +345,7 @@ pub const Ops = struct {
                 args.add(scr.sums.ptr);
                 args.add(ma);
                 const w2_fn = switch (bits) {
+                    25 => if (rows <= 4) k.xp_exl3_k2p5_w2_m4 else if (rows <= 8) k.xp_exl3_k2p5_w2_m8 else k.xp_exl3_k2p5_w2_m16,
                     3 => if (rows <= 4) k.xp_exl3_k3_w2_m4 else if (rows <= 8) k.xp_exl3_k3_w2_m8 else k.xp_exl3_k3_w2_m16,
                     35 => if (rows <= 4) k.xp_exl3_k3p5_w2_m4 else if (rows <= 8) k.xp_exl3_k3p5_w2_m8 else k.xp_exl3_k3p5_w2_m16,
                     else => if (rows <= 4) k.xp_exl3_w2_m4 else if (rows <= 8) k.xp_exl3_w2_m8 else k.xp_exl3_w2_m16,

@@ -366,7 +366,7 @@ __device__ __forceinline__ void nc_xp_exl3_sk8_impl(
     uint32_t topk) {
   constexpr uint32_t TILE_B = static_cast<uint32_t>(tile_words<K2>() * 4);
   constexpr uint32_t PAIR_B = TILE_B * 2u;
-  constexpr Codebook CB = (K2 == 7) ? CB_MUL1 : CB_MCG;
+  constexpr Codebook CB = ((K2 & 1) != 0) ? CB_MUL1 : CB_MCG;
   __shared__ float part[8][MAX_R][32];
   const uint32_t bi = blockIdx.y;
   if (bi >= bucket_count[0]) return;
@@ -477,6 +477,9 @@ NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3p5_w1_m16, 7, 16u)
 NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3_w1_m4, 6, 4u)
 NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3_w1_m8, 6, 8u)
 NC_XP_EXL3_W1_DEF(nc_xp_exl3_k3_w1_m16, 6, 16u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_k2p5_w1_m4, 5, 4u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_k2p5_w1_m8, 5, 8u)
+NC_XP_EXL3_W1_DEF(nc_xp_exl3_k2p5_w1_m16, 5, 16u)
 
 #define NC_XP_EXL3_W2_DEF(SYM, K2, MR) \
   extern "C" __global__ void __launch_bounds__(256) SYM( \
@@ -494,6 +497,9 @@ NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3p5_w2_m16, 7, 16u)
 NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3_w2_m4, 6, 4u)
 NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3_w2_m8, 6, 8u)
 NC_XP_EXL3_W2_DEF(nc_xp_exl3_k3_w2_m16, 6, 16u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_k2p5_w2_m4, 5, 4u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_k2p5_w2_m8, 5, 8u)
+NC_XP_EXL3_W2_DEF(nc_xp_exl3_k2p5_w2_m16, 5, 16u)
 
 // Fused L2-resident W2 FWHT128 + BF16 round + weighted EP-local combine -> FP32 lat_sum[rows, L] (eliminates xp_out!).
 // Grid: (rows, latent / 128, 1), Block: (32, 1, 1).
@@ -549,7 +555,7 @@ __device__ __forceinline__ void nc_xp_exl3_p64_fused_impl(
     float clamp_scale) {
   constexpr uint32_t TILE_B = static_cast<uint32_t>(tile_words<K2>() * 4);
   constexpr uint32_t PAIR_B = TILE_B * 2u;
-  constexpr Codebook CB = (K2 == 7) ? CB_MUL1 : CB_MCG;
+  constexpr Codebook CB = ((K2 & 1) != 0) ? CB_MUL1 : CB_MCG;
   constexpr uint32_t XLD = 40u; // 32 + 8 pad => 0 bank conflicts & 16B-aligned uint4 loads!
   union SharedBuf {
     half sm_x[2][64 * XLD];
@@ -690,3 +696,5 @@ NC_XP_EXL3_P64_W1(nc_xp_exl3_k3p5_w1_p64, 7)
 NC_XP_EXL3_P64_W2(nc_xp_exl3_k3p5_w2_p64, 7)
 NC_XP_EXL3_P64_W1(nc_xp_exl3_k3_w1_p64, 6)
 NC_XP_EXL3_P64_W2(nc_xp_exl3_k3_w2_p64, 6)
+NC_XP_EXL3_P64_W1(nc_xp_exl3_k2p5_w1_p64, 5)
+NC_XP_EXL3_P64_W2(nc_xp_exl3_k2p5_w2_p64, 5)
