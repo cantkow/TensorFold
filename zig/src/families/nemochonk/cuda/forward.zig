@@ -304,7 +304,7 @@ pub fn encodeTarget(
             const v_loc = m.head.lm_head_local_v;
             const da_loc = kernels.DenseArgs{ .K = H, .N = v_loc, .rows = lr, .x_stride = H, .y_stride = v_loc };
             if (opts.argmax_only) {
-                if (try k.lmheadArgmaxLocalPairs(s, h_ref, m.head.lm_head_lo, m.head.lm_head_row_off, sc.ref("argmax_part"), sc.ref("lmh_local_pairs"), da_loc)) {
+                if (try k.lmheadArgmaxLocalPairs(s, h_ref, m.head.lm_head_lo, m.head.lm_head_row_off, null, sc.ref("argmax_part"), sc.ref("lmh_local_pairs"), da_loc)) {
                     try tp.allGatherArgmaxPairs(k, s, sc.ref("lmh_local_pairs"), sc.ref("tp_recv"), sc.ref("tokens"), lr);
                     if (prof) {
                         try markMs(s, &ev0.?, &ev1.?, &t_lmh);
@@ -391,6 +391,8 @@ pub fn encodeMtpEx(
     });
 
     const arena = st.mtp_dsa.?;
+    var mtp_upd = sc.ref("f_out");
+    var mtp_extra: ?Ref = sc.ref("s_out");
     if (mtp.moe.shortcut_norm) |sn| {
         // Shortcut MTP (Nano-95B): routed MoE reads pre-DSA x_shortcut.
         try k.dualRmsNorm(s, sc.ref("mtp_res"), mtp.attn_norm, sc.ref("x_mixer"), sn, sc.ref("x_shortcut"), rows, norm_args);
@@ -401,7 +403,14 @@ pub fn encodeMtpEx(
             try k.addRmsNorm(s, sc.ref("mtp_res"), sc.ref("m_out"), null, mtp.ffn_norm, sc.ref("x_ffn"), wide_args);
             try layer.runMoeRoutedExl3Finish(x, s, &mtp.moe, rows);
             try layer.runMoeShared(x, s, &mtp.moe, rows);
-            try tp.allReduceBf16(k, s, sc.ref("s_out"), sc.ref("tp_recv"), sc.tp_recv_bytes, rows * H);
+            if (mtp.moe.up_proj_sharded) {
+                try k.addBf16Inplace(s, sc.ref("s_out"), sc.ref("f_out"), rows, H);
+                try tp.allReduceBf16(k, s, sc.ref("s_out"), sc.ref("tp_recv"), sc.tp_recv_bytes, rows * H);
+                mtp_upd = sc.ref("s_out");
+                mtp_extra = null;
+            } else {
+                try tp.allReduceBf16(k, s, sc.ref("s_out"), sc.ref("tp_recv"), sc.tp_recv_bytes, rows * H);
+            }
         } else if (sc.concurrent_moe and rows >= 17 and !tp.active()) {
             try sc.ev_fork.record(s);
             try sc.s_moe.wait(sc.ev_fork);
@@ -424,7 +433,7 @@ pub fn encodeMtpEx(
         try tp.allReduceBf16(k, s, sc.ref("m_out"), sc.ref("tp_recv"), sc.tp_recv_bytes, rows * H);
         try k.addRmsNorm(s, sc.ref("mtp_res"), sc.ref("m_out"), null, mtp.ffn_norm, sc.ref("x_ffn"), wide_args);
         if (tp.active() and mtp.moe.exl3_moe != null) {
-            // Fuse s_out (TP=2) + lat_sum (EP=2) into ONE RoCE all-gather!
+            // Fuse s_out (TP) + lat_sum (EP) into ONE RoCE all-gather!
             try layer.runMoeRoutedExl3Local(x, s, &mtp.moe, sc.ref("x_ffn"), rows);
             try layer.runMoeShared(x, s, &mtp.moe, rows);
             try tp.allReducePairedBf16F32(k, s, sc.ref("s_out"), rows * H, sc.ref("lat_sum"), rows * c.latent, sc.ref("tp_send"), sc.tp_send_bytes, sc.ref("tp_recv"), sc.tp_recv_bytes);
@@ -433,19 +442,31 @@ pub fn encodeMtpEx(
             try layer.runMoe(x, s, &mtp.moe, sc.ref("x_ffn"), rows);
         }
     }
-    try k.addRmsNorm(s, sc.ref("mtp_res"), sc.ref("f_out"), sc.ref("s_out"), mtp.final_norm, out_h_ref, wide_args);
+    try k.addRmsNorm(s, sc.ref("mtp_res"), mtp_upd, mtp_extra, mtp.final_norm, out_h_ref, wide_args);
 
     if (out_tok_ref) |tok_dst| {
         const last_h = out_h_ref.at(@as(usize, rows - 1) * H * 2);
-        // Prefer exact LBF11 UTF-8 shortlist head (replicated on both ranks -> zero comms!).
+        // Prefer exact LBF11 UTF-8 shortlist head; vocab-shard across TP ranks for worldx less DRAM!
         if (sc.draft_vocab > 0 and m.head.draft_lm_head != null and m.head.draft_lut != null and sc.draft_vocab <= m.head.draft_lm_head.?.rows()) {
-            const dh = m.head.draft_lm_head.?.sliceRows(0, sc.draft_vocab);
-            const da = kernels.DenseArgs{ .K = H, .N = dh.rows(), .rows = 1, .x_stride = H, .y_stride = dh.rows() };
-            _ = try k.lmheadArgmaxR1(s, last_h, dh, null, m.head.draft_lut, sc.ref("argmax_part"), tok_dst, da);
+            const dv = sc.draft_vocab;
+            if (tp.active() and (dv % tp.world) == 0) {
+                const dv_loc = dv / tp.world;
+                const row0 = tp.rank * dv_loc;
+                const dh_loc = m.head.draft_lm_head.?.sliceRows(row0, dv_loc);
+                const lut_loc = m.head.draft_lut.?.at(@as(usize, row0) * 4);
+                const da_loc = kernels.DenseArgs{ .K = H, .N = dv_loc, .rows = 1, .x_stride = H, .y_stride = dv_loc };
+                if (try k.lmheadArgmaxLocalPairs(s, last_h, dh_loc, 0, lut_loc, sc.ref("argmax_part"), sc.ref("lmh_local_pairs"), da_loc)) {
+                    try tp.allGatherArgmaxPairs(k, s, sc.ref("lmh_local_pairs"), sc.ref("tp_recv"), tok_dst, 1);
+                }
+            } else {
+                const dh = m.head.draft_lm_head.?.sliceRows(0, dv);
+                const da = kernels.DenseArgs{ .K = H, .N = dh.rows(), .rows = 1, .x_stride = H, .y_stride = dh.rows() };
+                _ = try k.lmheadArgmaxR1(s, last_h, dh, null, m.head.draft_lut, sc.ref("argmax_part"), tok_dst, da);
+            }
         } else if (tp.active() and m.head.lm_head_hi == null) {
             const v_loc = m.head.lm_head_local_v;
             const da_loc = kernels.DenseArgs{ .K = H, .N = v_loc, .rows = 1, .x_stride = H, .y_stride = v_loc };
-            if (try k.lmheadArgmaxLocalPairs(s, last_h, m.head.lm_head_lo, m.head.lm_head_row_off, sc.ref("argmax_part"), sc.ref("lmh_local_pairs"), da_loc)) {
+            if (try k.lmheadArgmaxLocalPairs(s, last_h, m.head.lm_head_lo, m.head.lm_head_row_off, null, sc.ref("argmax_part"), sc.ref("lmh_local_pairs"), da_loc)) {
                 try tp.allGatherArgmaxPairs(k, s, sc.ref("lmh_local_pairs"), sc.ref("tp_recv"), tok_dst, 1);
             }
         } else {

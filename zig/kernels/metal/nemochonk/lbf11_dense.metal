@@ -369,7 +369,7 @@ template <int RB, int NC>
         if (lane == 0u && n0 + uint(c) < hi_n) {
           nc_lbf11_top6_ins(v, n0 + uint(c), bv[r], bi[r]);
           const float nm = max(mv[r], v);
-          lv[r] = fma(lv[r], (mv[r] == -INFINITY ? 0.0f : precise::exp(mv[r] - nm)), precise::exp(v - nm));
+          lv[r] = fma(lv[r], (mv[r] == -INFINITY ? 0.0f : fast::exp(mv[r] - nm)), fast::exp(v - nm));
           mv[r] = nm;
         }
       }
@@ -389,7 +389,7 @@ template <int RB, int NC>
     for (uint j = 0; j < 24u; ++j) nc_lbf11_top6_ins(tv[lane][j], ti[lane][j], rv, ri);
     const float mmax = max(max(tm[lane][0], tm[lane][1]), max(tm[lane][2], tm[lane][3]));
     float lsum = 0.0f;
-    for (uint g = 0; g < 4u; ++g) if (tl[lane][g] > 0.0f) lsum = fma(tl[lane][g], precise::exp(tm[lane][g] - mmax), lsum);
+    for (uint g = 0; g < 4u; ++g) if (tl[lane][g] > 0.0f) lsum = fma(tl[lane][g], fast::exp(tm[lane][g] - mmax), lsum);
     const ulong ob = (ulong(lane) * ntg + tg) * 6ul;
     for (uint k = 0; k < 6u; ++k) { p_vals[ob + k] = rv[k]; p_ids[ob + k] = ri[k]; }
     p_lse[ulong(lane) * ntg + tg] = float2(mmax, lsum);
@@ -427,7 +427,7 @@ NC_LBF11_S6(1, 2) NC_LBF11_S6(2, 2) NC_LBF11_S6(3, 2) NC_LBF11_S6(4, 2) NC_LBF11
     const float2 ls = p_lse[row_base + i];
     if (ls.y > 0.0f) {
       const float nm = max(mv, ls.x);
-      lv = fma(lv, (mv == -INFINITY ? 0.0f : precise::exp(mv - nm)), ls.y * precise::exp(ls.x - nm));
+      lv = fma(lv, (mv == -INFINITY ? 0.0f : fast::exp(mv - nm)), ls.y * fast::exp(ls.x - nm));
       mv = nm;
     }
   }
@@ -442,7 +442,7 @@ NC_LBF11_S6(1, 2) NC_LBF11_S6(2, 2) NC_LBF11_S6(3, 2) NC_LBF11_S6(4, 2) NC_LBF11
       const float om = sm[tid + st], ol = sl[tid + st];
       if (ol > 0.0f) {
         const float nm = max(mv, om);
-        lv = fma(lv, (mv == -INFINITY ? 0.0f : precise::exp(mv - nm)), ol * precise::exp(om - nm));
+        lv = fma(lv, (mv == -INFINITY ? 0.0f : fast::exp(mv - nm)), ol * fast::exp(om - nm));
         mv = nm; sm[tid] = mv; sl[tid] = lv;
       }
     }
@@ -453,7 +453,182 @@ NC_LBF11_S6(1, 2) NC_LBF11_S6(2, 2) NC_LBF11_S6(3, 2) NC_LBF11_S6(4, 2) NC_LBF11
     const ulong ob = ulong(r) * 6ul;
     for (uint k = 0; k < 6u; ++k) {
       out_ids[ob + k] = bi[k];
-      out_probs[ob + k] = (bi[k] != 0xFFFFFFFFu) ? (precise::exp(bv[k] - mv) * inv) : 0.0f;
+      out_probs[ob + k] = (bi[k] != 0xFFFFFFFFu) ? (fast::exp(bv[k] - mv) * inv) : 0.0f;
     }
   }
 }
+
+// 6. Q4_S32 (4.5 bpw symmetric per-32 group) DRAFT-ONLY SHORTLIST HEAD PACKER + TOP-6 KERNEL.
+// Packed at load time on GPU for EXL3 checkpoints; target verification always uses exact lossless LBF11 lm_head.
+[[kernel, max_total_threads_per_threadgroup(128)]] void nc_q4_pack_bf16(
+    device const ushort* src_bf16 [[buffer(0)]],
+    device uint4* qdata [[buffer(1)]],
+    device half* scales [[buffer(2)]],
+    constant uint2& nk [[buffer(3)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tg * 4u + sg;
+  const uint N = nk.x, K = nk.y;
+  if (row >= N) return;
+  const uint ng = K >> 5;
+  device const ushort* sr = src_bf16 + ulong(row) * K;
+  device uint4* qr = qdata + ulong(row) * ng;
+  device half* scr = scales + ulong(row) * ng;
+  for (uint g = lane; g < ng; g += 32u) {
+    device const ushort* gp = sr + g * 32u;
+    float v[32];
+    float amax = 0.0f;
+    for (uint i = 0u; i < 32u; ++i) {
+      const float x = as_type<float>(uint(gp[i]) << 16);
+      v[i] = x;
+      amax = max(amax, fabs(x));
+    }
+    const half sc = half(amax * (1.0f / 7.0f));
+    const float fsc = float(sc);
+    const float inv = (fsc > 0.0f) ? (1.0f / fsc) : 0.0f;
+    scr[g] = sc;
+    uint w[4] = { 0u, 0u, 0u, 0u };
+    for (uint j = 0u; j < 4u; ++j) {
+      uint pack = 0u;
+      for (uint b = 0u; b < 8u; ++b) {
+        const int q = clamp(int(rint(v[j * 8u + b] * inv)), -7, 7) + 8;
+        pack |= (uint(q) << (b * 4u));
+      }
+      w[j] = pack;
+    }
+    qr[g] = uint4(w[0], w[1], w[2], w[3]);
+  }
+}
+
+template <int RB, int NC>
+[[kernel, max_total_threads_per_threadgroup(128)]] void nc_q4_shortlist_top6_impl(
+    device const bfloat* X [[buffer(0)]],
+    device const uint4* qdata [[buffer(1)]],
+    device const half* scales [[buffer(2)]],
+    device float* p_vals [[buffer(3)]],
+    device uint* p_ids [[buffer(4)]],
+    device float2* p_lse [[buffer(5)]],
+    constant Lbf11Args& a [[buffer(6)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint ntg [[threadgroups_per_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tv[RB][24];
+  threadgroup uint ti[RB][24];
+  threadgroup float tm[RB][4], tl[RB][4];
+  const uint chunk = (a.N + ntg - 1u) / ntg;
+  const uint lo_n = tg * chunk, hi_n = min(a.N, lo_n + chunk);
+  const uint ng = a.K >> 5;
+  const uint n_waves = (ng + 31u) >> 5;
+  const ulong xs4 = ulong(a.x_stride >> 3);
+  device const uint4* X4 = reinterpret_cast<device const uint4*>(X);
+
+  float bv[RB][6]; uint bi[RB][6]; float mv[RB], lv[RB];
+  #pragma clang loop unroll(full)
+  for (int r = 0; r < RB; ++r) {
+    mv[r] = -INFINITY; lv[r] = 0.0f;
+    for (int k = 0; k < 6; ++k) { bv[r][k] = -INFINITY; bi[r][k] = 0xFFFFFFFFu; }
+  }
+
+  for (uint n0 = lo_n + sg * uint(NC); n0 < hi_n; n0 += 4u * uint(NC)) {
+    device const uint4* qp[NC];
+    device const half* sp[NC];
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < NC; ++c) {
+      const uint nc = min(n0 + uint(c), a.N - 1u);
+      qp[c] = qdata + ulong(nc) * ng;
+      sp[c] = scales + ulong(nc) * ng;
+    }
+    float acc[NC][RB];
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < NC; ++c) for (int r = 0; r < RB; ++r) acc[c][r] = 0.0f;
+
+    for (uint wv = 0u; wv < n_waves; ++wv) {
+      const uint g = wv * 32u + lane;
+      if (g < ng) {
+        uint4 qv[NC];
+        float sc[NC];
+        float gacc[NC][RB];
+        float xsum[RB];
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < NC; ++c) {
+          qv[c] = qp[c][g];
+          sc[c] = float(sp[c][g]);
+          for (int r = 0; r < RB; ++r) gacc[c][r] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RB; ++r) xsum[r] = 0.0f;
+
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+          const uint blk = g * 4u + j;
+          float4 x0[RB], x1[RB];
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < RB; ++r) {
+            const uint4 xv = X4[ulong(min(uint(r), a.rows - 1u)) * xs4 + blk];
+            x0[r] = nc_bf16x4(xv.xy);
+            x1[r] = nc_bf16x4(xv.zw);
+            const float4 s4 = x0[r] + x1[r];
+            xsum[r] += (s4.x + s4.y) + (s4.z + s4.w);
+          }
+          #pragma clang loop unroll(full)
+          for (int c = 0; c < NC; ++c) {
+            const uint pw = qv[c][j];
+            const float4 w0 = float4(float(pw & 15u), float((pw >> 4u) & 15u), float((pw >> 8u) & 15u), float((pw >> 12u) & 15u));
+            const float4 w1 = float4(float((pw >> 16u) & 15u), float((pw >> 20u) & 15u), float((pw >> 24u) & 15u), float(pw >> 28u));
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RB; ++r) {
+              gacc[c][r] += dot(x0[r], w0) + dot(x1[r], w1);
+            }
+          }
+        }
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < NC; ++c) {
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < RB; ++r) {
+            acc[c][r] = fma(gacc[c][r] - 8.0f * xsum[r], sc[c], acc[c][r]);
+          }
+        }
+      }
+    }
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < RB; ++r) {
+      #pragma clang loop unroll(full)
+      for (int c = 0; c < NC; ++c) {
+        const float v = simd_sum(acc[c][r]);
+        if (lane == 0u && n0 + uint(c) < hi_n) {
+          nc_lbf11_top6_ins(v, n0 + uint(c), bv[r], bi[r]);
+          const float nm = max(mv[r], v);
+          lv[r] = fma(lv[r], (mv[r] == -INFINITY ? 0.0f : fast::exp(mv[r] - nm)), fast::exp(v - nm));
+          mv[r] = nm;
+        }
+      }
+    }
+  }
+  if (lane == 0u) {
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < RB; ++r) {
+      tm[r][sg] = mv[r]; tl[r][sg] = lv[r];
+      for (int k = 0; k < 6; ++k) { tv[r][sg * 6u + k] = bv[r][k]; ti[r][sg * 6u + k] = bi[r][k]; }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u && lane < a.rows && lane < uint(RB)) {
+    float rv[6] = {-INFINITY,-INFINITY,-INFINITY,-INFINITY,-INFINITY,-INFINITY};
+    uint ri[6] = {0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu};
+    for (uint j = 0; j < 24u; ++j) nc_lbf11_top6_ins(tv[lane][j], ti[lane][j], rv, ri);
+    const float mmax = max(max(tm[lane][0], tm[lane][1]), max(tm[lane][2], tm[lane][3]));
+    float lsum = 0.0f;
+    for (uint g = 0; g < 4u; ++g) if (tl[lane][g] > 0.0f) lsum = fma(tl[lane][g], fast::exp(tm[lane][g] - mmax), lsum);
+    const ulong ob = (ulong(lane) * ntg + tg) * 6ul;
+    for (uint k = 0; k < 6u; ++k) { p_vals[ob + k] = rv[k]; p_ids[ob + k] = ri[k]; }
+    p_lse[ulong(lane) * ntg + tg] = float2(mmax, lsum);
+  }
+}
+
+#define NC_Q4_S6(RB, NC) \
+  template [[host_name("nc_q4_shortlist_top6_r" #RB)]] kernel void nc_q4_shortlist_top6_impl<RB, NC>( \
+      device const bfloat*, device const uint4*, device const half*, \
+      device float*, device uint*, device float2*, constant Lbf11Args&, uint, uint, uint, uint);
+NC_Q4_S6(1, 2) NC_Q4_S6(2, 2) NC_Q4_S6(3, 2) NC_Q4_S6(4, 2) NC_Q4_S6(5, 1) NC_Q4_S6(6, 1)

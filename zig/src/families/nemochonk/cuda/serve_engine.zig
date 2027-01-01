@@ -254,7 +254,7 @@ fn requestedLanes(o: api.Open) u32 {
 }
 
 pub fn refusal(o: api.Open) ?[]const u8 {
-    if (o.tp != 1 and o.tp != 2) return "NemoChonk CUDA: --tp must be 1 or 2";
+    if (o.tp != 1 and o.tp != 2 and o.tp != 4) return "NemoChonk CUDA: --tp must be 1, 2, or 4";
     if (o.rank >= o.tp) return "NemoChonk CUDA: --rank must be less than --tp";
     if (o.slide or o.learn != null or o.learn_conversations or o.recall or o.record != null or o.spill != .off)
         return "NemoChonk CUDA: learned states and on-disk prompt states are not implemented";
@@ -467,17 +467,22 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
 
     const active_backend = if (h.drafted) |*dr| dr.backend() else m.backend();
     const model_facts = if (h.drafted) |*dr| dr.facts(m.facts()) else m.facts();
-    const default_drafts: u32 = if (use_dflash2) family.backend.window - 1 else if (use_mtp) (if (use_tree) @as(u32, 7) else @as(u32, 4)) else 0;
+    const default_drafts: u32 = if (use_dflash2) family.backend.window - 1 else if (use_mtp) (if (use_tree) @as(u32, 7) else if (world >= 4 and c.hidden >= 4096) @as(u32, 5) else @as(u32, 4)) else 0;
     const max_drafts: u32 = @intCast(@min(envUsize("TF_NEMOCHONK_MAX_DRAFTS", default_drafts), family.backend.window - 1));
     h.config = try lanes.Config.init(gpa, model_facts, family.backend.window, max_drafts);
     h.clock = .{ .io = io };
     h.core_eng = lanes.Engine.init(gpa, &h.config.?, active_backend, h.clock.clock());
 
-    const policy = if (world > 1 and h.model.?.has_exl3)
+    const policy = if (world == 4 and h.model.?.has_exl3)
         (if (m.state.fp8_kv)
-            "Mistral 5 Flash native CUDA SM12.1 TP=2+EP=2 (4bpw EXL3 pruned MoE + LBF11 + RoCE RDMA + MXFP8 KV + MTP)"
+            "Mistral 5 Flash native CUDA SM12.1 TP=4+EP=4 (EXL3 pruned MoE + LBF11 + RoCE RDMA + MXFP8 KV + MTP)"
         else
-            "Mistral 5 Flash native CUDA SM12.1 TP=2+EP=2 (4bpw EXL3 pruned MoE + LBF11 + RoCE RDMA + exact BF16 KV + MTP)")
+            "Mistral 5 Flash native CUDA SM12.1 TP=4+EP=4 (EXL3 pruned MoE + LBF11 + RoCE RDMA + exact BF16 KV + MTP)")
+    else if (world > 1 and h.model.?.has_exl3)
+        (if (m.state.fp8_kv)
+            "Mistral 5 Flash native CUDA SM12.1 TP=2+EP=2 (EXL3 pruned MoE + LBF11 + RoCE RDMA + MXFP8 KV + MTP)"
+        else
+            "Mistral 5 Flash native CUDA SM12.1 TP=2+EP=2 (EXL3 pruned MoE + LBF11 + RoCE RDMA + exact BF16 KV + MTP)")
     else if (use_dflash2)
         "Mistral 5 native CUDA SM12.1 (bit-exact LBF11 BF16 dense/head + exact BF16 KV + native MXFP4 experts + DFlash2 + CUDA Graphs)"
     else if (use_mtp)

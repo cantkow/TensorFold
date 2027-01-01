@@ -204,14 +204,14 @@ pub const CudaBackend = struct {
                 buf[2 * i] = @truncate(id);
                 buf[2 * i + 1] = @truncate(id >> 32);
             }
-            try l.send(m.k.put_words, .{ .kind = @intFromEnum(tp_mod.StepKind.snap_drop) }, buf[0 .. 2 * n]);
+            try l.send(m.k.put_words, .{ .kind = @backingInt(tp_mod.StepKind.snap_drop) }, buf[0 .. 2 * n]);
             m.dropped_snaps.replaceRangeAssumeCapacity(0, n, &.{});
         }
     }
 
     pub fn sendStep(m: *CudaBackend, h: tp_mod.StepHeader, payload: []const u32) !void {
         const l = m.link orelse return;
-        if (h.kind != @intFromEnum(tp_mod.StepKind.snap_drop)) try m.flushDroppedSnaps();
+        if (h.kind != @backingInt(tp_mod.StepKind.snap_drop)) try m.flushDroppedSnaps();
         try l.send(m.k.put_words, h, payload);
     }
 
@@ -220,13 +220,13 @@ pub const CudaBackend = struct {
         const id = m.next_snap_id;
         m.next_snap_id += 1;
         try m.snap_ids.put(m.a, @intFromPtr(snap), id);
-        try m.sendStep(.{ .kind = @intFromEnum(tp_mod.StepKind.snap_save), .slot = slot, .p0 = at, .a64 = id }, &.{});
+        try m.sendStep(.{ .kind = @backingInt(tp_mod.StepKind.snap_save), .slot = slot, .p0 = at, .a64 = id }, &.{});
     }
 
     pub fn notifySnapRestore(m: *CudaBackend, slot: u32, snap: *const snapshot.Snap) !void {
         if (m.link == null) return;
         const id = m.snap_ids.get(@intFromPtr(snap)) orelse return error.SnapshotIncompatible;
-        try m.sendStep(.{ .kind = @intFromEnum(tp_mod.StepKind.snap_restore), .slot = slot, .a64 = id }, &.{});
+        try m.sendStep(.{ .kind = @backingInt(tp_mod.StepKind.snap_restore), .slot = slot, .a64 = id }, &.{});
     }
 
     pub fn notifySnapDrop(m: *CudaBackend, snap: *const snapshot.Snap) void {
@@ -341,7 +341,7 @@ pub const CudaBackend = struct {
                 @memcpy(pbuf[need_mtp_rows .. 2 * need_mtp_rows], row_buf[0..need_mtp_rows]);
             }
             try m.sendStep(.{
-                .kind = @intFromEnum(tp_mod.StepKind.snap_prep),
+                .kind = @backingInt(tp_mod.StepKind.snap_prep),
                 .slot = slot,
                 .p0 = at,
                 .p1 = need_mtp_rows,
@@ -354,14 +354,14 @@ pub const CudaBackend = struct {
 
     pub fn sendEnd(m: *CudaBackend) void {
         const l = m.link orelse return;
-        l.send(m.k.put_words, .{ .kind = @intFromEnum(tp_mod.StepKind.end) }, &.{}) catch {};
+        l.send(m.k.put_words, .{ .kind = @backingInt(tp_mod.StepKind.end) }, &.{}) catch {};
         m.stream.synchronize() catch {};
     }
 
     pub fn sendIdle(m: *CudaBackend) void {
         const l = m.link orelse return;
         if (l.asleep or !cuda.tp_watch.open()) return;
-        l.send(m.k.put_words, .{ .kind = @intFromEnum(tp_mod.StepKind.idle) }, &.{}) catch return;
+        l.send(m.k.put_words, .{ .kind = @backingInt(tp_mod.StepKind.idle) }, &.{}) catch return;
         m.stream.synchronize() catch {};
         l.asleep = true;
     }
@@ -387,9 +387,14 @@ pub const CudaBackend = struct {
             f.speculate = true;
             f.speculate_early = false;
             f.plain_guard = true;
-            f.drafts = if (m.use_tree) 7 else 4;
-            f.mtp_step_ms = if (is_large) 2.5 else 2.0;
-            f.window_costs = if (is_large) &helpers.flash_window_costs else &helpers.mtp_window_costs;
+            f.drafts = if (m.use_tree) 7 else if (is_large and m.model.world >= 4) 5 else 4;
+            f.mtp_step_ms = if (is_large) (if (m.model.world >= 4) 1.0 else 2.0) else 2.0;
+            f.window_costs = if (!is_large)
+                &helpers.mtp_window_costs
+            else if (m.model.world >= 4)
+                &helpers.flash_4x_window_costs
+            else
+                &helpers.flash_window_costs;
             f.draft_prior = &helpers.mtp_prior;
         }
         return f;
@@ -482,7 +487,7 @@ pub const CudaBackend = struct {
         for (m.slots, 0..) |*slot, i| {
             if (slot.stream == null) {
                 const idx: u32 = @intCast(i);
-                try m.sendStep(.{ .kind = @intFromEnum(tp_mod.StepKind.reset), .slot = idx }, &.{});
+                try m.sendStep(.{ .kind = @backingInt(tp_mod.StepKind.reset), .slot = idx }, &.{});
                 try m.state.reset(idx, m.stream.handle);
                 try m.stream.synchronize();
                 if (m.vis_encoded.len > idx) {
@@ -508,7 +513,7 @@ pub const CudaBackend = struct {
                                 slot.held_count = 0;
                             } else |_| {
                                 if (m.on_release) |cb| cb.func(cb.ctx, s);
-                                m.sendStep(.{ .kind = @intFromEnum(tp_mod.StepKind.reset), .slot = idx }, &.{}) catch {};
+                                m.sendStep(.{ .kind = @backingInt(tp_mod.StepKind.reset), .slot = idx }, &.{}) catch {};
                                 m.state.reset(idx, m.stream.handle) catch {};
                                 m.stream.synchronize() catch {};
                                 s.reuse_failed = true;
@@ -608,7 +613,7 @@ pub const CudaBackend = struct {
                 const sp = m.vis_spans[slot].items;
                 const flat: []const u32 = @ptrCast(sp);
                 try m.sendStep(.{
-                    .kind = @intFromEnum(tp_mod.StepKind.vision_emb),
+                    .kind = @backingInt(tp_mod.StepKind.vision_emb),
                     .slot = slot,
                     .p0 = n_toks,
                     .p1 = @intCast(sp.len),
@@ -623,7 +628,7 @@ pub const CudaBackend = struct {
         const need_bridge = m.use_mtp and pos > 0 and m.slots[slot].mtp_pos < pos;
         if (need_bridge) {
             const bid = [_]u32{prompt[pos]};
-            try m.sendStep(.{ .kind = @intFromEnum(tp_mod.StepKind.mtp_bridge), .slot = slot, .p0 = pos }, &bid);
+            try m.sendStep(.{ .kind = @backingInt(tp_mod.StepKind.mtp_bridge), .slot = slot, .p0 = pos }, &bid);
             const bmr = [_]kernels.DsaRow{.{ .slot = slot, .pos = pos - 1 }};
             try m.scratch.uploadMtpMeta(&bid, &bmr, m.stream);
             try m.scratch.h_final.upload(0, m.hLastBytes(slot));
@@ -638,7 +643,7 @@ pub const CudaBackend = struct {
         if (m.link != null) {
             const send_end = if (mtp_rows == rows and end < s.prompt_len) end + 1 else end;
             try m.sendStep(.{
-                .kind = @intFromEnum(tp_mod.StepKind.prefill),
+                .kind = @backingInt(tp_mod.StepKind.prefill),
                 .slot = slot,
                 .p0 = rows,
                 .p1 = @as(u32, @intFromBool(is_final)) | (@as(u32, @intFromBool(has_vis)) << 1),
@@ -740,7 +745,7 @@ pub const CudaBackend = struct {
 
         const is_greedy = (s.sampling == null or s.sampling.?.temperature <= 0);
         try m.sendStep(.{
-            .kind = @intFromEnum(tp_mod.StepKind.decode1),
+            .kind = @backingInt(tp_mod.StepKind.decode1),
             .slot = slot,
             .p0 = token,
             .p1 = @intFromBool(is_greedy),
@@ -822,7 +827,7 @@ pub const CudaBackend = struct {
                 }
             }
             try m.sendStep(.{
-                .kind = @intFromEnum(tp_mod.StepKind.verify),
+                .kind = @backingInt(tp_mod.StepKind.verify),
                 .p0 = @intCast(total),
                 .p1 = @as(u32, @intFromBool(any_needs_logits)) | (@as(u32, @intFromBool(is_tree)) << 1),
                 .p2 = @intCast(windows.len),
@@ -907,7 +912,7 @@ pub const CudaBackend = struct {
                 @memcpy(pbuf[pn..][0..path.len], path);
                 pn += path.len;
             }
-            try m.sendStep(.{ .kind = @intFromEnum(tp_mod.StepKind.keep), .p0 = @intCast(windows.len) }, pbuf[0..pn]);
+            try m.sendStep(.{ .kind = @backingInt(tp_mod.StepKind.keep), .p0 = @intCast(windows.len) }, pbuf[0..pn]);
         }
         var any_compacted = false;
         for (paths, 0..) |path, i| {
@@ -973,7 +978,7 @@ pub const CudaBackend = struct {
                     pn += sync_rows;
                 }
                 try m.sendStep(.{
-                    .kind = @intFromEnum(tp_mod.StepKind.draft_chain),
+                    .kind = @backingInt(tp_mod.StepKind.draft_chain),
                     .slot = slot,
                     .p0 = depth,
                     .p1 = @as(u32, @intFromBool(do_tree)) | (@as(u32, @intFromBool(from_h_last)) << 1),
@@ -1011,7 +1016,7 @@ pub const CudaBackend = struct {
         m.ensureCtx() catch {};
         const slot = m.find(s) catch return;
         if (m.taps) |*ts| ts.clearSlot(slot);
-        m.sendStep(.{ .kind = @intFromEnum(tp_mod.StepKind.reset), .slot = slot }, &.{}) catch {};
+        m.sendStep(.{ .kind = @backingInt(tp_mod.StepKind.reset), .slot = slot }, &.{}) catch {};
         m.state.reset(slot, m.stream.handle) catch {};
         m.stream.synchronize() catch {};
         if (m.vis_encoded.len > slot) {
@@ -1035,7 +1040,7 @@ pub const CudaBackend = struct {
         while (true) {
             const msg = try link.receive();
             const h = msg.h;
-            const kind: tp_mod.StepKind = @enumFromInt(h.kind);
+            const kind: tp_mod.StepKind = @fromBackingInt(@intCast(h.kind));
             switch (kind) {
                 .reset => {
                     const slot = h.slot;

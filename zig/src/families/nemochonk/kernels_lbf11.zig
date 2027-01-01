@@ -6,6 +6,7 @@ const abi = @import("kernels_abi.zig");
 const lmh = @import("kernels_lbf11_lmh.zig");
 pub const Ref = abi.Ref;
 pub const Lbf11Weight = abi.Lbf11Weight;
+pub const DraftQ4Weight = abi.DraftQ4Weight;
 pub const XMode = abi.XMode;
 
 pub const Lbf11Args = extern struct {
@@ -92,6 +93,8 @@ pub const Pipelines = struct {
     lmhead: [8]mtl.Pipeline,
     lmhead_wv: [2]mtl.Pipeline,
     shortlist_top6: [6]mtl.Pipeline,
+    q4_pack_bf16: mtl.Pipeline,
+    q4_shortlist_top6: [6]mtl.Pipeline,
     shortlist_top6_reduce: mtl.Pipeline,
 
     // Intra-TG Split-K (SK=2,3,4) + Xf32/WV + Greedy Fast LMHead!
@@ -107,7 +110,7 @@ pub const Pipelines = struct {
     sk4_gd_wv: [3]mtl.Pipeline,
     lmh_g_bf: [5]mtl.Pipeline,
     lmh_g_xf: [5]mtl.Pipeline,
-    lmh_g_wv: [2]mtl.Pipeline,
+    lmh_g_wv: [3]mtl.Pipeline,
     lmh_lm_bf: [5]mtl.Pipeline,
     lmh_lm_xf: [5]mtl.Pipeline,
     lmh_lm_wv: [3]mtl.Pipeline,
@@ -167,6 +170,7 @@ pub const Pipelines = struct {
         }
         p.lmh_g_wv[0] = try mtl.Pipeline.init(device, lib, "nc_lbf11_lmh_g_wv_r8", false);
         p.lmh_g_wv[1] = try mtl.Pipeline.init(device, lib, "nc_lbf11_lmh_g_wv_r12", false);
+        p.lmh_g_wv[2] = try mtl.Pipeline.init(device, lib, "nc_lbf11_lmh_g_wv_r16", false);
         p.minp_reduce_max = try mtl.Pipeline.init(device, lib, "nc_minp_reduce_max", false);
         p.minp_gumbel_part = try mtl.Pipeline.init(device, lib, "nc_minp_gumbel_part", false);
 
@@ -180,7 +184,9 @@ pub const Pipelines = struct {
         for (0..6) |i| {
             var b: [64]u8 = undefined;
             p.shortlist_top6[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_lbf11_shortlist_top6_r{d}", .{i + 1}), false);
+            p.q4_shortlist_top6[i] = try mtl.Pipeline.init(device, lib, try std.fmt.bufPrint(&b, "nc_q4_shortlist_top6_r{d}", .{i + 1}), false);
         }
+        p.q4_pack_bf16 = try mtl.Pipeline.init(device, lib, "nc_q4_pack_bf16", false);
         p.shortlist_top6_reduce = try mtl.Pipeline.init(device, lib, "nc_lbf11_shortlist_top6_reduce", false);
         p.nax_tree_bf16 = @import("kernels_load.zig").loadOptionalNax(mtl.Pipeline, device, lib, "nc_lbf11_nax_tree_bf16");
         p.nax_tree_f32 = @import("kernels_load.zig").loadOptionalNax(mtl.Pipeline, device, lib, "nc_lbf11_nax_tree_f32");
@@ -232,14 +238,20 @@ pub const Pipelines = struct {
         }
         p.minp_reduce_max.deinit();
         p.minp_gumbel_part.deinit();
-        for (0..2) |i| {
+        for (0..3) |i| {
             p.lmh_g_wv[i].deinit();
+        }
+        for (0..2) |i| {
             p.tree_wv_bf16[i].deinit();
             p.tree_wv_f32[i].deinit();
             p.lmhead_wv[i].deinit();
         }
         p.xpack_wv.deinit();
-        for (0..6) |i| p.shortlist_top6[i].deinit();
+        for (0..6) |i| {
+            p.shortlist_top6[i].deinit();
+            p.q4_shortlist_top6[i].deinit();
+        }
+        p.q4_pack_bf16.deinit();
         p.shortlist_top6_reduce.deinit();
         if (p.nax_tree_bf16) |pl| pl.deinit();
         if (p.nax_tree_f32) |pl| pl.deinit();
@@ -561,6 +573,18 @@ pub const Pipelines = struct {
     }
     pub fn shortlistTop6(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, lw: Lbf11Weight, p_vals: Ref, p_ids: Ref, p_lse: Ref, out_ids: Ref, out_probs: Ref, rows: u32, K: u32, V_short: u32) void {
         lmh.shortlistTop6(p, e, x, lw, p_vals, p_ids, p_lse, out_ids, out_probs, rows, K, V_short);
+    }
+    pub fn q4ShortlistTop6(p: *const Pipelines, e: mtl.ComputeEncoder, x: Ref, qw: DraftQ4Weight, p_vals: Ref, p_ids: Ref, p_lse: Ref, out_ids: Ref, out_probs: Ref, rows: u32, K: u32, V_short: u32) void {
+        lmh.q4ShortlistTop6(p, e, x, qw, p_vals, p_ids, p_lse, out_ids, out_probs, rows, K, V_short);
+    }
+    pub fn packQ4Bf16(p: *const Pipelines, e: mtl.ComputeEncoder, src_bf16: Ref, qdata: Ref, scales: Ref, N: u32, K: u32) void {
+        e.setPipeline(p.q4_pack_bf16);
+        e.setBuffer(src_bf16.buf, src_bf16.off, 0);
+        e.setBuffer(qdata.buf, qdata.off, 1);
+        e.setBuffer(scales.buf, scales.off, 2);
+        const nk = [2]u32{ N, K };
+        e.setValue(nk, 3);
+        e.dispatchGroups(mtl.Size.of((N + 3) / 4, 1, 1), mtl.Size.of(128, 1, 1));
     }
     pub fn treeBeamInit(p: *const Pipelines, e: mtl.ComputeEncoder, s_ids: Ref, s_probs: Ref, lut: Ref, st: Ref, d_ids: Ref, h_idx: Ref, anc: Ref, a: TreeBeamArgs) void {
         lmh.treeBeamInit(p, e, s_ids, s_probs, lut, st, d_ids, h_idx, anc, a);

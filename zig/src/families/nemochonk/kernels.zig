@@ -496,6 +496,10 @@ pub const Kernels = struct {
     }
 
     pub fn shortlistTop6(k: *const Kernels, e: mtl.ComputeEncoder, x: Ref, w: DenseWeight, p_vals: Ref, p_ids: Ref, p_lse: Ref, out_ids: Ref, out_probs: Ref, rows: u32, K: u32, V_short: u32) void {
+        if (w.q4_draft) |qw| {
+            k.lbf11.q4ShortlistTop6(e, x, qw, p_vals, p_ids, p_lse, out_ids, out_probs, rows, K, V_short);
+            return;
+        }
         if (w.lbf11) |lw| {
             k.lbf11.shortlistTop6(e, x, lw, p_vals, p_ids, p_lse, out_ids, out_probs, rows, K, V_short);
             return;

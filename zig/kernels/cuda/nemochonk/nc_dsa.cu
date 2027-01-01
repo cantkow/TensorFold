@@ -278,7 +278,8 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_mqa_prefill_mma(
   for (uint32_t i = tid; i < 512u; i += 128u) {
     const uint32_t h = i >> 5;
     const uint32_t c = (i & 31u) << 3;
-    *reinterpret_cast<uint4*>(sm_q + h * LD_Q + c) = __ldg(reinterpret_cast<const uint4*>(q_base + h * HEAD_DIM + c));
+    *reinterpret_cast<uint4*>(sm_q + h * LD_Q + c) =
+        (h_base + h < a.n_heads) ? __ldg(reinterpret_cast<const uint4*>(q_base + h * HEAD_DIM + c)) : make_uint4(0u, 0u, 0u, 0u);
   }
   __syncthreads();
 
@@ -409,13 +410,19 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_mqa_prefill_mma(
   const float inv0 = (sm_l[gq] > 0.0f) ? (1.0f / sm_l[gq]) : 0.0f;
   const float inv1 = (sm_l[gq + 8u] > 0.0f) ? (1.0f / sm_l[gq + 8u]) : 0.0f;
   __nv_bfloat16* y_base = out + static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + blockIdx.y * 16u * HEAD_DIM;
+  const bool live0 = (h_base + gq < a.n_heads);
+  const bool live1 = (h_base + gq + 8u < a.n_heads);
 #pragma unroll
   for (uint32_t dt = 0u; dt < 8u; ++dt) {
     const uint32_t d0 = sg * 64u + dt * 8u + 2u * tl;
-    y_base[gq * HEAD_DIM + d0 + 0u] = __float2bfloat16(o_acc[dt][0] * inv0);
-    y_base[gq * HEAD_DIM + d0 + 1u] = __float2bfloat16(o_acc[dt][1] * inv0);
-    y_base[(gq + 8u) * HEAD_DIM + d0 + 0u] = __float2bfloat16(o_acc[dt][2] * inv1);
-    y_base[(gq + 8u) * HEAD_DIM + d0 + 1u] = __float2bfloat16(o_acc[dt][3] * inv1);
+    if (live0) {
+      y_base[gq * HEAD_DIM + d0 + 0u] = __float2bfloat16(o_acc[dt][0] * inv0);
+      y_base[gq * HEAD_DIM + d0 + 1u] = __float2bfloat16(o_acc[dt][1] * inv0);
+    }
+    if (live1) {
+      y_base[(gq + 8u) * HEAD_DIM + d0 + 0u] = __float2bfloat16(o_acc[dt][2] * inv1);
+      y_base[(gq + 8u) * HEAD_DIM + d0 + 1u] = __float2bfloat16(o_acc[dt][3] * inv1);
+    }
   }
 }
 
@@ -450,13 +457,15 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_direct(
 
   const uint32_t h0 = h_base + sg * 2u;
   const uint32_t h1 = h0 + 1u;
+  const bool live0 = (h0 < a.n_heads);
+  const bool live1 = (h1 < a.n_heads);
   const __nv_bfloat16* q_base = qkv + static_cast<uint64_t>(r) * a.qkv_stride;
   float q0[8], q1[8], acc0[8], acc1[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const uint32_t d = lane * 8u + i;
-    q0[i] = __bfloat162float(q_base[h0 * HEAD_DIM + d]) * MQA_SCALE;
-    q1[i] = __bfloat162float(q_base[h1 * HEAD_DIM + d]) * MQA_SCALE;
+    q0[i] = live0 ? (__bfloat162float(q_base[h0 * HEAD_DIM + d]) * MQA_SCALE) : 0.0f;
+    q1[i] = live1 ? (__bfloat162float(q_base[h1 * HEAD_DIM + d]) * MQA_SCALE) : 0.0f;
     acc0[i] = 0.0f;
     acc1[i] = 0.0f;
   }
@@ -521,12 +530,15 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_direct(
 
   const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
   const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
-  __nv_bfloat16* y0 = out + static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + h0 * HEAD_DIM + lane * 8u;
-  __nv_bfloat16* y1 = out + static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + h1 * HEAD_DIM + lane * 8u;
+  if (live0) {
+    __nv_bfloat16* y0 = out + static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + h0 * HEAD_DIM + lane * 8u;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    y0[i] = __float2bfloat16(acc0[i] * inv0);
-    y1[i] = __float2bfloat16(acc1[i] * inv1);
+    for (int i = 0; i < 8; ++i) y0[i] = __float2bfloat16(acc0[i] * inv0);
+  }
+  if (live1) {
+    __nv_bfloat16* y1 = out + static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + h1 * HEAD_DIM + lane * 8u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) y1[i] = __float2bfloat16(acc1[i] * inv1);
   }
 }
 
@@ -554,13 +566,15 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend(
 
   const uint32_t h0 = h_base + sg * 2u;
   const uint32_t h1 = h0 + 1u;
+  const bool live0 = (h0 < a.n_heads);
+  const bool live1 = (h1 < a.n_heads);
   const __nv_bfloat16* q_base = qkv + static_cast<uint64_t>(r) * a.qkv_stride;
   float q0[8], q1[8], acc0[8], acc1[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const uint32_t d = lane * 8u + i;
-    q0[i] = __bfloat162float(q_base[h0 * HEAD_DIM + d]) * MQA_SCALE;
-    q1[i] = __bfloat162float(q_base[h1 * HEAD_DIM + d]) * MQA_SCALE;
+    q0[i] = live0 ? (__bfloat162float(q_base[h0 * HEAD_DIM + d]) * MQA_SCALE) : 0.0f;
+    q1[i] = live1 ? (__bfloat162float(q_base[h1 * HEAD_DIM + d]) * MQA_SCALE) : 0.0f;
     acc0[i] = 0.0f;
     acc1[i] = 0.0f;
   }
@@ -631,16 +645,17 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend(
   }
 
   const uint64_t p_stride = HEAD_DIM + 2u;
-  float* p0 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h0) * a.splits + split) * p_stride;
-  float* p1 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h1) * a.splits + split) * p_stride;
+  if (live0) {
+    float* p0 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h0) * a.splits + split) * p_stride;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    p0[lane * 8u + i] = acc0[i];
-    p1[lane * 8u + i] = acc1[i];
+    for (int i = 0; i < 8; ++i) p0[lane * 8u + i] = acc0[i];
+    if (lane == 0u) { p0[HEAD_DIM + 0u] = m0; p0[HEAD_DIM + 1u] = l0; }
   }
-  if (lane == 0u) {
-    p0[HEAD_DIM + 0u] = m0; p0[HEAD_DIM + 1u] = l0;
-    p1[HEAD_DIM + 0u] = m1; p1[HEAD_DIM + 1u] = l1;
+  if (live1) {
+    float* p1 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h1) * a.splits + split) * p_stride;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) p1[lane * 8u + i] = acc1[i];
+    if (lane == 0u) { p1[HEAD_DIM + 0u] = m1; p1[HEAD_DIM + 1u] = l1; }
   }
 }
 

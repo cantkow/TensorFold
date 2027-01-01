@@ -443,11 +443,16 @@ fn queueMoe(
     };
 
     try bld.queueLbf11(&.{ gate, dp }, H, &dst.gate_down_fused);
-    if (world > 1 and exl3_moe != null and has_shortcut and (L % world) == 0) {
-        const L_loc = L / world;
-        const L_off = rank * L_loc;
+    if (world > 1 and exl3_moe != null and has_shortcut and (L % 256) == 0 and (L / 256) >= world) {
+        const n_blks: u32 = L / 256;
+        const base_blks: u32 = n_blks / world;
+        const rem_blks: u32 = n_blks % world;
+        const L_loc: u32 = (base_blks + @intFromBool(rank < rem_blks)) * 256;
+        const L_off: u32 = (rank * base_blks + @min(rank, rem_blks)) * 256;
         try bld.queueLbf11ColSlice(up, L_off, L_loc, L, &dst.up_proj);
         dst.up_proj_sharded = true;
+        dst.up_proj_k_off = L_off;
+        dst.up_proj_k_len = L_loc;
     } else {
         try bld.queueLbf11(&.{up}, L, &dst.up_proj);
     }

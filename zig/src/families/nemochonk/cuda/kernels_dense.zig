@@ -319,13 +319,14 @@ pub const Ops = struct {
         }
     }
 
-    /// Run LBF11 LM-head argmax on a single local shard [row_off .. row_off + N) -> local best (val, idx) pairs [rows].
+    /// Run LBF11 LM-head argmax on a single local shard [row_off .. row_off + N) -> local best (val, idx) pairs.
     pub fn lmheadArgmaxLocalPairs(
         k: anytype,
         s: Stream,
         x: Ref,
         w_local: DenseWeight,
         row_off: u32,
+        row_lut: ?Ref,
         parts: Ref,
         out_pairs: Ref,
         da: DenseArgs,
@@ -333,17 +334,18 @@ pub const Ops = struct {
         if (da.rows == 0 or da.rows > 16 or da.K % 256 != 0) return false;
         if (w_local != .lbf11) return false;
         const p = w_local.lbf11;
+        const lut_ptr: u64 = if (row_lut) |r| r.ptr else 0;
         var da0 = da;
         da0.N = p.N;
         if (da.rows == 1) {
-            const n_parts: u32 = 1024;
+            const n_parts: u32 = if (p.N <= 16384) 256 else 1024;
             var a0 = Args{};
             a0.add(x.ptr);
             a0.add(p.sm.ptr);
             a0.add(p.bp.ptr);
             a0.add(p.esc_off.ptr);
             a0.add(p.esc.ptr);
-            a0.add(@as(u64, 0));
+            a0.add(lut_ptr);
             a0.add(parts.ptr);
             a0.add(da0);
             a0.add(p.e_base);
@@ -375,7 +377,7 @@ pub const Ops = struct {
             a0.add(p.bp.ptr);
             a0.add(p.esc_off.ptr);
             a0.add(p.esc.ptr);
-            a0.add(@as(u64, 0));
+            a0.add(lut_ptr);
             a0.add(parts.ptr);
             a0.add(da_c);
             a0.add(p.e_base);

@@ -44,6 +44,17 @@ pub const flash_window_costs = [_]lanes.config.Cost{
     .{ .width = 7, .ms = 76.0 },
     .{ .width = 8, .ms = 84.0 },
 };
+// Calibrated Flash-422B 4x DGX Spark (TP=4+EP=4 EXL3 + sharded up_proj + RoCE + Graphs) verify costs (ms).
+pub const flash_4x_window_costs = [_]lanes.config.Cost{
+    .{ .width = 1, .ms = 27.0 },
+    .{ .width = 2, .ms = 29.8 },
+    .{ .width = 3, .ms = 32.8 },
+    .{ .width = 4, .ms = 35.8 },
+    .{ .width = 5, .ms = 39.0 },
+    .{ .width = 6, .ms = 42.3 },
+    .{ .width = 7, .ms = 45.8 },
+    .{ .width = 8, .ms = 49.5 },
+};
 pub const mtp_prior = [_]f64{ 0.56, 0.36, 0.24, 0.16 };
 
 pub fn greedy(values: []const f32) u32 {

@@ -248,6 +248,7 @@ pub fn benchPrompt(
             .{ .max_nodes = 11, .max_depth = 7, .beam_w0 = 6, .beam_w = 4, .stop_thresh = 0.08, .node_prune = 0.015, .deep_vocab = 32768 },
             .{ .max_nodes = 11, .max_depth = 6, .beam_w0 = 6, .beam_w = 4, .stop_thresh = 0.08, .node_prune = 0.015, .deep_vocab = 65536 },
             .{ .max_nodes = 15, .max_depth = 7, .beam_w0 = 6, .beam_w = 4, .stop_thresh = 0.08, .node_prune = 0.015, .deep_vocab = 65536 },
+            .{ .max_nodes = 7, .max_depth = 6, .beam_w0 = 6, .beam_w = 4, .stop_thresh = 0.08, .node_prune = 0.015, .d0_vocab = 65536, .deep_vocab = 65536, .cb1_levels = 3, .cb2_thresh = 0.22, .cb3_thresh = 0.35 },
         }) |tcfg| {
             state.reset(0);
             try sc.load(state, &.{.{ .slot = 0, .rows = @intCast(prompt_ids.len), .commit = true }}, prompt_ids);

@@ -325,7 +325,7 @@ template <int RB, int X_MODE, int ROWS_PER_SG>
       constant Lbf11Args&, uint, uint, uint, uint);
 NC_LMH_G(0, 1, bf, 1) NC_LMH_G(0, 1, bf, 2) NC_LMH_G(0, 1, bf, 3) NC_LMH_G(0, 1, bf, 4) NC_LMH_G(0, 1, bf, 5)
 NC_LMH_G(1, 1, xf, 1) NC_LMH_G(1, 1, xf, 2) NC_LMH_G(1, 1, xf, 3) NC_LMH_G(1, 1, xf, 4) NC_LMH_G(1, 1, xf, 5)
-NC_LMH_G(2, 2, wv, 8) NC_LMH_G(2, 2, wv, 12)
+NC_LMH_G(2, 2, wv, 8) NC_LMH_G(2, 1, wv, 12) NC_LMH_G(2, 1, wv, 16)
 
 // 4. FAST LBF11 LMHEAD -> FP32 LOGITS + PER-TG MAX(logit * inv_t) FOR EXACT GPU MIN_P SAMPLING!
 template <int RB, int X_MODE, int ROWS_PER_SG>
@@ -469,7 +469,7 @@ template <int RB, int X_MODE, int ROWS_PER_SG>
       device uint2*, constant Lbf11Args&, constant Lbf11SampleArgs&, uint, uint, uint, uint);
 NC_LMH_LM(0, 1, bf, 1) NC_LMH_LM(0, 1, bf, 2) NC_LMH_LM(0, 1, bf, 3) NC_LMH_LM(0, 1, bf, 4) NC_LMH_LM(0, 1, bf, 5)
 NC_LMH_LM(1, 1, xf, 1) NC_LMH_LM(1, 1, xf, 2) NC_LMH_LM(1, 1, xf, 3) NC_LMH_LM(1, 1, xf, 4) NC_LMH_LM(1, 1, xf, 5)
-NC_LMH_LM(2, 2, wv, 8) NC_LMH_LM(2, 2, wv, 12) NC_LMH_LM(2, 2, wv, 16)
+NC_LMH_LM(2, 2, wv, 8) NC_LMH_LM(2, 1, wv, 12) NC_LMH_LM(2, 1, wv, 16)
 
 // Reduce per-TG max(logit * inv_t) -> row_lo[r] = max(m + min_log, m - 24.0f). Grid: (rows, 1, 1), TG: (256, 1, 1).
 [[kernel, max_total_threads_per_threadgroup(256)]] void nc_minp_reduce_max(

@@ -967,7 +967,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_prefill_sparse(
   for (uint32_t i = tid; i < 512u; i += 256u) {
     const uint32_t h = i >> 5;
     const uint32_t c = (i & 31u) << 3;
-    *reinterpret_cast<uint4*>(sm_q + h * LD_Q + c) = __ldg(reinterpret_cast<const uint4*>(q_base + h * HEAD_DIM + c));
+    *reinterpret_cast<uint4*>(sm_q + h * LD_Q + c) =
+        (h_base + h < a.n_heads) ? __ldg(reinterpret_cast<const uint4*>(q_base + h * HEAD_DIM + c)) : make_uint4(0u, 0u, 0u, 0u);
   }
   if (sparse && tid < 32u) sm_idx[tid] = (tid < n_keys) ? __ldg(idx_row + tid) : 0u;
   __syncthreads();
@@ -1100,12 +1101,14 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_prefill_sparse(
 
   const float inv0 = (sm_l[gq] > 0.0f) ? (1.0f / sm_l[gq]) : 0.0f;
   const float inv1 = (sm_l[gq + 8u] > 0.0f) ? (1.0f / sm_l[gq + 8u]) : 0.0f;
+  const bool live0 = (h_base + gq < a.n_heads);
+  const bool live1 = (h_base + gq + 8u < a.n_heads);
   __nv_bfloat16* y_base = out + static_cast<uint64_t>(r) * (a.n_heads * HEAD_DIM) + h_base * HEAD_DIM;
 #pragma unroll
   for (uint32_t dt = 0u; dt < 4u; ++dt) {
     const uint32_t d0 = sg * 32u + dt * 8u + 2u * tl;
-    *reinterpret_cast<uint32_t*>(y_base + gq * HEAD_DIM + d0) = nc_pack_bf2_u32(o_acc[dt][0] * inv0, o_acc[dt][1] * inv0);
-    *reinterpret_cast<uint32_t*>(y_base + (gq + 8u) * HEAD_DIM + d0) = nc_pack_bf2_u32(o_acc[dt][2] * inv1, o_acc[dt][3] * inv1);
+    if (live0) *reinterpret_cast<uint32_t*>(y_base + gq * HEAD_DIM + d0) = nc_pack_bf2_u32(o_acc[dt][0] * inv0, o_acc[dt][1] * inv0);
+    if (live1) *reinterpret_cast<uint32_t*>(y_base + (gq + 8u) * HEAD_DIM + d0) = nc_pack_bf2_u32(o_acc[dt][2] * inv1, o_acc[dt][3] * inv1);
   }
 }
 
@@ -1158,7 +1161,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend_mma(
   const uint64_t p_stride = HEAD_DIM + 2u;
 
   if (k_beg >= k_end) {
-    if (tid < 16u) {
+    if (tid < 16u && h_base + tid < a.n_heads) {
       float* p = partial + ((static_cast<uint64_t>(r) * a.n_heads + h_base + tid) * a.splits + split) * p_stride;
       p[HEAD_DIM + 0u] = -INFINITY;
       p[HEAD_DIM + 1u] = 0.0f;
@@ -1173,7 +1176,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend_mma(
   for (uint32_t i = tid; i < 512u; i += 256u) {
     const uint32_t h = i >> 5;
     const uint32_t c = (i & 31u) << 3;
-    *reinterpret_cast<uint4*>(sm_q + h * LD_Q + c) = __ldg(reinterpret_cast<const uint4*>(q_base + h * HEAD_DIM + c));
+    *reinterpret_cast<uint4*>(sm_q + h * LD_Q + c) =
+        (h_base + h < a.n_heads) ? __ldg(reinterpret_cast<const uint4*>(q_base + h * HEAD_DIM + c)) : make_uint4(0u, 0u, 0u, 0u);
   }
   if (tid < 32u) {
     const uint32_t ki = k_beg + tid;
@@ -1304,18 +1308,24 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend_mma(
     }
   }
 
+  const bool live0 = (h_base + gq < a.n_heads);
+  const bool live1 = (h_base + gq + 8u < a.n_heads);
   float* p0 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h_base + gq) * a.splits + split) * p_stride;
   float* p1 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h_base + gq + 8u) * a.splits + split) * p_stride;
 #pragma unroll
   for (uint32_t dt = 0u; dt < 4u; ++dt) {
     const uint32_t d0 = sg * 32u + dt * 8u + 2u * tl;
-    *reinterpret_cast<float2*>(p0 + d0) = make_float2(o_acc[dt][0], o_acc[dt][1]);
-    *reinterpret_cast<float2*>(p1 + d0) = make_float2(o_acc[dt][2], o_acc[dt][3]);
+    if (live0) *reinterpret_cast<float2*>(p0 + d0) = make_float2(o_acc[dt][0], o_acc[dt][1]);
+    if (live1) *reinterpret_cast<float2*>(p1 + d0) = make_float2(o_acc[dt][2], o_acc[dt][3]);
   }
   if (lane == 0u) {
-    float* pm0 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h_base + sg * 2u + 0u) * a.splits + split) * p_stride;
-    float* pm1 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h_base + sg * 2u + 1u) * a.splits + split) * p_stride;
-    pm0[HEAD_DIM + 0u] = m_row[0]; pm0[HEAD_DIM + 1u] = l_row[0];
-    pm1[HEAD_DIM + 0u] = m_row[1]; pm1[HEAD_DIM + 1u] = l_row[1];
+    if (h_base + sg * 2u + 0u < a.n_heads) {
+      float* pm0 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h_base + sg * 2u + 0u) * a.splits + split) * p_stride;
+      pm0[HEAD_DIM + 0u] = m_row[0]; pm0[HEAD_DIM + 1u] = l_row[0];
+    }
+    if (h_base + sg * 2u + 1u < a.n_heads) {
+      float* pm1 = partial + ((static_cast<uint64_t>(r) * a.n_heads + h_base + sg * 2u + 1u) * a.splits + split) * p_stride;
+      pm1[HEAD_DIM + 0u] = m_row[1]; pm1[HEAD_DIM + 1u] = l_row[1];
+    }
   }
 }

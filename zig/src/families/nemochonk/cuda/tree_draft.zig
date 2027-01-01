@@ -23,6 +23,12 @@ pub const flash_verify_ms = [17]f32{
     72.00, 76.00, 80.00, 83.50, 86.50, 89.50, 92.50, 95.50,
 };
 
+// Measured Flash-422B 4x DGX Spark (TP=4+EP=4 EXL3 + sharded up_proj + RoCE + Graphs) verify ms by rows = 1+M.
+pub const flash_4x_verify_ms = [17]f32{
+    27.00, 27.00, 29.80, 32.80, 35.80, 39.00, 42.30, 45.80, 49.50,
+    53.50, 57.50, 61.50, 65.50, 69.50, 73.50, 77.50, 81.50,
+};
+
 pub const TreeConfig = struct {
     max_nodes: u32 = 7, // max draft nodes M (rows = M + 1; <= 7 keeps 0-ULP register-exact verify!)
     beam0: u32 = 4, // children kept at root (depth 0)
@@ -198,8 +204,8 @@ pub fn absorbAndDraftTree(
     var next_h_slot: u32 = 1;
     var depth: u32 = 1;
     const is_large = (m.c.hidden >= 4096);
-    const vms = if (is_large) &flash_verify_ms else &verify_ms;
-    var draft_ms: f32 = if (is_large) 2.8 else 1.65;
+    const vms = if (is_large) (if (m.world >= 4) &flash_4x_verify_ms else &flash_verify_ms) else &verify_ms;
+    var draft_ms: f32 = if (is_large) (if (m.world >= 4) 1.8 else 2.8) else 1.65;
     const exp_cap: u32 = @min(@max(cfg.expand_max, 1), 4);
 
     while (depth < cfg.max_depth and f_len > 0 and next_kv_slot < 15 and next_h_slot < 16) : (depth += 1) {
@@ -242,7 +248,7 @@ pub fn absorbAndDraftTree(
         try d.check(d.api.cuMemcpyDtoHAsync_v2(h_top.ptr, sc.draft_top4.ptr, expand_n * @sizeOf(kernels.DraftTop4Out), s.handle), "cuMemcpyDtoHAsync");
         try s.synchronize();
         plan.levels_run += 1;
-        draft_ms += if (is_large) 2.5 else 1.45;
+        draft_ms += if (is_large) (if (m.world >= 4) 1.5 else 2.5) else 1.45;
 
         var nxt: [16]NodeMeta = undefined;
         var n_nxt: usize = 0;

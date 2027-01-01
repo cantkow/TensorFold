@@ -4,6 +4,7 @@ const lbf = @import("kernels_lbf11.zig");
 const Pipelines = lbf.Pipelines;
 const Ref = lbf.Ref;
 const Lbf11Weight = lbf.Lbf11Weight;
+const DraftQ4Weight = lbf.DraftQ4Weight;
 const Lbf11Args = lbf.Lbf11Args;
 const Lbf11SampleArgs = lbf.Lbf11SampleArgs;
 const TreeBeamArgs = lbf.TreeBeamArgs;
@@ -71,9 +72,9 @@ pub fn lmheadSampleEx(
         e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
         return;
     }
-    // Greedy r=6..12: 2-row/SG wave-packed WV (0-ULP bit-exact with M=1).
-    if (is_greedy and rows >= 6 and rows <= 12) {
-        const wi: usize = if (rows <= 8) 0 else 1;
+    // Greedy r=6..16: 2-row/SG wave-packed WV (0-ULP bit-exact with M=1).
+    if (is_greedy and rows >= 6 and rows <= 16) {
+        const wi: usize = if (rows <= 8) 0 else if (rows <= 12) 1 else 2;
         if (x_mode == .wv and x_aux != null) {
             e.setPipeline(p.lmh_g_wv[wi]);
             Pipelines.bind5(e, x_aux.?, lw.data, lw.esc, lw.row_esc, parts);
@@ -285,6 +286,47 @@ pub fn shortlistTop6(
     e.setBuffer(p_ids.buf, p_ids.off, 5);
     e.setBuffer(p_lse.buf, p_lse.off, 6);
     e.setValue(a, 7);
+    e.dispatchGroups(mtl.Size.of(ntg, 1, 1), mtl.Size.of(128, 1, 1));
+    if (e.dispatchType() == .concurrent) e.barrier();
+    e.setPipeline(p.shortlist_top6_reduce);
+    Pipelines.bind5(e, p_vals, p_ids, p_lse, out_ids, out_probs);
+    e.setValue(ntg, 5);
+    e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(256, 1, 1));
+}
+
+pub fn q4ShortlistTop6(
+    p: *const Pipelines,
+    e: mtl.ComputeEncoder,
+    x: Ref,
+    qw: DraftQ4Weight,
+    p_vals: Ref,
+    p_ids: Ref,
+    p_lse: Ref,
+    out_ids: Ref,
+    out_probs: Ref,
+    rows: u32,
+    K: u32,
+    V_short: u32,
+) void {
+    const a = Lbf11Args{
+        .K = K,
+        .N = V_short,
+        .rows = rows,
+        .x_stride = K,
+        .y_stride = V_short,
+        .e_base = 0,
+        .base_pair = 0,
+    };
+    const ntg: u32 = if (rows == 1 or rows == 3 or rows == 6) 1024 else 512;
+    const rb: usize = if (rows <= 1) 0 else @min(rows, 6) - 1;
+    e.setPipeline(p.q4_shortlist_top6[rb]);
+    e.setBuffer(x.buf, x.off, 0);
+    e.setBuffer(qw.qdata.buf, qw.qdata.off, 1);
+    e.setBuffer(qw.scales.buf, qw.scales.off, 2);
+    e.setBuffer(p_vals.buf, p_vals.off, 3);
+    e.setBuffer(p_ids.buf, p_ids.off, 4);
+    e.setBuffer(p_lse.buf, p_lse.off, 5);
+    e.setValue(a, 6);
     e.dispatchGroups(mtl.Size.of(ntg, 1, 1), mtl.Size.of(128, 1, 1));
     if (e.dispatchType() == .concurrent) e.barrier();
     e.setPipeline(p.shortlist_top6_reduce);

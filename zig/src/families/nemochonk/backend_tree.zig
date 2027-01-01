@@ -70,13 +70,13 @@ const flash_verify_ms_table = [17]f32{
     30.41, 30.41, 34.51, 37.10, 39.61, 41.80, 44.00, 46.20, 48.35,
     51.80, 55.25, 58.70, 62.14, 67.95, 73.75, 79.55, 85.36,
 };
-// Calibrated exact 4bpw EXL3 dead-neuron-pruned Flash-422B FullTarget verify latency (ms) by rows = 1 + M_draft (1..32).
+// Calibrated EXL3 dead-neuron-pruned Flash-422B FullTarget verify latency (ms) by rows = 1 + M_draft (1..32).
 // Note: rows=17..32 crosses the 16-row slice boundary (2x LBF11 LMHead/gateDown/up + m32 EXL3 + gdp_r32), ~+7.1ms step then +0.71ms/row.
 const flash_exl3_verify_ms_table = [33]f32{
-    18.44, 18.44, 21.67, 23.75, 25.82, 26.70, 27.60, 28.48, 29.37,
-    30.13, 30.89, 31.65, 32.41, 33.29, 34.17, 35.04, 35.92,
-    43.05, 43.76, 44.47, 45.18, 45.89, 46.60, 47.31, 48.02,
-    48.73, 49.44, 50.15, 50.86, 51.57, 52.28, 52.99, 53.70,
+    18.64, 18.64, 22.12, 24.22, 26.33, 27.33, 28.33, 29.33, 30.34,
+    31.24, 32.14, 33.03, 33.93, 34.79, 35.66, 36.52, 37.39, 43.05,
+    43.76, 44.47, 45.18, 45.89, 46.60, 47.31, 48.02, 48.73, 49.44,
+    50.15, 50.86, 51.57, 52.28, 52.99, 53.70,
 };
 
 fn runCb(cb: mtl.CommandBuffer) !void {
@@ -219,7 +219,7 @@ pub fn growDynamicTree(
     const max_nodes_cap: u32 = if (is_flash_exl3) 31 else 15;
     const max_nodes: u32 = @min(cfg.max_nodes, max_nodes_cap);
     const bw: u32 = @min(cfg.beam_w, 4);
-    const stride_k: u32 = if (head.draft_head.lbf11 != null) 6 else 4;
+    const stride_k: u32 = if (head.draft_head.q4_draft != null or head.draft_head.lbf11 != null) 6 else 4;
     const has_lut: u32 = @intFromBool(head.short_to_vocab != null);
     const lut_ref: kernels.Ref = if (head.short_to_vocab) |b| .{ .buf = b } else sc.ref("mtp_draft_ids");
 
@@ -249,7 +249,7 @@ pub fn growDynamicTree(
     };
 
     const cb1_levels: u32 = if (max_nodes == 0) 0 else @min(@as(u32, cfg.max_depth), @max(@min(cfg.cb1_levels, 4), 1));
-    const cb1_bns = [_]u32{ 1, @min(bw, cfg.d1_bn), @min(bw, 2), @min(bw, 2) };
+    const cb1_bns = [_]u32{ 1, @min(bw, cfg.d1_bn), if (is_large) 1 else @min(bw, 2), if (is_large) 1 else @min(bw, 2) };
     {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
@@ -296,19 +296,27 @@ pub fn growDynamicTree(
     const st_full = &sc.mtp_tree_state.slice(TreeStateFull, 1)[0];
     const st_hdr = &st_full.hdr;
     var cur_d: u32 = cb1_levels;
-    var draft_ms: f32 = 0.80 + 0.65 * @as(f32, @floatFromInt(cb1_levels - 1));
+    const head_rate: f32 = if (head.draft_head.q4_draft != null) 210000.0 else 85000.0;
+    const head_d0_ms: f32 = @as(f32, @floatFromInt(v_d0)) / head_rate;
+    const head_deep_ms: f32 = @as(f32, @floatFromInt(v_deep)) / head_rate;
+    var draft_ms: f32 = if (is_large)
+        (0.85 + head_d0_ms) + (0.70 + head_deep_ms) * @as(f32, @floatFromInt(cb1_levels - 1))
+    else
+        0.80 + 0.65 * @as(f32, @floatFromInt(cb1_levels - 1));
 
-    // CB 2 (mid levels, e.g. d=2..3 when cb1_levels==2): ONLY if frontier survives above cb2_thresh!
-    if (cur_d < 4 and cur_d < cfg.max_depth and st_hdr.flen > 0 and st_hdr.best_fp >= cfg.cb2_thresh) {
-        const end_d: u32 = @min(@as(u32, cfg.max_depth), 4);
+    // CB 2 (mid levels): only launch if the frontier survives above cb2_thresh.
+    const cb2_limit: u32 = if (cb1_levels >= 3) @min(@as(u32, cfg.max_depth), cb1_levels + 2) else @min(@as(u32, cfg.max_depth), 4);
+    if (cur_d < cb2_limit and st_hdr.flen > 0 and st_hdr.best_fp >= cfg.cb2_thresh) {
+        const end_d: u32 = cb2_limit;
         var q_off: u32 = st_hdr.qkv_cursor;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const cb = queue.commandBufferUnretained();
         const enc = cb.compute(.concurrent);
         var d: u32 = cur_d;
+        if (is_large) draft_ms += 0.15;
         while (d < end_d and q_off + 2 <= 47) : (d += 1) {
-            const cur_bn: u32 = if (d == cur_d) @min(@min(bw, 2), st_hdr.flen) else if (is_large) 1 else @min(bw, 2);
+            const cur_bn: u32 = if (d == cur_d) @min(if (is_large and cb1_levels >= 3) @as(u32, 1) else @min(bw, 2), st_hdr.flen) else if (is_large) 1 else @min(bw, 2);
             const nxt_bn: u32 = if (is_large) 1 else @min(bw, 2);
             var ba = base_ba;
             ba.d = d;
@@ -319,7 +327,7 @@ pub fn growDynamicTree(
             encodeLevel(model, k, state, sc, enc, lut_ref, slot, prefix_after_sync, q_off, cur_bn, v_deep, ba);
             q_off += cur_bn;
             layer.sync(enc);
-            draft_ms += 0.60;
+            draft_ms += if (is_large) (0.65 + head_deep_ms) else 0.60;
         }
         if (!cfg.use_cost_prune) k.lbf11.treeFinalize(enc, sc.ref("mtp_tree_state"), base_ba);
         enc.end();
@@ -327,8 +335,8 @@ pub fn growDynamicTree(
         cur_d = end_d;
     }
 
-    // CB 3 (deep confident burst d=4..6): ONLY if frontier is still confident above cb3_thresh!
-    if (cur_d >= 4 and cur_d < cfg.max_depth and st_hdr.flen > 0 and st_hdr.best_fp >= cfg.cb3_thresh) {
+    // CB 3 (deep confident burst d=4..6 or d=5..6): ONLY if frontier is still confident above cb3_thresh!
+    if (cur_d >= cb2_limit and cur_d < cfg.max_depth and st_hdr.flen > 0 and st_hdr.best_fp >= cfg.cb3_thresh) {
         const end_d: u32 = @min(@as(u32, cfg.max_depth), cur_d + 3);
         var q_off: u32 = st_hdr.qkv_cursor;
         const pool = mtl.objc.Pool.push();
@@ -336,8 +344,9 @@ pub fn growDynamicTree(
         const cb = queue.commandBufferUnretained();
         const enc = cb.compute(.concurrent);
         var d: u32 = cur_d;
+        if (is_large) draft_ms += 0.15;
         while (d < end_d and q_off + 2 <= 47) : (d += 1) {
-            const cur_bn: u32 = if (d == cur_d) @min(@min(bw, 2), st_hdr.flen) else 1;
+            const cur_bn: u32 = if (d == cur_d) @min(if (is_large) @as(u32, 1) else @min(bw, 2), st_hdr.flen) else 1;
             const nxt_bn: u32 = 1;
             var ba = base_ba;
             ba.d = d;
@@ -348,7 +357,7 @@ pub fn growDynamicTree(
             encodeLevel(model, k, state, sc, enc, lut_ref, slot, prefix_after_sync, q_off, cur_bn, v_deep, ba);
             q_off += cur_bn;
             layer.sync(enc);
-            draft_ms += 0.55;
+            draft_ms += if (is_large) (0.60 + head_deep_ms) else 0.55;
         }
         if (!cfg.use_cost_prune) k.lbf11.treeFinalize(enc, sc.ref("mtp_tree_state"), base_ba);
         enc.end();
@@ -421,6 +430,17 @@ pub fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
                 .node_prune = 0.0,
                 .cb1_levels = 4,
                 .use_cost_prune = false,
+            }
+        else if (is_flash_exl3)
+            .{
+                .max_nodes = @min(want_nodes, 7),
+                .max_depth = @intCast(@min(@as(u32, 6), @max(room, 1))),
+                .d0_vocab = 65536,
+                .deep_vocab = 65536,
+                .cb1_levels = 3,
+                .cb2_thresh = 0.22,
+                .cb3_thresh = 0.35,
+                .use_cost_prune = true,
             }
         else if (is_large)
             .{

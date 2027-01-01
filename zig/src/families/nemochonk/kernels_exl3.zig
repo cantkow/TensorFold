@@ -432,7 +432,7 @@ pub const Pipelines = struct {
     }
 
     fn useSk4(rows: u32, n: u32, k: u32) bool {
-        return rows <= 32 and n <= 8192 and (k % 512 == 0) and k >= 2048;
+        return rows <= 32 and n <= 10240 and (k % 512 == 0) and k >= 2048;
     }
 
     fn encodeMatmulSmall(p: *const Pipelines, e: mtl.ComputeEncoder, x_rot: Ref, w: DenseWeight, sums: Ref, rows: u32) u32 {
@@ -866,7 +866,7 @@ pub const Pipelines = struct {
         e.setBuffer(sr.bpairs.buf, sr.bpairs.off, 3);
         e.setBuffer(sr.xp_out.buf, sr.xp_out.off, 4);
         e.setValue(ma, 5);
-        e.dispatchGroups(mtl.Size.of(latent / 128, pairs, 1), mtl.Size.of(32, 1, 1));
+        e.dispatchGroups(mtl.Size.of((latent / 128 + 3) / 4, pairs, 1), mtl.Size.of(128, 1, 1));
     }
 
     /// Routed MoE Stage G2: fast BF16 combine + RMSNorm -> lat_norm (reads xp_sums for prefill, xp_out for decode/verify).
@@ -894,7 +894,7 @@ pub const Pipelines = struct {
         e.setBuffer(norm_w.buf, norm_w.off, 4);
         e.setBuffer(lat_norm.buf, lat_norm.off, 5);
         e.setValue(ma, 6);
-        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(128, 1, 1));
+        e.dispatchGroups(mtl.Size.of(rows, 1, 1), mtl.Size.of(384, 1, 1));
     }
 
     /// Standalone routedOutCombine helper (for runMoeFrom & profiler).

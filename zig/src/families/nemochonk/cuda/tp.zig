@@ -198,25 +198,31 @@ pub const StepHeader = extern struct {
 };
 
 pub const put_max_words: usize = 96 - 16;
+const inline_bytes: usize = 64 + put_max_words * 4;
 
 pub const Link = struct {
     d: *const cuda.Driver,
     group: *cuda.tp_group.Group,
     stream: Stream,
     buf: cuda.DeviceBuffer,
+    h_inline: cuda.HostBuffer,
     words: []u32,
     gpa: std.mem.Allocator,
     asleep: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, group: *cuda.tp_group.Group, stream: Stream, max_words: usize) !Link {
-        var buf = try cuda.DeviceBuffer.alloc(d, 64 + max_words * 4);
+        const cap_words = @max(max_words, put_max_words);
+        var buf = try cuda.DeviceBuffer.alloc(d, 64 + cap_words * 4);
         errdefer buf.free();
-        const words = try gpa.alloc(u32, max_words);
-        return .{ .d = d, .group = group, .stream = stream, .buf = buf, .words = words, .gpa = gpa };
+        var h_inline = try cuda.HostBuffer.alloc(d, inline_bytes);
+        errdefer h_inline.free();
+        const words = try gpa.alloc(u32, cap_words);
+        return .{ .d = d, .group = group, .stream = stream, .buf = buf, .h_inline = h_inline, .words = words, .gpa = gpa };
     }
 
     pub fn deinit(l: *Link) void {
         l.gpa.free(l.words);
+        l.h_inline.free();
         l.buf.free();
     }
 
@@ -247,21 +253,28 @@ pub const Link = struct {
             try l.buf.uploadAsync(64, std.mem.sliceAsBytes(payload), l.stream.handle);
         }
         if (traceOn()) std.log.info("[nc-trace] Link.send kind={d} n_words={d} asleep={}", .{ hh.kind, payload.len, l.asleep });
-        try l.post(64);
-        if (payload.len > 0) try l.post(64 + payload.len * 4);
+        // Single 384-byte broadcast carries header + up to 80 inline words (all decode/verify/keep/draft steps).
+        try l.post(inline_bytes);
+        if (payload.len > put_max_words) try l.post(64 + payload.len * 4);
         if (payload.len > put_max_words or traceOn()) try l.stream.synchronize();
         if (traceOn()) std.log.info("[nc-trace] Link.send done kind={d}", .{hh.kind});
     }
 
     pub fn receive(l: *Link) !struct { h: StepHeader, words: []const u32 } {
-        if (traceOn()) std.log.info("[nc-trace] Link.recv wait64", .{});
-        try l.post(64);
+        if (traceOn()) std.log.info("[nc-trace] Link.recv wait384", .{});
+        try l.post(inline_bytes);
+        try l.d.check(l.d.api.cuMemcpyDtoHAsync_v2(l.h_inline.bytes.ptr, l.buf.ptr, inline_bytes, l.stream.handle), "cuMemcpyDtoHAsync");
         try l.stream.synchronize();
         var h: StepHeader = undefined;
-        try l.buf.download(0, std.mem.asBytes(&h));
+        @memcpy(std.mem.asBytes(&h), l.h_inline.bytes[0..64]);
         if (traceOn()) std.log.info("[nc-trace] Link.recv hdr kind={d} n_words={d} p0={d} p1={d}", .{ h.kind, h.n_words, h.p0, h.p1 });
         if (h.n_words > l.words.len) return error.TooManyStepWords;
-        if (h.n_words > 0) {
+        if (h.n_words <= put_max_words) {
+            if (h.n_words > 0) {
+                const src = l.h_inline.slice(u32)[16 .. 16 + h.n_words];
+                @memcpy(l.words[0..h.n_words], src);
+            }
+        } else {
             try l.post(64 + h.n_words * 4);
             try l.stream.synchronize();
             try l.buf.download(64, std.mem.sliceAsBytes(l.words[0..h.n_words]));

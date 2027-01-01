@@ -98,6 +98,8 @@ pub const Moe = struct {
     expert_norm: Ref,
     up_proj: DenseWeight,
     up_proj_sharded: bool = false,
+    up_proj_k_off: u32 = 0,
+    up_proj_k_len: u32 = 0,
     shared_w1: DenseWeight,
     shared_w2: DenseWeight,
     exl3_moe: ?kernels.Exl3MoeWeight = null,

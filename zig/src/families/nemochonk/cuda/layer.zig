@@ -386,8 +386,8 @@ pub fn runMoeRoutedExl3Finish(x: Ctx, s: Stream, m: *const weights.Moe, rows: u3
     const sc = x.sc;
     const H = c.hidden;
     const L = c.latent;
-    const L_loc: u32 = if (m.up_proj_sharded) (L / x.tp.world) else L;
-    const L_off: u32 = if (m.up_proj_sharded) (x.tp.rank * L_loc) else 0;
+    const L_loc: u32 = if (m.up_proj_sharded) m.up_proj_k_len else L;
+    const L_off: u32 = if (m.up_proj_sharded) m.up_proj_k_off else 0;
 
     try k.rmsNormF32ToBf16(s, sc.ref("lat_sum"), m.expert_norm, sc.ref("lat_norm"), rows, L, L_off, L_loc, c.norm_eps);
     try k.denseMat(s, sc.ref("lat_norm"), m.up_proj, sc.ref("f_out"), sc.ref("lbf11_tmp_b"), false, .{

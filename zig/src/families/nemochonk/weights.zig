@@ -573,6 +573,24 @@ pub const Model = struct {
 
         try packer.flush(queue);
         if (opts.lbf11_k) |lk| {
+            if (m.has_exl3 and m.mtp != null and (m.head.draft_head.K % 32 == 0)) {
+                const dn: usize = m.head.draft_head.N;
+                const dk: usize = m.head.draft_head.K;
+                const q_bytes = dn * (dk / 2);
+                const s_bytes = dn * (dk / 32) * 2;
+                const q_buf = try m.owned.allocBuf(device, (q_bytes + 15) & ~@as(usize, 15));
+                const s_buf = try m.owned.allocBuf(device, (s_bytes + 15) & ~@as(usize, 15));
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = queue.commandBuffer();
+                const enc = cb.compute(.serial);
+                lk.lbf11.packQ4Bf16(enc, m.head.draft_head.w, .{ .buf = q_buf }, .{ .buf = s_buf }, @intCast(dn), @intCast(dk));
+                enc.end();
+                cb.commit();
+                cb.wait();
+                if (cb.failure() != null) return error.NemochonkGpuFailed;
+                m.head.draft_head.q4_draft = .{ .qdata = .{ .buf = q_buf }, .scales = .{ .buf = s_buf } };
+            }
             try lbf11_pack.packModel(gpa, device, queue, lk, &m);
             m.head.lm_head.w = m.head.norm;
             m.head.draft_head.w = m.head.norm;

@@ -586,8 +586,8 @@ pub const Kernels = struct {
     pub fn lmheadArgmaxMr(k: *const Kernels, s: Stream, x: Ref, w_lo: DenseWeight, w_hi: ?DenseWeight, row_lut: ?Ref, parts: Ref, out_tok: Ref, da: DenseArgs) !bool {
         return dense_ops.lmheadArgmaxMr(k, s, x, w_lo, w_hi, row_lut, parts, out_tok, da);
     }
-    pub fn lmheadArgmaxLocalPairs(k: *const Kernels, s: Stream, x: Ref, w_local: DenseWeight, row_off: u32, parts: Ref, out_pairs: Ref, da: DenseArgs) !bool {
-        return dense_ops.lmheadArgmaxLocalPairs(k, s, x, w_local, row_off, parts, out_pairs, da);
+    pub fn lmheadArgmaxLocalPairs(k: *const Kernels, s: Stream, x: Ref, w_local: DenseWeight, row_off: u32, row_lut: ?Ref, parts: Ref, out_pairs: Ref, da: DenseArgs) !bool {
+        return dense_ops.lmheadArgmaxLocalPairs(k, s, x, w_local, row_off, row_lut, parts, out_pairs, da);
     }
     pub fn exl3Dense(k: *const Kernels, s: Stream, x: Ref, w: Exl3DenseWeight, y: Ref, scr: Exl3ScratchRefs, rows: u32, x_stride: u32, y_stride: u32) !void {
         return exl3_ops.dense(k, s, x, w, y, scr, rows, x_stride, y_stride);

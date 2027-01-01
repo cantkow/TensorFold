@@ -225,18 +225,19 @@ inline void nc_xp_fq2_finish(thread float (&v)[4], uint lane, const device float
   }
 }
 
-// Legacy W2 rot_out -> * w2_svh -> BF16 xp_out[pos, L].
-[[kernel, max_total_threads_per_threadgroup(32)]] void nc_xp_exl3_w2_out(
+// 4-SG (128 thr) W2 rot_out -> * w2_svh -> BF16 xp_out[pos, L].
+[[kernel, max_total_threads_per_threadgroup(128)]] void nc_xp_exl3_w2_out(
     const device float* sums_w2 [[buffer(0)]],
     const device NcExl3Expert* desc [[buffer(1)]],
     const device uint* tids [[buffer(2)]],
     const device uint* bucket_pairs [[buffer(3)]],
     device bfloat* xp_out [[buffer(4)]],
     constant NcExl3MoeArgs& a [[buffer(5)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint2 tg [[threadgroup_position_in_grid]]) {
   const uint pos = tg.y;
-  const uint base = tg.x * 128u;
+  const uint base = (tg.x * 4u + sg) * 128u;
   if (pos >= a.rows * a.topk || base >= a.latent) return;
   const uint pair = a.bucketed ? bucket_pairs[pos] : pos;
   const uint e = tids[pair];
@@ -254,8 +255,8 @@ inline void nc_xp_fq2_finish(thread float (&v)[4], uint lane, const device float
 }
 
 // Fused W2 rot_out + * w2_svh + top-k weighted combine + expert_norm RMSNorm -> lat_norm[rows, L].
-// Eliminates xp_out DRAM round-trip and barrier; 1 TG of 128 threads (4 SGs) per row (supports L <= 2048).
-[[kernel, max_total_threads_per_threadgroup(128)]] void nc_xp_exl3_w2_out_combine_norm(
+// Eliminates xp_out DRAM round-trip and barrier; 1 TG of 384 threads (12 SGs -> single-pass for L <= 1536).
+[[kernel, max_total_threads_per_threadgroup(384)]] void nc_xp_exl3_w2_out_combine_norm(
     const device float* sums_w2 [[buffer(0)]],
     const device NcExl3Expert* desc [[buffer(1)]],
     const device uint* tids [[buffer(2)]],
@@ -268,7 +269,7 @@ inline void nc_xp_fq2_finish(thread float (&v)[4], uint lane, const device float
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   if (row >= a.rows) return;
-  threadgroup float part[4];
+  threadgroup float part[12];
   const uint n_blocks = a.latent >> 7;
   uint e_k[16];
   uint p_k[16];
@@ -279,10 +280,10 @@ inline void nc_xp_fq2_finish(thread float (&v)[4], uint lane, const device float
     p_k[k] = a.bucketed ? where[pair] : pair;
     w_k[k] = tw[pair];
   }
-  float v_reg[4][4];
+  float v_reg[2][4];
   float ss = 0.0f;
   uint bi = 0u;
-  for (uint blk = sg; blk < n_blocks; blk += 4u, ++bi) {
+  for (uint blk = sg; blk < n_blocks; blk += 12u, ++bi) {
     const uint base = blk * 128u;
     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     for (uint k = 0u; k < a.topk; ++k) {
@@ -310,11 +311,12 @@ inline void nc_xp_fq2_finish(thread float (&v)[4], uint lane, const device float
   ss = simd_sum(ss);
   if (lane == 0u) part[sg] = ss;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float tot = (part[0] + part[1]) + (part[2] + part[3]);
+  float tot = 0.0f;
+  for (uint s = 0u; s < 12u; ++s) tot += part[s];
   const float rstd = rsqrt(tot / float(a.latent) + 1e-5f);
   bi = 0u;
   const ulong out_row = ulong(row) * a.latent;
-  for (uint blk = sg; blk < n_blocks; blk += 4u, ++bi) {
+  for (uint blk = sg; blk < n_blocks; blk += 12u, ++bi) {
     const uint base = blk * 128u;
     for (uint j = 0u; j < 4u; ++j) {
       const uint col = base + lane + 32u * j;
@@ -323,9 +325,8 @@ inline void nc_xp_fq2_finish(thread float (&v)[4], uint lane, const device float
   }
 }
 
-// Fast BF16 top-k weighted combine + expert_norm RMSNorm -> lat_norm[rows, L] (after fused W2 prefill).
-// Bit-exact with nc_xp_exl3_w2_out_combine_norm while reading half the DRAM (bfloat vs float) and skipping FWHT128/svh.
-[[kernel, max_total_threads_per_threadgroup(128)]] void nc_xp_exl3_combine_norm_bf16(
+// Fast 12-SG BF16 top-k weighted combine + expert_norm RMSNorm -> lat_norm[rows, L] (single-pass for L <= 1536).
+[[kernel, max_total_threads_per_threadgroup(384)]] void nc_xp_exl3_combine_norm_bf16(
     const device bfloat* xp_out [[buffer(0)]],
     const device uint* tids [[buffer(1)]],
     const device uint* where [[buffer(2)]],
@@ -337,7 +338,7 @@ inline void nc_xp_fq2_finish(thread float (&v)[4], uint lane, const device float
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   if (row >= a.rows) return;
-  threadgroup float part[4];
+  threadgroup float part[12];
   const uint n_blocks = a.latent >> 7;
   uint e_k[16];
   uint p_k[16];
@@ -348,10 +349,10 @@ inline void nc_xp_fq2_finish(thread float (&v)[4], uint lane, const device float
     p_k[k] = a.bucketed ? where[pair] : pair;
     w_k[k] = tw[pair];
   }
-  float v_reg[4][4];
+  float v_reg[2][4];
   float ss = 0.0f;
   uint bi = 0u;
-  for (uint blk = sg; blk < n_blocks; blk += 4u, ++bi) {
+  for (uint blk = sg; blk < n_blocks; blk += 12u, ++bi) {
     const uint base = blk * 128u;
     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     for (uint k = 0u; k < a.topk; ++k) {
@@ -373,11 +374,12 @@ inline void nc_xp_fq2_finish(thread float (&v)[4], uint lane, const device float
   ss = simd_sum(ss);
   if (lane == 0u) part[sg] = ss;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float tot = (part[0] + part[1]) + (part[2] + part[3]);
+  float tot = 0.0f;
+  for (uint s = 0u; s < 12u; ++s) tot += part[s];
   const float rstd = rsqrt(tot / float(a.latent) + 1e-5f);
   bi = 0u;
   const ulong out_row = ulong(row) * a.latent;
-  for (uint blk = sg; blk < n_blocks; blk += 4u, ++bi) {
+  for (uint blk = sg; blk < n_blocks; blk += 12u, ++bi) {
     const uint base = blk * 128u;
     for (uint j = 0u; j < 4u; ++j) {
       const uint col = base + lane + 32u * j;
@@ -425,18 +427,19 @@ inline void nc_xp_fq2_finish(thread float (&v)[4], uint lane, const device float
   }
 }
 
-// FITQ 2.0 W2 finish -> BF16 xp_out[pos, L].
-[[kernel, max_total_threads_per_threadgroup(32)]] void nc_xp_fq2_w2_out(
+// 4-SG (128 thr) FITQ 2.0 W2 finish -> BF16 xp_out[pos, L].
+[[kernel, max_total_threads_per_threadgroup(128)]] void nc_xp_fq2_w2_out(
     const device float* sums_w2 [[buffer(0)]],
     const device NcExl3Expert* desc [[buffer(1)]],
     const device uint* tids [[buffer(2)]],
     const device uint* bucket_pairs [[buffer(3)]],
     device bfloat* xp_out [[buffer(4)]],
     constant NcExl3MoeArgs& a [[buffer(5)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint2 tg [[threadgroup_position_in_grid]]) {
   const uint pos = tg.y;
-  const uint base = tg.x * 128u;
+  const uint base = (tg.x * 4u + sg) * 128u;
   if (pos >= a.rows * a.topk || base >= a.latent) return;
   const uint pair = a.bucketed ? bucket_pairs[pos] : pos;
   const uint e = tids[pair];
@@ -705,23 +708,27 @@ inline void nc_xp_unpack2_k3(NcXpRaw2K3 r, uint rs, thread R& right) {
 
 template <typename R>
 inline void nc_xp_unpack2_k3p5(NcXpRaw2K3 r, uint rs, thread R& right) {
-  const uint w0a = uint(as_type<ulong>(uint2(r.a1, r.a0)) >> rs);
-  const uint w1a = uint(as_type<ulong>(uint2(r.a2, r.a1)) >> rs);
-  const uint uaa = uint(as_type<ulong>(uint2(w1a, w0a)) >> 20u);
-  const uint uab = uint(as_type<ulong>(uint2(w1a, w0a)) >> 30u);
-  const uint w0b = uint(as_type<ulong>(uint2(r.b1, r.b0)) >> rs);
-  const uint w1b = uint(as_type<ulong>(uint2(r.b2, r.b1)) >> rs);
-  const uint uba = uint(as_type<ulong>(uint2(w1b, w0b)) >> 20u);
-  const uint ubb = uint(as_type<ulong>(uint2(w1b, w0b)) >> 30u);
   half2 h;
-  h = nc_xp_mul1_h2(uint(ushort(w0a >> 16u)), uint(ushort(w0a >> 12u))); right[0]  = h.x; right[1]  = h.y;
-  h = nc_xp_mul1_h2(uint(ushort(uaa)),        uint(ushort(w1a >> 16u))); right[2]  = h.x; right[3]  = h.y;
-  h = nc_xp_mul1_h2(uint(ushort(w0a >> 2u)),  uint(ushort(uab)));        right[4]  = h.x; right[5]  = h.y;
-  h = nc_xp_mul1_h2(uint(ushort(w1a >> 6u)),  uint(ushort(w1a >> 2u)));  right[6]  = h.x; right[7]  = h.y;
-  h = nc_xp_mul1_h2(uint(ushort(w0b >> 16u)), uint(ushort(w0b >> 12u))); right[8]  = h.x; right[9]  = h.y;
-  h = nc_xp_mul1_h2(uint(ushort(uba)),        uint(ushort(w1b >> 16u))); right[10] = h.x; right[11] = h.y;
-  h = nc_xp_mul1_h2(uint(ushort(w0b >> 2u)),  uint(ushort(ubb)));        right[12] = h.x; right[13] = h.y;
-  h = nc_xp_mul1_h2(uint(ushort(w1b >> 6u)),  uint(ushort(w1b >> 2u)));  right[14] = h.x; right[15] = h.y;
+  {
+    const uint w0a = uint(as_type<ulong>(uint2(r.a1, r.a0)) >> rs);
+    const uint w1a = uint(as_type<ulong>(uint2(r.a2, r.a1)) >> rs);
+    const uint uaa = uint(as_type<ulong>(uint2(w1a, w0a)) >> 20u);
+    const uint uab = uint(as_type<ulong>(uint2(w1a, w0a)) >> 30u);
+    h = nc_xp_mul1_h2(uint(ushort(w0a >> 16u)), uint(ushort(w0a >> 12u))); right[0]  = h.x; right[1]  = h.y;
+    h = nc_xp_mul1_h2(uint(ushort(uaa)),        uint(ushort(w1a >> 16u))); right[2]  = h.x; right[3]  = h.y;
+    h = nc_xp_mul1_h2(uint(ushort(w0a >> 2u)),  uint(ushort(uab)));        right[4]  = h.x; right[5]  = h.y;
+    h = nc_xp_mul1_h2(uint(ushort(w1a >> 6u)),  uint(ushort(w1a >> 2u)));  right[6]  = h.x; right[7]  = h.y;
+  }
+  {
+    const uint w0b = uint(as_type<ulong>(uint2(r.b1, r.b0)) >> rs);
+    const uint w1b = uint(as_type<ulong>(uint2(r.b2, r.b1)) >> rs);
+    const uint uba = uint(as_type<ulong>(uint2(w1b, w0b)) >> 20u);
+    const uint ubb = uint(as_type<ulong>(uint2(w1b, w0b)) >> 30u);
+    h = nc_xp_mul1_h2(uint(ushort(w0b >> 16u)), uint(ushort(w0b >> 12u))); right[8]  = h.x; right[9]  = h.y;
+    h = nc_xp_mul1_h2(uint(ushort(uba)),        uint(ushort(w1b >> 16u))); right[10] = h.x; right[11] = h.y;
+    h = nc_xp_mul1_h2(uint(ushort(w0b >> 2u)),  uint(ushort(ubb)));        right[12] = h.x; right[13] = h.y;
+    h = nc_xp_mul1_h2(uint(ushort(w1b >> 6u)),  uint(ushort(w1b >> 2u)));  right[14] = h.x; right[15] = h.y;
+  }
 }
 
 inline void nc_xp_unpack1_k3(NcXpRaw1K3 r, uint rs, thread half (&w)[8]) {

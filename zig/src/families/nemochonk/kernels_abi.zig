@@ -187,11 +187,17 @@ pub const Lbf11Weight = struct {
     base_pair: u32,
 };
 
+pub const DraftQ4Weight = struct {
+    qdata: Ref,
+    scales: Ref,
+};
+
 pub const DenseWeight = struct {
     w: Ref,
     N: u32,
     K: u32,
     lbf11: ?Lbf11Weight = null,
+    q4_draft: ?DraftQ4Weight = null,
     raw_freed: bool = false,
 
     pub fn rowsN(self: DenseWeight) u32 {
