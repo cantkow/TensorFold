@@ -4,6 +4,7 @@
 // and shared-memory double-buffered p64 Tensor Core MMA prefill.
 #include "nc_common.cuh"
 #include "../exl3_decode.cuh"
+#include "../fitq2_lane.cuh"
 
 using namespace tf_exl3;
 
@@ -698,3 +699,433 @@ NC_XP_EXL3_P64_W1(nc_xp_exl3_k3_w1_p64, 6)
 NC_XP_EXL3_P64_W2(nc_xp_exl3_k3_w2_p64, 6)
 NC_XP_EXL3_P64_W1(nc_xp_exl3_k2p5_w1_p64, 5)
 NC_XP_EXL3_P64_W2(nc_xp_exl3_k2p5_w2_p64, 5)
+
+// ---------------------------------------------------------------------------
+// FITQ 2.0 (fq2p5: 2.5 bpw) dead-neuron-pruned MoE decode & prefill kernels.
+// w1_svh / w2_svh store FP32 `sign_out * (s_row * unit)`.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void nc_xp_fq2_finish(float (&v)[4], int lane, const float* svh_f32_col) {
+  const float4 s4 = __ldg(reinterpret_cast<const float4*>(svh_f32_col));
+  const float s[4] = { s4.x, s4.y, s4.z, s4.w };
+#pragma unroll
+  for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], fabsf(s[j]));
+  fwht128(v, lane);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    v[j] = __fmul_rn(__int_as_float(__float_as_int(HAD_SCALE) | (__float_as_int(s[j]) & 0x80000000)), v[j]);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128) nc_xp_fq2_act_rot_in(
+    const float* __restrict__ sums_w1,
+    const NcExl3Expert* __restrict__ desc,
+    const uint32_t* __restrict__ tids,
+    const uint32_t* __restrict__ bucket_pairs,
+    const uint32_t* __restrict__ bucket_count,
+    half* __restrict__ act_rot,
+    NcExl3MoeArgs a) {
+  const uint32_t pos = blockIdx.y;
+  const uint32_t blk = blockIdx.x * 4u + (threadIdx.x >> 5);
+  const uint32_t lane = threadIdx.x & 31u;
+  if (pos >= bucket_count[1]) return;
+  const uint32_t pair = bucket_pairs[pos];
+  const uint32_t e = tids[pair];
+  if (e < a.e_lo || e >= a.e_lo + a.e_count) return;
+  const NcExl3Expert* d = desc + (e - a.e_lo);
+  const uint32_t base = blk * 128u;
+  if (base >= d->padded_i) return;
+
+  const uint32_t col = base + lane * 4u;
+  const uint64_t row_off = static_cast<uint64_t>(pos) * a.max_inter;
+  const float4 sv = *reinterpret_cast<const float4*>(sums_w1 + row_off + col);
+  float v[4] = { sv.x, sv.y, sv.z, sv.w };
+  nc_xp_fq2_finish(v, static_cast<int>(lane), reinterpret_cast<const float*>(d->w1_svh) + col);
+
+  const uint2 su2 = __ldg(reinterpret_cast<const uint2*>(d->w2_suh + col));
+  const float2 u0 = __half22float2(*reinterpret_cast<const half2*>(&su2.x));
+  const float2 u1 = __half22float2(*reinterpret_cast<const half2*>(&su2.y));
+  const float suh[4] = { u0.x, u0.y, u1.x, u1.y };
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float act = 0.0f;
+    if (col + static_cast<uint32_t>(j) < d->active_i) {
+      const float x = nc_bf16_round(v[j]);
+      act = nc_bf16_round(nc_clamped_relu2(x, a.clamp_scale));
+    }
+    v[j] = act * suh[j];
+  }
+  fwht128(v, static_cast<int>(lane));
+  const half2 o0 = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
+  const half2 o1 = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
+  *reinterpret_cast<uint2*>(act_rot + row_off + col) =
+      make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+}
+
+extern "C" __global__ void __launch_bounds__(32) nc_xp_fq2_w2_out_combine(
+    const float* __restrict__ sums_w2,
+    const NcExl3Expert* __restrict__ desc,
+    const uint32_t* __restrict__ tids,
+    const uint32_t* __restrict__ where,
+    const float* __restrict__ tw,
+    float* __restrict__ lat_sum,
+    NcExl3MoeArgs a) {
+  const uint32_t r = blockIdx.x;
+  const uint32_t blk = blockIdx.y;
+  const uint32_t lane = threadIdx.x;
+  if (r >= a.rows || blk * 128u >= a.latent) return;
+  const uint32_t col = blk * 128u + lane * 4u;
+
+  float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  const uint32_t base_p = r * a.topk;
+  for (uint32_t k = 0u; k < a.topk; ++k) {
+    const uint32_t wh = where[base_p + k];
+    if (wh == 0xFFFFFFFFu) continue;
+    const uint32_t e = tids[base_p + k];
+    const NcExl3Expert* d = desc + (e - a.e_lo);
+    const float wk = tw[base_p + k];
+    const float4 sv = *reinterpret_cast<const float4*>(sums_w2 + static_cast<uint64_t>(wh) * a.latent + col);
+    float v[4] = { sv.x, sv.y, sv.z, sv.w };
+    nc_xp_fq2_finish(v, static_cast<int>(lane), reinterpret_cast<const float*>(d->w2_svh) + col);
+    acc.x = fmaf(wk, nc_bf16_round(v[0]), acc.x);
+    acc.y = fmaf(wk, nc_bf16_round(v[1]), acc.y);
+    acc.z = fmaf(wk, nc_bf16_round(v[2]), acc.z);
+    acc.w = fmaf(wk, nc_bf16_round(v[3]), acc.w);
+  }
+  *reinterpret_cast<float4*>(lat_sum + static_cast<uint64_t>(r) * a.latent + col) = acc;
+}
+
+template <class C, bool IS_W1, uint32_t MAX_R>
+__device__ __forceinline__ void nc_xp_fq2_sk8_impl(
+    const half* __restrict__ X,
+    const NcExl3Expert* __restrict__ desc,
+    const NcExl3Bucket* __restrict__ buckets,
+    const uint32_t* __restrict__ bucket_pairs,
+    const uint32_t* __restrict__ bucket_count,
+    float* __restrict__ sums,
+    uint32_t x_stride,
+    uint32_t out_stride,
+    uint32_t latent,
+    uint32_t topk) {
+  constexpr uint32_t TILE_B = static_cast<uint32_t>(C::WORDS * 4);
+  constexpr uint32_t PAIR_B = TILE_B * 2u;
+  __shared__ float part[8][MAX_R][32];
+  const uint32_t bi = blockIdx.y;
+  if (bi >= bucket_count[0]) return;
+  const NcExl3Bucket b = buckets[bi];
+  const NcExl3Expert* d = desc + b.local_e;
+  const uint32_t n_dim = IS_W1 ? d->padded_i : latent;
+  const uint32_t w0 = blockIdx.x * 32u;
+  if (w0 >= n_dim) return;
+
+  const uint32_t warp = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t k_dim = IS_W1 ? latent : d->padded_i;
+  const uint32_t k_tiles = k_dim >> 4;
+  const uint32_t kt0 = (k_tiles * warp) / 8u;
+  const uint32_t kt1 = (k_tiles * (warp + 1u)) / 8u;
+
+  const uint32_t g = lane >> 2;
+  const uint32_t t = lane & 3u;
+  const bool live0 = (g < b.count);
+  const bool live1 = (MAX_R > 8u) && ((g + 8u) < b.count);
+
+  float d0[4] = {0.f, 0.f, 0.f, 0.f};
+  float d1[4] = {0.f, 0.f, 0.f, 0.f};
+  float d2[4] = {0.f, 0.f, 0.f, 0.f};
+  float d3[4] = {0.f, 0.f, 0.f, 0.f};
+
+  const uint8_t* base_tr = IS_W1 ? d->w1_trellis : d->w2_trellis;
+  const uint64_t n_stride = IS_W1 ? d->w1_n_stride : d->w2_n_stride;
+  const uint8_t* r0 = base_tr + static_cast<uint64_t>(blockIdx.x) * n_stride + static_cast<uint64_t>(kt0) * PAIR_B;
+
+  const uint32_t xr0 = live0 ? (IS_W1 ? (bucket_pairs[b.offset + g] / topk) : (b.offset + g)) : 0u;
+  const uint32_t xr1 = live1 ? (IS_W1 ? (bucket_pairs[b.offset + g + 8u] / topk) : (b.offset + g + 8u)) : 0u;
+  const half* x0 = X + static_cast<uint64_t>(xr0) * x_stride + kt0 * 16u + 4u * t;
+  const half* x1 = X + static_cast<uint64_t>(xr1) * x_stride + kt0 * 16u + 4u * t;
+
+  auto load_tile = [&](const uint8_t* ptr, uint32_t (&w)[tf_fitq2::lane_words<C>()]) {
+    const uint32_t* tp = reinterpret_cast<const uint32_t*>(ptr);
+    tf_fitq2::read_pairs<C>([&](int p) { return __ldg(reinterpret_cast<const uint2*>(tp + p)); }, static_cast<int>(lane), w);
+  };
+
+  if (kt0 < kt1) {
+    uint32_t w_lo[tf_fitq2::lane_words<C>()], w_hi[tf_fitq2::lane_words<C>()];
+    load_tile(r0, w_lo);
+    load_tile(r0 + TILE_B, w_hi);
+    r0 += PAIR_B;
+
+    for (uint32_t kt = kt0; kt < kt1; ++kt) {
+      uint32_t af[4];
+      af[0] = live0 ? *reinterpret_cast<const uint32_t*>(x0) : 0u;
+      af[1] = live1 ? *reinterpret_cast<const uint32_t*>(x1) : 0u;
+      af[2] = live0 ? *reinterpret_cast<const uint32_t*>(x0 + 2u) : 0u;
+      af[3] = live1 ? *reinterpret_cast<const uint32_t*>(x1 + 2u) : 0u;
+      x0 += 16u;
+      x1 += 16u;
+
+      uint32_t nw_lo[tf_fitq2::lane_words<C>()], nw_hi[tf_fitq2::lane_words<C>()];
+      if (kt + 1u < kt1) {
+        load_tile(r0, nw_lo);
+        load_tile(r0 + TILE_B, nw_hi);
+        r0 += PAIR_B;
+      }
+
+      uint32_t b0[2], b1[2], b2[2], b3[2];
+      tf_fitq2::decode_lane<C>(w_lo, static_cast<int>(lane), b0, b1);
+      tf_fitq2::decode_lane<C>(w_hi, static_cast<int>(lane), b2, b3);
+      mma16816(d0, af, b0);
+      mma16816(d1, af, b1);
+      mma16816(d2, af, b2);
+      mma16816(d3, af, b3);
+
+      if (kt + 1u < kt1) {
+#pragma unroll
+        for (int i = 0; i < tf_fitq2::lane_words<C>(); ++i) { w_lo[i] = nw_lo[i]; w_hi[i] = nw_hi[i]; }
+      }
+    }
+  }
+
+  if (live0) {
+    part[warp][g][0u + 2u * t] = d0[0]; part[warp][g][1u + 2u * t] = d0[1];
+    part[warp][g][8u + 2u * t] = d1[0]; part[warp][g][9u + 2u * t] = d1[1];
+    part[warp][g][16u + 2u * t] = d2[0]; part[warp][g][17u + 2u * t] = d2[1];
+    part[warp][g][24u + 2u * t] = d3[0]; part[warp][g][25u + 2u * t] = d3[1];
+  }
+  if (live1) {
+    part[warp][g + 8u][0u + 2u * t] = d0[2]; part[warp][g + 8u][1u + 2u * t] = d0[3];
+    part[warp][g + 8u][8u + 2u * t] = d1[2]; part[warp][g + 8u][9u + 2u * t] = d1[3];
+    part[warp][g + 8u][16u + 2u * t] = d2[2]; part[warp][g + 8u][17u + 2u * t] = d2[3];
+    part[warp][g + 8u][24u + 2u * t] = d3[2]; part[warp][g + 8u][25u + 2u * t] = d3[3];
+  }
+  __syncthreads();
+
+  for (uint32_t r = warp; r < b.count; r += 8u) {
+    const float v = ((part[0][r][lane] + part[1][r][lane]) + (part[2][r][lane] + part[3][r][lane])) +
+                    ((part[4][r][lane] + part[5][r][lane]) + (part[6][r][lane] + part[7][r][lane]));
+    sums[static_cast<uint64_t>(b.offset + r) * out_stride + w0 + lane] = v;
+  }
+}
+
+#define NC_XP_FQ2_W1_DEF(SYM, CODE_T, MR) \
+  extern "C" __global__ void __launch_bounds__(256) SYM( \
+      const half* __restrict__ X, const NcExl3Expert* __restrict__ desc, const NcExl3Bucket* __restrict__ buckets, \
+      const uint32_t* __restrict__ bucket_pairs, const uint32_t* __restrict__ bucket_count, float* __restrict__ sums, \
+      NcExl3MoeArgs a) { \
+    nc_xp_fq2_sk8_impl<CODE_T, true, MR>(X, desc, buckets, bucket_pairs, bucket_count, sums, a.latent, a.max_inter, a.latent, a.topk); \
+  }
+
+#define NC_XP_FQ2_W2_DEF(SYM, CODE_T, MR) \
+  extern "C" __global__ void __launch_bounds__(256) SYM( \
+      const half* __restrict__ X, const NcExl3Expert* __restrict__ desc, const NcExl3Bucket* __restrict__ buckets, \
+      const uint32_t* __restrict__ bucket_count, float* __restrict__ sums, NcExl3MoeArgs a) { \
+    nc_xp_fq2_sk8_impl<CODE_T, false, MR>(X, desc, buckets, nullptr, bucket_count, sums, a.max_inter, a.latent, a.latent, a.topk); \
+  }
+
+NC_XP_FQ2_W1_DEF(nc_xp_fq2_k2p5_w1_m4, tf_fitq2::Fq2p5, 4u)
+NC_XP_FQ2_W1_DEF(nc_xp_fq2_k2p5_w1_m8, tf_fitq2::Fq2p5, 8u)
+NC_XP_FQ2_W1_DEF(nc_xp_fq2_k2p5_w1_m16, tf_fitq2::Fq2p5, 16u)
+NC_XP_FQ2_W2_DEF(nc_xp_fq2_k2p5_w2_m4, tf_fitq2::Fq2p5, 4u)
+NC_XP_FQ2_W2_DEF(nc_xp_fq2_k2p5_w2_m8, tf_fitq2::Fq2p5, 8u)
+NC_XP_FQ2_W2_DEF(nc_xp_fq2_k2p5_w2_m16, tf_fitq2::Fq2p5, 16u)
+
+template <bool IS_W1, uint32_t N_WARPS, uint32_t MAX_R>
+__device__ __forceinline__ void nc_xp_fq2_fused_epilogue(
+    const float (&ep)[MAX_R][132],
+    const NcExl3Expert* __restrict__ d,
+    void* __restrict__ out_ptr,
+    uint32_t col0,
+    uint32_t row_base,
+    uint32_t r_cnt,
+    uint32_t out_stride,
+    float clamp_scale,
+    uint32_t warp,
+    uint32_t lane) {
+  const uint32_t c_loc = lane * 4u;
+  const uint32_t col = col0 + c_loc;
+  if constexpr (IS_W1) {
+    const float* svh_ptr = reinterpret_cast<const float*>(d->w1_svh) + col;
+    const uint2 su2 = __ldg(reinterpret_cast<const uint2*>(d->w2_suh + col));
+    const float2 u0 = __half22float2(*reinterpret_cast<const half2*>(&su2.x));
+    const float2 u1 = __half22float2(*reinterpret_cast<const half2*>(&su2.y));
+    const float suh[4] = { u0.x, u0.y, u1.x, u1.y };
+    const uint32_t active_i = d->active_i;
+    half* dst_base = reinterpret_cast<half*>(out_ptr);
+    for (uint32_t r = warp; r < r_cnt; r += N_WARPS) {
+      float v[4] = { ep[r][c_loc], ep[r][c_loc + 1u], ep[r][c_loc + 2u], ep[r][c_loc + 3u] };
+      nc_xp_fq2_finish(v, static_cast<int>(lane), svh_ptr);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float act = 0.0f;
+        if (col + static_cast<uint32_t>(j) < active_i) {
+          const float x = nc_bf16_round(v[j]);
+          act = nc_bf16_round(nc_clamped_relu2(x, clamp_scale));
+        }
+        v[j] = act * suh[j];
+      }
+      fwht128(v, static_cast<int>(lane));
+      const half2 o0 = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
+      const half2 o1 = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
+      *reinterpret_cast<uint2*>(dst_base + static_cast<uint64_t>(row_base + r) * out_stride + col) =
+          make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+    }
+  } else {
+    const float* svh_ptr = reinterpret_cast<const float*>(d->w2_svh) + col;
+    __nv_bfloat16* dst_base = reinterpret_cast<__nv_bfloat16*>(out_ptr);
+    for (uint32_t r = warp; r < r_cnt; r += N_WARPS) {
+      float v[4] = { ep[r][c_loc], ep[r][c_loc + 1u], ep[r][c_loc + 2u], ep[r][c_loc + 3u] };
+      nc_xp_fq2_finish(v, static_cast<int>(lane), svh_ptr);
+      const float4 out4 = make_float4(v[0], v[1], v[2], v[3]);
+      *reinterpret_cast<uint2*>(dst_base + static_cast<uint64_t>(row_base + r) * out_stride + col) = nc_pack_bf4(out4);
+    }
+  }
+}
+
+template <class C, bool IS_W1>
+__device__ __forceinline__ void nc_xp_fq2_p64_fused_impl(
+    const half* __restrict__ X,
+    const NcExl3Expert* __restrict__ desc,
+    const NcExl3Bucket* __restrict__ buckets,
+    const uint32_t* __restrict__ bucket_count,
+    void* __restrict__ out_ptr,
+    uint32_t x_stride,
+    uint32_t out_stride,
+    uint32_t latent,
+    float clamp_scale) {
+  constexpr uint32_t TILE_B = static_cast<uint32_t>(C::WORDS * 4);
+  constexpr uint32_t PAIR_B = TILE_B * 2u;
+  constexpr uint32_t XLD = 40u;
+  union SharedBuf {
+    half sm_x[2][64 * XLD];
+    float ep[16][132];
+  };
+  __shared__ SharedBuf sm;
+
+  const uint32_t bi = blockIdx.y;
+  if (bi >= bucket_count[0]) return;
+  const NcExl3Bucket b = buckets[bi];
+  const NcExl3Expert* d = desc + b.local_e;
+  const uint32_t n_dim = IS_W1 ? d->padded_i : latent;
+  const uint32_t col0 = blockIdx.x * 128u;
+  if (col0 >= n_dim) return;
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp = tid >> 5;
+  const uint32_t lane = tid & 31u;
+  const uint32_t g = lane >> 2;
+  const uint32_t t = lane & 3u;
+
+  const uint32_t k_dim = IS_W1 ? latent : d->padded_i;
+  const uint32_t k_tiles = k_dim >> 4;
+  const uint32_t tile_pair = blockIdx.x * 4u + (warp >> 1);
+  const uint32_t sub_off = (warp & 1u) * TILE_B;
+  const uint8_t* base_tr = IS_W1 ? d->w1_trellis : d->w2_trellis;
+  const uint64_t n_stride = IS_W1 ? d->w1_n_stride : d->w2_n_stride;
+  const uint8_t* r0 = base_tr + static_cast<uint64_t>(tile_pair) * n_stride + sub_off;
+
+  const bool has_m1 = b.count > 16u;
+  const bool has_m2 = b.count > 32u;
+  const bool has_m3 = b.count > 48u;
+  float c0[2][4], c1[2][4], c2[2][4], c3[2][4];
+#pragma unroll
+  for (int q = 0; q < 2; ++q) {
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      c0[q][e] = 0.0f; c1[q][e] = 0.0f; c2[q][e] = 0.0f; c3[q][e] = 0.0f;
+    }
+  }
+
+  const uint32_t lr = tid >> 2;
+  const uint32_t lc = (tid & 3u) << 3;
+  const bool l_ok = lr < b.count;
+  const half* x_src = X + static_cast<uint64_t>(b.offset + (l_ok ? lr : 0u)) * x_stride + lc;
+
+  auto load_tile2 = [&](uint32_t buf, uint32_t kt2) {
+    *reinterpret_cast<uint4*>(sm.sm_x[buf] + lr * XLD + lc) =
+        l_ok ? __ldg(reinterpret_cast<const uint4*>(x_src + kt2 * 16u)) : make_uint4(0u, 0u, 0u, 0u);
+  };
+  auto load_w = [&](const uint8_t* ptr, uint32_t (&w)[tf_fitq2::lane_words<C>()]) {
+    const uint32_t* tp = reinterpret_cast<const uint32_t*>(ptr);
+    tf_fitq2::read_pairs<C>([&](int p) { return __ldg(reinterpret_cast<const uint2*>(tp + p)); }, static_cast<int>(lane), w);
+  };
+
+  if (k_tiles >= 2u) {
+    load_tile2(0u, 0u);
+    uint32_t w[tf_fitq2::lane_words<C>()];
+    load_w(r0, w);
+    r0 += PAIR_B;
+    __syncthreads();
+
+    for (uint32_t kt2 = 0u; kt2 < k_tiles; kt2 += 2u) {
+      const uint32_t cur = (kt2 >> 1) & 1u;
+      const uint32_t nxt = cur ^ 1u;
+      if (kt2 + 2u < k_tiles) load_tile2(nxt, kt2 + 2u);
+
+#pragma unroll
+      for (uint32_t sub = 0u; sub < 2u; ++sub) {
+        uint32_t nw[tf_fitq2::lane_words<C>()];
+        const bool has_next = (kt2 + sub + 1u < k_tiles);
+        if (has_next) {
+          load_w(r0, nw);
+          r0 += PAIR_B;
+        }
+
+        uint32_t b0[2], b1[2];
+        tf_fitq2::decode_lane<C>(w, static_cast<int>(lane), b0, b1);
+
+        const uint32_t k_off = sub * 16u;
+        auto run_m = [&](uint32_t mb, float (&cc)[2][4]) {
+          uint32_t af[4];
+          af[0] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g) * XLD + k_off + 4u * t);
+          af[1] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g + 8u) * XLD + k_off + 4u * t);
+          af[2] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g) * XLD + k_off + 4u * t + 2u);
+          af[3] = *reinterpret_cast<const uint32_t*>(sm.sm_x[cur] + (mb + g + 8u) * XLD + k_off + 4u * t + 2u);
+          mma16816(cc[0], af, b0);
+          mma16816(cc[1], af, b1);
+        };
+        run_m(0u, c0);
+        if (has_m1) run_m(16u, c1);
+        if (has_m2) run_m(32u, c2);
+        if (has_m3) run_m(48u, c3);
+
+        if (has_next) {
+#pragma unroll
+          for (int i = 0; i < tf_fitq2::lane_words<C>(); ++i) w[i] = nw[i];
+        }
+      }
+      if (kt2 + 2u < k_tiles) __syncthreads();
+    }
+  }
+
+  const uint32_t c_sub = warp * 16u + 2u * t;
+  auto emit_strip = [&](uint32_t mb, uint32_t r_cnt, const float (&cc)[2][4]) {
+    __syncthreads();
+    if (g < r_cnt) {
+      sm.ep[g][c_sub + 0u] = cc[0][0];  sm.ep[g][c_sub + 1u] = cc[0][1];
+      sm.ep[g][c_sub + 8u] = cc[1][0];  sm.ep[g][c_sub + 9u] = cc[1][1];
+    }
+    if (g + 8u < r_cnt) {
+      sm.ep[g + 8u][c_sub + 0u] = cc[0][2];  sm.ep[g + 8u][c_sub + 1u] = cc[0][3];
+      sm.ep[g + 8u][c_sub + 8u] = cc[1][2];  sm.ep[g + 8u][c_sub + 9u] = cc[1][3];
+    }
+    __syncthreads();
+    nc_xp_fq2_fused_epilogue<IS_W1, 8u, 16u>(sm.ep, d, out_ptr, col0, b.offset + mb, r_cnt, out_stride, clamp_scale, warp, lane);
+  };
+
+  emit_strip(0u, (b.count < 16u) ? b.count : 16u, c0);
+  if (b.count > 16u) emit_strip(16u, (b.count - 16u < 16u) ? (b.count - 16u) : 16u, c1);
+  if (b.count > 32u) emit_strip(32u, (b.count - 32u < 16u) ? (b.count - 32u) : 16u, c2);
+  if (b.count > 48u) emit_strip(48u, b.count - 48u, c3);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nc_xp_fq2_k2p5_w1_p64(
+    const half* __restrict__ X, const NcExl3Expert* __restrict__ desc, const NcExl3Bucket* __restrict__ buckets,
+    const uint32_t* __restrict__ bucket_count, half* __restrict__ act_rot, NcExl3MoeArgs a) {
+  nc_xp_fq2_p64_fused_impl<tf_fitq2::Fq2p5, true>(X, desc, buckets, bucket_count, act_rot, a.latent, a.max_inter, a.latent, a.clamp_scale);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nc_xp_fq2_k2p5_w2_p64(
+    const half* __restrict__ X, const NcExl3Expert* __restrict__ desc, const NcExl3Bucket* __restrict__ buckets,
+    const uint32_t* __restrict__ bucket_count, __nv_bfloat16* __restrict__ xp_out, NcExl3MoeArgs a) {
+  nc_xp_fq2_p64_fused_impl<tf_fitq2::Fq2p5, false>(X, desc, buckets, bucket_count, xp_out, a.max_inter, a.latent, a.latent, a.clamp_scale);
+}

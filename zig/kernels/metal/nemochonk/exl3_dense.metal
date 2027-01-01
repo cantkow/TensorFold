@@ -148,6 +148,75 @@ inline void nc_exl3_fwht128(thread float (&v)[4], uint lane) {
   }
 }
 
+// 4-SG (128 thr) FITQ 2.0 Output * srow (FP32) -> FWHT128 -> * svh (+-1 FP16) -> BF16.
+[[kernel, max_total_threads_per_threadgroup(128)]] void nc_fq2_rot_out(
+    const device float* sums [[buffer(0)]],
+    const device float* srow [[buffer(1)]],
+    const device half* svh [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant NcExl3RotOutArgs& a [[buffer(4)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint row = tg.y;
+  const uint base = (tg.x * 4u + sg) * 128u;
+  if (row >= a.rows || base >= a.n) return;
+  const ulong stride = ulong(a.rows) * a.n;
+  float v[4];
+  for (uint j = 0u; j < 4u; ++j) {
+    const uint col = base + lane + 32u * j;
+    const ulong off = ulong(row) * a.n + col;
+    float s = sums[off];
+    if (a.splits == 4u) {
+      s = s + sums[off + stride] + sums[off + 2u * stride] + sums[off + 3u * stride];
+    }
+    v[j] = s * srow[col];
+  }
+  nc_exl3_fwht128(v, lane);
+  for (uint j = 0u; j < 4u; ++j) {
+    const uint col = base + lane + 32u * j;
+    y[ulong(row) * a.y_stride + col] = bfloat((v[j] * 0.08838834764831845f) * float(svh[col]));
+  }
+}
+
+// 4-SG (128 thr) Fused FITQ 2.0 W1 rot_out -> nc_clamped_relu2 -> W2 rot_in for Dense FFN & Shared Experts.
+[[kernel, max_total_threads_per_threadgroup(128)]] void nc_fq2_rot_out_relu2_rot_in(
+    const device float* sums [[buffer(0)]],
+    const device float* srow_w1 [[buffer(1)]],
+    const device half* svh_w1 [[buffer(2)]],
+    const device half* suh_w2 [[buffer(3)]],
+    device half* act_rot [[buffer(4)]],
+    constant NcExl3Relu2RotArgs& a [[buffer(5)]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+  const uint row = tg.y;
+  const uint base = (tg.x * 4u + sg) * 128u;
+  if (row >= a.rows || base >= a.n) return;
+  const ulong stride = ulong(a.rows) * a.n;
+  float v[4];
+  for (uint j = 0u; j < 4u; ++j) {
+    const uint col = base + lane + 32u * j;
+    const ulong off = ulong(row) * a.n + col;
+    float s = sums[off];
+    if (a.splits == 4u) {
+      s = s + sums[off + stride] + sums[off + 2u * stride] + sums[off + 3u * stride];
+    }
+    v[j] = s * srow_w1[col];
+  }
+  nc_exl3_fwht128(v, lane);
+  for (uint j = 0u; j < 4u; ++j) {
+    const uint col = base + lane + 32u * j;
+    const float x = float(bfloat((v[j] * 0.08838834764831845f) * float(svh_w1[col])));
+    const float act = float(bfloat(nc_clamped_relu2(x, a.clamp_scale)));
+    v[j] = act * float(suh_w2[col]);
+  }
+  nc_exl3_fwht128(v, lane);
+  for (uint j = 0u; j < 4u; ++j) {
+    act_rot[ulong(row) * a.n + base + lane + 32u * j] = half(v[j] * 0.08838834764831845f);
+  }
+}
+
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 400)
 
 struct NcExl3Raw2 {
@@ -169,6 +238,74 @@ struct NcExl3Raw2K6 {
   uint a0, a1, a2, a3;
   uint b0, b1, b2, b3;
 };
+
+struct NcFq2Raw2K3 {
+  uint2 a0, a1, af;
+  uint2 b0, b1, bf;
+};
+
+inline uint nc_fq2_k0(uint t) {
+  const uint lo = 0u - (t & 1u);
+  const uint hi = 0u - ((t >> 1u) & 1u);
+  const uint A = 0xA4B0A0D3u, B = 0x56A38BFBu, C = 0x67BC822Du, D = 0xED744423u;
+  return A ^ (lo & (A ^ B)) ^ (hi & ((A ^ C) ^ (lo & (A ^ B ^ C ^ D))));
+}
+
+inline void nc_fq2_k3_idx(uint hx, uint hy, thread uint& p0, thread uint& p1, thread uint& pf,
+                          thread uint& rs, thread uint& fsh, thread bool& turned0) {
+  const uint t0 = 4u * hy + (hx >> 2u);
+  const uint fb = (t0 * 8u + 488u) & 511u;
+  const uint w0 = fb >> 5u;
+  const uint w1 = (w0 + 1u) & 15u;
+  const uint q0 = (w0 < 8u) ? (2u * w0) : (2u * (w0 - 8u) + 1u);
+  const uint q1 = (w1 < 8u) ? (2u * w1) : (2u * (w1 - 8u) + 1u);
+  p0 = q0 & ~1u;
+  p1 = q1 & ~1u;
+  turned0 = (q0 & 1u) != 0u;
+  rs = 32u - (fb & 31u);
+  pf = 16u + 2u * (t0 >> 3u);
+  fsh = t0 & 7u;
+}
+
+inline void nc_fq2_pref2_k3(const device uint* t0, uint p0, uint p1, uint pf, thread NcFq2Raw2K3& r) {
+  const device uint* t1 = t0 + 24u;
+  r.a0 = *(const device uint2*)(t0 + p0);
+  r.a1 = *(const device uint2*)(t0 + p1);
+  r.af = *(const device uint2*)(t0 + pf);
+  r.b0 = *(const device uint2*)(t1 + p0);
+  r.b1 = *(const device uint2*)(t1 + p1);
+  r.bf = *(const device uint2*)(t1 + pf);
+}
+
+template <typename R>
+inline void nc_fq2_unpack2_k3(NcFq2Raw2K3 r, uint rs, uint fsh, bool turned0, uint k0, thread R& right) {
+  const uint aw0_lo = turned0 ? r.a0.y : r.a0.x;
+  const uint aw0_hi = turned0 ? r.a0.x : r.a0.y;
+  const uint ax_lo = uint(as_type<ulong>(uint2(r.a1.x, aw0_lo)) >> rs);
+  const uint ax_hi = uint(as_type<ulong>(uint2(r.a1.y, aw0_hi)) >> rs);
+  const uint aA_lo = ax_lo * k0;
+  const uint aA_hi = ax_hi * k0;
+  const uint aq_lo = (aA_lo - 15u * ((aA_lo >> 4u) & 0x0F0F0F0Fu)) + 8u * ((r.af.x >> fsh) & 0x01010101u);
+  const uint aq_hi = (aA_hi - 15u * ((aA_hi >> 4u) & 0x0F0F0F0Fu)) + 8u * ((r.af.y >> fsh) & 0x01010101u);
+  const half4 ah0 = half4(as_type<uchar4>(aq_lo)) - half(19.0h);
+  const half4 ah1 = half4(as_type<uchar4>(aq_hi)) - half(19.0h);
+
+  const uint bw0_lo = turned0 ? r.b0.y : r.b0.x;
+  const uint bw0_hi = turned0 ? r.b0.x : r.b0.y;
+  const uint bx_lo = uint(as_type<ulong>(uint2(r.b1.x, bw0_lo)) >> rs);
+  const uint bx_hi = uint(as_type<ulong>(uint2(r.b1.y, bw0_hi)) >> rs);
+  const uint bA_lo = bx_lo * k0;
+  const uint bA_hi = bx_hi * k0;
+  const uint bq_lo = (bA_lo - 15u * ((bA_lo >> 4u) & 0x0F0F0F0Fu)) + 8u * ((r.bf.x >> fsh) & 0x01010101u);
+  const uint bq_hi = (bA_hi - 15u * ((bA_hi >> 4u) & 0x0F0F0F0Fu)) + 8u * ((r.bf.y >> fsh) & 0x01010101u);
+  const half4 bh0 = half4(as_type<uchar4>(bq_lo)) - half(19.0h);
+  const half4 bh1 = half4(as_type<uchar4>(bq_hi)) - half(19.0h);
+
+  right[0]  = ah0[0]; right[1]  = ah0[1]; right[2]  = ah0[2]; right[3]  = ah0[3];
+  right[4]  = ah1[0]; right[5]  = ah1[1]; right[6]  = ah1[2]; right[7]  = ah1[3];
+  right[8]  = bh0[0]; right[9]  = bh0[1]; right[10] = bh0[2]; right[11] = bh0[3];
+  right[12] = bh1[0]; right[13] = bh1[1]; right[14] = bh1[2]; right[15] = bh1[3];
+}
 
 inline void nc_exl3_k3_idx(uint hx, uint hy, thread uint& s0, thread uint& s1, thread uint& s2, thread uint& rs) {
   const uint p0 = (4u * hy + ((hx & 4u) >> 1)) * 8u + 2u * (hx >> 3);
@@ -299,7 +436,7 @@ inline void nc_exl3_small_impl(
     uint sg,
     uint lane,
     threadgroup float* part) {
-  constexpr ulong PAIR_B = ulong(K2) * 32ul;
+  constexpr ulong PAIR_B = (K2 == 103u) ? 192ul : (ulong(K2) * 32ul);
   const uint w0 = 32u * tg_x;
   if (w0 >= n) return;
   const uint k_tiles = K >> 4;
@@ -312,10 +449,13 @@ inline void nc_exl3_small_impl(
   const uint hx = uint(home.x), hy = uint(home.y);
   uint s0 = (4u * hy + 2u * (lane & 1u) + 31u) & 31u;
   uint s1 = (s0 + 1u) & 31u;
-  uint s2 = 0u, s3 = 0u, rs = 0u;
+  uint s2 = 0u, s3 = 0u, rs = 0u, fsh = 0u;
+  bool turned0 = false;
+  const uint fq_k0 = nc_fq2_k0(hx >> 2u);
   const uint sl = lane & 8u;
   if constexpr (K2 == 6u) nc_exl3_k3_idx(hx, hy, s0, s1, s2, rs);
   else if constexpr (K2 == 12u) nc_exl3_k6_idx(hx, hy, s0, s1, s2, s3, rs);
+  else if constexpr (K2 == 103u) nc_fq2_k3_idx(hx, hy, s0, s1, s2, rs, fsh, turned0);
   const device uchar* r0 = trellis + ulong(tg_x) * ns + ulong(kt0) * PAIR_B;
 
   using namespace mpp::tensor_ops;
@@ -349,9 +489,11 @@ inline void nc_exl3_small_impl(
   NcExl3Raw2 cur_raw;
   NcExl3Raw2K3 cur_raw3;
   NcExl3Raw2K6 cur_raw6;
+  NcFq2Raw2K3 cur_fq3;
   if (steps > 0u) {
     if constexpr (K2 == 6u) nc_exl3_pref2_k3(reinterpret_cast<const device uint*>(r0), s0, s1, s2, cur_raw3);
     else if constexpr (K2 == 12u) nc_exl3_pref2_k6(reinterpret_cast<const device uint*>(r0), s0, s1, s2, s3, cur_raw6);
+    else if constexpr (K2 == 103u) nc_fq2_pref2_k3(reinterpret_cast<const device uint*>(r0), s0, s1, s2, cur_fq3);
     else nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, cur_raw);
     r0 += PAIR_B;
   }
@@ -359,9 +501,11 @@ inline void nc_exl3_small_impl(
     NcExl3Raw2 nxt_raw;
     NcExl3Raw2K3 nxt_raw3;
     NcExl3Raw2K6 nxt_raw6;
+    NcFq2Raw2K3 nxt_fq3;
     if (step + 1u < steps) {
       if constexpr (K2 == 6u) nc_exl3_pref2_k3(reinterpret_cast<const device uint*>(r0), s0, s1, s2, nxt_raw3);
       else if constexpr (K2 == 12u) nc_exl3_pref2_k6(reinterpret_cast<const device uint*>(r0), s0, s1, s2, s3, nxt_raw6);
+      else if constexpr (K2 == 103u) nc_fq2_pref2_k3(reinterpret_cast<const device uint*>(r0), s0, s1, s2, nxt_fq3);
       else nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, nxt_raw);
       r0 += PAIR_B;
     }
@@ -372,6 +516,7 @@ inline void nc_exl3_small_impl(
     }
     if constexpr (K2 == 6u) nc_exl3_unpack2_k3(cur_raw3, rs, right);
     else if constexpr (K2 == 12u) nc_exl3_unpack2_k6(cur_raw6, rs, right);
+    else if constexpr (K2 == 103u) nc_fq2_unpack2_k3(cur_fq3, rs, fsh, turned0, fq_k0, right);
     else nc_exl3_unpack2(cur_raw, sl, right);
     left[0] = lx0[0]; left[1] = lx0[1]; left[2] = lx0[2]; left[3] = lx0[3];
     op.run(left, right, acc);
@@ -387,6 +532,7 @@ inline void nc_exl3_small_impl(
     x0 += 16u;
     if constexpr (K2 == 6u) cur_raw3 = nxt_raw3;
     else if constexpr (K2 == 12u) cur_raw6 = nxt_raw6;
+    else if constexpr (K2 == 103u) cur_fq3 = nxt_fq3;
     else cur_raw = nxt_raw;
   }
 
@@ -540,6 +686,20 @@ NC_EXL3_SK4_KERNEL(nc_exl3_k3_sk4_m8, 6u, 8u, 2048)
 NC_EXL3_SK4_KERNEL(nc_exl3_k3_sk4_m16, 6u, 16u, 2048)
 NC_EXL3_SK4_KERNEL(nc_exl3_k3_sk4_m32, 6u, 32u, 2048)
 
+NC_EXL3_KERNEL(nc_fq2_k3_m1, 103u, 1u, 256)
+NC_EXL3_KERNEL(nc_fq2_k3_m2, 103u, 2u, 512)
+NC_EXL3_KERNEL(nc_fq2_k3_m4, 103u, 4u, 1024)
+NC_EXL3_KERNEL(nc_fq2_k3_m8, 103u, 8u, 2048)
+NC_EXL3_KERNEL(nc_fq2_k3_m16, 103u, 16u, 2048)
+NC_EXL3_KERNEL(nc_fq2_k3_m32, 103u, 32u, 2048)
+
+NC_EXL3_SK4_KERNEL(nc_fq2_k3_sk4_m1, 103u, 1u, 256)
+NC_EXL3_SK4_KERNEL(nc_fq2_k3_sk4_m2, 103u, 2u, 512)
+NC_EXL3_SK4_KERNEL(nc_fq2_k3_sk4_m4, 103u, 4u, 1024)
+NC_EXL3_SK4_KERNEL(nc_fq2_k3_sk4_m8, 103u, 8u, 2048)
+NC_EXL3_SK4_KERNEL(nc_fq2_k3_sk4_m16, 103u, 16u, 2048)
+NC_EXL3_SK4_KERNEL(nc_fq2_k3_sk4_m32, 103u, 32u, 2048)
+
 // Dequantize pair-repacked 6.0 / 4.0 / 3.0 bpw mcg trellis [N/32, K/16, PAIR_B] -> FP16 W [N, K] (overlaps with rot_in!).
 template <uint K2>
 inline void nc_exl3_deq_f16_impl(
@@ -613,6 +773,40 @@ inline void nc_exl3_deq_f16_impl(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   nc_exl3_deq_f16_impl<6u>(trellis, W, a, tg, sg, lane);
+}
+
+// Dequantize pair-repacked FITQ 2.0 Fq3 [N/32, K/16, 192B] * FP32 srow -> FP16 W_rot [N, K].
+[[kernel, max_total_threads_per_threadgroup(128)]] void nc_fq2_k3_deq_f16(
+    const device uchar* trellis [[buffer(0)]],
+    const device float* srow [[buffer(1)]],
+    device half* W [[buffer(2)]],
+    constant NcExl3DenseArgs& a [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint pair_n = tg.x;
+  const uint w0 = 32u * pair_n;
+  const uint kt = 4u * tg.y + sg;
+  if (w0 >= a.n || kt * 16u >= a.k) return;
+  const short2 home = tfp::frag_home(ushort(lane));
+  const uint hx = uint(home.x), hy = uint(home.y);
+  const device uchar* r0 = trellis + ulong(pair_n) * a.ns + ulong(kt) * 192ul;
+  uint p0, p1, pf, rs, fsh;
+  bool turned0;
+  nc_fq2_k3_idx(hx, hy, p0, p1, pf, rs, fsh, turned0);
+  NcFq2Raw2K3 raw;
+  nc_fq2_pref2_k3(reinterpret_cast<const device uint*>(r0), p0, p1, pf, raw);
+  half w[16];
+  nc_fq2_unpack2_k3(raw, rs, fsh, turned0, nc_fq2_k0(hx >> 2u), w);
+  const float s0 = srow[w0 + hy];
+  const float s1 = srow[w0 + 8u + hy];
+  const float s2 = srow[w0 + 16u + hy];
+  const float s3 = srow[w0 + 24u + hy];
+  const uint k0 = kt * 16u + hx;
+  *reinterpret_cast<device half4*>(W + ulong(w0 + hy) * a.k + k0) = half4(float4(w[0], w[1], w[2], w[3]) * s0);
+  *reinterpret_cast<device half4*>(W + ulong(w0 + 8u + hy) * a.k + k0) = half4(float4(w[4], w[5], w[6], w[7]) * s1);
+  *reinterpret_cast<device half4*>(W + ulong(w0 + 16u + hy) * a.k + k0) = half4(float4(w[8], w[9], w[10], w[11]) * s2);
+  *reinterpret_cast<device half4*>(W + ulong(w0 + 24u + hy) * a.k + k0) = half4(float4(w[12], w[13], w[14], w[15]) * s3);
 }
 
 // Pure FP16xFP16->FP32 (64x128 or 128x128)x128 2D-L2-blocked NAX GEMM (zero TG-SRAM in K-loop!) + FUSED FWHT128 epilogue!

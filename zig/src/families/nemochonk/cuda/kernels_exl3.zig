@@ -22,14 +22,15 @@ pub const Ops = struct {
         try launch(k.exl3_rot_in, .{ .grid = .{ .x = gx, .y = rows }, .block = .{ .x = 128 } }, s, &args);
     }
 
-    pub fn rotOut(k: anytype, s: Stream, sums: Ref, svh: Ref, y: Ref, rows: u32, N: u32, y_stride: u32, splits: u32) !void {
+    pub fn rotOut(k: anytype, s: Stream, sums: Ref, w: Exl3DenseWeight, y: Ref, rows: u32, y_stride: u32, splits: u32) !void {
         var args = Args{};
         args.add(sums.ptr);
-        args.add(svh.ptr);
+        if (w.bits >= 100) args.add(w.srow.ptr);
+        args.add(w.svh.ptr);
         args.add(y.ptr);
-        args.add(kt.Exl3RotOutArgs{ .rows = rows, .n = N, .y_stride = y_stride, .splits = splits });
-        const gx = ((N >> 7) + 3) / 4;
-        try launch(k.exl3_rot_out, .{ .grid = .{ .x = gx, .y = rows }, .block = .{ .x = 128 } }, s, &args);
+        args.add(kt.Exl3RotOutArgs{ .rows = rows, .n = w.N, .y_stride = y_stride, .splits = splits });
+        const gx = ((w.N >> 7) + 3) / 4;
+        try launch(if (w.bits >= 100) k.fq2_rot_out else k.exl3_rot_out, .{ .grid = .{ .x = gx, .y = rows }, .block = .{ .x = 128 } }, s, &args);
     }
 
     pub fn rotOutF16(k: anytype, s: Stream, sums_f16: Ref, svh: Ref, y: Ref, rows: u32, N: u32, y_stride: u32) !void {
@@ -42,15 +43,16 @@ pub const Ops = struct {
         try launch(k.exl3_rot_out_f16, .{ .grid = .{ .x = gx, .y = rows }, .block = .{ .x = 128 } }, s, &args);
     }
 
-    pub fn rotOutRelu2RotIn(k: anytype, s: Stream, sums: Ref, svh_w1: Ref, suh_w2: Ref, act_rot: Ref, rows: u32, N: u32, splits: u32, clamp_scale: f32) !void {
+    pub fn rotOutRelu2RotIn(k: anytype, s: Stream, sums: Ref, w1: Exl3DenseWeight, suh_w2: Ref, act_rot: Ref, rows: u32, splits: u32, clamp_scale: f32) !void {
         var args = Args{};
         args.add(sums.ptr);
-        args.add(svh_w1.ptr);
+        if (w1.bits >= 100) args.add(w1.srow.ptr);
+        args.add(w1.svh.ptr);
         args.add(suh_w2.ptr);
         args.add(act_rot.ptr);
-        args.add(kt.Exl3Relu2RotArgs{ .rows = rows, .n = N, .splits = splits, .clamp_scale = clamp_scale });
-        const gx = ((N >> 7) + 3) / 4;
-        try launch(k.exl3_rot_out_relu2_rot_in, .{ .grid = .{ .x = gx, .y = rows }, .block = .{ .x = 128 } }, s, &args);
+        args.add(kt.Exl3Relu2RotArgs{ .rows = rows, .n = w1.N, .splits = splits, .clamp_scale = clamp_scale });
+        const gx = ((w1.N >> 7) + 3) / 4;
+        try launch(if (w1.bits >= 100) k.fq2_rot_out_relu2_rot_in else k.exl3_rot_out_relu2_rot_in, .{ .grid = .{ .x = gx, .y = rows }, .block = .{ .x = 128 } }, s, &args);
     }
 
     pub fn rotOutRelu2RotInF16(k: anytype, s: Stream, sums_f16: Ref, svh_w1: Ref, suh_w2: Ref, act_rot: Ref, rows: u32, N: u32, clamp_scale: f32) !void {
@@ -87,6 +89,7 @@ pub const Ops = struct {
         args.add(sums.ptr);
         args.add(kt.Exl3DenseArgs{ .rows = rows, .n = w.N, .k = w.K, .splits = splits, .ks = w.ks, .ns = w.ns });
         const fn_k = switch (w.bits) {
+            103 => if (rows <= 4) k.fq2_k3_small_m4 else if (rows <= 8) k.fq2_k3_small_m8 else k.fq2_k3_small,
             3 => if (rows <= 4) k.exl3_k3_small_m4 else if (rows <= 8) k.exl3_k3_small_m8 else k.exl3_k3_small,
             6 => if (rows <= 4) k.exl3_k6_small_m4 else if (rows <= 8) k.exl3_k6_small_m8 else k.exl3_k6_small,
             else => if (rows <= 4) k.exl3_k4_small_m4 else if (rows <= 8) k.exl3_k4_small_m8 else k.exl3_k4_small,
@@ -97,9 +100,11 @@ pub const Ops = struct {
     fn runDequantF16(k: anytype, s: Stream, w: Exl3DenseWeight, deq_w: Ref) !void {
         var args = Args{};
         args.add(w.trellis.ptr);
+        if (w.bits >= 100) args.add(w.srow.ptr);
         args.add(deq_w.ptr);
         args.add(kt.Exl3DenseArgs{ .rows = 0, .n = w.N, .k = w.K, .splits = 1, .ks = w.ks, .ns = w.ns });
         const fn_k = switch (w.bits) {
+            103 => k.fq2_k3_deq_f16,
             3 => k.exl3_k3_deq_f16,
             6 => k.exl3_k6_deq_f16,
             else => k.exl3_k4_deq_f16,
@@ -114,7 +119,7 @@ pub const Ops = struct {
         if (rows <= 16) {
             const splits = chooseSplits(w.N, w.K);
             try runMatmulSmall(k, s, scr.x_rot, w, scr.sums, rows, splits);
-            try rotOut(k, s, scr.sums, w.svh, y, rows, w.N, y_stride, splits);
+            try rotOut(k, s, scr.sums, w, y, rows, y_stride, splits);
             return;
         }
         // For rows <= 48, chunked EXL3 MMA avoids dequantizing 200+ MiB of FP16 weights to DRAM (5x faster short TTFT!).
@@ -135,7 +140,7 @@ pub const Ops = struct {
         while (r0 < rows) {
             const chunk = @min(@as(u32, 16), rows - r0);
             try runMatmulSmall(k, s, scr.x_rot.at(@as(usize, r0) * w.K * 2), w, scr.sums, chunk, splits);
-            try rotOut(k, s, scr.sums, w.svh, y.at(@as(usize, r0) * y_stride * 2), chunk, w.N, y_stride, splits);
+            try rotOut(k, s, scr.sums, w, y.at(@as(usize, r0) * y_stride * 2), chunk, y_stride, splits);
             r0 += chunk;
         }
     }
@@ -158,10 +163,10 @@ pub const Ops = struct {
         if (rows <= 16) {
             const sp1 = chooseSplits(w1.N, w1.K);
             try runMatmulSmall(k, s, scr.x_rot, w1, scr.sums, rows, sp1);
-            try rotOutRelu2RotIn(k, s, scr.sums, w1.svh, w2.suh, act_rot, rows, w1.N, sp1, clamp_scale);
+            try rotOutRelu2RotIn(k, s, scr.sums, w1, w2.suh, act_rot, rows, sp1, clamp_scale);
             const sp2 = chooseSplits(w2.N, w2.K);
             try runMatmulSmall(k, s, act_rot, w2, scr.sums, rows, sp2);
-            try rotOut(k, s, scr.sums, w2.svh, y, rows, w2.N, w2.N, sp2);
+            try rotOut(k, s, scr.sums, w2, y, rows, w2.N, sp2);
             return;
         }
         if (rows > 48) {
@@ -185,9 +190,9 @@ pub const Ops = struct {
         while (r0 < rows) {
             const chunk = @min(@as(u32, 16), rows - r0);
             try runMatmulSmall(k, s, scr.x_rot.at(@as(usize, r0) * w1.K * 2), w1, scr.sums, chunk, sp1);
-            try rotOutRelu2RotIn(k, s, scr.sums, w1.svh, w2.suh, act_rot, chunk, w1.N, sp1, clamp_scale);
+            try rotOutRelu2RotIn(k, s, scr.sums, w1, w2.suh, act_rot, chunk, sp1, clamp_scale);
             try runMatmulSmall(k, s, act_rot, w2, scr.sums, chunk, sp2);
-            try rotOut(k, s, scr.sums, w2.svh, y.at(@as(usize, r0) * w2.N * 2), chunk, w2.N, w2.N, sp2);
+            try rotOut(k, s, scr.sums, w2, y.at(@as(usize, r0) * w2.N * 2), chunk, w2.N, sp2);
             r0 += chunk;
         }
     }
@@ -267,6 +272,7 @@ pub const Ops = struct {
             args.add(scr.act_rot.ptr);
             args.add(ma);
             const fn_w1 = switch (bits) {
+                125 => k.xp_fq2_k2p5_w1_p64,
                 25 => k.xp_exl3_k2p5_w1_p64,
                 3 => k.xp_exl3_k3_w1_p64,
                 35 => k.xp_exl3_k3p5_w1_p64,
@@ -284,6 +290,7 @@ pub const Ops = struct {
                 args.add(scr.sums.ptr);
                 args.add(ma);
                 const w1_fn = switch (bits) {
+                    125 => if (rows <= 4) k.xp_fq2_k2p5_w1_m4 else if (rows <= 8) k.xp_fq2_k2p5_w1_m8 else k.xp_fq2_k2p5_w1_m16,
                     25 => if (rows <= 4) k.xp_exl3_k2p5_w1_m4 else if (rows <= 8) k.xp_exl3_k2p5_w1_m8 else k.xp_exl3_k2p5_w1_m16,
                     3 => if (rows <= 4) k.xp_exl3_k3_w1_m4 else if (rows <= 8) k.xp_exl3_k3_w1_m8 else k.xp_exl3_k3_w1_m16,
                     35 => if (rows <= 4) k.xp_exl3_k3p5_w1_m4 else if (rows <= 8) k.xp_exl3_k3p5_w1_m8 else k.xp_exl3_k3p5_w1_m16,
@@ -300,7 +307,7 @@ pub const Ops = struct {
                 args.add(scr.bcount.ptr);
                 args.add(scr.act_rot.ptr);
                 args.add(ma);
-                try launch(k.xp_exl3_act_rot_in, .{ .grid = .{ .x = ((max_i >> 7) + 3) / 4, .y = pairs }, .block = .{ .x = 128 } }, s, &args);
+                try launch(if (bits >= 100) k.xp_fq2_act_rot_in else k.xp_exl3_act_rot_in, .{ .grid = .{ .x = ((max_i >> 7) + 3) / 4, .y = pairs }, .block = .{ .x = 128 } }, s, &args);
             }
         }
 
@@ -317,6 +324,7 @@ pub const Ops = struct {
                 args.add(scr.xp_out.ptr);
                 args.add(ma);
                 const fn_w2 = switch (bits) {
+                    125 => k.xp_fq2_k2p5_w2_p64,
                     25 => k.xp_exl3_k2p5_w2_p64,
                     3 => k.xp_exl3_k3_w2_p64,
                     35 => k.xp_exl3_k3p5_w2_p64,
@@ -345,6 +353,7 @@ pub const Ops = struct {
                 args.add(scr.sums.ptr);
                 args.add(ma);
                 const w2_fn = switch (bits) {
+                    125 => if (rows <= 4) k.xp_fq2_k2p5_w2_m4 else if (rows <= 8) k.xp_fq2_k2p5_w2_m8 else k.xp_fq2_k2p5_w2_m16,
                     25 => if (rows <= 4) k.xp_exl3_k2p5_w2_m4 else if (rows <= 8) k.xp_exl3_k2p5_w2_m8 else k.xp_exl3_k2p5_w2_m16,
                     3 => if (rows <= 4) k.xp_exl3_k3_w2_m4 else if (rows <= 8) k.xp_exl3_k3_w2_m8 else k.xp_exl3_k3_w2_m16,
                     35 => if (rows <= 4) k.xp_exl3_k3p5_w2_m4 else if (rows <= 8) k.xp_exl3_k3p5_w2_m8 else k.xp_exl3_k3p5_w2_m16,
@@ -361,7 +370,7 @@ pub const Ops = struct {
                 args.add(tw.ptr);
                 args.add(scr.lat_sum.ptr);
                 args.add(ma);
-                try launch(k.xp_exl3_w2_out_combine, .{ .grid = .{ .x = rows, .y = latent >> 7 }, .block = .{ .x = 32 } }, s, &args);
+                try launch(if (bits >= 100) k.xp_fq2_w2_out_combine else k.xp_exl3_w2_out_combine, .{ .grid = .{ .x = rows, .y = latent >> 7 }, .block = .{ .x = 32 } }, s, &args);
             }
         }
     }

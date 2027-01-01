@@ -37,6 +37,32 @@ fn uploadBytes(d: *const Driver, stream: Stream, dst_ptr: u64, src: []const u8, 
 }
 
 /// Try to load a single 4.0 bpw mcg EXL3 dense weight `{stem}.{trellis,suh,svh}`, optionally sliced along N and/or K.
+fn pairWordsTile(dst: []u8, src: []const u8, words: usize, ring: usize) void {
+    const out: [*]align(1) u32 = @ptrCast(dst.ptr);
+    const in: [*]align(1) const u32 = @ptrCast(src.ptr);
+    const r_half = ring / 2;
+    for (0..r_half) |i| {
+        out[2 * i] = in[i];
+        out[2 * i + 1] = in[r_half + i];
+    }
+    const f_half = (words - ring) / 2;
+    for (0..f_half) |i| {
+        out[ring + 2 * i] = in[ring + i];
+        out[ring + 2 * i + 1] = in[ring + f_half + i];
+    }
+}
+
+fn pairWordsBufferInPlace(buf: []u8, words: usize, ring: usize) void {
+    const tile_b = words * 4;
+    var tmp: [256]u8 = undefined;
+    var off: usize = 0;
+    while (off < buf.len) : (off += tile_b) {
+        @memcpy(tmp[0..tile_b], buf[off .. off + tile_b]);
+        pairWordsTile(buf[off .. off + tile_b], tmp[0..tile_b], words, ring);
+    }
+}
+
+/// Try to load a single EXL3 or FITQ 2.0 dense weight, optionally sliced along N and/or K.
 /// Because FWHT-128 is block-diagonal, any 128-aligned slice along N or K is 100% mathematically exact!
 pub fn tryLoadDenseSlice(
     gpa: std.mem.Allocator,
@@ -56,16 +82,26 @@ pub fn tryLoadDenseSlice(
     std.debug.assert(n_off % 128 == 0 and n_len % 128 == 0);
     std.debug.assert(k_off % 128 == 0 and k_len % 128 == 0);
     var b: [192]u8 = undefined;
-    const tr_name = try fmt(&b, "{s}.trellis", .{stem});
-    const tr_loc = (try shards.getOptional(tr_name, .i16, &.{})) orelse return null;
+    var is_fq2 = false;
+    const tr_loc = blk: {
+        if (try shards.getOptional(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{})) |loc| break :blk loc;
+        if (try shards.getOptional(try fmt(&b, "{s}.fq2_streams", .{stem}), .i32, &.{})) |loc| {
+            is_fq2 = true;
+            break :blk loc;
+        }
+        return null;
+    };
     if (tr_loc.rank != 3 or tr_loc.shape[0] != full_K / 16 or tr_loc.shape[1] != full_N / 16) return error.TensorShape;
-    const bits: u8 = switch (tr_loc.shape[2]) {
+    const bits: u8 = if (is_fq2) switch (tr_loc.shape[2]) {
+        24 => 103,
+        else => return error.TensorShape,
+    } else switch (tr_loc.shape[2]) {
         96 => 6,
         64 => 4,
         48 => 3,
         else => return error.TensorShape,
     };
-    const tile_b: usize = @as(usize, tr_loc.shape[2]) * 2;
+    const tile_b: usize = @as(usize, tr_loc.shape[2]) * (if (is_fq2) @as(usize, 4) else 2);
     const su_loc = try shards.get(try fmt(&b, "{s}.suh", .{stem}), .f16, &.{full_K});
     const sv_loc = try shards.get(try fmt(&b, "{s}.svh", .{stem}), .f16, &.{full_N});
     const full_nt: usize = full_N / 16;
@@ -92,6 +128,7 @@ pub fn tryLoadDenseSlice(
             @memcpy(host_tr[kt * row_sub_b ..][0..row_sub_b], full_band[kt * row_full_b + col_b ..][0..row_sub_b]);
         }
     }
+    if (is_fq2) pairWordsBufferInPlace(host_tr, 24, 16);
 
     const host_su = try gpa.alloc(u8, @as(usize, k_len) * 2);
     defer gpa.free(host_su);
@@ -108,10 +145,22 @@ pub fn tryLoadDenseSlice(
     try uploadBytes(d, stream, su_sl.ptr, host_su, h_stage);
     try uploadBytes(d, stream, sv_sl.ptr, host_sv, h_stage);
 
+    var srow_ref: kernels.Ref = .{};
+    if (is_fq2) {
+        const sr_loc = try shards.get(try fmt(&b, "{s}.fq2_srow", .{stem}), .f32, &.{full_N});
+        const host_sr = try gpa.alloc(u8, @as(usize, n_len) * 4);
+        defer gpa.free(host_sr);
+        try shards.readRangeSingle(sr_loc.shard, sr_loc.offset + @as(u64, n_off) * 4, host_sr);
+        const sr_sl = try owned.allocSlice(host_sr.len);
+        try uploadBytes(d, stream, sr_sl.ptr, host_sr, h_stage);
+        srow_ref = .{ .ptr = sr_sl.ptr };
+    }
+
     return .{
         .trellis = .{ .ptr = tr_sl.ptr },
         .suh = .{ .ptr = su_sl.ptr },
         .svh = .{ .ptr = sv_sl.ptr },
+        .srow = srow_ref,
         .N = n_len,
         .K = k_len,
         .ks = @as(u64, nt_len) * tile_b,
@@ -120,7 +169,7 @@ pub fn tryLoadDenseSlice(
     };
 }
 
-/// Try to load & fuse multiple EXL3 dense projections sharing identical `suh[K]` along N (each optionally N-sliced for TP=2).
+/// Try to load & fuse multiple EXL3 or FITQ 2.0 dense projections sharing identical `suh[K]` along N.
 pub fn tryLoadFusedDenseSlices(
     gpa: std.mem.Allocator,
     d: *const Driver,
@@ -135,17 +184,27 @@ pub fn tryLoadFusedDenseSlices(
     K: u32,
 ) !?kernels.Exl3DenseWeight {
     var b: [192]u8 = undefined;
-    const tr0_name = try fmt(&b, "{s}.trellis", .{stems[0]});
-    const tr0 = (try shards.getOptional(tr0_name, .i16, &.{})) orelse return null;
+    var is_fq2 = false;
+    const tr0 = blk: {
+        if (try shards.getOptional(try fmt(&b, "{s}.trellis", .{stems[0]}), .i16, &.{})) |loc| break :blk loc;
+        if (try shards.getOptional(try fmt(&b, "{s}.fq2_streams", .{stems[0]}), .i32, &.{})) |loc| {
+            is_fq2 = true;
+            break :blk loc;
+        }
+        return null;
+    };
     if (tr0.rank != 3 or tr0.shape[0] != K / 16 or tr0.shape[1] != full_ns[0] / 16) return error.TensorShape;
-    const tile_i16: u32 = tr0.shape[2];
-    const bits: u8 = switch (tile_i16) {
+    const tile_w: u32 = tr0.shape[2];
+    const bits: u8 = if (is_fq2) switch (tile_w) {
+        24 => 103,
+        else => return error.TensorShape,
+    } else switch (tile_w) {
         96 => 6,
         64 => 4,
         48 => 3,
         else => return error.TensorShape,
     };
-    const tile_b: usize = @as(usize, tile_i16) * 2;
+    const tile_b: usize = @as(usize, tile_w) * (if (is_fq2) @as(usize, 4) else 2);
     const su0 = try shards.get(try fmt(&b, "{s}.suh", .{stems[0]}), .f16, &.{K});
 
     var sum_n: u32 = 0;
@@ -159,11 +218,16 @@ pub fn tryLoadFusedDenseSlices(
     defer gpa.free(cat_tr);
     const cat_sv = try gpa.alloc(u8, @as(usize, sum_n) * 2);
     defer gpa.free(cat_sv);
+    const cat_sr: []u8 = if (is_fq2) try gpa.alloc(u8, @as(usize, sum_n) * 4) else &.{};
+    defer if (is_fq2) gpa.free(cat_sr);
 
     var n_cur: usize = 0;
     for (stems, full_ns, n_offs, n_lens, 0..) |stem, full_n, n_off, n_len, idx| {
         std.debug.assert(n_off % 128 == 0);
-        const tr = if (idx == 0) tr0 else try shards.get(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{ K / 16, full_n / 16, tile_i16 });
+        const tr = if (idx == 0) tr0 else if (is_fq2)
+            try shards.get(try fmt(&b, "{s}.fq2_streams", .{stem}), .i32, &.{ K / 16, full_n / 16, tile_w })
+        else
+            try shards.get(try fmt(&b, "{s}.trellis", .{stem}), .i16, &.{ K / 16, full_n / 16, tile_w });
         const sv = try shards.get(try fmt(&b, "{s}.svh", .{stem}), .f16, &.{full_n});
 
         const full_nt: usize = full_n / 16;
@@ -184,8 +248,13 @@ pub fn tryLoadFusedDenseSlices(
             );
         }
         try shards.readRangeSingle(sv.shard, sv.offset + @as(u64, n_off) * 2, cat_sv[n_cur * 2 ..][0 .. @as(usize, n_len) * 2]);
+        if (is_fq2) {
+            const sr = try shards.get(try fmt(&b, "{s}.fq2_srow", .{stem}), .f32, &.{full_n});
+            try shards.readRangeSingle(sr.shard, sr.offset + @as(u64, n_off) * 4, cat_sr[n_cur * 4 ..][0 .. @as(usize, n_len) * 4]);
+        }
         n_cur += n_len;
     }
+    if (is_fq2) pairWordsBufferInPlace(cat_tr, 24, 16);
 
     const host_su = try gpa.alloc(u8, @as(usize, K) * 2);
     defer gpa.free(host_su);
@@ -198,10 +267,18 @@ pub fn tryLoadFusedDenseSlices(
     try uploadBytes(d, stream, su_sl.ptr, host_su, h_stage);
     try uploadBytes(d, stream, sv_sl.ptr, cat_sv, h_stage);
 
+    var srow_ref: kernels.Ref = .{};
+    if (is_fq2) {
+        const sr_sl = try owned.allocSlice(cat_sr.len);
+        try uploadBytes(d, stream, sr_sl.ptr, cat_sr, h_stage);
+        srow_ref = .{ .ptr = sr_sl.ptr };
+    }
+
     return .{
         .trellis = .{ .ptr = tr_sl.ptr },
         .suh = .{ .ptr = su_sl.ptr },
         .svh = .{ .ptr = sv_sl.ptr },
+        .srow = srow_ref,
         .N = sum_n,
         .K = K,
         .ks = @as(u64, total_nt) * tile_b,
@@ -244,22 +321,33 @@ pub fn tryLoadMoeEp(
     const padded_arr = try gpa.alloc(u32, e_count);
     defer gpa.free(padded_arr);
 
-    // Probe expert 0 to detect 4.0 bpw (64 i16/tile = 128B) vs 3.0 bpw (48 i16/tile = 96B).
+    // Probe expert 0 to detect EXL3 (4/3.5/3/2.5 bpw) or FITQ 2.0 (fq2p5 = 20 i32/tile = 80B).
     const e0_act = std.mem.readInt(u32, act_raw[@as(usize, e_lo) * 4 ..][0..4], .little);
     const e0_pad: u32 = @max(@as(u32, 128), ((e0_act + 127) / 128) * 128);
-    const probe_name = try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ prefix, e_lo });
-    const probe_loc = (try shards.getOptional(probe_name, .i16, &.{})) orelse return null;
+    var is_fq2 = false;
+    const probe_loc = blk: {
+        if (try shards.getOptional(try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ prefix, e_lo }), .i16, &.{})) |loc| break :blk loc;
+        if (try shards.getOptional(try fmt(&b, "{s}.experts.{d}.w1.fq2_streams", .{ prefix, e_lo }), .i32, &.{})) |loc| {
+            is_fq2 = true;
+            break :blk loc;
+        }
+        return null;
+    };
     if (probe_loc.rank != 3 or probe_loc.shape[0] != c.latent / 16 or probe_loc.shape[1] != e0_pad / 16) return error.TensorShape;
-    const tile_i16: u32 = probe_loc.shape[2];
-    const bits: u8 = switch (tile_i16) {
+    const tile_w: u32 = probe_loc.shape[2];
+    const bits: u8 = if (is_fq2) switch (tile_w) {
+        20 => 125,
+        else => return error.TensorShape,
+    } else switch (tile_w) {
         64 => 4,
         56 => 35,
         48 => 3,
         40 => 25,
         else => return error.TensorShape,
     };
-    const tile_b: usize = @as(usize, tile_i16) * 2;
+    const tile_b: usize = @as(usize, tile_w) * (if (is_fq2) @as(usize, 4) else 2);
     const pair_b: usize = tile_b * 2;
+    const sv_elem_b: usize = if (is_fq2) 4 else 2;
 
     var max_padded: u32 = 128;
     var slab_bytes: usize = 0;
@@ -272,7 +360,7 @@ pub fn tryLoadMoeEp(
         if (pad > max_padded) max_padded = pad;
         const w1_tr_b = (L / 16) * (@as(usize, pad) / 16) * tile_b;
         const w2_tr_b = (@as(usize, pad) / 16) * (L / 16) * tile_b;
-        slab_bytes += align256(w1_tr_b) + align256(w2_tr_b) + align256(@as(usize, pad) * 2) + align256(@as(usize, pad) * 2) + align256(L * 2);
+        slab_bytes += align256(w1_tr_b) + align256(w2_tr_b) + align256(@as(usize, pad) * sv_elem_b) + align256(@as(usize, pad) * 2) + align256(L * sv_elem_b);
     }
 
     // Shared w1.suh (identical across all 512 experts of this layer).
@@ -298,7 +386,7 @@ pub fn tryLoadMoeEp(
     defer gpa.free(raw_buf);
     const rep_buf = try gpa.alloc(u8, max_tr_b);
     defer gpa.free(rep_buf);
-    const vec_buf = try gpa.alloc(u8, @max(@as(usize, max_padded), L) * 2);
+    const vec_buf = try gpa.alloc(u8, @max(@as(usize, max_padded), L) * sv_elem_b);
     defer gpa.free(vec_buf);
 
     var off: usize = 0;
@@ -310,11 +398,15 @@ pub fn tryLoadMoeEp(
         const p_tiles: usize = pad / 16;
         const p_pairs: usize = p_tiles / 2;
 
-        // 1. Pair-repack w1.trellis [L/16, pad/16, tile_b] -> [pad/32, L/16, pair_b]
-        const w1_tr = try shards.get(try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ prefix, e_u32 }), .i16, &.{ c.latent / 16, @intCast(p_tiles), tile_i16 });
+        // 1. Pair-repack w1 [L/16, pad/16, tile_b] -> [pad/32, L/16, pair_b]
+        const w1_tr = if (is_fq2)
+            try shards.get(try fmt(&b, "{s}.experts.{d}.w1.fq2_streams", .{ prefix, e_u32 }), .i32, &.{ c.latent / 16, @intCast(p_tiles), tile_w })
+        else
+            try shards.get(try fmt(&b, "{s}.experts.{d}.w1.trellis", .{ prefix, e_u32 }), .i16, &.{ c.latent / 16, @intCast(p_tiles), tile_w });
         if (last_shard) |prev| if (prev != w1_tr.shard) shards.dropShardCache(prev);
         last_shard = w1_tr.shard;
         try shards.readRange(w1_tr.shard, w1_tr.offset, raw_buf[0..w1_tr.bytes]);
+        if (is_fq2) pairWordsBufferInPlace(raw_buf[0..w1_tr.bytes], 20, 20);
         const o_w1_tr = off;
         const w1_src_ks = p_tiles * tile_b;
         const w1_dst_ns = l_tiles * pair_b;
@@ -324,9 +416,13 @@ pub fn tryLoadMoeEp(
         try uploadBytes(d, stream, slab.ptr + o_w1_tr, rep_buf[0..w1_tr.bytes], h_stage);
         off = align256(o_w1_tr + w1_tr.bytes);
 
-        // 2. Pair-repack w2.trellis [pad/16, L/16, tile_b] -> [L/32, pad/16, pair_b]
-        const w2_tr = try shards.get(try fmt(&b, "{s}.experts.{d}.w2.trellis", .{ prefix, e_u32 }), .i16, &.{ @intCast(p_tiles), c.latent / 16, tile_i16 });
+        // 2. Pair-repack w2 [pad/16, L/16, tile_b] -> [L/32, pad/16, pair_b]
+        const w2_tr = if (is_fq2)
+            try shards.get(try fmt(&b, "{s}.experts.{d}.w2.fq2_streams", .{ prefix, e_u32 }), .i32, &.{ @intCast(p_tiles), c.latent / 16, tile_w })
+        else
+            try shards.get(try fmt(&b, "{s}.experts.{d}.w2.trellis", .{ prefix, e_u32 }), .i16, &.{ @intCast(p_tiles), c.latent / 16, tile_w });
         try shards.readRange(w2_tr.shard, w2_tr.offset, raw_buf[0..w2_tr.bytes]);
+        if (is_fq2) pairWordsBufferInPlace(raw_buf[0..w2_tr.bytes], 20, 20);
         const o_w2_tr = off;
         const w2_src_ks = l_tiles * tile_b;
         const w2_dst_ns = p_tiles * pair_b;
@@ -336,8 +432,11 @@ pub fn tryLoadMoeEp(
         try uploadBytes(d, stream, slab.ptr + o_w2_tr, rep_buf[0..w2_tr.bytes], h_stage);
         off = align256(o_w2_tr + w2_tr.bytes);
 
-        // 3. w1.svh, w2.suh, w2.svh
-        const w1_sv = try shards.get(try fmt(&b, "{s}.experts.{d}.w1.svh", .{ prefix, e_u32 }), .f16, &.{@intCast(pad)});
+        // 3. w1.svh (or fq2_svh f32), w2.suh, w2.svh (or fq2_svh f32)
+        const w1_sv = if (is_fq2)
+            try shards.get(try fmt(&b, "{s}.experts.{d}.w1.fq2_svh", .{ prefix, e_u32 }), .f32, &.{@intCast(pad)})
+        else
+            try shards.get(try fmt(&b, "{s}.experts.{d}.w1.svh", .{ prefix, e_u32 }), .f16, &.{@intCast(pad)});
         const o_w1_sv = off;
         try shards.readRangeSingle(w1_sv.shard, w1_sv.offset, vec_buf[0..w1_sv.bytes]);
         try uploadBytes(d, stream, slab.ptr + o_w1_sv, vec_buf[0..w1_sv.bytes], h_stage);
@@ -349,7 +448,10 @@ pub fn tryLoadMoeEp(
         try uploadBytes(d, stream, slab.ptr + o_w2_su, vec_buf[0..w2_su.bytes], h_stage);
         off = align256(o_w2_su + w2_su.bytes);
 
-        const w2_sv = try shards.get(try fmt(&b, "{s}.experts.{d}.w2.svh", .{ prefix, e_u32 }), .f16, &.{c.latent});
+        const w2_sv = if (is_fq2)
+            try shards.get(try fmt(&b, "{s}.experts.{d}.w2.fq2_svh", .{ prefix, e_u32 }), .f32, &.{c.latent})
+        else
+            try shards.get(try fmt(&b, "{s}.experts.{d}.w2.svh", .{ prefix, e_u32 }), .f16, &.{c.latent});
         const o_w2_sv = off;
         try shards.readRangeSingle(w2_sv.shard, w2_sv.offset, vec_buf[0..w2_sv.bytes]);
         try uploadBytes(d, stream, slab.ptr + o_w2_sv, vec_buf[0..w2_sv.bytes], h_stage);
