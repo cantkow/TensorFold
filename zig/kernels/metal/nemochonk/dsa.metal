@@ -69,11 +69,11 @@ struct DsaArgs {
       const float mean = (part[0] + part[1] + part[2] + part[3]) * (1.0f / 128.0f);
       diff = x - mean;
       const float v = simd_sum(diff * diff);
-      if (lane == 0) part[sg] = v;
+      if (lane == 0) part[4u + sg] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t < IDX_DIM) {
-      const float var = (part[0] + part[1] + part[2] + part[3]) * (1.0f / 128.0f);
+      const float var = (part[4] + part[5] + part[6] + part[7]) * (1.0f / 128.0f);
       device bfloat* ix_dst = reinterpret_cast<device bfloat*>(ix_cache) + entry * BF16_IX_ELEMS;
       ix_dst[t] = bfloat(fma(diff * rsqrt(var + 1e-6f), float(ln_w[t]), float(ln_b[t])));
     }
@@ -144,8 +144,8 @@ inline uint nc_f32_ord(float v) {
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup atomic_uint hist[2048];
   threadgroup uint sg_tot[8];
-  threadgroup atomic_uint out_cnt;
-  threadgroup atomic_uint eq_cnt;
+  threadgroup uint sg_gt[8];
+  threadgroup uint sg_eq[8];
   threadgroup uint sm_chosen;
   threadgroup uint sm_cnt;
   threadgroup uint sm_target;
@@ -262,41 +262,73 @@ inline uint nc_f32_ord(float v) {
     target = sm_target;
   }
 
-  // Single-pass extraction: strictly greater directly to dst; boundary ties stashed in hist[] if needed.
+  // Deterministic ascending-index extraction: zero atomics, identical key order and tie selection every run.
   const bool take_all_eq = (target >= sm_cnt);
-  if (t == 0u) {
-    atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
-    atomic_store_explicit(&eq_cnt, 0u, memory_order_relaxed);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  threadgroup uint* eq_buf = reinterpret_cast<threadgroup uint*>(hist);
+  const uint gt_need = take_all_eq ? a.topk : (a.topk - target);
+  uint gt_cursor = 0u;
+  uint eq_cursor = take_all_eq ? a.topk : gt_need;
 
-  auto emit_one = [&](uint ord, uint j) {
-    const uint key = ord & matched_mask;
-    if (key > matched_prefix || (take_all_eq && key == matched_prefix)) {
-      const uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-      if (pos < a.topk) dst[pos] = j;
-    } else if (!take_all_eq && key == matched_prefix) {
-      const uint ep = atomic_fetch_add_explicit(&eq_cnt, 1u, memory_order_relaxed);
-      if (ep < target && ep < 2048u) eq_buf[ep] = j;
+  for (uint blk = 0u; blk < c_end; blk += 1024u) {
+    if (gt_cursor >= gt_need && eq_cursor >= a.topk) break;
+    const uint j0 = blk + (t << 2);
+    uint m_gt = 0u, m_eq = 0u;
+    if (j0 + 3u < c_end) {
+      const float4 fv = sr4[j0 >> 2];
+      const uint k0 = nc_f32_ord(fv.x) & matched_mask;
+      const uint k1 = nc_f32_ord(fv.y) & matched_mask;
+      const uint k2 = nc_f32_ord(fv.z) & matched_mask;
+      const uint k3 = nc_f32_ord(fv.w) & matched_mask;
+      if (k0 > matched_prefix || (take_all_eq && k0 == matched_prefix)) m_gt |= 1u; else if (k0 == matched_prefix) m_eq |= 1u;
+      if (k1 > matched_prefix || (take_all_eq && k1 == matched_prefix)) m_gt |= 2u; else if (k1 == matched_prefix) m_eq |= 2u;
+      if (k2 > matched_prefix || (take_all_eq && k2 == matched_prefix)) m_gt |= 4u; else if (k2 == matched_prefix) m_eq |= 4u;
+      if (k3 > matched_prefix || (take_all_eq && k3 == matched_prefix)) m_gt |= 8u; else if (k3 == matched_prefix) m_eq |= 8u;
+    } else {
+      for (uint q = 0u; q < 4u; ++q) {
+        if (j0 + q < c_end) {
+          const uint k = nc_f32_ord(sr[j0 + q]) & matched_mask;
+          if (k > matched_prefix || (take_all_eq && k == matched_prefix)) m_gt |= (1u << q);
+          else if (k == matched_prefix) m_eq |= (1u << q);
+        }
+      }
     }
-  };
-
-  for (uint j4 = t; j4 < n4; j4 += 256u) {
-    const float4 fv = sr4[j4];
-    const uint j0 = j4 << 2;
-    emit_one(nc_f32_ord(fv.x), j0 + 0u);
-    emit_one(nc_f32_ord(fv.y), j0 + 1u);
-    emit_one(nc_f32_ord(fv.z), j0 + 2u);
-    emit_one(nc_f32_ord(fv.w), j0 + 3u);
-  }
-  if (tail_base + t < c_end) emit_one(nc_f32_ord(sr[tail_base + t]), tail_base + t);
-
-  if (!take_all_eq) {
+    const uint c_gt = popcount(m_gt);
+    const uint c_eq = popcount(m_eq);
+    const uint p_gt = simd_prefix_exclusive_sum(c_gt);
+    const uint p_eq = simd_prefix_exclusive_sum(c_eq);
+    if (lane == 31u) {
+      sg_gt[sg] = p_gt + c_gt;
+      sg_eq[sg] = p_eq + c_eq;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint base = atomic_load_explicit(&out_cnt, memory_order_relaxed);
-    const uint need = min(target, a.topk - min(base, a.topk));
-    for (uint i = t; i < need; i += 256u) dst[base + i] = eq_buf[i];
+    uint off_gt = gt_cursor + p_gt, tot_gt = 0u;
+    uint off_eq = eq_cursor + p_eq, tot_eq = 0u;
+    for (uint g = 0u; g < 8u; ++g) {
+      if (g < sg) {
+        off_gt += sg_gt[g];
+        off_eq += sg_eq[g];
+      }
+      tot_gt += sg_gt[g];
+      tot_eq += sg_eq[g];
+    }
+    if (m_gt != 0u) {
+      for (uint q = 0u; q < 4u; ++q) {
+        if ((m_gt & (1u << q)) != 0u) {
+          if (off_gt < a.topk) dst[off_gt] = j0 + q;
+          ++off_gt;
+        }
+      }
+    }
+    if (m_eq != 0u && eq_cursor < a.topk) {
+      for (uint q = 0u; q < 4u; ++q) {
+        if ((m_eq & (1u << q)) != 0u) {
+          if (off_eq < a.topk) dst[off_eq] = j0 + q;
+          ++off_eq;
+        }
+      }
+    }
+    gt_cursor += tot_gt;
+    eq_cursor = min(a.topk, eq_cursor + tot_eq);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

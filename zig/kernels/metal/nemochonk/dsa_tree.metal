@@ -213,11 +213,11 @@ struct DsaTreeArgs {
       const float mean = (part[0] + part[1] + part[2] + part[3]) * (1.0f / 128.0f);
       diff = x - mean;
       const float v = simd_sum(diff * diff);
-      if (lane == 0u) part[sg] = v;
+      if (lane == 0u) part[4u + sg] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t < DSA_IDX_DIM) {
-      const float var = (part[0] + part[1] + part[2] + part[3]) * (1.0f / 128.0f);
+      const float var = (part[4] + part[5] + part[6] + part[7]) * (1.0f / 128.0f);
       device bfloat* ix_dst = ix_cache + entry * DSA_BF16_IX_ELEMS;
       ix_dst[t] = bfloat(fma(diff * rsqrt(var + 1e-6f), float(ln_w[t]), float(ln_b[t])));
     }

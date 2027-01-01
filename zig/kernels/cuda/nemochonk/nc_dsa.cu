@@ -38,7 +38,9 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_kv_ix_write(
     uint8_t* __restrict__ ix_cache,
     const DsaRow* __restrict__ mrows,
     DsaArgs a) {
-  __shared__ float part[8];
+  __shared__ float part_s[4];
+  __shared__ float part_v[4];
+  __shared__ float part_a[4];
   const uint32_t r = blockIdx.x;
   const uint32_t t = threadIdx.x;
   const uint32_t sg = t >> 5;
@@ -76,27 +78,27 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_kv_ix_write(
     if (t < IDX_DIM) {
       x = __bfloat162float(qkv_row[q_dim + 512u + t]);
       const float s = nc_warp_sum(x);
-      if (lane == 0u) part[sg] = s;
+      if (lane == 0u) part_s[sg] = s;
     }
     __syncthreads();
     float diff = 0.0f;
     if (t < IDX_DIM) {
-      const float mean = (part[0] + part[1] + part[2] + part[3]) * (1.0f / 128.0f);
+      const float mean = (part_s[0] + part_s[1] + part_s[2] + part_s[3]) * (1.0f / 128.0f);
       diff = x - mean;
       const float v = nc_warp_sum(diff * diff);
-      if (lane == 0u) part[sg] = v;
+      if (lane == 0u) part_v[sg] = v;
     }
     __syncthreads();
     float normed = 0.0f;
     if (t < IDX_DIM) {
-      const float var = (part[0] + part[1] + part[2] + part[3]) * (1.0f / 128.0f);
+      const float var = (part_v[0] + part_v[1] + part_v[2] + part_v[3]) * (1.0f / 128.0f);
       normed = nc_bf16_round(fmaf(diff * rsqrtf(var + 1e-6f), __bfloat162float(ln_w[t]), __bfloat162float(ln_b[t])));
       const float am = nc_warp_max(fabsf(normed));
-      if (lane == 0u) part[sg] = am;
+      if (lane == 0u) part_a[sg] = am;
     }
     __syncthreads();
     if (t < IDX_DIM) {
-      const float amax = fmaxf(fmaxf(part[0], part[1]), fmaxf(part[2], part[3]));
+      const float amax = fmaxf(fmaxf(part_a[0], part_a[1]), fmaxf(part_a[2], part_a[3]));
       const uint8_t e8 = nc_amax_to_e8m0(fmaxf(amax, 1e-10f));
       const float sc = nc_e8m0(e8);
       const float inv = (e8 == 0u || sc == 0.0f) ? 0.0f : (1.0f / sc);
@@ -162,17 +164,21 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_ix_scores(
   if (lane == 0u) scores[static_cast<uint64_t>(r_loc) * stride + j] = total;
 }
 
-// Exact top-2048 selection using 256-bin IEEE float radix threshold.
+// Exact top-2048 selection using 256-bin IEEE float radix threshold (deterministic ascending-index output).
 extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_topk(
     const float* __restrict__ scores,
     const DsaRow* __restrict__ mrows,
     uint32_t* __restrict__ topk_idx,
     DsaArgs a) {
   __shared__ uint32_t hist[256];
-  __shared__ uint32_t out_cnt;
+  __shared__ uint32_t sg_gt[8];
+  __shared__ uint32_t sg_eq[8];
   __shared__ uint32_t thresh_prefix;
+  __shared__ uint32_t sm_rem_eq;
   const uint32_t r_loc = blockIdx.x;
   const uint32_t t = threadIdx.x;
+  const uint32_t sg = t >> 5;
+  const uint32_t lane = t & 31u;
   if (r_loc >= a.rows) return;
   const uint32_t r = a.row_base + r_loc;
   const uint32_t c_end = mrows[r].pos + 1u;
@@ -183,7 +189,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_topk(
   }
   const uint32_t stride = (a.scores_stride != 0u) ? a.scores_stride : a.slot_keys;
   const float* sr = scores + static_cast<uint64_t>(r_loc) * stride;
-  if (t == 0u) thresh_prefix = 0u;
+  if (t == 0u) { thresh_prefix = 0u; sm_rem_eq = a.topk; }
   uint32_t target = a.topk;
   uint32_t matched_prefix = 0u;
   uint32_t matched_mask = 0u;
@@ -209,31 +215,57 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_ix_topk(
         acc += c;
       }
       thresh_prefix = chosen;
+      sm_rem_eq = target;
     }
     __syncthreads();
     matched_prefix |= (thresh_prefix << static_cast<uint32_t>(shift));
     matched_mask |= (0xFFu << static_cast<uint32_t>(shift));
   }
   const uint32_t kth = matched_prefix;
-  if (t == 0u) out_cnt = 0u;
-  __syncthreads();
+  const uint32_t rem_eq = sm_rem_eq;
+  const uint32_t gt_need = (rem_eq < a.topk) ? (a.topk - rem_eq) : 0u;
+  uint32_t gt_cursor = 0u;
+  uint32_t eq_cursor = gt_need;
 
-  for (uint32_t j = t; j < c_end; j += 256u) {
-    const uint32_t fb = __float_as_uint(sr[j]);
-    const uint32_t ord = (fb & 0x80000000u) ? (~fb) : (fb ^ 0x80000000u);
-    if (ord > kth) {
-      const uint32_t pos = atomicAdd(&out_cnt, 1u);
-      if (pos < a.topk) dst[pos] = j;
+  auto warp_excl = [](uint32_t v, uint32_t ln) {
+    uint32_t x = v;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const uint32_t n = __shfl_up_sync(0xFFFFFFFFu, x, off);
+      if (ln >= static_cast<uint32_t>(off)) x += n;
     }
-  }
-  __syncthreads();
-  for (uint32_t j = t; j < c_end; j += 256u) {
-    const uint32_t fb = __float_as_uint(sr[j]);
-    const uint32_t ord = (fb & 0x80000000u) ? (~fb) : (fb ^ 0x80000000u);
-    if (ord == kth) {
-      const uint32_t pos = atomicAdd(&out_cnt, 1u);
-      if (pos < a.topk) dst[pos] = j;
+    return x - v;
+  };
+
+  for (uint32_t blk = 0u; blk < c_end; blk += 256u) {
+    if (gt_cursor >= gt_need && eq_cursor >= a.topk) break;
+    const uint32_t j = blk + t;
+    uint32_t is_gt = 0u, is_eq = 0u;
+    if (j < c_end) {
+      const uint32_t fb = __float_as_uint(sr[j]);
+      const uint32_t ord = (fb & 0x80000000u) ? (~fb) : (fb ^ 0x80000000u);
+      is_gt = (ord > kth) ? 1u : 0u;
+      is_eq = (ord == kth) ? 1u : 0u;
     }
+    const uint32_t p_gt = warp_excl(is_gt, lane);
+    const uint32_t p_eq = warp_excl(is_eq, lane);
+    if (lane == 31u) {
+      sg_gt[sg] = p_gt + is_gt;
+      sg_eq[sg] = p_eq + is_eq;
+    }
+    __syncthreads();
+    uint32_t off_gt = gt_cursor + p_gt, tot_gt = 0u;
+    uint32_t off_eq = eq_cursor + p_eq, tot_eq = 0u;
+    for (uint32_t g = 0u; g < 8u; ++g) {
+      if (g < sg) { off_gt += sg_gt[g]; off_eq += sg_eq[g]; }
+      tot_gt += sg_gt[g];
+      tot_eq += sg_eq[g];
+    }
+    if (is_gt && off_gt < a.topk) dst[off_gt] = j;
+    if (is_eq && eq_cursor < a.topk && off_eq < a.topk) dst[off_eq] = j;
+    gt_cursor += tot_gt;
+    eq_cursor = (eq_cursor + tot_eq < a.topk) ? (eq_cursor + tot_eq) : a.topk;
+    __syncthreads();
   }
 }
 

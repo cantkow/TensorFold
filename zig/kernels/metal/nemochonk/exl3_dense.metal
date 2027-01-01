@@ -809,6 +809,39 @@ inline void nc_exl3_deq_f16_impl(
   *reinterpret_cast<device half4*>(W + ulong(w0 + 24u + hy) * a.k + k0) = half4(float4(w[12], w[13], w[14], w[15]) * s3);
 }
 
+// Exact FP32-accumulated 16x32x16 NAX MMA (relaxed_precision = false) for prefill GEMM.
+template <bool TA, bool TB>
+inline void nc_exl3_mma_16x32_exact(
+    thread tfp::frag<float>& lo,
+    thread tfp::frag<float>& hi,
+    thread const tfp::frag<half>& a,
+    thread const tfp::frag<half>& b0,
+    thread const tfp::frag<half>& b1) {
+  using namespace mpp::tensor_ops;
+  constexpr auto shape = matmul2d_descriptor(16, 32, 16, TA, TB, false,
+                                             matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<shape, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<half, half, float>();
+  auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+  auto acc = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(left)>,
+      metal::remove_addrspace_t<decltype(right)>, float>();
+  TF_UNROLL
+  for (short e = 0; e < 8; ++e) {
+    left[e] = a[e];
+    right[e] = b0[e];
+    right[8 + e] = b1[e];
+    acc[e] = lo[e];
+    acc[8 + e] = hi[e];
+  }
+  op.run(left, right, acc);
+  TF_UNROLL
+  for (short e = 0; e < 8; ++e) {
+    lo[e] = acc[e];
+    hi[e] = acc[8 + e];
+  }
+}
+
 // Pure FP16xFP16->FP32 (64x128 or 128x128)x128 2D-L2-blocked NAX GEMM (zero TG-SRAM in K-loop!) + FUSED FWHT128 epilogue!
 // TM_SG=2 (64x128, 2-3 TGs/core high occupancy) for K<=8192; TM_SG=4 (128x128, 2x W reuse) for K>8192 (DenseFFN W2).
 template <bool RELU2_ROT, uint TM_SG>
@@ -882,8 +915,8 @@ inline void nc_exl3_fp16_gemm_fused_impl(
                                     *reinterpret_cast<const device half4*>(xpm + s8));
           const tfp::frag<half> fa1(*reinterpret_cast<const device half4*>(xpm + 16u),
                                     *reinterpret_cast<const device half4*>(xpm + s8 + 16u));
-          tfp::mma_16x32<false, true>(acc[m][0], acc[m][1], fa0, fb[0][0], fb[0][1]);
-          tfp::mma_16x32<false, true>(acc[m][0], acc[m][1], fa1, fb[1][0], fb[1][1]);
+          nc_exl3_mma_16x32_exact<false, true>(acc[m][0], acc[m][1], fa0, fb[0][0], fb[0][1]);
+          nc_exl3_mma_16x32_exact<false, true>(acc[m][0], acc[m][1], fa1, fb[1][0], fb[1][1]);
         }
       }
     } else if (live_sg) {
@@ -908,8 +941,8 @@ inline void nc_exl3_fp16_gemm_fused_impl(
           const tfp::frag<half> fa1(
               (rem > r0) ? *reinterpret_cast<const device half4*>(xpm + 16u) : half4(half(0.0)),
               (rem > r0 + 8u) ? *reinterpret_cast<const device half4*>(xpm + s8 + 16u) : half4(half(0.0)));
-          tfp::mma_16x32<false, true>(acc[m][0], acc[m][1], fa0, fb[0][0], fb[0][1]);
-          tfp::mma_16x32<false, true>(acc[m][0], acc[m][1], fa1, fb[1][0], fb[1][1]);
+          nc_exl3_mma_16x32_exact<false, true>(acc[m][0], acc[m][1], fa0, fb[0][0], fb[0][1]);
+          nc_exl3_mma_16x32_exact<false, true>(acc[m][0], acc[m][1], fa1, fb[1][0], fb[1][1]);
         }
       }
     }
