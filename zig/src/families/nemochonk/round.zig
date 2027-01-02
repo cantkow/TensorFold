@@ -243,7 +243,7 @@ pub const Scratch = struct {
             .{ "tree_parents", 32 * 4 },
             .{ "tree_anc_mask", 32 * 8 },
             .{ "tree_accept_ids", 32 * 4 },
-            .{ "tree_ix_mrows", 32 * @sizeOf(kernels.DsaRow) },
+            .{ "tree_ix_mrows", 64 * @sizeOf(kernels.DsaRow) },
             .{ "mtp_tree_h_idx", 64 * 4 },
             .{ "mtp_tree_anc", 48 * 8 },
             .{ "mtp_tree_state", 8192 },

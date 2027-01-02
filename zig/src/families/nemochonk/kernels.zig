@@ -35,6 +35,7 @@ pub const TreeGdpArgs = abi.TreeGdpArgs;
 pub const DsaRow = abi.DsaRow;
 pub const DsaArgs = abi.DsaArgs;
 pub const DsaTreeArgs = abi.DsaTreeArgs;
+pub const DsaTreeIxArgs = abi.DsaTreeIxArgs;
 pub const TreePickArgs = abi.TreePickArgs;
 pub const DenseWeight = abi.DenseWeight;
 
@@ -142,6 +143,7 @@ pub const Kernels = struct {
     dsa_mqa_nax_sparse: ?mtl.Pipeline = null,
     dsa_mqa_attend: mtl.Pipeline,
     dsa_mqa_merge: mtl.Pipeline,
+    dsa_tree_ix_scores: mtl.Pipeline,
     dsa_tree_mqa_split: mtl.Pipeline,
     dsa_tree_mqa_merge: mtl.Pipeline,
     dsa_tree_commit_kv: mtl.Pipeline,
@@ -653,6 +655,24 @@ pub const Kernels = struct {
         e.setValue(st, 2);
         e.setValue(a, 3);
         e.dispatchGroups(mtl.Size.of(a.h_num, 1, 1), mtl.Size.of(256, 1, 1));
+    }
+    pub fn dsaTreeIxScores(
+        k: *const Kernels,
+        e: mtl.ComputeEncoder,
+        q_ix: Ref,
+        w_ix: Ref,
+        qkv_all: Ref,
+        ln_w: Ref,
+        ln_b: Ref,
+        anc_mask: Ref,
+        scores: Ref,
+        joint_mrows: Ref,
+        a: DsaTreeIxArgs,
+    ) void {
+        e.setPipeline(k.dsa_tree_ix_scores);
+        bind(e, .{ q_ix, w_ix, qkv_all, ln_w, ln_b, anc_mask, scores, joint_mrows });
+        e.setValue(a, 8);
+        e.dispatchGroups(mtl.Size.of(a.rows, 1, 1), mtl.Size.of(128, 1, 1));
     }
     pub fn dsaTreeMqaSplit(k: *const Kernels, e: mtl.ComputeEncoder, qkv: Ref, kv_cache: Ref, topk_idx: Ref, anc_mask: Ref, partial: Ref, a: DsaTreeArgs) void {
         e.setPipeline(k.dsa_tree_mqa_split);

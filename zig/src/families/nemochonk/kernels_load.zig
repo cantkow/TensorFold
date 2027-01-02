@@ -164,6 +164,7 @@ pub fn init(device: mtl.Device, lib: mtl.Library) !Kernels {
     k.dsa_mqa_nax_sparse = loadOptionalNax(mtl.Pipeline, device, lib, "nc_dsa_mqa_nax_sparse");
     k.dsa_mqa_attend = try mtl.Pipeline.init(device, lib, "nc_dsa_mqa_attend", false);
     k.dsa_mqa_merge = try mtl.Pipeline.init(device, lib, "nc_dsa_mqa_merge", false);
+    k.dsa_tree_ix_scores = try mtl.Pipeline.init(device, lib, "nc_dsa_tree_ix_scores", false);
     k.dsa_tree_mqa_split = try mtl.Pipeline.init(device, lib, "nc_dsa_tree_mqa_split", false);
     k.dsa_tree_mqa_merge = try mtl.Pipeline.init(device, lib, "nc_dsa_tree_mqa_merge", false);
     k.dsa_tree_commit_kv = try mtl.Pipeline.init(device, lib, "nc_dsa_tree_commit_kv", false);

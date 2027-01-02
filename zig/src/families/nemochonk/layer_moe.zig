@@ -34,8 +34,8 @@ pub fn encodeMoeGateDownFrom(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Mo
         });
         return;
     }
-    k.denseWv(e, x_in, m.gate, sc.ref("rlogits"), true, .{ .K = H, .N = c.experts, .rows = rows, .x_stride = H, .y_stride = c.experts }, sc.ref("lbf11_xp"));
-    k.denseWv(e, x_in, m.down_proj, sc.ref("lat_in"), false, .{ .K = H, .N = L, .rows = rows, .x_stride = H, .y_stride = L }, sc.ref("lbf11_xp"));
+    k.denseWv(e, x_in, m.gate, sc.ref("rlogits"), true, .{ .K = H, .N = c.experts, .rows = rows, .x_stride = H, .y_stride = c.experts }, null);
+    k.denseWv(e, x_in, m.down_proj, sc.ref("lat_in"), false, .{ .K = H, .N = L, .rows = rows, .x_stride = H, .y_stride = L }, null);
 }
 
 pub fn encodeMoeGateDown(x: Ctx, e: mtl.ComputeEncoder, m: *const weights.Moe, rows: u32) void {
