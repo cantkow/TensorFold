@@ -96,9 +96,10 @@ inline void nc_xp_exl3_w2_dec_impl(
     r0 += PAIR_B;
   }
   for (uint step = 0u; step < steps; ++step) {
+    const bool has_next = (step + 1u) < steps;
     NcExl3Raw2 nxt_raw;
     NcExl3Raw2K3 nxt_raw3;
-    if (step + 1u < steps) {
+    if (has_next) {
       if constexpr (K2 == 5u) nc_exl3_pref2_k2p5(reinterpret_cast<const device uint*>(r0), s0, s1, s2, nxt_raw3);
       else if constexpr (K2 == 6u) nc_exl3_pref2_k3(reinterpret_cast<const device uint*>(r0), s0, s1, s2, nxt_raw3);
       else if constexpr (K2 == 7u) nc_exl3_pref2_k3p5(reinterpret_cast<const device uint*>(r0), s0, s1, s2, nxt_raw3);
@@ -128,8 +129,10 @@ inline void nc_xp_exl3_w2_dec_impl(
         op.run(left, right, acc1);
       }
     }
-    if constexpr (K2 == 8u) cur_raw = nxt_raw;
-    else cur_raw3 = nxt_raw3;
+    if (has_next) {
+      if constexpr (K2 == 8u) cur_raw = nxt_raw;
+      else cur_raw3 = nxt_raw3;
+    }
   }
 
   constexpr uint PM = HAS_32 ? 16u : MAX_M;
@@ -285,9 +288,10 @@ inline void nc_xp_exl3_w1_act_dec_impl(
     r0 += PAIR_B;
   }
   for (uint step = 0u; step < steps; ++step) {
+    const bool has_next = (step + 1u < steps) && active_n;
     NcExl3Raw2 nxt_raw;
     NcExl3Raw2K3 nxt_raw3;
-    if (step + 1u < steps && active_n) {
+    if (has_next) {
       if constexpr (K2 == 5u) nc_exl3_pref2_k2p5(reinterpret_cast<const device uint*>(r0), s0, s1, s2, nxt_raw3);
       else if constexpr (K2 == 6u) nc_exl3_pref2_k3(reinterpret_cast<const device uint*>(r0), s0, s1, s2, nxt_raw3);
       else if constexpr (K2 == 7u) nc_exl3_pref2_k3p5(reinterpret_cast<const device uint*>(r0), s0, s1, s2, nxt_raw3);
@@ -319,8 +323,10 @@ inline void nc_xp_exl3_w1_act_dec_impl(
         if (active_n) op.run(left, right, acc1);
       }
     }
-    if constexpr (K2 == 8u) cur_raw = nxt_raw;
-    else cur_raw3 = nxt_raw3;
+    if (has_next) {
+      if constexpr (K2 == 8u) cur_raw = nxt_raw;
+      else cur_raw3 = nxt_raw3;
+    }
   }
 
   const uint active_i = d->active_i;

@@ -164,10 +164,11 @@ inline void nc_exl3_small_impl(
     r0 += PAIR_B;
   }
   for (uint step = 0u; step < steps; ++step) {
+    const bool has_next = (step + 1u) < steps;
     NcExl3Raw2 nxt_raw;
     NcExl3Raw2K3 nxt_raw3;
     NcExl3Raw2K6 nxt_raw6;
-    if (step + 1u < steps) {
+    if (has_next) {
       if constexpr (K2 == 6u) nc_exl3_pref2_k3(reinterpret_cast<const device uint*>(r0), s0, s1, s2, nxt_raw3);
       else if constexpr (K2 == 12u) nc_exl3_pref2_k6(reinterpret_cast<const device uint*>(r0), s0, s1, s2, s3, nxt_raw6);
       else nc_exl3_pref2(reinterpret_cast<const device uint*>(r0), s0, s1, nxt_raw);
@@ -193,9 +194,11 @@ inline void nc_exl3_small_impl(
       }
     }
     x0 += 16u;
-    if constexpr (K2 == 6u) cur_raw3 = nxt_raw3;
-    else if constexpr (K2 == 12u) cur_raw6 = nxt_raw6;
-    else cur_raw = nxt_raw;
+    if (has_next) {
+      if constexpr (K2 == 6u) cur_raw3 = nxt_raw3;
+      else if constexpr (K2 == 12u) cur_raw6 = nxt_raw6;
+      else cur_raw = nxt_raw;
+    }
   }
 
   constexpr uint PM = HAS_HI ? 8u : MAX_M;
